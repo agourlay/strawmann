@@ -394,7 +394,11 @@ def previous_pair(labels: list[str], now: dt.datetime | None = None) -> list[str
     found = []
     for d in (ROOT / "bench/results").glob(f"{stem}-*"):
         m = re.fullmatch(re.escape(stem) + r"(-rel)?-(\d{4})", d.name)
+        # Both halves, or it is not a pair: a night the gate refused leaves
+        # an `sm-` directory with no rows and no `qd-` twin (dbpedia 1118), and
+        # taking it hid the 1110 pair's W4 from `--rps-reference auto`.
         if m and d.is_dir() and d.name not in labels and \
+                (d.parent / ("qd-" + d.name.removeprefix("sm-"))).is_dir() and \
                 (when := label_time(d.name, now)) < own:
             found.append((when, d.name))
     if not found:

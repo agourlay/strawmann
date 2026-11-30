@@ -2044,15 +2044,24 @@ class FullrunRowInvocationTests(FullrunCase):
         self._dirs("sm-dbp1m-perf-rel-0903", "qd-dbp1m-perf-rel-0903")
         self.assertEqual(f.previous_pair(["sm-dbp1m-perf-0924", "qd-dbp1m-perf-0924"]),
                          ["sm-dbp1m-perf-rel-0903", "qd-dbp1m-perf-rel-0903"])
-        self._dirs("sm-dbp1m-perf-0910")
+        self._dirs("sm-dbp1m-perf-0910", "qd-dbp1m-perf-0910")
         self.assertEqual(f.previous_pair(["sm-dbp1m-perf-0924", "qd-dbp1m-perf-0924"])[0],
                          "sm-dbp1m-perf-0910")
 
     def test_a_pair_is_not_its_own_previous_and_a_rep_is_not_a_pair(self):
         f = self.f
-        self._dirs("sm-sift-perf-0923", "sm-sift-perf-rel-0921", "sm-sift-perf-rel-0921-rep1")
+        self._dirs("sm-sift-perf-0923", "sm-sift-perf-rel-0921", "qd-sift-perf-rel-0921",
+                   "sm-sift-perf-rel-0921-rep1")
         self.assertEqual(f.previous_pair(["sm-sift-perf-0923", "qd-sift-perf-0923"])[0],
                          "sm-sift-perf-rel-0921")
+
+    def test_a_half_pair_is_not_a_previous_pair(self):
+        """The refused dbpedia 1118 night left `sm-dbp1m-perf-1118` alone, and
+        it hid 1110, the last pair with rows, from the next night."""
+        f = self.f
+        self._dirs("sm-dbp1m-perf-1110", "qd-dbp1m-perf-1110", "sm-dbp1m-perf-1118")
+        self.assertEqual(f.previous_pair(["sm-dbp1m-perf-1130", "qd-dbp1m-perf-1130"]),
+                         ["sm-dbp1m-perf-1110", "qd-dbp1m-perf-1110"])
 
     def test_labels_off_the_convention_have_no_previous_pair(self):
         f = self.f
@@ -5220,6 +5229,7 @@ class LabelYearTests(FullrunCase):
         import datetime as dt
         now = dt.datetime(2027, 1, 5, 18, tzinfo=dt.UTC)
         self._label("sm-sift-perf-1220")
+        self._label("qd-sift-perf-1220")
         self.assertEqual(self.f.previous_pair(["sm-sift-perf-0105", "qd-sift-perf-0105"],
                                               now=now),
                          ["sm-sift-perf-1220", "qd-sift-perf-1220"])
@@ -5230,6 +5240,8 @@ class LabelYearTests(FullrunCase):
         self._label("sm-sift-perf-1220", "2026-12-20T17:30:00Z")
         # Same MMDD as tonight's would be later, but it ran a year ago.
         self._label("sm-sift-perf-rel-0104", "2026-01-04T17:30:00Z")
+        for pair in ("1220", "rel-0104"):
+            self._label(f"qd-sift-perf-{pair}")
         self.assertEqual(self.f.previous_pair(["sm-sift-perf-0105", "qd-sift-perf-0105"],
                                               now=now)[0], "sm-sift-perf-1220")
 
@@ -5241,6 +5253,8 @@ class LabelYearTests(FullrunCase):
         now = dt.datetime(2026, 11, 12, 21, 0, tzinfo=dt.UTC)
         self._label("sm-laion-perf-1109", "2026-11-09T21:00:00Z")
         self._label("sm-laion-perf-1111", "2026-11-12T02:48:49Z")
+        for pair in ("1109", "1111"):
+            self._label(f"qd-laion-perf-{pair}")
         self.assertEqual(self.f.previous_pair(["sm-laion-perf-1112", "qd-laion-perf-1112"],
                                               now=now),
                          ["sm-laion-perf-1111", "qd-laion-perf-1111"])
