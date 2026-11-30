@@ -2502,6 +2502,27 @@ on this binary, reached T4 on dbpedia-openai-1m (T1 3.6e-7 against ε
 0.9692 [0.9656,0.9724] at ef 128), so every published corpus is now
 checked against b4ebd966f.
 
+Both pins move again on 2026-11-30, at the user's request, to a `release`
+build of `dev` e58b886f3 (sha256 f2cc20a1, `qdrant-ab/bin/qdrant-dev-e58b886f3`,
+reporting 1.20.3-dev; the user's clean `~/Workspace/qdrant` build), 192
+commits past b4ebd966f. b4ebd966f's binary stays beside it. The protos only
+add: `SearchParams.max_sparse_dims`, a `dbsf` query variant, `optional` on
+the `HardwareUsage` scalars (the same wire encoding) and two indexing
+services, none in a request bfb sends, so bfb 1498125 stays. The default
+config only gains commented-out sections, and the one feature flag removed
+(`persist_proxy_segments`, now always on) is not one the harness sets. The
+span touches measured paths: cheaper per-point filter checks (#11737) and
+the most selective side checked first (#11739), filter cardinality
+estimated once per read (#11479), one filter shared across a batch search
+(#11490, #11533), AVX-512 VNNI integer kernels (#11265), TurboQuant's
+symmetric HNSW build and i8 folding (#11625, #11274), persisted proxy
+segments by default (#11613), full-text filters streamed into the point set
+(#11575, #11603), and a lost wakeup fixed in PQ encoding (#11752). No
+corpus is checked against this binary yet. Each pair's own §8 phase is the
+evidence, as on the 1109 night, and a corpus publishes on this pin only once
+its differ passes; until all seven have, the published pages carry both
+pins.
+
 The first end-to-end pass, scifact at `--reps 1` (a smoke run, so nothing
 published): every W15 row measured on both engines, every variant's recall@10
 1.0 on both, nDCG@10 equal to the oracle's per variant (0.6886 at the

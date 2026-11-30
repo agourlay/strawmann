@@ -299,7 +299,11 @@ of each run, so a busier host runs longer.
 
 **Night B, about 10.8 h:** dbpedia-openai-1m, three passes, on its own.
 The first dbpedia pair with the filtered walk and the exact-gather
-default's large-scan path.
+default's large-scan path, and the first pair on Qdrant `dev` e58b886f3
+(`QDRANT_BINARY=~/.cache/strawmann/qdrant-ab/bin/qdrant-dev-e58b886f3`,
+bfb 1498125 unchanged): STALE against 1110 twice over, and its §8 phase
+licenses the new pin on dbpedia. Qdrant's rows against 1110's on
+b4ebd966f say how much of a ratio move is Qdrant's.
 
 ### Waiting on a decision
 
