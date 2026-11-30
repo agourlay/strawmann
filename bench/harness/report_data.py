@@ -202,8 +202,9 @@ def glance_of(runs: list[Run]) -> dict | None:
     }
 
 
-def series_meta(label: str) -> dict:
-    """The tag `THEME_JS` re-colours a trace by.
+def run_meta_tag(run) -> dict:
+    """The tag `THEME_JS` re-colours a trace by, keyed on the engine for the
+    same reason as `run_colour`.
 
     It used to match on the first word of the trace name, which is the engine
     label on a series chart and *also* on the ambient-load chart, where the two
@@ -212,12 +213,6 @@ def series_meta(label: str) -> dict:
     colour on every load, so Qdrant's clean bars rendered crimson under a
     caption saying red means another process was on the box. Only a trace that
     opts in by carrying this tag is a series trace.
-    """
-    return {"series": label.lower()}
-
-
-def run_meta_tag(run) -> dict:
-    """`series_meta` keyed on the engine, for the same reason as `run_colour`.
 
     `THEME_JS` looks the tag up in a dict keyed `strawmann`/`qdrant`; a tag
     carrying an arbitrary label misses it and the trace is simply never

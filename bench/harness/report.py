@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import html
 import itertools
+import json
 import re
 import subprocess
 import sys
@@ -126,7 +127,6 @@ from report_data import (  # noqa: F401
     run_meta_tag,
     segment_note,
     segments_of,
-    series_meta,
     text_segment_note,
 )
 from report_noise import (  # noqa: F401  re-exported
@@ -3333,9 +3333,9 @@ th[title],td[title]{cursor:help}
 THEME_JS = """
 (function () {
   var LIGHT = {ink:'#1a1a19', muted:'#6b6b66', grid:'#e6e4df', line:'#d5d2cb',
-               paper:'#ffffff', series:{strawmann:'#C97A00', qdrant:'#8E0A2E'}};
+               paper:'#ffffff', series:__SERIES__};
   var DARK  = {ink:'#e9e7e2', muted:'#9a978f', grid:'#2c2b28', line:'#3a3835',
-               paper:'#1b1b1a', series:{strawmann:'#FFC65C', qdrant:'#E8446A'}};
+               paper:'#1b1b1a', series:__SERIES_DARK__};
 
   function isDark() {
     var t = document.documentElement.getAttribute('data-theme');
@@ -3365,7 +3365,7 @@ THEME_JS = """
       // Series colours are per-trace, so they need restyle rather than relayout.
       var data = d.data || [];
       for (var i = 0; i < data.length; i++) {
-        // Only traces tagged by `series_meta`. Matching on the trace name
+        // Only traces tagged by `run_meta_tag`. Matching on the trace name
         // also matched the ambient-load chart, whose colours mean clean and
         // contaminated rather than which engine.
         var name = (data[i].meta || {}).series;
@@ -3403,7 +3403,7 @@ THEME_JS = """
   window.addEventListener('hashchange', reveal);
   reveal();
 })();
-"""
+""".replace("__SERIES_DARK__", json.dumps(SERIES_DARK)).replace("__SERIES__", json.dumps(SERIES))
 
 
 

@@ -489,6 +489,15 @@ class ReportHostTests(ReportCase):
         note = self.report._graph_quality_note([run])
         self.assertIn("sm 0 to 2 of 1,000,000, in-degree zero 3 and 0 of 1,100,472", note)
 
+    def test_the_theme_script_recolours_with_the_python_palette(self):
+        """`THEME_JS` carried its own copy of `SERIES` and `SERIES_DARK`, so a
+        palette change in Python would have left the charts on the old hues
+        after the first theme switch."""
+        js = self.report.THEME_JS
+        self.assertNotIn("__SERIES", js)
+        self.assertIn(f"series:{json.dumps(self.report.SERIES)}}}", js)
+        self.assertIn(f"series:{json.dumps(self.report.SERIES_DARK)}}}", js)
+
     def test_every_series_trace_carries_the_theme_tag(self):
         """`THEME_JS` re-colours by this tag, so a trace whose colour means the
         engine must carry one — and one whose colour means something else must

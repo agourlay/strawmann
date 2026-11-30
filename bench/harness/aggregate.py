@@ -44,7 +44,6 @@ import statistics
 import sys
 from pathlib import Path
 
-import perfstat
 import results_io
 
 import bfb_output
@@ -55,46 +54,14 @@ from workloads import BUILD_KEYS, W11_SEARCH_N, Gate
 
 ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
 
-#: Fields medianed across passes. Everything else is taken from the first pass
-#: that carries it, because it describes the configuration rather than the
-#: outcome: `ef`, `collection`, the harness stamp, the build identity.
-#: Everything a fold takes the median of. Anything else is copied from pass 1,
-#: which is right for configuration and wrong for a measurement.
-#:
-#: Built from the modules that produce the fields rather than typed out here,
-#: because a hand-kept list of measured columns is a list that drifts. It had:
-#: `ctx_switches_voluntary`, every PSI figure, the anon/file resident split and
-#: every hardware counter were absent, so a `--reps 3` row would have carried
-#: pass one's IPC, DRAM traffic and stall time beside a median qps, with
-#: `reps: 3` on the row saying all of it was folded. Nothing would have looked
-#: wrong.
-#:
-#: The string fields those modules also define — `io_source`, `psi_scope`,
-#: `perf_set`, `perf_events`, `perf_note` — are excluded by `_median` itself,
-#: which keeps only numbers; they describe the capture and belong to pass 1.
-_BASE_NUMERIC = ("qps", "rps", "wall_s", "duration_s", "upload_s", "index_wait_s",
-                 "storage_bytes",
-                 "disk_read_bytes", "disk_write_bytes", "disk_read_ops",
-                 "disk_write_ops", "syscall_reads", "syscall_writes")
-
-NUMERIC = tuple(dict.fromkeys(
-    _BASE_NUMERIC
-    + tuple(procstat.SCHED_FIELDS)      # cpu, faults, runqueue, switches, ...
-    + tuple(procstat.PSI_FIELDS)        # cgroup stall time
-    + tuple(procstat.RSS_FIELDS)        # anon / file / shmem resident split
-    + ("rss_peak_bytes",)
-    + tuple(perfstat.PERF_FIELDS)))     # the hardware counters, `_median` drops
-                                        # the three string ones
-
 #: Numeric fields the fold takes from pass 1 instead of medianing, because they
 #: describe the *configuration* the passes share rather than what any one pass
 #: measured. Everything else numeric on a row is folded, derived from the rows
 #: themselves rather than named anywhere.
 #:
-#: `NUMERIC` above named what to fold and is now only a floor under this list.
-#: It was built from `procstat` and `perfstat` so their columns could not drift
-#: out of it, and the half it could not derive -- `workloads.py`'s own -- drifted
-#: exactly as its comment feared. Found by diffing a folded row
+#: The fold used to median only a named list, `NUMERIC`, built from `procstat`
+#: and `perfstat` so their columns could not drift out of it; the half it could
+#: not derive (`workloads.py`'s own) drifted exactly as its comment feared. Found by diffing a folded row
 #: against its three passes: 87 values were pass one's, among them `seconds`,
 #: `warmup_s`, `load_start`, `load_end`, `qps_bfb_median` and all four of W11's
 #: write-overlap figures. The published W11 note read "write overlap 18.8%,
