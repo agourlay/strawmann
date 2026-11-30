@@ -157,6 +157,7 @@ pub fn Queue(comptime T: type, comptime capacity: usize) type {
     return struct {
         const Self = @This();
 
+        // SAFETY: only slots between `head` and `tail` are read, each written first.
         items: [capacity]T = undefined,
         head: usize = 0,
         tail: usize = 0,
@@ -248,6 +249,7 @@ pub const Connection = struct {
     fd: linux.fd_t = -1,
     active: bool = false,
 
+    // SAFETY: set when the slot accepts a connection, read only while `active`.
     h2c: h2.Connection = undefined,
 
     /// Read buffer, compacted as frames are consumed.
@@ -256,6 +258,7 @@ pub const Connection = struct {
 
     /// Output frames, flushed once per epoll wakeup (§6.1's writev batching).
     out_backing: []u8 = &.{},
+    // SAFETY: set when the slot accepts a connection, read only while `active`.
     out: h2.OutBuf = undefined,
     /// Bytes already written from `out`, for partial-write resumption.
     out_sent: usize = 0,
@@ -285,6 +288,7 @@ pub const Connection = struct {
 
     /// Owning I/O thread's completion queue, so a worker knows where to send
     /// the result back.
+    // SAFETY: set when the slot accepts a connection, read only while `active`.
     owner: *IoThread = undefined,
 };
 
@@ -298,7 +302,9 @@ pub const IoThread = struct {
     conns: []Connection = &.{},
     completions: Queue(Completion, complete_capacity) = .{},
 
+    // SAFETY: set by the server before the thread starts.
     submit: *Queue(Request, submit_capacity) = undefined,
+    // SAFETY: set by the server before the thread starts.
     running: *std.atomic.Value(bool) = undefined,
 
     /// Counters exported via the §5.7 side channel.
@@ -516,6 +522,7 @@ pub fn listenReusePort(addr: Address) !linux.fd_t {
 /// The port a listening socket actually bound, for tests and for logging when
 /// port 0 was requested.
 pub fn boundPort(fd: linux.fd_t) !u16 {
+    // SAFETY: getsockname writes it before it is read.
     var sa: linux.sockaddr.in = undefined;
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     try sys.getsockname(fd, @ptrCast(&sa), &len);
@@ -532,7 +539,7 @@ pub fn boundPort(fd: linux.fd_t) !u16 {
 pub fn setNoDelay(fd: linux.fd_t) void {
     // TCP_NODELAY == 1. Fails only on a socket that is not TCP, which an
     // accepted connection always is.
-    sys.setsockoptInt(fd, linux.IPPROTO.TCP, 1, 1) catch {};
+    sys.setsockoptInt(fd, linux.IPPROTO.TCP, 1, 1) catch |e| std.log.debug("TCP_NODELAY: {t}", .{e});
 }
 
 /// Pin the calling thread to `cpu`.
@@ -563,7 +570,7 @@ pub fn pinToCpus(cpus: []const usize) void {
     // that cannot pin is a §7.1 environment failure to report, not a crash.
     // The report is the harness's: `provenance.affinity` reads every thread's
     // mask back from `/proc`, so a refused pin shows on the row.
-    linux.sched_setaffinity(0, &set) catch {};
+    linux.sched_setaffinity(0, &set) catch |e| std.log.debug("pin to CPUs: {t}", .{e});
 }
 
 /// The affinity mask of `cpus`, those past the mask's end left out.
@@ -896,7 +903,7 @@ pub const Server = struct {
                 if (c.out_sent == c.out.len) {
                     var gb: [32]u8 = undefined;
                     var go = h2.OutBuf.init(&gb);
-                    c.h2c.sendGoaway(&go, .no_error) catch {};
+                    c.h2c.sendGoaway(&go, .no_error) catch |e| std.log.debug("GOAWAY on stop: {t}", .{e});
                     _ = sys.write(c.fd, go.written()) catch null;
                 }
                 sys.close(c.fd);
@@ -1076,7 +1083,7 @@ fn finishCompletion(conn: *Connection, rb: *ResponseBuf, completion_in: Completi
         // queue, so a full one means the I/O thread is briefly behind rather
         // than wedged, and dropping a completion would hang the client.
         while (!conn.owner.completions.push(completion)) {
-            std.Thread.yield() catch {};
+            std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
         }
         notify(conn.owner.event_fd);
     }
@@ -1322,7 +1329,7 @@ fn parseInput(server: *Server, t: *IoThread, c: *Connection, ci: usize) void {
             const code = h2.errorCode(e);
             // Best effort: the connection closes on the next line whether or
             // not the peer can be told why.
-            c.h2c.sendGoaway(&c.out, code) catch {};
+            c.h2c.sendGoaway(&c.out, code) catch |ge| std.log.debug("GOAWAY before close: {t}", .{ge});
             flushOut(t, c, ci);
             closeConn(t, c, ci);
             return;
@@ -1445,12 +1452,12 @@ fn pumpResponse(c: *Connection, idx: usize) void {
             if (pr.status != .ok) {
                 // Trailers-only. Cannot fail: the message is bounded to 256
                 // encoded bytes and the headroom was just checked.
-                grpc.writeError(&c.out, sid, pr.status, pr.message) catch unreachable;
+                grpc.writeError(&c.out, sid, pr.status, pr.message) catch @panic("trailers-only response exceeds the checked headroom");
                 pr.stage = .none;
                 c.h2c.closeStream(idx);
                 return;
             }
-            grpc.writeResponseHeaders(&c.out, sid) catch unreachable;
+            grpc.writeResponseHeaders(&c.out, sid) catch @panic("response headers exceed the checked headroom");
             pr.stage = .data;
         },
         .data => {
@@ -1460,7 +1467,7 @@ fn pumpResponse(c: *Connection, idx: usize) void {
         },
         .trailers => {
             if (c.out.available() < h2.OutBuf.reserve) return;
-            grpc.writeTrailers(&c.out, sid, .ok, "") catch unreachable;
+            grpc.writeTrailers(&c.out, sid, .ok, "") catch @panic("trailers exceed the checked headroom");
             pr.stage = .none;
             c.h2c.closeStream(idx);
             return;
@@ -1522,7 +1529,7 @@ fn flushOut(t: *IoThread, c: *Connection, ci: usize) void {
                 // Socket buffer full: wait for writability rather than spinning.
                 // `epoll_ctl(MOD)` fails only on an fd epoll does not hold, and
                 // `c.fd` is registered for as long as `c` is live.
-                sys.epollMod(t.epfd, c.fd, wantEvents(c, true), @intCast(ci)) catch {};
+                sys.epollMod(t.epfd, c.fd, wantEvents(c, true), @intCast(ci)) catch |e| std.log.debug("epoll_ctl(MOD): {t}", .{e});
                 return;
             };
             c.out_sent += wrote;
@@ -1537,7 +1544,7 @@ fn flushOut(t: *IoThread, c: *Connection, ci: usize) void {
         if (c.out.len == 0) break;
     }
     // As above: `c.fd` is registered while `c` is live.
-    sys.epollMod(t.epfd, c.fd, wantEvents(c, false), @intCast(ci)) catch {};
+    sys.epollMod(t.epfd, c.fd, wantEvents(c, false), @intCast(ci)) catch |e| std.log.debug("epoll_ctl(MOD): {t}", .{e});
 }
 
 /// epoll interest for a connection. Reading is suspended while the reader is
@@ -1707,6 +1714,7 @@ test "pinToCpu does not fault on a plausible cpu index" {
 /// test failure rather than a hang.
 const RawClient = struct {
     fd: linux.fd_t,
+    // SAFETY: only the first `len` bytes are read.
     buf: [64 * 1024]u8 = undefined,
     len: usize = 0,
     /// Bytes of the frame handed out by the last `readFrame`, dropped on

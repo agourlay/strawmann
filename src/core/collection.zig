@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const dist = @import("../dist/dist.zig");
 const ids = @import("ids.zig");
+const index_log = @import("index_log.zig");
 const storage = @import("storage.zig");
 const heap = @import("../index/heap.zig");
 const hnsw = @import("../index/hnsw.zig");
@@ -1563,7 +1564,7 @@ pub const monotonicNs = @import("../sysinfo.zig").monotonicNs;
 fn beginInPlace(self: *Collection) void {
     if (self.in_place_updates.load(.monotonic)) return;
     _ = self.in_place_updates.swap(true, .seq_cst);
-    while (self.active_searches.load(.seq_cst) != 0) std.Thread.yield() catch {};
+    while (self.active_searches.load(.seq_cst) != 0) std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
 }
 
 /// Marks a search as in flight, so a rebuild knows when its predecessor's
@@ -2029,7 +2030,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // become chatter.
     const build_started_ns = monotonicNs();
     const pending_at_entry = n -| coll.graph_count.load(.acquire);
-    if (log_rebuilds) std.debug.print(
+    if (log_rebuilds) index_log.print(
         "index: rebuild start points={d} pending={d} overwritten={d} threads={d} mode={s}\n",
         .{ n, pending_at_entry, coll.overwritten_since_build.load(.acquire), threads, @tagName(mode) },
     );
@@ -2099,7 +2100,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         g.copyFrom(old_g);
         break :blk old_g.count;
     };
-    if (log_rebuilds and extend_from > 0) std.debug.print(
+    if (log_rebuilds and extend_from > 0) index_log.print(
         "index: extending from {d} rather than rebuilding {d}\n",
         .{ extend_from, n },
     );
@@ -2121,6 +2122,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     else
         null;
     errdefer if (pending) |*st| st.deinit(coll.alloc);
+    // SAFETY: read only through the scorer `bind` returns, which it initialises first.
     var code_scorer: CodeScorer = undefined;
     const scorer = (if (pending) |*st| code_scorer.bind(coll, st) else null) orelse scorerFor(coll);
     switch (mode) {
@@ -2138,7 +2140,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
             // cannot be triggered by a number no operator can see. `repaired`
             // rides along because it is the size of the effect findings 34 is
             // about.
-            if (log_rebuilds) std.debug.print(
+            if (log_rebuilds) index_log.print(
                 "index: parallel build threads={d} nodes={d} repaired={d} contended={d}\n",
                 .{ stats.threads, stats.nodes, stats.repaired, stats.contended_acquisitions },
             );
@@ -2223,7 +2225,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // says ingest outran this build and the next one is already due, which is
     // the shape a row like W11 would show if it never returned to a quiet
     // graph for the whole measurement.
-    if (log_rebuilds) std.debug.print(
+    if (log_rebuilds) index_log.print(
         "index: rebuild published points={d} re-encoded={d} ms={d} again={}\n",
         .{ n, moved, (monotonicNs() -| build_started_ns) / std.time.ns_per_ms, due_again },
     );
@@ -2232,10 +2234,11 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // Retire, never free *here*: a search may still be traversing it. See
     // `retired_graphs`.
     if (old) |o| {
-        coll.retired_graphs.append(coll.alloc, o) catch {
+        coll.retired_graphs.append(coll.alloc, o) catch |e| {
             // Nothing safe to do on OOM here except keep the graph alive. It is
             // reachable only from this list, so the leak is bounded by the
             // number of rebuilds and is preferable to a use-after-free.
+            std.log.warn("retire graph: {t}; leaking it", .{e});
         };
     }
 
@@ -2316,9 +2319,10 @@ fn publishQuantStore(coll: *Collection, store_in: quantized.Store) !void {
         coll.write_lock.lock();
         defer coll.write_lock.unlock();
         if (coll.quant.swap(null, .seq_cst)) |old| {
-            coll.retired_quant.append(coll.alloc, old) catch {
+            coll.retired_quant.append(coll.alloc, old) catch |e| {
                 // Unreachable in practice, capacity was reserved below on the
                 // last publish; kept alive rather than freed under a reader.
+                std.log.warn("retire quantized store: {t}; leaking it", .{e});
             };
         }
         return;
@@ -2377,7 +2381,7 @@ fn logGraphQuality(alloc: std.mem.Allocator, graph: *const hnsw.Graph) void {
     // asks for it in `meta.json`; this is what lets a *run* carry it too. It
     // is provenance rather than a correction: under this level draw six builds
     // at four seeds sit within 0.00003 of recall@10 at `ef` 512 (`decisions.md`).
-    std.debug.print(
+    index_log.print(
         "index: graph checksum={x} nodes={d} unreachable={d} in_degree_zero={d} " ++
             "unreachable_with_out_edges={d} seed=0x{x}\n",
         .{
@@ -2679,7 +2683,7 @@ pub fn drainTail(coll: *Collection, threads: usize) void {
     // `pending` at exit is the answer (0 when it caught up, or the tail it
     // left to a rebuild).
     const to = coll.graph_count.load(.acquire);
-    if (log_rebuilds and chunks > 0) std.debug.print(
+    if (log_rebuilds and chunks > 0) index_log.print(
         "index: drain linked={d} chunks={d} ms={d} pending={d} rebuild_due={}\n",
         .{ to - from, chunks, (monotonicNs() -| t0) / std.time.ns_per_ms, coll.id_space.count() -| to, needsRebuild(coll) },
     );
@@ -2783,6 +2787,7 @@ pub fn searchFiltered(
     // everything inside may read a pointer a rebuild is about to replace.
     const guard = SearchGuard.begin(coll);
     defer guard.end();
+    // SAFETY: `admission` fills it whenever the filter it returns points into it.
     var adm: Admission = undefined;
     const filter = admission(coll, extra, &adm);
 
@@ -2810,6 +2815,7 @@ pub fn searchFiltered(
             // its traversal, or they land in both and the client sees a point
             // twice (`Bounded`). Costs nothing while nothing inserts into the
             // live graph, because then the graph holds exactly `covered`.
+            // SAFETY: `bounded` fills it whenever the filter it returns points into it.
             var bnd: Bounded = undefined;
             const traversal_filter = bounded(filter, covered, @atomicLoad(usize, &g.count, .acquire), &bnd);
             if (scratch) |sc| {
@@ -2965,8 +2971,11 @@ pub const ExactGather = struct {
         coll: *const Collection,
         /// Members joined. Written under the mutex; the leader sleeps on it.
         count: std.atomic.Value(u32) = .init(1),
+        // SAFETY: slot `i` is written before `count` is released past it.
         queries: [max_gather][]const f32 = undefined,
+        // SAFETY: slot `i` is written before `count` is released past it.
         wants: [max_gather]usize = undefined,
+        // SAFETY: slot `i` is written before `count` is released past it.
         parts: [max_gather]*[max_gather]heap.TopK = undefined,
         /// Every member's partial for query `q` holds `wants[q]`, so a member
         /// joins only if its heaps fit every query and its query fits every
@@ -3008,7 +3017,9 @@ pub const ExactGather = struct {
         defer guard.end();
 
         var parts: [max_gather]heap.TopK = undefined;
+        // SAFETY: initialised only on the path where this caller leads the group.
         var own: Group = undefined;
+        // SAFETY: assigned on every path that reaches its first read.
         var g: *Group = undefined;
         var slot: u32 = 0;
         var full = false;
@@ -3092,7 +3103,7 @@ pub const ExactGather = struct {
 
         if (leader) {
             // `own` is this frame's: every member must be done reading it.
-            while (g.left.load(.acquire) < n - 1) std.Thread.yield() catch {};
+            while (g.left.load(.acquire) < n - 1) std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
         } else {
             // The last touch of the group.
             _ = g.left.fetchAdd(1, .release);

@@ -83,8 +83,8 @@ pub const Region = struct {
         errdefer posix.munmap(mem);
 
         switch (backing) {
-            .huge_pages => posix.madvise(mem.ptr, rounded, posix.MADV.HUGEPAGE) catch {},
-            .small_pages => posix.madvise(mem.ptr, rounded, posix.MADV.NOHUGEPAGE) catch {},
+            .huge_pages => posix.madvise(mem.ptr, rounded, posix.MADV.HUGEPAGE) catch |e| std.log.debug("madvise(HUGEPAGE): {t}", .{e}),
+            .small_pages => posix.madvise(mem.ptr, rounded, posix.MADV.NOHUGEPAGE) catch |e| std.log.debug("madvise(NOHUGEPAGE): {t}", .{e}),
         }
 
         // Fault every page in now. Without this the first pass measures page
@@ -213,7 +213,7 @@ fn buildChains(region: Region, chains: usize, rnd: std.Random) []usize {
     // spans the whole region rather than a contiguous slice of it.
     const per_chain = slots / chains;
 
-    const perm = std.heap.page_allocator.alloc(usize, per_chain) catch unreachable;
+    const perm = std.heap.page_allocator.alloc(usize, per_chain) catch @panic("out of memory");
     defer std.heap.page_allocator.free(perm);
 
     for (0..chains) |c| {
@@ -233,7 +233,7 @@ fn buildChains(region: Region, chains: usize, rnd: std.Random) []usize {
         }
     }
 
-    const heads = std.heap.page_allocator.alloc(usize, chains) catch unreachable;
+    const heads = std.heap.page_allocator.alloc(usize, chains) catch @panic("out of memory");
     for (0..chains) |c| heads[c] = c * (line_size / @sizeOf(usize));
     return heads;
 }
@@ -447,6 +447,7 @@ pub const CpuCaches = struct {
 ///
 /// Anything unreadable is left `null`; the caller decides what that means.
 pub fn cpuCaches(cpu: usize) CpuCaches {
+    // SAFETY: only the first `l3_shared_len` bytes are read.
     var out: CpuCaches = .{ .cpu = cpu, .l1d = null, .l2 = null, .l3 = null, .l3_shared = undefined, .l3_shared_len = 0 };
     var k: usize = 0;
     while (k < 8) : (k += 1) {

@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -206,8 +208,43 @@ def steps() -> list[Step]:
 # Self-checks, invoked as subprocesses so they appear as ordinary steps
 # --------------------------------------------------------------------------
 
+#: One violation per rule `zlint.json` holds at error severity. A rule that
+#: a config or a version silences unasked shows here.
+ZLINT_CANARY = """\
+const std = @import("std");
+const never_used: u32 = 1;
+pub fn debugPrint() void {
+    std.debug.print("unexpected output", .{});
+}
+fn fail() !void {
+    return error.Failed;
+}
+pub fn swallow() void {
+    fail() catch {};
+}
+pub fn uninitialized() u32 {
+    return undefined;
+}
+"""
+ZLINT_CANARY_RULES = ("unused-decls", "no-print", "suppressed-errors", "unsafe-undefined")
+
+
+def missing_canary_rules(diagnostics: str) -> list[str]:
+    """The canary rules absent from zlint's `--format json` output (one
+    object per line) at error severity, in `ZLINT_CANARY_RULES` order."""
+    seen = set()
+    for line in diagnostics.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("level") == "error":
+            seen.add(d.get("code"))
+    return [r for r in ZLINT_CANARY_RULES if r not in seen]
+
+
 def canary() -> int:
-    """Add an unused declaration and confirm zlint fails on it.
+    """Lint one violation of each canary rule and confirm zlint fails on all.
 
     Up to zlint v0.9, a `zlint.json` listing three rules as `off` and nothing
     else silently disabled every other rule; a tree in that state reports `0
@@ -215,21 +252,19 @@ def canary() -> int:
     those semantics, which is the other way a rule goes quiet unasked. A clean
     lint run is only evidence if a deliberate violation would break it.
     """
-    target = ROOT / "src/dist/common.zig"
-    original = target.read_text()
-    try:
-        target.write_text(original + "\nconst zlint_gate_canary_unused = 42;\n")
-        r = subprocess.run(["zlint", "--deny-warnings"], cwd=ROOT,
-                           capture_output=True, text=True)
-        if r.returncode == 0:
-            print("zlint PASSED with a deliberately unused decl present.", file=sys.stderr)
-            print("The config is vacuous: check that zlint.json lists every rule.",
-                  file=sys.stderr)
-            return 1
-        print("ok: zlint still catches an unused decl")
-        return 0
-    finally:
-        target.write_text(original)
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "canary.zig").write_text(ZLINT_CANARY)
+        r = subprocess.run(["zlint", "-c", str(ROOT / "zlint.json"), "--quiet",
+                            "--format", "json", "--no-summary", d],
+                           cwd=ROOT, capture_output=True, text=True)
+    missing = missing_canary_rules(r.stdout)
+    if r.returncode == 0 or missing:
+        print(f"zlint exited {r.returncode} on the canary; not reported as errors: "
+              f"{', '.join(missing) or 'none'}.", file=sys.stderr)
+        print("The config is vacuous for those rules: check zlint.json.", file=sys.stderr)
+        return 1
+    print(f"ok: zlint rejects the canary under {', '.join(ZLINT_CANARY_RULES)}")
+    return 0
 
 
 def check_syntax() -> int:
@@ -410,8 +445,6 @@ def check_regression() -> int:
     not the engine: given a difference inside the noise floor, the answer must
     be "inconclusive", and given one far outside it, "regression".
     """
-    import json
-    import tempfile
 
     reg = ROOT / "bench/harness/regression.py"
     if not reg.exists():

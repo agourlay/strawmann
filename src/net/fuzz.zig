@@ -133,7 +133,7 @@ pub fn fuzzProtoMessages(input: []const u8) void {
                 switch (pt.vectors) {
                     .single => |v| {
                         var dst: [64]f32 = undefined;
-                        _ = v.dense.copyInto(&dst) catch {};
+                        _ = v.dense.copyInto(&dst) catch null; // decode errors are the expected outcome
                     },
                     .none, .named => {},
                 }
@@ -143,7 +143,7 @@ pub fn fuzzProtoMessages(input: []const u8) void {
     {
         var r = proto.Reader.init(input);
         if (msg.QueryBatchPoints.decode(&r)) |qb| {
-            _ = qb.countQueries() catch {};
+            _ = qb.countQueries() catch null; // decode errors are the expected outcome
             var it = qb.queryIterator();
             var n: usize = 0;
             while (it.next() catch null) |_| {
@@ -154,15 +154,15 @@ pub fn fuzzProtoMessages(input: []const u8) void {
     }
     {
         var r = proto.Reader.init(input);
-        _ = msg.VectorParams.decode(&r) catch {};
+        _ = msg.VectorParams.decode(&r) catch null; // decode errors are the expected outcome
     }
     {
         var r = proto.Reader.init(input);
-        _ = msg.SearchParams.decode(&r) catch {};
+        _ = msg.SearchParams.decode(&r) catch null; // decode errors are the expected outcome
     }
     {
         var r = proto.Reader.init(input);
-        _ = msg.PointId.decode(&r) catch {};
+        _ = msg.PointId.decode(&r) catch null; // decode errors are the expected outcome
     }
 }
 

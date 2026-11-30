@@ -354,7 +354,7 @@ pub const Engine = struct {
         while (c.users.load(.acquire) != 0) {
             if (spins < 1000) {
                 spins += 1;
-                std.Thread.yield() catch {};
+                std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
             } else {
                 // `std.Thread.sleep` moved under the `Io` interface in Zig
                 // 0.16 and there is none here; `server.zig` waits the same way.
@@ -919,7 +919,7 @@ fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const u8,
     var steps: [core.payload.max_path_steps]core.payload.PathStep = undefined;
     _ = core.payload.parsePath(cf.field_name, &steps) catch |e| return switch (e) {
         error.InvalidPath => blk: {
-            _ = msg.invalidJsonPath(cf.field_name) catch {};
+            std.debug.assert(msg.invalidJsonPath(cf.field_name) == error.InvalidArgument);
             break :blk err(req, .invalid_argument, msg.takeInvalidDetail());
         },
         error.PathTooLong => err(req, .unimplemented, "a field index path of more than 32 steps"),
@@ -1073,6 +1073,7 @@ fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: *ser
     // A filtered scroll admits the points the filter does, in id order, the
     // same predicate a filtered query uses (`preparePredicate`).
     const filter_opt = sp.filter() catch |e| return decodeErr(req, e);
+    // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     var pred: ?index.hnsw.Index.Filter = null;
     if (filter_opt) |*f| {
@@ -1481,6 +1482,7 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
     // the matching set outright is cheaper, as the whole search
     // (`filteredPlan`). `select` verified every admitted point against its
     // blob, so the plain path is exact over the set.
+    // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     var pred: ?index.hnsw.Index.Filter = null;
     if (filter_opt) |*f| {
@@ -1562,6 +1564,7 @@ fn textSearchOne(
     if (!std.math.isFinite(k1) or k1 < 0) return refuse(.invalid_argument, "`k` must be non-negative");
     if (!std.math.isFinite(b) or b < 0 or b > 1) return refuse(.invalid_argument, "`b` must be within [0, 1]");
 
+    // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     var pred: ?index.hnsw.Index.Filter = null;
     if (filter_opt) |*f| pred = preparePredicate(ctx, coll, f, &pred_state).filter;

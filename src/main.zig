@@ -639,7 +639,7 @@ pub fn main(init: std.process.Init) !void {
         ) catch "";
         // A closing stats line on stderr; a failed write has nowhere to go.
         w.print("{s}", .{line}) catch {};
-        w.flush() catch {};
+        w.flush() catch |e| std.log.debug("flush stats line: {t}", .{e});
     }
 
     // Workers index into `contexts` by their own index, which `dispatch` cannot

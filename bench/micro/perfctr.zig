@@ -318,7 +318,9 @@ pub fn nominalTscHz() f64 {
 
 fn calibrateTsc() f64 {
     const spin_ns: u64 = 50_000_000; // 50 ms is enough for <0.1% error
+    // SAFETY: clock_gettime writes it before it is read.
     var ts_start: linux.timespec = undefined;
+    // SAFETY: clock_gettime writes it before it is read.
     var ts_end: linux.timespec = undefined;
 
     _ = linux.clock_gettime(.MONOTONIC, &ts_start);
@@ -347,7 +349,9 @@ fn nsBetween(a: linux.timespec, b: linux.timespec) u64 {
 /// benchmark harness times regions long enough that a few cycles of fence cost
 /// is irrelevant.
 pub inline fn rdtsc() u64 {
+    // SAFETY: an output operand of the asm below.
     var hi: u32 = undefined;
+    // SAFETY: an output operand of the asm below.
     var lo: u32 = undefined;
     asm volatile ("lfence\nrdtsc"
         : [lo] "={eax}" (lo),

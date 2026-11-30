@@ -53,7 +53,7 @@ fn stemMismatches(vocabulary: []const u8) !usize {
         if (word.len + snowball.capacity_slack > buf.len) return error.WordTooLong;
         const got = stemEnglish(&buf, word);
         if (!std.mem.eql(u8, got, want)) {
-            if (mismatches < 10) std.debug.print("stem({s}) = {s}, crate says {s}\n", .{ word, got, want });
+            if (mismatches < 10) std.log.warn("stem({s}) = {s}, crate says {s}", .{ word, got, want });
             mismatches += 1;
         }
     }

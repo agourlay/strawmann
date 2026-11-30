@@ -205,9 +205,13 @@ fn probeHostAvxFma() bool {
 const CpuidResult = struct { eax: u32, ebx: u32, ecx: u32, edx: u32 };
 
 fn cpuidCount(leaf: u32, subleaf: u32) CpuidResult {
+    // SAFETY: an output operand of the asm below.
     var eax: u32 = undefined;
+    // SAFETY: an output operand of the asm below.
     var ebx: u32 = undefined;
+    // SAFETY: an output operand of the asm below.
     var ecx: u32 = undefined;
+    // SAFETY: an output operand of the asm below.
     var edx: u32 = undefined;
     asm volatile ("cpuid"
         : [eax] "={eax}" (eax),
@@ -222,7 +226,9 @@ fn cpuidCount(leaf: u32, subleaf: u32) CpuidResult {
 
 /// `XGETBV(0)`, the OS-enabled extended state mask.
 fn xgetbv0() u64 {
+    // SAFETY: an output operand of the asm below.
     var lo: u32 = undefined;
+    // SAFETY: an output operand of the asm below.
     var hi: u32 = undefined;
     asm volatile ("xgetbv"
         : [lo] "={eax}" (lo),

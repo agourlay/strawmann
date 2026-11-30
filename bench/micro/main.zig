@@ -20,6 +20,7 @@
 //! Every measurement is a per-core number, so the process pins itself to one
 //! CPU before measuring anything (§7.1) and reports which, together with that
 //! CPU's cache sizes from sysfs. Refuses to run unpinned unless told to.
+// zlint-disable no-print -- a benchmark driver prints its results and usage; that output is what it is for.
 
 const std = @import("std");
 const Io = std.Io;
@@ -164,6 +165,7 @@ const HumanBytes = struct {
 };
 
 fn fmtBytes(v: ?usize) HumanBytes {
+    // SAFETY: only the first `len` bytes are read.
     var out: HumanBytes = .{ .buf = undefined, .len = 0 };
     const n = v orelse {
         out.buf[0] = '?';

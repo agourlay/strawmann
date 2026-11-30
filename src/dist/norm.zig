@@ -223,7 +223,9 @@ fn fourWayHsum(a: @Vector(8, f32), b: @Vector(8, f32), c: @Vector(8, f32), d: @V
 /// a different tree and a different bit pattern; the earlier test replica of
 /// this function used it and was therefore not exact.
 fn hsum256(x: @Vector(8, f32)) f32 {
+    // SAFETY: the mask selects only lanes of the first operand.
     const lo: @Vector(4, f32) = @shuffle(f32, x, undefined, [4]i32{ 0, 1, 2, 3 });
+    // SAFETY: the mask selects only lanes of the first operand.
     const hi: @Vector(4, f32) = @shuffle(f32, x, undefined, [4]i32{ 4, 5, 6, 7 });
     // Lane-wise, so the operand order inside each lane does not matter (fp add
     // is commutative, just not associative).

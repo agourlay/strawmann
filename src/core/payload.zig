@@ -564,15 +564,19 @@ pub const max_conditions = 16;
 /// Semantics are Qdrant's: every `must` holds, no `must_not` holds, and when
 /// `should` is non-empty at least one of them holds.
 pub const Filter = struct {
+    // SAFETY: only the first `must_len` entries are read.
     must: [max_conditions]Condition = undefined,
     must_len: usize = 0,
+    // SAFETY: only the first `must_not_len` entries are read.
     must_not: [max_conditions]Condition = undefined,
     must_not_len: usize = 0,
+    // SAFETY: only the first `should_len` entries are read.
     should: [max_conditions]Condition = undefined,
     should_len: usize = 0,
     /// Every condition's path steps, each condition's a `StepSpan` of them.
     /// Indexed rather than sliced so the filter stays a value it is safe to
     /// copy.
+    // SAFETY: only the first `steps_len` entries are read.
     steps: [max_path_steps]PathStep = undefined,
     steps_len: usize = 0,
 
@@ -938,7 +942,7 @@ pub fn splitEntry(entry: []const u8) ?Entry {
 /// it (`wire.varintSize`). Returns the bytes written.
 fn writeVarint(buf: []u8, v: u64) usize {
     var w = wire.Writer.init(buf);
-    w.varint(v) catch unreachable;
+    w.varint(v) catch @panic("varint exceeds its buffer");
     return w.pos;
 }
 
@@ -2079,22 +2083,22 @@ const testing = std.testing;
 /// `{ key: Value }` as a map entry, `Value` being one of the scalar kinds.
 fn entryBytes(buf: []u8, key: []const u8, comptime value_field: u32, value: anytype) []const u8 {
     var w = wire.Writer.init(buf);
-    w.writeStringField(entry_key, key) catch unreachable;
-    const val = w.beginNested(entry_value, 2) catch unreachable;
+    w.writeStringField(entry_key, key) catch @panic("test entry exceeds its buffer");
+    const val = w.beginNested(entry_value, 2) catch @panic("test entry exceeds its buffer");
     if (comptime value_field == value_string) {
-        w.writeStringField(value_string, value) catch unreachable;
+        w.writeStringField(value_string, value) catch @panic("test entry exceeds its buffer");
     } else if (comptime value_field == value_integer) {
-        w.writeVarintFieldAlways(value_integer, @bitCast(@as(i64, value))) catch unreachable;
+        w.writeVarintFieldAlways(value_integer, @bitCast(@as(i64, value))) catch @panic("test entry exceeds its buffer");
     } else if (comptime value_field == value_bool) {
-        w.writeBoolField(value_bool, value) catch unreachable;
+        w.writeBoolField(value_bool, value) catch @panic("test entry exceeds its buffer");
     } else if (comptime value_field == value_double) {
         // Always written: `writeDoubleField` drops a 0.0, which is a value.
-        w.tag(value_double, .fixed64) catch unreachable;
-        w.fixed64(@bitCast(@as(f64, value))) catch unreachable;
+        w.tag(value_double, .fixed64) catch @panic("test entry exceeds its buffer");
+        w.fixed64(@bitCast(@as(f64, value))) catch @panic("test entry exceeds its buffer");
     } else {
         @compileError("unsupported value kind");
     }
-    w.endNested(val) catch unreachable;
+    w.endNested(val) catch @panic("test entry exceeds its buffer");
     return w.written();
 }
 
@@ -2102,16 +2106,16 @@ fn entryBytes(buf: []u8, key: []const u8, comptime value_field: u32, value: anyt
 fn mapBytes(buf: []u8, entries: []const []const u8) []const u8 {
     var w = wire.Writer.init(buf);
     for (entries) |e| {
-        w.tag(3, .length_delimited) catch unreachable;
-        w.varint(e.len) catch unreachable;
-        w.raw(e) catch unreachable;
+        w.tag(3, .length_delimited) catch @panic("test entry exceeds its buffer");
+        w.varint(e.len) catch @panic("test entry exceeds its buffer");
+        w.raw(e) catch @panic("test entry exceeds its buffer");
     }
     return w.written();
 }
 
 fn keywordFilter(key: []const u8, value: []const u8) Filter {
     var f = Filter{};
-    f.add(.must, .{ .key = key, .match = .{ .keyword = value } }) catch unreachable;
+    f.add(.must, .{ .key = key, .match = .{ .keyword = value } }) catch @panic("test filter is full");
     return f;
 }
 
@@ -2467,34 +2471,34 @@ const Num = union(enum) { int: i64, dbl: f64 };
 /// `{ key: n }`, or `{ key: [n, ...] }` when `as_list`.
 fn numEntry(buf: []u8, key: []const u8, nums: []const Num, as_list: bool) []const u8 {
     var w = wire.Writer.init(buf);
-    w.writeStringField(entry_key, key) catch unreachable;
-    const val = w.beginNested(entry_value, 2) catch unreachable;
+    w.writeStringField(entry_key, key) catch @panic("test entry exceeds its buffer");
+    const val = w.beginNested(entry_value, 2) catch @panic("test entry exceeds its buffer");
     if (as_list) {
-        const list = w.beginNested(value_list, 2) catch unreachable;
+        const list = w.beginNested(value_list, 2) catch @panic("test entry exceeds its buffer");
         for (nums) |n| {
-            const v = w.beginNested(1, 2) catch unreachable;
+            const v = w.beginNested(1, 2) catch @panic("test entry exceeds its buffer");
             writeNum(&w, n);
-            w.endNested(v) catch unreachable;
+            w.endNested(v) catch @panic("test entry exceeds its buffer");
         }
-        w.endNested(list) catch unreachable;
+        w.endNested(list) catch @panic("test entry exceeds its buffer");
     } else writeNum(&w, nums[0]);
-    w.endNested(val) catch unreachable;
+    w.endNested(val) catch @panic("test entry exceeds its buffer");
     return w.written();
 }
 
 fn writeNum(w: *wire.Writer, n: Num) void {
     switch (n) {
-        .int => |i| w.writeVarintFieldAlways(value_integer, @bitCast(i)) catch unreachable,
+        .int => |i| w.writeVarintFieldAlways(value_integer, @bitCast(i)) catch @panic("test entry exceeds its buffer"),
         .dbl => |d| {
-            w.tag(value_double, .fixed64) catch unreachable;
-            w.fixed64(@bitCast(d)) catch unreachable;
+            w.tag(value_double, .fixed64) catch @panic("test entry exceeds its buffer");
+            w.fixed64(@bitCast(d)) catch @panic("test entry exceeds its buffer");
         },
     }
 }
 
 fn rangeFilter(key: []const u8, r: Range) Filter {
     var f = Filter{};
-    f.add(.must, .{ .key = key, .match = .{ .range = r } }) catch unreachable;
+    f.add(.must, .{ .key = key, .match = .{ .range = r } }) catch @panic("test filter is full");
     return f;
 }
 
@@ -2613,10 +2617,10 @@ test "a range matches double and integer payloads, any list element, never a mis
 /// `{ key: value }`, the value given as its encoded `Value` bytes.
 fn rawEntry(buf: []u8, key: []const u8, value: []const u8) []const u8 {
     var w = wire.Writer.init(buf);
-    w.writeStringField(entry_key, key) catch unreachable;
-    w.tag(entry_value, .length_delimited) catch unreachable;
-    w.varint(value.len) catch unreachable;
-    w.raw(value) catch unreachable;
+    w.writeStringField(entry_key, key) catch @panic("test entry exceeds its buffer");
+    w.tag(entry_value, .length_delimited) catch @panic("test entry exceeds its buffer");
+    w.varint(value.len) catch @panic("test entry exceeds its buffer");
+    w.raw(value) catch @panic("test entry exceeds its buffer");
     return w.written();
 }
 
@@ -2659,7 +2663,7 @@ fn expectAdmits(store: *const Store, clause: Filter.Clause, c: Condition, want: 
     try f.add(clause, c);
     for (want, 0..) |w, off| {
         testing.expectEqual(w, store.matches(@intCast(off), &f)) catch |e| {
-            std.debug.print("point {d}\n", .{off});
+            std.log.warn("point {d}", .{off});
             return e;
         };
     }

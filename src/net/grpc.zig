@@ -191,7 +191,7 @@ pub fn writeData(conn: *h2.Connection, out: *h2.OutBuf, idx: usize, body: []cons
         // `beginFrame` cannot fail: `dataBudget` already kept a header's worth
         // of room, and the assert makes a regression loud rather than a
         // silently dropped frame.
-        const cursor = out.beginFrame(.data, 0, conn.streams[idx].id) catch unreachable;
+        const cursor = out.beginFrame(.data, 0, conn.streams[idx].id) catch @panic("dataBudget left no room for a DATA header");
         const dst = out.body()[0..n];
         var w: usize = 0;
         if (pos < prefix_len) {
@@ -201,7 +201,7 @@ pub fn writeData(conn: *h2.Connection, out: *h2.OutBuf, idx: usize, body: []cons
             @memcpy(dst[0..w], pfx[pos..][0..w]);
         }
         if (w < n) @memcpy(dst[w..n], body[pos + w - prefix_len ..][0 .. n - w]);
-        out.endFrame(cursor, n) catch unreachable;
+        out.endFrame(cursor, n) catch @panic("dataBudget left no room for a DATA frame");
         conn.chargeSend(idx, n);
         pos += n;
     }

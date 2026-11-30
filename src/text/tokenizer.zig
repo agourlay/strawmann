@@ -86,6 +86,7 @@ fn decodeBefore(s: []const u8, end: usize) struct { cp: u21, start: usize } {
 fn ignorableThenCased(s: []const u8, at: usize, backward: bool) bool {
     var i = at;
     while (true) {
+        // SAFETY: both branches below assign it before it is read.
         var cp: u21 = undefined;
         if (backward) {
             if (i == 0) return false;
@@ -131,7 +132,7 @@ pub fn appendLowercase(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []con
 
 fn appendCodePoint(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cp: u21) !void {
     var buf: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+    const n = try std.unicode.utf8Encode(cp, &buf);
     try out.appendSlice(gpa, buf[0..n]);
 }
 
@@ -257,7 +258,7 @@ fn tokenMismatches(gpa: std.mem.Allocator, opts: Options, sample: []const u8) !u
         }
         if (i != parsed.value.tokens.len) same = false;
         if (!same) {
-            if (mismatches < 10) std.debug.print("tokens differ for {s}\n", .{parsed.value.text});
+            if (mismatches < 10) std.log.warn("tokens differ for {s}", .{parsed.value.text});
             mismatches += 1;
         }
     }

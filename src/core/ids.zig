@@ -138,7 +138,7 @@ pub const IdMap = struct {
     pub fn capacityFor(max_points: usize) usize {
         // Load factor 0.7, rounded up to a power of two so the modulo is a mask.
         const want = (max_points * 10) / 7 + 1;
-        return std.math.ceilPowerOfTwo(usize, @max(16, want)) catch unreachable;
+        return std.math.ceilPowerOfTwo(usize, @max(16, want)) catch @panic("point capacity overflows usize");
     }
 
     pub fn init(alloc: std.mem.Allocator, max_points: usize) !IdMap {

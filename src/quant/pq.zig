@@ -327,6 +327,7 @@ const SubspaceWorker = struct {
     sample: []const f32 = &.{},
     n: usize = 0,
     dim: usize = 0,
+    // SAFETY: set by the trainer before any worker reads it.
     cb: *Codebook = undefined,
     iterations: usize = 0,
     first: usize = 0,

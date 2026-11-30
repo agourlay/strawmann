@@ -259,6 +259,7 @@ pub fn searchQuantized(
     const pool = @min(stage1, cand_storage.len);
     if (rescore) std.debug.assert(pool >= @min(ef, stage1));
     var cand = heap.TopK.init(cand_storage, pool);
+    // SAFETY: `admission` fills it whenever the filter it returns points into it.
     var adm: collection.Admission = undefined;
     const filter = collection.admission(coll, req.filter, &adm);
     // The same bound the fp32 path applies, for the same reason and against the
@@ -268,6 +269,7 @@ pub fn searchQuantized(
     // in both regions) or not at all (in neither), which the differential test
     // against the exact scan catches. Costs nothing when the graph holds no
     // more than `covered`, which is every query with the flag off.
+    // SAFETY: `bounded` fills it whenever the filter it returns points into it.
     var bnd: collection.Bounded = undefined;
     const traversal_filter = collection.bounded(filter, covered, @atomicLoad(usize, &g.count, .acquire), &bnd);
     // Tombstones are dropped as candidates are admitted, so stage 1 yields

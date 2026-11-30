@@ -112,6 +112,7 @@ fn readChunk(chunk: []const u64, iters: usize, sink: *u64) void {
 /// interface in Zig 0.16 and none of those callers has an `Io` to thread
 /// through.
 pub fn monotonicNs() u64 {
+    // SAFETY: clock_gettime writes it before it is read.
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));

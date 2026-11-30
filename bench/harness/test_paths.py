@@ -812,6 +812,19 @@ class KernelAlignTests(unittest.TestCase):
         self.assertEqual(bad, [("dist.dot_f32.Dot(16,8).call: at 0x1167650, "
                                 "16 bytes past a 64-byte line")])
 
+    def test_zlint_canary_needs_every_rule_at_error_severity(self):
+        """The zlint canary: a rule silenced by a config or a version goes
+        missing from the canary's diagnostics, or comes back as a warning."""
+        def row(code, level="error"):
+            return json.dumps({"level": level, "code": code})
+        rules = self.check.ZLINT_CANARY_RULES
+        full = "\n".join(row(r) for r in rules)
+        self.assertEqual(self.check.missing_canary_rules(full), [])
+        warned = "\n".join(row(r, "warning" if r == "unused-decls" else "error")
+                           for r in rules)
+        self.assertEqual(self.check.missing_canary_rules(warned), ["unused-decls"])
+        self.assertEqual(self.check.missing_canary_rules("not json\n"), list(rules))
+
     def test_a_step_whose_tool_is_missing_fails_and_the_gate_goes_on(self):
         """`subprocess.run` raised FileNotFoundError on a host without zig,
         crashing the gate so the steps after it went unrun and unreported."""

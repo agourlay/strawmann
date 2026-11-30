@@ -262,6 +262,7 @@ pub const Stream = struct {
 
     /// `:path`, copied out of the HPACK arena because that arena is reused by
     /// the next header block while this stream is still pending.
+    // SAFETY: only the first `path_len` bytes are read.
     path_buf: [128]u8 = undefined,
     path_len: usize = 0,
 
@@ -340,6 +341,7 @@ pub const Connection = struct {
     last_stream_id: u31 = 0,
 
     /// Header block reassembly across CONTINUATION frames.
+    // SAFETY: only the first `header_accum_len` bytes are read.
     header_accum: [64 * 1024]u8 = undefined,
     header_accum_len: usize = 0,
     /// The HEADERS that started a block still awaiting CONTINUATION frames;
@@ -380,6 +382,7 @@ pub const Connection = struct {
     pub fn init(buffers: []([]u8)) Connection {
         var c: Connection = .{
             .hpack_dec = hpack.Decoder.init(),
+            // SAFETY: the loop below initialises every stream.
             .streams = undefined,
             .peer = .{
                 // RFC defaults until the peer's SETTINGS arrives. Assuming our
@@ -1079,6 +1082,7 @@ pub fn freeBuffers(alloc: std.mem.Allocator, bufs: []([]u8)) void {
 pub const TestConn = struct {
     bufs: []([]u8),
     c: Connection,
+    // SAFETY: an output buffer, written before it is read.
     ob: [4096]u8 = undefined,
 
     pub fn init(n: usize, size: usize) !TestConn {

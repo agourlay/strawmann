@@ -1489,6 +1489,7 @@ test "e2e: Scroll refuses what it cannot answer rather than answering emptily" {
 }
 
 const ScrollPage = struct {
+    // SAFETY: only the first `n` entries are read.
     ids: [64]u64 = undefined,
     n: usize = 0,
     next: ?u64 = null,
@@ -1668,6 +1669,7 @@ test "e2e: a uint8 collection stores bytes and searches them" {
 
 /// A scratch directory for the placement tests, removed on `deinit`.
 const TmpDir = struct {
+    // SAFETY: only the first `len` bytes are read.
     path: [64]u8 = undefined,
     len: usize = 0,
 
@@ -1687,7 +1689,7 @@ const TmpDir = struct {
 
     /// A NUL-terminated path inside this directory.
     fn file(self: *const TmpDir, buf: []u8, name: []const u8) [:0]const u8 {
-        const p = std.mem.printSentinel(buf, "{s}/{s}", .{ self.slice(), name }, 0) catch unreachable;
+        const p = std.mem.printSentinel(buf, "{s}/{s}", .{ self.slice(), name }, 0) catch @panic("path exceeds its buffer");
         return p;
     }
 
@@ -1695,6 +1697,7 @@ const TmpDir = struct {
     fn sizeOf(self: *const TmpDir, name: []const u8) ?u64 {
         var buf: [256]u8 = undefined;
         const path = self.file(&buf, name);
+        // SAFETY: statx writes it before it is read.
         var st: linux.Statx = undefined;
         const rc = linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .SIZE = true }, &st);
         if (linux.errno(rc) != .SUCCESS) return null;
@@ -2841,6 +2844,7 @@ fn buildFilteredQuery(buf: []u8, name: []const u8, q: []const f32, opts: Filtere
 const PointPayload = struct {
     id: u64 = 0,
     score: f32 = 0,
+    // SAFETY: only the first `n` entries are read.
     entries: [8][]const u8 = undefined,
     n: usize = 0,
 
@@ -3492,9 +3496,9 @@ const ShapePayload = struct {
     fn d(buf: []u8, i: usize) []const u8 {
         const h = i;
         return switch (i % 4) {
-            0 => std.fmt.bufPrint(buf, "2024-01-{d:0>2}T{d:0>2}:00:00Z", .{ 1 + h / 24, h % 24 }) catch unreachable,
-            1 => std.fmt.bufPrint(buf, "2024-01-{d:0>2}T{d:0>2}:00:00+01:00", .{ 1 + (h + 1) / 24, (h + 1) % 24 }) catch unreachable,
-            else => std.fmt.bufPrint(buf, "2024-01-{d:0>2} {d:0>2}:00:00", .{ 1 + h / 24, h % 24 }) catch unreachable,
+            0 => std.fmt.bufPrint(buf, "2024-01-{d:0>2}T{d:0>2}:00:00Z", .{ 1 + h / 24, h % 24 }) catch @panic("timestamp exceeds its buffer"),
+            1 => std.fmt.bufPrint(buf, "2024-01-{d:0>2}T{d:0>2}:00:00+01:00", .{ 1 + (h + 1) / 24, (h + 1) % 24 }) catch @panic("timestamp exceeds its buffer"),
+            else => std.fmt.bufPrint(buf, "2024-01-{d:0>2} {d:0>2}:00:00", .{ 1 + h / 24, h % 24 }) catch @panic("timestamp exceeds its buffer"),
         };
     }
 };
@@ -4151,7 +4155,7 @@ fn slowDispatch(_: *anyopaque, req: *const server.Request, out: *server.Response
     var ts = linux.timespec{ .sec = 0, .nsec = 40 * std.time.ns_per_ms };
     _ = linux.nanosleep(&ts, null);
     var w = wire.Writer.init(out.available());
-    w.writeBoolField(1, true) catch unreachable;
+    w.writeBoolField(1, true) catch @panic("response buffer full");
     return .{
         .conn = req.conn,
         .stream_idx = req.stream_idx,
@@ -4411,7 +4415,7 @@ fn echoDispatch(_: *anyopaque, req: *const server.Request, out: *server.Response
     var ts = linux.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
     _ = linux.nanosleep(&ts, null);
     var w = wire.Writer.init(out.available());
-    w.writeVarintFieldAlways(1, req.stream_id) catch unreachable;
+    w.writeVarintFieldAlways(1, req.stream_id) catch @panic("response buffer full");
     return .{
         .conn = req.conn,
         .stream_idx = req.stream_idx,
@@ -5337,8 +5341,11 @@ test "e2e: a gathered exact batch answers what the same queries answer one at a 
     }
 
     const Parsed = struct {
+        // SAFETY: only the first `total` entries are read.
         ids: [8]u64 = undefined,
+        // SAFETY: only the first `total` entries are read.
         scores: [8]f32 = undefined,
+        // SAFETY: only the first `queries` entries are read.
         per_query: [8]usize = undefined,
         queries: usize = 0,
         total: usize = 0,

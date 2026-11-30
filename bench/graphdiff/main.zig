@@ -49,6 +49,7 @@
 //! the churn costs recall, so "the best and worst build differ by X edges" says
 //! nothing on its own: what says something is X against the same number for two
 //! builds whose recall agrees.
+// zlint-disable no-print -- a diagnostic tool prints its report and usage; that output is what it is for.
 
 const std = @import("std");
 const Io = std.Io;

@@ -78,6 +78,7 @@ pub const Client = struct {
     /// Streams this client has RST_STREAM'd. Frames still arriving for them
     /// are dropped, their DATA handed back to the connection window as h2
     /// does, and counted in `late_cancelled`.
+    // SAFETY: only the first `reset_n` entries are read.
     reset_sids: [64]u31 = undefined,
     reset_n: usize = 0,
     late_cancelled: usize = 0,

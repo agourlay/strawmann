@@ -265,11 +265,15 @@ pub fn Pq4FastScan(comptime L: usize) type {
             // result is the same as the 16-byte kernel's bit for bit (which for
             // u16 sums means: the same, period, but the shape is still fixed
             // so an overflow would reproduce).
+            // SAFETY: the mask selects only lanes of the first operand.
             var lo16: @Vector(16, u16) = @shuffle(u16, acc_lo, undefined, std.simd.iota(i32, 16));
+            // SAFETY: the mask selects only lanes of the first operand.
             var hi16: @Vector(16, u16) = @shuffle(u16, acc_hi, undefined, std.simd.iota(i32, 16));
             inline for (1..lanes_128) |g| {
                 const sel = comptime std.simd.iota(i32, 16) + @as(@Vector(16, i32), @splat(g * 16));
+                // SAFETY: the mask selects only lanes of the first operand.
                 lo16 += @shuffle(u16, acc_lo, undefined, sel);
+                // SAFETY: the mask selects only lanes of the first operand.
                 hi16 += @shuffle(u16, acc_hi, undefined, sel);
             }
 

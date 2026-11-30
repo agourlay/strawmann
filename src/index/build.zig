@@ -617,7 +617,7 @@ const NodeLocks = struct {
             // Yield after a short spin rather than burning a core: neighbour
             // list updates are short but a descheduled lock holder would
             // otherwise pin a spinner for a full timeslice.
-            if (spins % 64 == 0) std.Thread.yield() catch {};
+            if (spins % 64 == 0) std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
         }
         if (spins > 0) contention.* += 1;
     }
@@ -1087,7 +1087,7 @@ const Corpus = struct {
 };
 
 fn bruteTop(c: *const Corpus, n: usize, q: []const f32, k: usize, out: []Candidate) []Candidate {
-    var all = std.heap.page_allocator.alloc(Candidate, n) catch unreachable;
+    var all = std.heap.page_allocator.alloc(Candidate, n) catch @panic("out of memory");
     defer std.heap.page_allocator.free(all);
     for (0..n) |i| {
         all[i] = .{ .id = @intCast(i), .score = dist.similarity(c.kernel, q, c.row(@intCast(i))) };
@@ -2163,6 +2163,7 @@ test "searches against a graph being mutated see only valid ids" {
                 // the raw monotonic clock, as `collection.monotonicNs` does.
                 const now = struct {
                     fn ns() u64 {
+                        // SAFETY: clock_gettime writes it before it is read.
                         var ts: std.os.linux.timespec = undefined;
                         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
                         return @as(u64, @intCast(ts.sec)) * 1_000_000_000 +

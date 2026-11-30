@@ -364,9 +364,11 @@ pub const DynamicTable = struct {
     /// Backing storage for names and values, used as a bump arena that is
     /// rebuilt on eviction. Sized for the default 4096-byte SETTINGS value with
     /// headroom for the 32-byte-per-entry overhead not being stored here.
+    // SAFETY: only the first `storage_used` bytes are read.
     storage: [16 * 1024]u8 = undefined,
     storage_used: usize = 0,
 
+    // SAFETY: only the first `count` entries are read.
     entries: [256]Entry = undefined,
     count: usize = 0,
 
@@ -523,9 +525,11 @@ pub const Decoder = struct {
     table: DynamicTable = DynamicTable.init(),
 
     /// Scratch for Huffman-decoded and copied strings.
+    // SAFETY: only the first `arena_used` bytes are read.
     arena: [32 * 1024]u8 = undefined,
     arena_used: usize = 0,
 
+    // SAFETY: only the first `header_count` entries are read.
     headers: [max_headers]Header = undefined,
     header_count: usize = 0,
 

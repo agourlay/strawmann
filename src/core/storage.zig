@@ -625,6 +625,7 @@ pub fn readHeader(fd: linux.fd_t, expect_kind: Header.Kind) Error!Header {
         if (got == 0) return Error.ShortFile;
         done += got;
     }
+    // SAFETY: every byte is overwritten by the @memcpy on the next line.
     var h: Header = undefined;
     @memcpy(std.mem.asBytes(&h), buf[0..@sizeOf(Header)]);
     try h.validate(expect_kind);

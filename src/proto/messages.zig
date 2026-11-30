@@ -1346,6 +1346,7 @@ pub const TextIndexParams = struct {
     lowercase: ?bool = null,
     token_len_bounds: bool = false,
     /// `StopwordsSet.languages` (field 1), each a language name.
+    // SAFETY: only the first `stopword_language_count` entries are read.
     stopword_languages: [4][]const u8 = undefined,
     stopword_language_count: usize = 0,
     /// `StopwordsSet.custom` (field 2) was non-empty.
