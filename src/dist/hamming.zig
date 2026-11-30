@@ -37,7 +37,6 @@ pub fn Hamming(comptime L: usize) type {
 
     return struct {
         pub const lanes = L;
-        pub const bits_per_word = 64;
 
         const V = @Vector(L, u64);
 

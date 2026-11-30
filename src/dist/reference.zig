@@ -100,12 +100,6 @@ pub fn manhattanWide(a: []const f32, b: []const f32) f64 {
     return -acc;
 }
 
-pub fn squaredLengthWide(v: []const f32) f64 {
-    var acc: f64 = 0.0;
-    for (v) |x| acc += @as(f64, x) * @as(f64, x);
-    return acc;
-}
-
 // -------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------

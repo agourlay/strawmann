@@ -167,16 +167,6 @@ pub const Store = union(enum) {
         };
     }
 
-    /// The compression a built PQ store actually achieved, which is the number
-    /// a results row should quote. Null for the encodings whose ratio is fixed
-    /// by the encoding itself.
-    pub fn achievedCompression(self: *const Store) ?f64 {
-        return switch (self.*) {
-            .none, .scalar, .binary, .turbo => null,
-            .product => |p| p.codebook.compressionRatio(),
-        };
-    }
-
     /// Bytes per vector, for the §5.4 working-set table and for §5.7's
     /// "bytes touched (derived) and % of modelled roofline".
     pub fn bytesPerVector(self: *const Store) usize {

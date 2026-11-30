@@ -240,7 +240,6 @@ pub fn Queue(comptime T: type, comptime capacity: usize) type {
     };
 }
 
-pub const max_connections = 64;
 pub const submit_capacity = 1024;
 pub const complete_capacity = 1024;
 
@@ -356,12 +355,6 @@ pub const sys = struct {
             .SUCCESS => rc,
             else => SysError.SyscallFailed,
         };
-    }
-
-    /// Errno for a failed call, so callers can distinguish EAGAIN from a real
-    /// failure without a second syscall.
-    pub fn errnoOf(rc: usize) linux.E {
-        return linux.errno(rc);
     }
 
     pub fn socket(domain: u32, sock_type: u32, protocol: u32) SysError!linux.fd_t {

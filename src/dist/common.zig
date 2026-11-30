@@ -202,7 +202,8 @@ pub inline fn fmaf(x: f32, y: f32, z: f32) f32 {
     return fmafExact(x, y, z);
 }
 
-/// Issue a read prefetch for `ptr` into L1.
+/// Prefetch an entire row of `bytes` bytes starting at `ptr`, one hint per
+/// cache line. Used on the neighbour vectors before scoring them.
 ///
 /// §6.5: "on expanding a node, first issue prefetcht0 for the neighbours'
 /// vector rows (all of them, since the list is 1–2 cache lines and already
@@ -212,30 +213,12 @@ pub inline fn fmaf(x: f32, y: f32, z: f32) f32 {
 /// single dependent fetch no longer fills the memory pipeline, so the measured
 /// cost collapses to raw DRAM latency. Prefetch is what restores memory-level
 /// parallelism once quantization has shrunk vectors below the LFB threshold.
-pub inline fn prefetchRead(ptr: anytype) void {
-    @prefetch(ptr, .{ .rw = .read, .locality = 3, .cache = .data });
-}
-
-/// Prefetch an entire row of `bytes` bytes starting at `ptr`, one hint per
-/// cache line. Used on the neighbour vectors before scoring them.
 pub inline fn prefetchRow(ptr: [*]const u8, bytes: usize) void {
     const line = 64;
     var off: usize = 0;
     while (off < bytes) : (off += line) {
         @prefetch(ptr + off, .{ .rw = .read, .locality = 3, .cache = .data });
     }
-}
-
-/// Load `L` contiguous elements starting at `slice[off]` as a vector.
-///
-/// §2: "Beware alignment: the payload is not guaranteed 4-byte aligned in the
-/// frame buffer." Our arenas *are* 64 B aligned (§6.4) but query vectors
-/// decoded straight out of a frame buffer are not, so every kernel load is
-/// expressed as an unaligned load. On every microarchitecture this project
-/// targets, an unaligned load that happens to be aligned costs the same as an
-/// aligned one, so there is nothing to win by splitting the two cases.
-pub inline fn loadVec(comptime V: type, comptime L: usize, comptime T: type, slice: []const T, off: usize) V {
-    return @as(V, slice[off..][0..L].*);
 }
 
 test "treeReduce is a balanced fixed-shape tree" {

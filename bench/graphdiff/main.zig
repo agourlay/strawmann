@@ -224,10 +224,6 @@ pub const View = struct {
         return if (self.inv) |iv| iv[vector] else vector;
     }
 
-    pub fn levelOf(self: View, vector: u32) u8 {
-        return self.g.node_levels[self.nodeOf(vector)];
-    }
-
     /// The entry point as a vector id, so two node spaces are comparable.
     pub fn entry(self: View) u32 {
         if (self.g.entry_point == empty) return empty;

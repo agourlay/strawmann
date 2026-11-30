@@ -36,7 +36,6 @@ const pq_adc = dist.pq_adc;
 pub const default_iterations: usize = 25;
 
 pub const centroids_8bit = 256;
-pub const centroids_4bit = 16;
 
 /// Subquantizers for a `product-xN` compression ratio at 8 bits per code.
 ///

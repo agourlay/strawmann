@@ -64,24 +64,6 @@ pub inline fn similarity(k: Kernel, a: []const f32, b: []const f32) f32 {
     };
 }
 
-/// The strict-order scalar equivalent of `similarity`, for §8.2 oracle tier 2.
-pub fn similarityReference(k: Kernel, a: []const f32, b: []const f32) f32 {
-    return switch (k) {
-        .dot => reference.dot(a, b),
-        .euclid => reference.euclid(a, b),
-        .manhattan => reference.manhattan(a, b),
-    };
-}
-
-/// The fp64-accumulating equivalent, for tolerance calibration (§8.4).
-pub fn similarityWide(k: Kernel, a: []const f32, b: []const f32) f64 {
-    return switch (k) {
-        .dot => reference.dotWide(a, b),
-        .euclid => reference.euclidWide(a, b),
-        .manhattan => reference.manhattanWide(a, b),
-    };
-}
-
 test {
     std.testing.refAllDecls(@This());
     _ = common;

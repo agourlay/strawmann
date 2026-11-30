@@ -1796,14 +1796,6 @@ pub const Store = struct {
         try self.fields.append(alloc, f);
     }
 
-    /// Whether some `must` condition can be answered from a posting list.
-    pub fn indexedMust(self: *const Store, filter: *const Filter) bool {
-        const rw: *RwLock = @constCast(&self.index_lock);
-        rw.lockShared();
-        defer rw.unlockShared();
-        return self.cheapestMust(filter) != null;
-    }
-
     const Pick = struct { f: *const Field, c: Condition };
 
     /// The indexed `must` condition with the shortest posting list, if any.

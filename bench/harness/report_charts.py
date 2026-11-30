@@ -34,7 +34,6 @@ from report_data import (
     ENCODINGS,
     ROOT,
     Run,
-    _interp_segment,
     describe,
     frontier_points,
     matched_ratios,
@@ -1006,11 +1005,6 @@ def recall_for(run: Run, collection: str) -> dict:
         return run.recall
     dataset = (run.meta.get("dataset") or {}).get("name") or "sift1m"
     return recall_mod.load_recall_json(run.label, dataset, collection)
-
-def _interp_qps(points: list[dict], recall: float) -> float | None:
-    """Throughput at a recall the engine was not measured at, or None."""
-    seg = _interp_segment(points, recall)
-    return None if seg is None else seg[0]
 
 def matched_recall_table(runs: list[Run]) -> str:
     """The comparison at equal recall, which is the only fair one.
