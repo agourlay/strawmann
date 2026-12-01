@@ -2402,6 +2402,11 @@ def cited_labels(results: Path | None = None) -> set[str]:
     blob = "\n".join(p.read_text(errors="replace") for p in docs if p.is_file())
     cited = {n for n in names
              if re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", blob)}
+    # A family of A/B labels is cited by glob (`bench/results/ab-1116-*`), and
+    # no member's own name appears: read by name alone, the 1130 night deleted
+    # all nine `ab-1116-*` directories docs/backlog.md pointed at.
+    prefixes = set(re.findall(r"bench/results/([\w.-]+)\*", blob))
+    cited |= {n for n in names if any(n.startswith(p) for p in prefixes)}
     # A committed page cites its labels in its own filename
     # (`report-<dataset>-<a>-vs-<b>-<day>-<hhmm>`, `report.default_out`), and
     # nowhere else: `docs/reports/README.md` abbreviates the middle. Without

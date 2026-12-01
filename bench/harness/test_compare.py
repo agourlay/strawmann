@@ -1637,6 +1637,16 @@ class RetentionTests(unittest.TestCase):
             "the run at `sm-sift-perf` is where this was measured\n")
         self.assertEqual(self._prunable(), [])
 
+    def test_a_glob_citation_keeps_every_label_it_matches(self):
+        """The 1130 night deleted the nine `ab-1116-*` directories that
+        docs/backlog.md cites by glob, because no member was named in full."""
+        self._label("ab-1116-walk-w12-dbpedia")
+        self._label("ab-1116-scan-w12-laion")
+        self._label("ab-1015-x")
+        (self.root / "docs/backlog.md").write_text(
+            "The A/Bs (`bench/results/ab-1116-*`): walk kept\n")
+        self.assertEqual(self._prunable(), ["ab-1015-x"])
+
     def test_citing_one_arm_keeps_the_other(self):
         """The dbp100k lesson: compare.py needs both sides or the block it
         backs can never be regenerated."""
