@@ -219,6 +219,36 @@ def gate(lax: bool) -> Gate:
 # strawmANN
 # -------------------------------------------------------------------------
 
+def startup_rps_reference(arg: str | None, dataset: str,
+                          labels: list[str]) -> float | None:
+    """The reference this run's open-loop arms use, as `main` resolves it.
+
+    `arg` is `--rps-reference` as parsed, None when not given. Not given means
+    `auto`, except on a text corpus: its table is W15 alone, closed loop, so
+    there is no arm to pin and nothing to read. Every BM25 night printed
+    `--rps-reference auto ... has nothing to read` and a refusal its report
+    never made. Raises `ValueError` only for a reference asked for by name.
+    """
+    if arg is None and paths.is_text(dataset):
+        return None
+    reference = arg if arg is not None else "auto"
+    try:
+        return resolve_rps_reference(
+            None if str(reference).lower() == "none" else reference, labels)
+    except ValueError as e:
+        if arg is not None:
+            raise
+        # The default, on a pair that has never been run. Proceed, and say what
+        # it costs, before the hours rather than in the report afterwards.
+        print(f"!! --rps-reference auto (the default) has nothing to read: {e}",
+              file=sys.stderr)
+        print("   this run's open-loop arms will each use their own engine's "
+              "saturation, so the report will refuse to read their latency "
+              "percentiles across the two columns. Re-running these labels "
+              "afterwards will pick up a reference automatically.", file=sys.stderr)
+        return None
+
+
 def resolve_rps_reference(arg: str | None, labels: list[str]) -> float | None:
     """The saturation both open-loop arms are a fraction of, or None.
 
@@ -545,9 +575,13 @@ def estimated_minutes(dataset: str, reps: int) -> tuple[float, str] | None:
             # are folded, so after the first prune the folded label is the only
             # record left that has measured the corpus at all, and this function
             # answered `unknown` in front of a nine-hour run.
-            spans = [(iso(p["last_row"]) - iso(p["started"])).total_seconds() + last
+            # `ended` where the fold recorded it: the pass's work after its
+            # last row starts (recall, text relevance, readback) is in it.
+            spans = [(iso(p["ended"]) - iso(p["started"])).total_seconds()
+                     if p.get("ended") else
+                     (iso(p["last_row"]) - iso(p["started"])).total_seconds() + last
                      for p in meta.get("passes") or []
-                     if p.get("started") and p.get("last_row")]
+                     if p.get("started") and (p.get("ended") or p.get("last_row"))]
             if not spans:
                 # Folded before `passes` was recorded, or by a pass whose own
                 # `started` was missing: no span, so no ratio to contribute.
@@ -573,7 +607,12 @@ def estimated_minutes(dataset: str, reps: int) -> tuple[float, str] | None:
         by_id = {r["id"]: secs(r) for r in rows if r.get("id")}
         mean = row_s / max(len(by_id), 1)
         priced = row_s if table_ids is None else sum(by_id.get(i, mean) for i in table_ids)
-        rank = (priced,) if same_stamp else (stamped[0]["when"], priced)
+        # A complete arm before a partial one, however new: dbpedia 1130 was
+        # priced from the refused 1118 night's strawmANN pass, 41 of 55 rows,
+        # and its passes ran 2 hours past the estimate.
+        complete = table_ids is None or \
+            len(by_id.keys() & set(table_ids)) >= 0.9 * len(table_ids)
+        rank = (complete, priced) if same_stamp else (complete, stamped[0]["when"], priced)
         if rank > best:
             best, heaviest, label = rank, priced, d.parent.name
         pool[engine] = (best, heaviest, label, ratios)
@@ -588,6 +627,15 @@ def estimated_minutes(dataset: str, reps: int) -> tuple[float, str] | None:
     per_pass = sum(a for a, _ in arms) * (1 if len(arms) == 2 else 2)
     basis = ", ".join(label for _, label in sorted(arms, reverse=True))
     return reps * per_pass / 60, basis
+
+
+def settle_clause(settles: int) -> str:
+    """The estimate's word on settle waits. They are in the figure: it is
+    priced from the basis passes' own spans, settles included. laion 1130 read
+    "not in the figure above" over passes that had settled for 38 minutes."""
+    return (f"the basis passes' own settle waits are in that figure; a host slower "
+            f"to settle can add up to {settles * SETTLE_TIMEOUT_S // 60} min more "
+            f"({settles} x <= {SETTLE_TIMEOUT_S}s)")
 
 
 def held_port(entry: str) -> int | None:
@@ -2665,25 +2713,12 @@ def main(argv: list[str]) -> int:
     # the substring test, so the loud failure the flag promises became the
     # silent fallback below.
     asked = args.rps_reference is not None
-    reference = args.rps_reference if asked else "auto"
     try:
-        RPS_REFERENCE = resolve_rps_reference(
-            None if str(reference).lower() == "none" else reference,
-            labels)
+        RPS_REFERENCE = startup_rps_reference(args.rps_reference, args.dataset, labels)
     except ValueError as e:
-        if asked:
-            # Named on the command line and unsatisfiable: that is an error.
-            print(f"--rps-reference: {e}", file=sys.stderr)
-            return 2
-        # The default, on a pair that has never been run. Proceed, and say what
-        # it costs, before the hours rather than in the report afterwards.
-        RPS_REFERENCE = None
-        print(f"!! --rps-reference auto (the default) has nothing to read: {e}",
-              file=sys.stderr)
-        print("   this run's open-loop arms will each use their own engine's "
-              "saturation, so the report will refuse to read their latency "
-              "percentiles across the two columns. Re-running these labels "
-              "afterwards will pick up a reference automatically.", file=sys.stderr)
+        # Named on the command line and unsatisfiable: that is an error.
+        print(f"--rps-reference: {e}", file=sys.stderr)
+        return 2
     # Same mechanism as `--data-dir` above, and for the same reason: the phases
     # below are subprocesses, and a choice made here has to survive the spawn.
     # `use_dataset` also rebinds `workloads`' own globals, which matters because
@@ -2785,9 +2820,7 @@ def main(argv: list[str]) -> int:
               f"{DATASET} x{args.reps}{tail}"
               f"\n            passes alone would end about {done}; measured from "
               f"{src}'s own rows, not a guess"
-              f"\n            plus up to {settles * SETTLE_TIMEOUT_S // 60} min of settle "
-              f"waits between invocations ({settles} x <= {SETTLE_TIMEOUT_S}s), "
-              f"not in the figure above", flush=True)
+              f"\n            {settle_clause(settles)}", flush=True)
         if mins > 240:
             print(f"            that is {mins / 60:.1f}+ hours of this machine, "
                   f"starting now. Ctrl-C during the gate below if that is not "

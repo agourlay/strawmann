@@ -890,7 +890,12 @@ class NoiseTests(unittest.TestCase):
                     _row("W10-ef32", q, mem_available_bytes=avail, swap_used_bytes=gib,
                          engine_swap_bytes=0),
                     # Passes that agree within the spread say nothing.
-                    _row("W3", 1000.0, mem_available_bytes=40 * gib + i)])
+                    _row("W3", 1000.0, mem_available_bytes=40 * gib + i),
+                    # Host swap grows over a night whatever the engine does
+                    # (dbpedia 1130: 110 notes), so it names nothing.
+                    _row("W4", 3000.0, swap_used_bytes=i * gib),
+                    # An upload has no qps for memory to explain (laion 1130).
+                    _row("W7-upload", None, rss_file_bytes=i * gib)])
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                 self.assertEqual(agg.main(["aggregate.py", "lbl",
@@ -900,6 +905,31 @@ class NoiseTests(unittest.TestCase):
                           "20.0 GiB, 40.0 GiB, 41.0 GiB) beside qps 10,617, 10,029, 10,087",
                           text)
             self.assertNotIn("W3: memory", text)
+            self.assertNotIn("W4: memory", text)
+            self.assertNotIn("W7-upload: memory", text)
+
+    def test_a_pass_ends_at_the_last_file_it_wrote(self):
+        """The recall sweep and text-relevance runs come after the last row
+        starts; `ended` is what the estimate prices a pass to."""
+        import importlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _reload(root)
+            agg = importlib.reload(importlib.import_module("aggregate"))
+            rep = root / "bench/results/lbl-rep1"
+            rep.mkdir(parents=True)
+            (rep / "run.json").write_text(json.dumps({"started": "2026-11-30T17:00:00Z"}))
+            late = rep / "text-recall.json"
+            late.write_text("{}")
+            when = 1_796_058_000   # 2026-11-30T17:00:00Z, plus 10 minutes below
+            os.utime(rep / "run.json", (when, when))
+            os.utime(late, (when + 600, when + 600))
+            spans = agg.pass_spans(["lbl-rep1", "lbl-rep2"], [
+                [{"id": "W15", "when": "2026-11-30T17:02:00Z"}], []])
+            self.assertEqual(spans[0]["ended"], "2026-11-30T17:10:00Z")
+            self.assertEqual(spans[0]["last_row"], "2026-11-30T17:02:00Z")
+            # A pass with nothing on disk has no end to read.
+            self.assertIsNone(spans[1]["ended"])
 
     def test_a_pass_whose_file_pages_were_reclaimed_is_named(self):
         """h-and-m 1116: pass 1 ran W4 13% faster with 186 MiB of the engine's

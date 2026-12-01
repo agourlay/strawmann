@@ -2070,6 +2070,25 @@ class FullrunRowInvocationTests(FullrunCase):
                      ["sm-sift-perf-0924"], ["sm-dbp100k-perf-0924", "qd-dbp100k-perf-0924"]):
             self.assertIsNone(f.previous_pair(pair), pair)
 
+    def test_a_text_corpus_needs_no_reference(self):
+        """Every BM25 night printed `--rps-reference auto ... has nothing to
+        read` and a refusal its report never made: W15 has no open-loop arm."""
+        f = self.f
+        labels = ["sm-scifact-perf-0924", "qd-scifact-perf-0924"]
+        with mock.patch.object(f, "previous_pair", lambda labels: None), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIsNone(f.startup_rps_reference(None, "scifact", labels))
+            self.assertEqual(err.getvalue(), "")
+            # A vector corpus with nothing to read still says what it costs.
+            self.assertIsNone(f.startup_rps_reference(
+                None, "sift1m", ["sm-sift-perf-0924", "qd-sift-perf-0924"]))
+            self.assertIn("!! --rps-reference auto (the default) has nothing to read",
+                          err.getvalue())
+            # Asked for by name and unsatisfiable is an error, text or not.
+            with self.assertRaises(ValueError):
+                f.startup_rps_reference("auto", "scifact", labels)
+        self.assertEqual(f.startup_rps_reference("3230", "scifact", labels), 3230.0)
+
     def test_auto_on_a_fresh_pair_reads_the_previous_one(self):
         """A night's labels are new, so `auto` had nothing to read and the
         open-loop arms each used their own engine's saturation."""
@@ -3432,6 +3451,13 @@ class NightrunTests(unittest.TestCase):
         log = (self.n.night_dir(self.root, "2026-09-27", "sift1m") / "night.log").read_text()
         self.assertIn("rps reference: none, from $RPS_REFERENCE: each engine", log)
         self.assertNotIn("none q/s", log)
+        # A text corpus has no open-loop row, so no reference to find or miss.
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(fullrun, "previous_pair", lambda labels: None):
+            self.n.main(["2026-09-28", "scifact"], root=self.root)
+        log = (self.n.night_dir(self.root, "2026-09-28", "scifact") / "night.log").read_text()
+        self.assertIn("rps reference: none needed, scifact's table has no open-loop row", log)
+        self.assertNotIn("each engine uses its own saturation", log)
 
 
 class OversamplingPolicyTests(unittest.TestCase):

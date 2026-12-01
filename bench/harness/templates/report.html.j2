@@ -826,7 +826,7 @@ bench/harness/workloads.py run http://localhost:6334 strawmann --sink --report
 
 # the other half of every number: recall, and the licence to compare at all
 cd conformance
-{%- if is_text %}
+{% if is_text %}
 cargo run --release -- text-relevance --engine http://localhost:6334 --label strawmann \
   --collection {{ repro.collection }} --field {{ repro.field }} \
   --corpus {{ repro.corpus }} --queries {{ repro.queries }} \
@@ -836,7 +836,7 @@ cargo run --release -- text-differ --strawmann http://localhost:6334 --qdrant ht
   --corpus {{ repro.corpus }} --queries {{ repro.queries }} \
   {{ repro.tokenizer }}{{ repro.qrels }} --dataset {{ repro.name }} \
   --json ../bench/results/strawmann/conformance.json
-{%- else %}
+{% else %}
 cargo run --release -- relevance --engine http://localhost:6334 --label strawmann \
   --base {{ repro.base }} --queries {{ repro.queries }} \
   --ground-truth {{ repro.gt }} --metric {{ repro.metric }} \
@@ -845,7 +845,7 @@ cargo run --release -- differ --strawmann http://localhost:6334 --qdrant http://
   --base {{ repro.base }} --queries {{ repro.queries }} \
   --ground-truth {{ repro.gt }} \
   --json ../bench/results/strawmann/conformance.json
-{%- endif %}
+{% endif %}
 
 uv run --project bench bench/harness/report.py strawmann qdrant</code></pre>
     <p>Disagreements are the point. <code>docs/spec.md</code> is what all of this is

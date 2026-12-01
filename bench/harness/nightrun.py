@@ -45,6 +45,7 @@ from pathlib import Path
 
 import results_io
 
+import paths
 import provenance
 
 HERE =Path(__file__).resolve().parent
@@ -358,6 +359,8 @@ def main(argv: list[str], root: Path = ROOT) -> int:
             "of its own saturation, and the report refuses the cross-engine latency read")
     elif rps_override:
         log(f"rps reference: {rps_override} q/s, from $RPS_REFERENCE")
+    elif paths.is_text(args.dataset):
+        log(f"rps reference: none needed, {args.dataset}'s table has no open-loop row")
     else:
         log(f"rps reference: `auto`, from {' / '.join(pair)}" if pair else
             f"rps reference: no previous {family(args.dataset)} pair, so each engine uses "

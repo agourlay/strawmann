@@ -812,12 +812,17 @@ class ReportHostTests(ReportCase):
                 self.assertNotIn(vector_only, html)
             self.assertIn("text-differ", html)
             self.assertIn("text-relevance", html)
+            # 1130's pages read `cd conformancecargo run`: the if tag ate the newline.
+            self.assertIn("cd conformance\ncargo run --release -- text-relevance", html)
+            self.assertIn("conformance.json\n\nuv run", html)
             self.assertIn("T2 (tie-aware rank)", html)
             self.assertTrue(sys.modules["compare"].text_index_note("a", "b").startswith(
                 "**Which Qdrant text index.** b served BM25 from its appendable segment"))
             # A vector pair is untouched: its licence still speaks of T3.
             report, vruns, _df = self._pair(root, [_row("W3", 4000)], [_row("W3", 2000)])
             self.assertFalse(report.is_text_pair(vruns))
+            vhtml = report.build(vruns, "t")
+            self.assertIn("cd conformance\ncargo run --release -- relevance", vhtml)
             self.assertIn("T3", report.licence_of(vruns)["detail"])
 
     def test_an_unlicensed_text_pair_states_no_equal_results_ratio(self):

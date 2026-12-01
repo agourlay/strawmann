@@ -1833,6 +1833,38 @@ class EstimateTests(unittest.TestCase):
         self._label("sm-x", "strawmann", spans=[50, 70], dataset="dbpedia-openai-1m")
         self.assertIsNone(self.fr.estimated_minutes("sift1m", 1))
 
+    def test_a_pass_is_priced_to_its_end_not_its_last_row(self):
+        """1130's BM25 passes ran their recall sweeps and text-relevance runs
+        after the last row started, and the estimate left them out."""
+        d = self._label("sm-x", "strawmann", spans=[50, 70, 90])
+        meta = json.loads((d / "run.json").read_text())
+        for p, end in zip(meta["passes"], (110, 130, 150), strict=True):
+            p["ended"] = self._at(end)
+        (d / "run.json").write_text(json.dumps(meta))
+        mins, _ = self.fr.estimated_minutes("sift1m", 1)
+        # 110 s to the end of the fastest pass, against 50 + 10 from its last row.
+        self.assertAlmostEqual(mins, 2 * 110 / 60)
+
+    def test_a_partial_arm_is_not_the_basis_while_a_complete_one_exists(self):
+        """dbpedia 1130 was priced from the refused 1118 night's strawmANN
+        pass, 41 of 55 rows, because it was the newest."""
+        self.fr.planned_rows = lambda: [f"W{i}" for i in range(10)]
+        old = self._label("sm-old", "strawmann", n_rows=10)
+        new = self._label("sm-new", "strawmann", n_rows=3)
+        for d, when in ((old, "2026-09-01T00:00:00Z"), (new, "2026-09-09T00:00:00Z")):
+            rows = json.loads((d / "rows.json").read_text())
+            rows[0]["when"] = when
+            (d / "rows.json").write_text(json.dumps(rows))
+        _, basis = self.fr.estimated_minutes("sift1m", 1)
+        self.assertEqual(basis, "sm-old")
+
+    def test_the_settle_clause_does_not_disown_settles_the_figure_holds(self):
+        """laion 1130: "not in the figure above", over passes whose spans held
+        38 minutes of settles."""
+        text = self.fr.settle_clause(6)
+        self.assertNotIn("not in the figure", text)
+        self.assertIn(f"up to {6 * self.fr.SETTLE_TIMEOUT_S // 60} min more", text)
+
 
 if __name__ == "__main__":
     unittest.main()

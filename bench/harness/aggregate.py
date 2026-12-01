@@ -42,6 +42,7 @@ import json
 import os
 import statistics
 import sys
+import time
 from pathlib import Path
 
 import results_io
@@ -233,7 +234,10 @@ def _huge_page_note(wid: str, got: list[dict]) -> str | None:
 
 
 #: `procstat.MEMORY_FIELDS` as the note names them.
-_MEMORY_NAMES = {"mem_available_bytes": "MemAvailable", "swap_used_bytes": "host swap",
+#: Host swap is not one of them: it only grows over a night, so the 1130
+#: dbpedia fold named it on 110 rows (176.5 MiB, 907.0 MiB, 1.1 GiB) with no
+#: qps moving beside it. What reaches the engine is in `engine VmSwap`.
+_MEMORY_NAMES = {"mem_available_bytes": "MemAvailable",
                  "engine_swap_bytes": "engine VmSwap",
                  "rss_file_bytes": "engine file RSS"}
 
@@ -246,7 +250,13 @@ def _memory_note(wid: str, got: list[dict]) -> str | None:
     file RSS, the only major faults); the fold medians the memory fields
     like any column, which would hide that pass behind the other two. The
     same rule as `_huge_page_note`.
+
+    A row no pass measured a qps for (an upload) has nothing for memory to
+    explain: 11 of laion 1130's 13 Qdrant notes were `W7-upload` and its kind,
+    `beside qps n/a, n/a, n/a`.
     """
+    if not any(isinstance(r.get("qps"), (int, float)) for r in got):
+        return None
     return _spread_note(wid, got, _MEMORY_NAMES, "memory")
 
 
@@ -356,13 +366,23 @@ def load_rows(label: str) -> list[dict]:
 
 
 def pass_spans(reps: list[str], passes: list[list[dict]]) -> list[dict]:
-    """`[{label, started, last_row}]`, one per pass, from what each recorded."""
+    """`[{label, started, last_row, ended}]`, one per pass, from what each recorded.
+
+    `ended` is the newest file the pass wrote. A pass goes on after its last
+    row starts (the recall sweep, the text-relevance runs, the readback), and
+    pricing it from `last_row` put the 1130 BM25 estimates 4 to 10 minutes
+    short.
+    """
     out = []
     for rep, rows in zip(reps, passes, strict=True):
-        started = results_io.read_json(ROOT / "bench/results" / rep / "run.json").get("started")
+        d = ROOT / "bench/results" / rep
+        started = results_io.read_json(d / "run.json").get("started")
         stamps = sorted(r.get("when") for r in rows if isinstance(r.get("when"), str))
+        newest = max((f.stat().st_mtime for f in d.rglob("*") if f.is_file()), default=None)
         out.append({"label": rep, "started": started,
-                    "last_row": stamps[-1] if stamps else None})
+                    "last_row": stamps[-1] if stamps else None,
+                    "ended": None if newest is None else
+                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(newest))})
     return out
 
 
