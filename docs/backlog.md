@@ -297,13 +297,14 @@ reason and is still owed.
 Estimates from the 1116 night's A/B steps; settle waits took about a quarter
 of each run, so a busier host runs longer.
 
-**Night B, about 10.8 h:** dbpedia-openai-1m, three passes, on its own.
-The first dbpedia pair with the filtered walk and the exact-gather
-default's large-scan path, and the first pair on Qdrant `dev` e58b886f3
-(`QDRANT_BINARY=~/.cache/strawmann/qdrant-ab/bin/qdrant-dev-e58b886f3`,
-bfb 1498125 unchanged): STALE against 1110 twice over, and its §8 phase
-licenses the new pin on dbpedia. Qdrant's rows against 1110's on
-b4ebd966f say how much of a ratio move is Qdrant's.
+**Night C, 12-01 18:00 (unit `strawmann-night-1201`), about 11.5 h:**
+- sift1m and h-and-m-2048-angular-filters, three passes each, on Qdrant
+  e58b886f3: their §8 phases license the new pin on the last two corpora
+  (about 3 h 47 and 4 h 33 on 1112 and 1116).
+- `ab_chain_1201.py`: strawmANN's dbpedia W11 and W11-steady over six
+  builds from 1110's (31fe897) to 1130's (9518534). 1130 read them 10.1%
+  and 9.4% under 1110 at 6.8% to 8.5% more instructions a query, with no
+  commit claiming it. About 3 h (ab-1112's two-arm W11 step took 59 min).
 
 ### Waiting on a decision
 

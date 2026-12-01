@@ -4169,6 +4169,29 @@ class AbChain1116Tests(unittest.TestCase):
             workloads.use_dataset(before)
 
 
+class AbChain1201Tests(unittest.TestCase):
+    """The dbpedia W11 bisect from 1110's build to 1130's."""
+
+    def test_six_builds_in_history_order_on_rows_dbpedia_has(self):
+        ch = importlib.import_module("ab_chain_1201")
+        ab = importlib.import_module("commit_ab")
+        (step,) = ch.steps("t")
+        argv = step.argv
+        i = argv.index("--commits") + 1
+        arms = ab.parse_arms(argv[i:], [])
+        self.assertEqual([(a.name, a.source) for a in arms], list(ch.ARMS))
+        self.assertEqual(arms[0].source, "31fe897")   # dbpedia 1110's build
+        self.assertEqual(arms[-1].source, "9518534")  # dbpedia 1130's build
+        before = workloads.DATASET
+        try:
+            workloads.use_dataset(argv[argv.index("--dataset") + 1])
+            ids = workloads.by_id()
+            for wid in ("W2", "W11-steady", "W11"):
+                self.assertIn(wid, ids)
+        finally:
+            workloads.use_dataset(before)
+
+
 class ReclaimAbTests(unittest.TestCase):
     """findings 62: a resident collection against one reclaimed and re-read."""
 
