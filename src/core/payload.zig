@@ -2488,6 +2488,38 @@ fn writeNum(w: *wire.Writer, n: Num) void {
     }
 }
 
+/// The range models' check of one query: the condition alone (the trusted
+/// path while nothing was rewritten), then with `middle` as a must_not beside
+/// it (verified). Under `bound`, the model, the blob scan and the selected
+/// bits agree on every offset, and the selection counts them.
+fn checkSelect(
+    model: anytype,
+    key: []const u8,
+    match: Match,
+    not_match: Match,
+    r: anytype,
+    middle: @TypeOf(r),
+    bits: []u64,
+    bound: usize,
+) !void {
+    var f = Filter{};
+    try f.add(.must, .{ .key = key, .match = match });
+    for (0..2) |pass| {
+        if (pass == 1) try f.add(.must_not, .{ .key = key, .match = not_match });
+        const sel = model.store.select(&f, bits, bound).?;
+        var want: usize = 0;
+        for (0..bound) |off| {
+            const scan = model.store.matches(@intCast(off), &f);
+            const expected = model.modelMatches(off, r) and
+                (pass == 0 or !model.modelMatches(off, middle));
+            try testing.expectEqual(expected, scan);
+            try testing.expectEqual(scan, testBit(bits, @intCast(off)));
+            want += @intFromBool(scan);
+        }
+        try testing.expectEqual(want, sel.count);
+    }
+}
+
 fn rangeFilter(key: []const u8, r: Range) Filter {
     var f = Filter{};
     f.add(.must, .{ .key = key, .match = .{ .range = r } }) catch @panic("test filter is full");
@@ -3018,23 +3050,7 @@ const FloatModel = struct {
                 if (r.contains(e.v)) want_entries += 1;
             }
             try testing.expectEqual(want_entries, Store.postingLen(field, .{ .range = r }).?);
-            // One condition (the trusted path while nothing was rewritten),
-            // then the same range with a must_not beside it (verified).
-            var f = rangeFilter("x", r);
-            for (0..2) |pass| {
-                if (pass == 1) try f.add(.must_not, .{ .key = "x", .match = .{ .range = middle } });
-                const sel = self.store.select(&f, &bits, bound).?;
-                var want: usize = 0;
-                for (0..bound) |off| {
-                    const scan = self.store.matches(@intCast(off), &f);
-                    const model = self.modelMatches(off, r) and
-                        (pass == 0 or !self.modelMatches(off, middle));
-                    try testing.expectEqual(model, scan);
-                    try testing.expectEqual(scan, testBit(&bits, @intCast(off)));
-                    want += @intFromBool(scan);
-                }
-                try testing.expectEqual(want, sel.count);
-            }
+            try checkSelect(self, "x", .{ .range = r }, .{ .range = middle }, r, middle, &bits, bound);
         }
     }
 };
@@ -3478,22 +3494,7 @@ const DatetimeModel = struct {
                 if (mr.contains(e.v)) want_entries += 1;
             }
             try testing.expectEqual(want_entries, Store.postingLen(field, .{ .datetime = r }).?);
-            var f = Filter{};
-            try f.add(.must, .{ .key = "d", .match = .{ .datetime = r } });
-            for (0..2) |pass| {
-                if (pass == 1) try f.add(.must_not, .{ .key = "d", .match = .{ .datetime = middle } });
-                const sel = self.store.select(&f, &bits, bound).?;
-                var want: usize = 0;
-                for (0..bound) |off| {
-                    const scan = self.store.matches(@intCast(off), &f);
-                    const model = self.modelMatches(off, r) and
-                        (pass == 0 or !self.modelMatches(off, middle));
-                    try testing.expectEqual(model, scan);
-                    try testing.expectEqual(scan, testBit(&bits, @intCast(off)));
-                    want += @intFromBool(scan);
-                }
-                try testing.expectEqual(want, sel.count);
-            }
+            try checkSelect(self, "d", .{ .datetime = r }, .{ .datetime = middle }, r, middle, &bits, bound);
         }
     }
 };
