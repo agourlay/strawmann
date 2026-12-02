@@ -2538,8 +2538,15 @@ at T2, dbpedia-openai-1m and laion-small-clip at T4 (the 1130 night), sift1m
 and h-and-m-2048-angular-filters at T4 (the 1201 night). One behaviour moved
 with the pin: Qdrant's TurboQuant 2-bit recall@10 on sift1m fell from 0.944
 to 0.874 (all three passes on both nights), at 11% fewer instructions a
-query, which the report refuses as unequal recall. Which of the 192 commits
-did it is not established; #11625 and #11274 change TurboQuant's build.
+query, which the report refuses as unequal recall. Bisected 2026-12-02 to
+#11625 (5443ba992, "TQ symmetric HNSW build"): W14-2bit recall@10 at ef 128,
+one upload each on sift1m, reads 0.9407 on b4ebd966f, 0.9409 on its parent
+297611983, 0.8758 on 5443ba992 and 0.8749 on e58b886f3, CIs disjoint. The
+commit builds the graph from code-to-code scores instead of original vectors
+against codes; for Euclid the 2-bit cross term is estimated next to exact
+norms, the shape #11759 fixed at 1 and 1.5 bits ("nearest neighbors became
+the vectors of the smallest norm" on off-center data of varying norm), which
+fits sift1m alone moving while the cosine corpora held.
 
 Changed 2026-10-08, at the user's request: the synthetic Zipf corpora
 (`bm25-zipf-200k`, `bm25-zipf-1m`) are removed, with their generator
