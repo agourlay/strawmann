@@ -2664,3 +2664,37 @@ ab-1112 measured every flag the 1110 analyses produced on one build
 - **The `Query` union is neutral on SQ8** (W6 -0.1 to -0.4%). The A/B
   covered W6 only; laion 1111's W8 (PQ) read -6.4% against 1109, which is
   being chased separately.
+
+## What the A/Bs of 1113 to 1202 settled; findings 55 and 73 closed, decided 2026-12-02
+
+Outcomes the backlog carried until it was cleaned; each night's numbers are in
+its `bench/results/` directory and its `analysis.md`.
+
+- **The planner refit holds (findings 73 closed).** The 11-12 refit in cycles,
+  the scan as a per-row table over `d` (145, 800, 1,530, 2,250) and the walk as
+  1,000,000 + 580 per `ef · m0`, picks right at all forty ladder points. Its
+  A/B against the parent on 1113: laion W12-sel10-ef256 +7.2% (the 9,000-match
+  queries now walk), sift1m flat.
+- **W16 is measured (findings 55 closed).** The datasets' own filtered queries
+  run on laion since 1113 and on h-and-m since 1116, scored against the shipped
+  `closest_ids`. What W16 still reads short is tracked as its own gaps (the
+  per-value links and the unfiltered half), not as a missing row.
+- **The filtered walk (5ae0616) stays.** 1116: W12-sel10 flat on sift1m, -2.4%
+  on dbpedia, -4.4% on laion, -5.3% on h-and-m; W16 buys laion its recall at
+  -16 to -28%, and h-and-m W16-ef256 reads +31% from the selective scan.
+- **The shared layer search (a98d0b1) landed.** Flat to +1.9%, 2 to 3.5% fewer
+  instructions a query.
+- **The planner is not h-and-m W16's gap.** 1117, `planner_ab.py --workload W16
+  --plans scan walk auto`: auto 1,341 to 1,993 q/s against the scan's 1,021
+  and the plain walk's 57 to 119, at recall@10 0.9949 to 0.9998
+  (`bench/results/planner-w16-1117n-*`). The gap is
+  bytes read per match (the scan about 16 MB of DRAM a query, auto 6 to 11 MB).
+- **No `--build-prefetch` default.** Measured twice on dbpedia-openai-1m (11-13,
+  11-16): W11-steady +6% and W11 -2.6% at +8% instructions. The flag stays, off.
+- **dbpedia W9's 8% since the Zig 0.16 build is left unexplained.** 1008 to
+  1110 at equal instructions; no 0.16 toolchain is left and today's source
+  needs 0.17, so no toolchain arm can isolate it.
+- **dbpedia's W11 drop of 1130 was the host, not code.** Six builds from
+  1110's (31fe897) to 1130's (9518534) all read W11 153 to 155 q/s and
+  W11-steady 516 to 521 at equal instructions
+  (`bench/results/ab-1202-w11-dbpedia`); 1110's 574 was the outlier.
