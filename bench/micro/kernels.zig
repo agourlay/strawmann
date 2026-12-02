@@ -82,8 +82,6 @@ pub const Result = struct {
     dim: usize,
     residency: Residency,
     access: Access,
-    lanes: usize,
-    evaluations: usize,
 
     ns_per_vector: f64,
     cycles_per_vector: ?f64,
@@ -284,8 +282,6 @@ pub fn run(
         .dim = dim,
         .residency = residency,
         .access = access,
-        .lanes = dist.native.lanes,
-        .evaluations = evaluations,
         .ns_per_vector = @as(f64, @floatFromInt(dt)) / evals_f,
         .cycles_per_vector = if (sample.cycles) |c| @as(f64, @floatFromInt(c)) / evals_f else null,
         .instructions_per_vector = if (sample.instructions) |i| @as(f64, @floatFromInt(i)) / evals_f else null,

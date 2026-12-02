@@ -480,7 +480,6 @@ pub const Collection = struct {
     /// a graph is either fully built and visible or not visible at all; there
     /// is no window in which a search can traverse a half-built graph.
     index_state: std.atomic.Value(IndexState) = .init(.absent),
-    build_ns: u64 = 0,
     /// Guards every mutation of the collection: the id space, the arena, the
     /// tombstone bitmap and the counters.
     ///
@@ -2084,7 +2083,6 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // is published. Nothing here mutates a graph a reader can reach — which is
     // what separates it from the live insertion findings 31 asks for, and is
     // why it can be done now.
-    const t0 = monotonicNs();
     const prior = publishedGraph(coll);
     const extend_from: usize = blk: {
         if (mode != .parallel) break :blk 0;
@@ -2142,8 +2140,6 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
             );
         },
     }
-    coll.build_ns = monotonicNs() - t0;
-
     // Free any previous graph only after the new one is ready, so a concurrent
     // search never observes a freed pointer.
     const old = coll.graph;
