@@ -284,6 +284,29 @@ reboot (arms comparable, scan within 5% of the afternoon's), which
 `commit_ab` now refuses. Night B refused at the host gate for the same
 reason and is still owed.
 
+### Done 2026-11-30 night (unit `strawmann-night-1130`, Night B)
+
+BM25 x4, dbpedia-openai-1m and laion-small-clip on Qdrant e58b886f3, all
+licensed (BM25 T2, the others T4), published 534eaf3. Qdrant's BM25 got 9 to
+47% faster (scifact, fiqa); strawmANN's dbpedia W11 and W11-steady read 10%
+and 9% under 1110 with no commit claiming it.
+
+### Done 2026-12-01 night (unit `strawmann-night-1201`, Night C)
+
+sift1m and h-and-m on e58b886f3, both T4, published: every published corpus
+is now on one Qdrant pin. h-and-m's matched-recall headline is published
+for the first time (1.91x to 2.23x); 1116's pass-1 reclaim did not recur.
+Qdrant's TurboQuant 2-bit recall on sift1m fell from 0.944 to 0.874 on the
+new pin (W14-2bit, every pass), so that row carries no ratio.
+
+The dbpedia W11 bisect (`bench/results/ab-1202-w11-dbpedia`, tagged by the
+day it started) measured six builds from 1110's (31fe897) to 1130's
+(9518534): W11 153 to 155 q/s and W11-steady 516 to 521 on every build, at
+equal instructions. No strawmANN commit moved them, and 1110's own build
+reads 521 today. ab-1112 already read 518 to 524 on 11-11, on the previous
+bfb, so 1110's 574 is the outlier, not 1130's 520: host or run variance,
+not code. Closed.
+
 ### Before the next night
 
 - After any reboot, `sudo bench/setup.py apply` (governor, boost), then
@@ -297,14 +320,7 @@ reason and is still owed.
 Estimates from the 1116 night's A/B steps; settle waits took about a quarter
 of each run, so a busier host runs longer.
 
-**Night C, 12-01 18:00 (unit `strawmann-night-1201`), about 11.5 h:**
-- sift1m and h-and-m-2048-angular-filters, three passes each, on Qdrant
-  e58b886f3: their §8 phases license the new pin on the last two corpora
-  (about 3 h 47 and 4 h 33 on 1112 and 1116).
-- `ab_chain_1201.py`: strawmANN's dbpedia W11 and W11-steady over six
-  builds from 1110's (31fe897) to 1130's (9518534). 1130 read them 10.1%
-  and 9.4% under 1110 at 6.8% to 8.5% more instructions a query, with no
-  commit claiming it. About 3 h (ab-1112's two-arm W11 step took 59 min).
+Nothing scheduled.
 
 ### Waiting on a decision
 

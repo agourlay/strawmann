@@ -2533,6 +2533,14 @@ the text differ's row licensing both arms. Saturating rows on scifact last under
 second for strawmANN, so its saturating numbers there are dominated by the
 client; fiqa and the Zipf corpora are the measured ones.
 
+Every published corpus is checked against e58b886f3 by 2026-12-02: BM25 x4
+at T2, dbpedia-openai-1m and laion-small-clip at T4 (the 1130 night), sift1m
+and h-and-m-2048-angular-filters at T4 (the 1201 night). One behaviour moved
+with the pin: Qdrant's TurboQuant 2-bit recall@10 on sift1m fell from 0.944
+to 0.874 (all three passes on both nights), at 11% fewer instructions a
+query, which the report refuses as unequal recall. Which of the 192 commits
+did it is not established; #11625 and #11274 change TurboQuant's build.
+
 Changed 2026-10-08, at the user's request: the synthetic Zipf corpora
 (`bm25-zipf-200k`, `bm25-zipf-1m`) are removed, with their generator
 (`datasets.py synthesize-text`) and the descriptor's `generated` status. They
