@@ -190,17 +190,6 @@ pub const dot_native = DotF16(common.nativeLanes(f32), common.default_accumulato
 pub const euclid_native = EuclidF16(common.nativeLanes(f32), common.default_accumulators);
 pub const manhattan_native = ManhattanF16(common.nativeLanes(f32), common.default_accumulators);
 
-/// Convert an f32 slice to f16 storage. Ingest-time only.
-pub fn fromF32(dst: []f16, src: []const f32) void {
-    std.debug.assert(dst.len == src.len);
-    for (dst, src) |*d, s| d.* = @floatCast(s);
-}
-
-pub fn toF32(dst: []f32, src: []const f16) void {
-    std.debug.assert(dst.len == src.len);
-    for (dst, src) |*d, s| d.* = @floatCast(s);
-}
-
 // -------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------
@@ -282,23 +271,6 @@ test "native f16 accumulation is measurably worse, which is why it is off the pa
 
     try std.testing.expect(err_wide < 1e-5);
     try std.testing.expect(err_narrow > err_wide * 10.0);
-}
-
-test "fromF32/toF32 round-trip within f16 resolution" {
-    var prng = std.Random.DefaultPrng.init(0x16a7);
-    const rnd = prng.random();
-    const d = 384;
-    var src: [d]f32 = undefined;
-    for (&src) |*x| x.* = rnd.floatNorm(f32);
-    var half: [d]f16 = undefined;
-    var back: [d]f32 = undefined;
-    fromF32(&half, &src);
-    toF32(&back, &half);
-    for (src, back) |s, b| {
-        // f16 has ~3 decimal digits; a relative tolerance of 1e-3 is the
-        // format's resolution, not a slack allowance.
-        try std.testing.expect(@abs(s - b) <= @max(@abs(s) * 1e-3, 1e-4));
-    }
 }
 
 test "f16 manhattan matches a widened scalar reference" {

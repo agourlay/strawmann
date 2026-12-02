@@ -94,13 +94,6 @@ pub const TopK = struct {
         return self.items[0];
     }
 
-    /// Would this candidate be accepted? Pure, so the caller can test before
-    /// paying for a full distance evaluation in a rescore loop.
-    pub fn wouldAccept(self: *const TopK, c: Candidate) bool {
-        if (self.len < self.k) return true;
-        return c.better(self.items[0]);
-    }
-
     pub fn push(self: *TopK, c: Candidate) void {
         if (self.len < self.k) {
             self.items[self.len] = c;
@@ -367,11 +360,9 @@ test "peekWorst is the early-termination threshold" {
 
     // Anything worse than the k-th is rejected without disturbing the heap -
     // §6.5's "worst candidate is worse than current k-th best".
-    try testing.expect(!h.wouldAccept(.{ .id = 99, .score = 0.5 }));
     h.push(.{ .id = 99, .score = 0.5 });
     try testing.expectEqual(@as(f32, 0.6), h.peekWorst().score);
 
-    try testing.expect(h.wouldAccept(.{ .id = 99, .score = 0.65 }));
     h.push(.{ .id = 99, .score = 0.65 });
     try testing.expectEqual(@as(f32, 0.65), h.peekWorst().score);
 }

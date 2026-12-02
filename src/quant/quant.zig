@@ -183,11 +183,6 @@ pub const ParseResult = union(enum) {
 /// results table can never claim to have measured an on-disk configuration.
 pub const always_ram = true;
 
-pub fn describeInRamOverride(requested_in_ram: bool) ?[]const u8 {
-    if (requested_in_ram) return null;
-    return "quantization-in-ram=false accepted and IGNORED: strawmann is RAM-only (spec §6.7); results must not be compared against an on-disk Qdrant configuration";
-}
-
 test {
     std.testing.refAllDecls(@This());
     _ = scalar;
@@ -283,11 +278,4 @@ test "§5.4 product bytes/vector reports the subquantizer count the store builds
     try testing.expectEqual(@as(usize, 5), Mode.bytesPerVector(.{ .product = .x64 }, 100));
     // When it divides, requested and effective agree.
     try testing.expectEqual(@as(usize, 48), Mode.bytesPerVector(.{ .product = .x64 }, 768));
-}
-
-test "§6.7: in-ram override is reported loudly" {
-    const testing = std.testing;
-    try testing.expectEqual(@as(?[]const u8, null), describeInRamOverride(true));
-    const msg = describeInRamOverride(false).?;
-    try testing.expect(std.mem.indexOf(u8, msg, "IGNORED") != null);
 }

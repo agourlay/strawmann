@@ -74,15 +74,6 @@ pub const Result = struct {
         if (bytes_per_sweep <= 0) return 0;
         return self.aggregate_gbps * 1e9 / bytes_per_sweep;
     }
-
-    /// The query ceiling at a given concurrency, assuming perfect line sharing.
-    ///
-    /// An upper bound, not a prediction: real sweeps drift out of step and
-    /// share less than perfectly. A measured qps *above* this is the signal
-    /// worth chasing, since it means the scan skipped data.
-    pub fn scanQpsCeiling(self: Result, n: usize, dim: usize, concurrency: usize) f64 {
-        return self.sweepsPerSecond(n, dim) * @as(f64, @floatFromInt(@max(concurrency, 1)));
-    }
 };
 
 /// XOR into four independent 512-bit accumulators so the ALU never becomes
@@ -234,14 +225,4 @@ test "sweep rate is bandwidth over bytes per sweep" {
     const sweeps = r.sweepsPerSecond(1_000_000, 128);
     try std.testing.expect(sweeps > 190 and sweeps < 200);
     try std.testing.expectApproxEqAbs(@as(f64, 0.2), r.singleCoreFraction(), 1e-9);
-}
-
-test "concurrency raises the query ceiling but not the sweep rate" {
-    const r: Result = .{ .aggregate_gbps = 100, .single_gbps = 20, .threads = 8 };
-    const one = r.scanQpsCeiling(1_000_000, 128, 1);
-    const eight = r.scanQpsCeiling(1_000_000, 128, 8);
-    try std.testing.expectApproxEqAbs(one * 8, eight, 1e-6);
-    // The measured W9 (270 qps at concurrency 8) must land inside the band,
-    // which is the whole point of reporting both ends of it.
-    try std.testing.expect(270.0 > one and 270.0 < eight);
 }

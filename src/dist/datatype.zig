@@ -104,12 +104,6 @@ pub const Datatype = enum(u8) {
             .uint8 => false,
         };
     }
-
-    /// Whether the search path can treat cosine as a plain dot product.
-    /// The inverse of the above, phrased the way the search path asks it.
-    pub fn cosineIsDot(self: Datatype, metric: Metric) bool {
-        return metric != .cosine or self.normalisesAtIngest(metric);
-    }
 };
 
 /// f32 -> f16, round to nearest even, the hardware default.
@@ -231,12 +225,8 @@ test "§8.3's ingest normalisation rule is per datatype, not global" {
     // The divergence, verified against qdrant's source rather than assumed.
     try std.testing.expect(!Datatype.uint8.normalisesAtIngest(.cosine));
 
-    try std.testing.expect(Datatype.float32.cosineIsDot(.cosine));
-    try std.testing.expect(!Datatype.uint8.cosineIsDot(.cosine));
-    // Every non-cosine metric is its own kernel regardless of storage.
+    // Only cosine normalises, whatever the storage.
     for ([_]Datatype{ .float32, .float16, .uint8 }) |d| {
-        try std.testing.expect(d.cosineIsDot(.dot));
-        try std.testing.expect(d.cosineIsDot(.euclid));
         try std.testing.expect(!d.normalisesAtIngest(.euclid));
     }
 }

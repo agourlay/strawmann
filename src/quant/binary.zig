@@ -42,9 +42,9 @@
 //!    search path**, and it only becomes visible once quantization has shrunk
 //!    vectors below the LFB threshold."
 //!
-//! `scoreBatch` exists for that reason: it takes a *list* of candidates and
-//! prefetches all of their codes before scoring any, which is the only way the
-//! 6× between the two ends of that range is reachable.
+//! So the paths that score codes prefetch them: the traversal's quantized
+//! scorer asks for each neighbour's codes ahead of scoring it, and `Rescorer`
+//! for the candidates' rows ahead of rescoring them.
 
 const std = @import("std");
 const dist = @import("../dist/dist.zig");
@@ -260,32 +260,6 @@ pub const Codes = struct {
 
     pub fn set(self: *Codes, offset: u32, v: []const f32) void {
         encode(self.row(offset), v);
-    }
-
-    /// Score a batch of candidates, prefetching every code row first.
-    ///
-    /// This is §5.2's "single highest-leverage optimisation" made concrete. At
-    /// 2 cache lines per vector, scoring candidates one at a time serialises on
-    /// DRAM latency (~90 ns each); issuing all the prefetches up front lets the
-    /// fill buffers overlap them, which is the difference between the two ends
-    /// of §5.2's "~15–90 ns" range for this encoding.
-    pub fn scoreBatch(
-        self: *const Codes,
-        query: []const u64,
-        candidates: []const u32,
-        out: []f32,
-    ) void {
-        std.debug.assert(out.len >= candidates.len);
-
-        // Pass 1: touch every row we are about to need.
-        for (candidates) |c| {
-            const r = self.rowConst(c);
-            dist.common.prefetchRow(@ptrCast(r.ptr), r.len * @sizeOf(u64));
-        }
-        // Pass 2: score. By now the loads are in flight or landed.
-        for (candidates, 0..) |c, i| {
-            out[i] = similarity(query, self.rowConst(c));
-        }
     }
 };
 
@@ -551,34 +525,6 @@ test "a prefetching Rescorer ranks as one without, asking for each candidate onc
         const r = Rescorer{ .encoding = .fp32, .score = Ctx.score, .ctx = @ptrCast(&ctx), .prefetch = Ctx.prefetch, .prefetch_distance = distance };
         try testing.expectEqualSlices(Scored, plain, r.run(&.{}, &ids, 10, &out));
         for (ids) |id| try testing.expectEqual(@as(u8, 1), ctx.asked[id]);
-    }
-}
-
-test "scoreBatch matches scoring one at a time" {
-    // The prefetch pass must not change the answer, only when the loads issue.
-    const dim = 256;
-    const n = 64;
-    var c = try Codes.init(testing.allocator, dim, n);
-    defer c.deinit(testing.allocator);
-
-    var prng = std.Random.DefaultPrng.init(0xb1b);
-    const rnd = prng.random();
-    var v: [dim]f32 = undefined;
-    for (0..n) |i| {
-        for (&v) |*x| x.* = rnd.floatNorm(f32);
-        c.set(@intCast(i), &v);
-    }
-    for (&v) |*x| x.* = rnd.floatNorm(f32);
-    var q: [paddedWordsFor(dim)]u64 = undefined;
-    encode(&q, &v);
-
-    var ids: [n]u32 = undefined;
-    for (&ids, 0..) |*id, i| id.* = @intCast(i);
-    var batched: [n]f32 = undefined;
-    c.scoreBatch(&q, &ids, &batched);
-
-    for (0..n) |i| {
-        try testing.expectEqual(similarity(&q, c.rowConst(@intCast(i))), batched[i]);
     }
 }
 

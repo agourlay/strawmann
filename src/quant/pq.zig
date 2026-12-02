@@ -150,14 +150,9 @@ pub const Codebook = struct {
     /// write and read a byte per code whatever `centroids` is; a 4-bit
     /// packing is `pq_adc.packFastScanBlock`'s interleaved block layout, which
     /// no `Store` uses, and this accessor used to claim it for any codebook
-    /// of 16 centroids, halving the footprint `compressionRatio` reported.
+    /// of 16 centroids, halving the footprint it reported.
     pub fn codeBytes(self: *const Codebook) usize {
         return self.m;
-    }
-
-    /// Compression ratio against fp32, for the §5.4 working-set table.
-    pub fn compressionRatio(self: *const Codebook) f64 {
-        return @as(f64, @floatFromInt(self.dim * 4)) / @as(f64, @floatFromInt(self.codeBytes()));
     }
 };
 
@@ -470,20 +465,18 @@ test "product-xN maps to the subquantizer count that yields that ratio" {
     try testing.expectEqual(@as(usize, 768), subquantizerCount(768, 4));
 }
 
-test "codebook geometry and the §5.4 compression ratio" {
+test "codebook geometry and its bytes per code" {
     var cb = try Codebook.init(testing.allocator, .{ .dim = 768, .m = 192, .centroids = 256 });
     defer cb.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 4), cb.sub_dim);
     try testing.expectEqual(@as(usize, 192), cb.codeBytes());
-    try testing.expectApproxEqAbs(@as(f64, 16.0), cb.compressionRatio(), 1e-9);
 
     // 16 centroids still encode to a byte per subquantizer: nothing packs
-    // nibbles, so the ratio must say 16x, not the 32x it used to claim.
+    // nibbles.
     var cb4 = try Codebook.init(testing.allocator, .{ .dim = 768, .m = 192, .centroids = 16 });
     defer cb4.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 192), cb4.codeBytes());
-    try testing.expectApproxEqAbs(@as(f64, 16.0), cb4.compressionRatio(), 1e-9);
 }
 
 test "an uneven split is refused rather than silently truncated" {
