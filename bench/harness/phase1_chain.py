@@ -106,11 +106,6 @@ def main_for(argv: list[str], doc: str, default_tag: str,
     return 0 if all(d["rc"] == 0 for d in done) else 1
 
 
-def no_bfb() -> list[str]:
-    """The check the later chains make: they need no Zig 0.16 engine."""
-    return [] if BFB.is_file() else [f"no bfb at {BFB}"]
-
-
 def main(argv: list[str]) -> int:
     return main_for(argv, __doc__, f"phase1-{time.strftime('%m%d')}",
                     lambda args: steps(args.tag), missing)

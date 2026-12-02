@@ -1,8 +1,8 @@
 """What the development A/B drivers share.
 
-`commit_ab`, `w9_ab`, `qdrant_w4_probe`, `qdrant_build_ab`, `qdrant_rerun`
-and `reclaim_ab` each start an engine, upload, settle and measure rows with
-the `perf stat` sidecar, then summarise. The steps they do alike live here;
+`commit_ab`, `w9_ab`, `qdrant_build_ab` and `reclaim_ab` each start an
+engine, upload, settle and measure rows with the `perf stat` sidecar, then
+summarise. The steps they do alike live here;
 what each varies (its arms, its row tags, its summary's columns) stays in
 the driver.
 """

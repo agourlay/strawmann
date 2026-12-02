@@ -3735,35 +3735,6 @@ class IsaSweepArgvTests(unittest.TestCase):
         self.assertNotIn("--perf", plain)
 
 
-class QdrantW4ProbeTests(unittest.TestCase):
-    """The Qdrant W4 probe's plan and its thread-state arithmetic."""
-
-    def setUp(self):
-        self.p = importlib.reload(importlib.import_module("qdrant_w4_probe"))
-
-    def test_arms_alternate(self):
-        self.assertEqual(self.p.plan(2), [("default", 1), ("mst8", 1), ("default", 2), ("mst8", 2)])
-
-    def test_threads_group_by_pool(self):
-        self.assertEqual(self.p.pool_of("search-io-12"), "search-io")
-        self.assertEqual(self.p.pool_of("search-io-3"), "search-io")
-        self.assertEqual(self.p.pool_of("general"), "general")
-        self.assertEqual(self.p.pool_of("tokio-runtime-w"), "tokio-runtime-w")
-
-    def test_states_are_mean_threads_per_pool(self):
-        samples = [[("search-io-1", "S"), ("search-io-2", "R"), ("general-1", "R")],
-                   [("search-io-1", "S"), ("search-io-2", "S"), ("general-1", "R")]]
-        got = self.p.summarise_states(samples)
-        self.assertEqual(got["search-io"], {"R": 0.5, "S": 1.5})
-        self.assertEqual(got["general"], {"R": 1.0})
-        self.assertEqual(self.p.summarise_states([]), {})
-
-    def test_thread_states_read_this_process(self):
-        states = self.p.thread_states(os.getpid())
-        self.assertTrue(states)
-        self.assertTrue(all(len(st) == 1 for _, st in states))
-
-
 class IdenticalInvocationTests(unittest.TestCase):
     """One configuration, one verdict (decision 6.5)."""
 
@@ -4061,137 +4032,6 @@ class PlannerAbTests(unittest.TestCase):
                       self.pa.fit_line("laion", 512, {"scan": {32: 1.0}}, 1))
 
 
-class AbChain1110Tests(unittest.TestCase):
-    """The 1109 fixes' A/Bs: each fix against its parent, on its own rows."""
-
-    def test_each_fix_runs_against_its_parent_on_its_rows(self):
-        ch = importlib.import_module("ab_chain_1110")
-        ab = importlib.import_module("commit_ab")
-        chain = {s.name: s.argv for s in ch.steps("t")}
-        self.assertEqual(list(chain), [
-            "bm25-arguana", "bm25-fiqa", "bm25-quora", "planner-sift1m",
-            "planner-laion-small-clip", "batch-laion-small-clip", "batch-sift1m"])
-
-        def arms(argv):
-            end = argv.index("--flags") if "--flags" in argv else len(argv)
-            return [(a.name, a.source, a.flags) for a in ab.parse_arms(
-                argv[argv.index("--commits") + 1:end], argv[end + 1:])]
-
-        self.assertEqual(arms(chain["bm25-arguana"]), [
-            ("base", ch.REPORT_FIX, ()), ("late", ch.LATE_FILTER, ())])
-        self.assertIn("W15-filtered", chain["bm25-arguana"])
-        self.assertEqual(arms(chain["planner-sift1m"]), [
-            ("walk200k", ch.LATE_FILTER, ()), ("walk350k", ch.WALK_TERM, ())])
-        self.assertIn("W12-sel10-ef128", chain["planner-sift1m"])
-        # One build, two arms: only the flag differs.
-        self.assertEqual(arms(chain["batch-laion-small-clip"]), [
-            ("fanout", ch.FANOUT_FLAG, ()), ("serial", ch.FANOUT_FLAG, ("--no-batch-fanout",))])
-
-
-class AbChain1112Tests(unittest.TestCase):
-    """findings 74 and 75's arms: one build, the flags the only difference."""
-
-    def test_every_arm_is_one_build_with_its_flags(self):
-        ch = importlib.import_module("ab_chain_1112")
-        ab = importlib.import_module("commit_ab")
-        chain = {s.name: s.argv for s in ch.steps("t", "abc1234")}
-        self.assertEqual(list(chain), ["qdrant-early", "sq8-dbpedia", "probe-laion",
-                                       "probe-dbpedia", "reclaim-dbpedia", "gather-dbpedia",
-                                       "query-union-dbpedia", "prune-memo-dbpedia",
-                                       "qdrant-late"])
-        self.assertEqual(chain["qdrant-early"][:1] + chain["qdrant-late"][:1],
-                         ["qdrant_rerun.py", "qdrant_rerun.py"])
-        self.assertEqual(chain["reclaim-dbpedia"][0], "reclaim_ab.py")
-        self.assertEqual(chain["reclaim-dbpedia"][-1], str(ab.build_path("abc1234")))
-
-        def arms(argv):
-            commits, flags, i = [], [], argv.index("--commits") + 1
-            while i < len(argv) and not argv[i].startswith("--"):
-                commits.append(argv[i])
-                i += 1
-            flags = [argv[j + 1] for j in range(i, len(argv)) if argv[j] == "--flags"]
-            return [(a.name, a.source, a.flags) for a in ab.parse_arms(commits, flags)]
-
-        self.assertEqual(arms(chain["sq8-dbpedia"]), [
-            ("off", "abc1234", ()), ("first", "abc1234", ("--rescore-prefetch", "first")),
-            ("whole", "abc1234", ("--rescore-prefetch", "whole")),
-            ("w8", "abc1234", ("--workers", "8"))])
-        self.assertIn("W6-upload", chain["sq8-dbpedia"])
-        self.assertEqual([a[0] for a in arms(chain["probe-laion"])],
-                         ["rule", "pf512", "pf2048", "w8"])
-        self.assertEqual(arms(chain["probe-dbpedia"])[1],
-                         ("pf512", "abc1234", ("--probe-prefetch-bytes", "512")))
-        self.assertEqual(arms(chain["gather-dbpedia"]),
-                         [("each", "abc1234", ()), ("gather", "abc1234", ("--exact-gather",))])
-        self.assertEqual(arms(chain["query-union-dbpedia"]),
-                         [("before", ch.QUERY_UNION_PARENT, ()), ("union", ch.QUERY_UNION, ())])
-        self.assertEqual(arms(chain["prune-memo-dbpedia"]),
-                         [("full", "abc1234", ()), ("memo", "abc1234", ("--prune-memo",))])
-
-
-class AbChain1116Tests(unittest.TestCase):
-    """Night A: the filtered walk, the shared layer search, --build-prefetch."""
-
-    def test_steps_arms_and_every_row_exists_on_its_corpus(self):
-        ch = importlib.import_module("ab_chain_1116")
-        ab = importlib.import_module("commit_ab")
-        chain = {s.name: s.argv for s in ch.steps("t", "abc1234")}
-        self.assertEqual(list(chain), [
-            "walk-w12-sift1m", "walk-w12-laion", "walk-w16-laion", "walk-w12-hnm",
-            "walk-w16-hnm", "walk-w12-dbpedia", "layer-sift1m", "build-prefetch-dbpedia"])
-
-        def opt(argv, name):
-            i, out = argv.index(name) + 1, []
-            while i < len(argv) and not argv[i].startswith("--"):
-                out.append(argv[i])
-                i += 1
-            return out
-
-        def arms(argv):
-            flags = [argv[j + 1] for j in range(len(argv)) if argv[j] == "--flags"]
-            return [(a.name, a.source, a.flags)
-                    for a in ab.parse_arms(opt(argv, "--commits"), flags)]
-
-        self.assertEqual(arms(chain["walk-w16-hnm"]),
-                         [("before", ch.WALK_PARENT, ()), ("after", ch.WALK, ())])
-        self.assertEqual(arms(chain["layer-sift1m"]),
-                         [("base", ch.LAYER_PARENT, ()), ("walk", ch.LAYER, ())])
-        self.assertEqual(arms(chain["build-prefetch-dbpedia"]),
-                         [("off", "abc1234", ()), ("on", "abc1234", ("--build-prefetch",))])
-        before = workloads.DATASET
-        try:
-            for name, argv in chain.items():
-                workloads.use_dataset(opt(argv, "--dataset")[0])
-                ids = workloads.by_id()
-                for wid in opt(argv, "--upload") + opt(argv, "--rows"):
-                    self.assertIn(wid, ids, f"{name}: {wid}")
-        finally:
-            workloads.use_dataset(before)
-
-
-class AbChain1201Tests(unittest.TestCase):
-    """The dbpedia W11 bisect from 1110's build to 1130's."""
-
-    def test_six_builds_in_history_order_on_rows_dbpedia_has(self):
-        ch = importlib.import_module("ab_chain_1201")
-        ab = importlib.import_module("commit_ab")
-        (step,) = ch.steps("t")
-        argv = step.argv
-        i = argv.index("--commits") + 1
-        arms = ab.parse_arms(argv[i:], [])
-        self.assertEqual([(a.name, a.source) for a in arms], list(ch.ARMS))
-        self.assertEqual(arms[0].source, "31fe897")   # dbpedia 1110's build
-        self.assertEqual(arms[-1].source, "9518534")  # dbpedia 1130's build
-        before = workloads.DATASET
-        try:
-            workloads.use_dataset(argv[argv.index("--dataset") + 1])
-            ids = workloads.by_id()
-            for wid in ("W2", "W11-steady", "W11"):
-                self.assertIn(wid, ids)
-        finally:
-            workloads.use_dataset(before)
-
-
 class ReclaimAbTests(unittest.TestCase):
     """findings 62: a resident collection against one reclaimed and re-read."""
 
@@ -4215,18 +4055,6 @@ class ReclaimAbTests(unittest.TestCase):
             self.assertIn("(Is a directory)", r.reclaim(cg, 1))
             (cg / "memory.current").unlink()
             self.assertIn("memory.current unreadable", r.reclaim(cg, 1))
-
-
-class QdrantRerunTests(unittest.TestCase):
-    def test_no_binary_is_refused_before_anything_starts(self):
-        """findings 58's rerun needs the pinned binary, never a guess."""
-        r = importlib.import_module("qdrant_rerun")
-        err = io.StringIO()
-        with mock.patch.dict(os.environ, {"QDRANT_BINARY": "/nonexistent/qdrant"}), \
-                contextlib.redirect_stderr(err):
-            self.assertEqual(r.main(["qdrant_rerun.py", "--server-cpus", "4-11",
-                                     "--client-cpus", "0-3"]), 2)
-        self.assertIn("no qdrant binary at /nonexistent/qdrant", err.getvalue())
 
 
 class Phase1ChainTests(unittest.TestCase):

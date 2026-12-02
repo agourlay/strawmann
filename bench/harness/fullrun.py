@@ -1079,8 +1079,8 @@ def start_qdrant_binary(server_cpus: str, grpc: int, rest: int,
     from a checkout whose `config/` moves with the operator's branch.
 
     `wipe=False` keeps the storage for a restart of the same binary within one
-    experiment, which reloads its segments instead of paying a full ingest:
-    `qdrant_w4_probe.py` restarts it per arm to change one setting.
+    experiment, which reloads its segments instead of paying a full ingest,
+    as an A/B that restarts it per arm to change one setting would.
     """
     global QDRANT_PROC
     if QDRANT_BINARY is None or not QDRANT_BINARY.exists():
