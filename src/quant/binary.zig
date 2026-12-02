@@ -400,29 +400,25 @@ pub const Scored = struct {
 
 const testing = std.testing;
 
-test "encode then similarity reproduces the sign dot product" {
-    const dim = 768;
+test "encode and signDot are hamming's sign packing and sign dot" {
+    // The property itself (codes reproduce the sign dot product) is tested
+    // once, in `hamming`; this pins that the binary path goes through it.
     var prng = std.Random.DefaultPrng.init(0xb1a);
     const rnd = prng.random();
-    var a: [dim]f32 = undefined;
-    var b: [dim]f32 = undefined;
+    var a: [200]f32 = undefined;
+    var b: [200]f32 = undefined;
     for (&a, &b) |*x, *y| {
         x.* = rnd.floatNorm(f32);
         y.* = rnd.floatNorm(f32);
     }
-
-    var ca: [12]u64 = undefined;
-    var cb: [12]u64 = undefined;
+    var ca: [4]u64 = undefined;
+    var cb: [4]u64 = undefined;
+    var pa: [4]u64 = undefined;
     encode(&ca, &a);
     encode(&cb, &b);
-
-    var expect: f32 = 0;
-    for (a, b) |x, y| {
-        const sx: f32 = if (x > 0) 1 else -1;
-        const sy: f32 = if (y > 0) 1 else -1;
-        expect += sx * sy;
-    }
-    try testing.expectEqual(expect, signDot(dim, &ca, &cb));
+    hamming.packSigns(&pa, &a);
+    try testing.expectEqualSlices(u64, &pa, &ca);
+    try testing.expectEqual(hamming.signDotFromHamming(200, hamming.native.call(&ca, &cb)), signDot(200, &ca, &cb));
 }
 
 test "similarity is negated so higher is better" {
