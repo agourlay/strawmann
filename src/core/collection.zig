@@ -1012,10 +1012,6 @@ pub const Collection = struct {
         };
     }
 
-    pub fn isDeleted(self: *const Collection, offset: u32) bool {
-        return self.deleted.isSet(offset);
-    }
-
     pub fn nextOperationId(self: *Collection) u64 {
         self.write_lock.lock();
         defer self.write_lock.unlock();
@@ -1488,7 +1484,7 @@ test "re-upserting a deleted point resurrects it" {
 
     _ = try c.upsert(.{ .num = 1 }, &v);
     try testing.expectEqual(@as(usize, 1), c.count());
-    try testing.expect(!c.isDeleted(0));
+    try testing.expect(!c.deleted.isSet(0));
 }
 
 test "capacity is enforced" {
@@ -2578,14 +2574,11 @@ pub inline fn publishedGraph(coll: *const Collection) ?*hnsw.Graph {
 /// compared against the query directly, which is strictly better than what the
 /// graph would have done for it. The cost is linear in the tail, which is why
 /// the tail is bounded by `rebuild_ratio`.
-pub fn scanPendingTail(coll: *const Collection, query: []const f32, covered: u32, out: *heap.TopK) void {
-    scanPendingTailFiltered(coll, query, covered, null, out);
-}
-
-/// `scanPendingTail` under a filter. The tail is invisible to a traversal, so
-/// a filter applied only there would let unindexed points through
-/// unfiltered; this is the fourth place the predicate has to reach.
-pub fn scanPendingTailFiltered(coll: *const Collection, query: []const f32, covered: u32, filter: ?hnsw.Index.Filter, out: *heap.TopK) void {
+///
+/// Under a filter too: the tail is invisible to a traversal, so a filter
+/// applied only there would let unindexed points through unfiltered; this is
+/// the fourth place the predicate has to reach.
+pub fn scanPendingTail(coll: *const Collection, query: []const f32, covered: u32, filter: ?hnsw.Index.Filter, out: *heap.TopK) void {
     const total: u32 = @intCast(coll.id_space.count());
     // The graph can never cover points that do not exist. If it does,
     // `bruteForceRange` would scan backwards over an empty range and the
@@ -2838,7 +2831,7 @@ pub fn searchFiltered(
                 // points it covers; only the tail is missing, and the tail is
                 // small by construction because `ensureIndexBuilding` starts a
                 // rebuild once it grows past `rebuild_ratio`.
-                scanPendingTailFiltered(coll, query, covered, extra, out);
+                scanPendingTail(coll, query, covered, extra, out);
                 return;
             }
         },
@@ -5030,7 +5023,7 @@ test "a graph covering more than the reader's snapshot returns a point twice" {
         const probe = Probe.init(&c, &q, &buf);
         const idx = hnsw.Index{ .graph = c.graph.?, .scorer = .of(&probe) };
         idx.searchFiltered(64, &scratch, &out, null);
-        scanPendingTail(&c, &q, covered, &out);
+        scanPendingTail(&c, &q, covered, null, &out);
     }
 
     // At least one id appears twice, which is the defect this pins.
@@ -5061,7 +5054,7 @@ test "a graph covering more than the reader's snapshot returns a point twice" {
         const probe = Probe.init(&c, &q, &buf);
         const idx = hnsw.Index{ .graph = c.graph.?, .scorer = .of(&probe) };
         idx.searchFiltered(64, &scratch, &one_region, .{ .ctx = @ptrCast(&b), .pred = Bound.pred });
-        scanPendingTail(&c, &q, covered, &one_region);
+        scanPendingTail(&c, &q, covered, null, &one_region);
     }
     var seen2 = std.AutoHashMap(u32, void).init(testing.allocator);
     defer seen2.deinit();
@@ -5079,7 +5072,7 @@ test "a graph covering more than the reader's snapshot returns a point twice" {
         const probe = Probe.init(&c, &q, &buf);
         const idx = hnsw.Index{ .graph = c.graph.?, .scorer = .of(&probe), .bound = covered };
         idx.searchFiltered(64, &scratch, &bounded_out, null);
-        scanPendingTail(&c, &q, covered, &bounded_out);
+        scanPendingTail(&c, &q, covered, null, &bounded_out);
     }
     var seen3 = std.AutoHashMap(u32, void).init(testing.allocator);
     defer seen3.deinit();

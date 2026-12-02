@@ -335,7 +335,7 @@ pub fn searchQuantized(
     for (final) |f| out.push(.{ .id = f.id, .score = f.score });
 
     // Both sets are now fp32 similarities, so `out` can merge them.
-    collection.scanPendingTailFiltered(coll, query, covered, req.filter, out);
+    collection.scanPendingTail(coll, query, covered, req.filter, out);
 }
 
 test "the quantized scorer gives the traversal a prefetch" {
