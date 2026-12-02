@@ -276,14 +276,10 @@ pub const Vector = struct {
 /// §3: "Named vectors: support the empty-name default plus N named spaces
 /// (bfb's `--vectors-per-point` > 1 needs this), but optimise the single-space
 /// case." The single unnamed vector is field 1 and is the fast path; named
-/// vectors arrive as a map in field 2.
-pub const NamedVector = struct {
-    name: []const u8,
-    vector: Vector,
-};
-
-/// `Vectors { oneof { Vector vector = 1; NamedVectors vectors = 2; } }`: one
-/// of the two, or neither. A struct of two optionals let an empty `vectors {}`
+/// vectors arrive as a map in field 2, which the upsert handler refuses as
+/// unimplemented (phase 2).
+///
+/// One of the two, or neither. A struct of two optionals let an empty `vectors {}`
 /// reach the upsert handler as "named vector spaces (phase 2)", for a point
 /// that sent no vector at all; a union gives that case its own arm.
 pub const Vectors = union(enum) {
@@ -291,8 +287,7 @@ pub const Vectors = union(enum) {
     none,
     /// The unnamed default vector, field 1.
     single: Vector,
-    /// Named vectors, field 2. Borrowed from the frame; the caller iterates
-    /// and copies into arenas.
+    /// Named vectors, field 2, borrowed from the frame.
     named: []const u8,
 
     pub fn decode(r: *Reader) DecodeError!Vectors {
@@ -310,44 +305,6 @@ pub const Vectors = union(enum) {
             }
         }
         return out;
-    }
-
-    /// Iterate the `map<string, Vector>` in field 2.
-    ///
-    /// A protobuf map entry is a nested message with `key = 1`, `value = 2`.
-    pub const NamedIterator = struct {
-        r: Reader,
-
-        pub fn next(self: *NamedIterator) DecodeError!?NamedVector {
-            if (self.r.atEnd()) return null;
-            const t = try self.r.tag();
-            if (t.field != 1) {
-                try self.r.skip(t.wire_type);
-                return self.next();
-            }
-            var entry = try self.r.nested();
-            var name: []const u8 = &.{};
-            var vec: ?Vector = null;
-            while (!entry.atEnd()) {
-                const et = try entry.tag();
-                switch (et.field) {
-                    1 => name = try entry.bytes(),
-                    2 => {
-                        var sub = try entry.nested();
-                        vec = try Vector.decode(&sub);
-                    },
-                    else => try entry.skip(et.wire_type),
-                }
-            }
-            return .{ .name = name, .vector = vec orelse return DecodeError.InvalidArgument };
-        }
-    };
-
-    pub fn namedIterator(self: Vectors) NamedIterator {
-        return .{ .r = Reader.init(switch (self) {
-            .named => |raw| raw,
-            .none, .single => &.{},
-        }) };
     }
 };
 
@@ -2187,7 +2144,7 @@ test "VectorInput with neither field is .none, and the last oneof field wins" {
     try testing.expectEqual(@as(usize, 1), (try VectorInput.decode(&r)).dense.dim());
 }
 
-test "Vectors decodes named vectors as a map" {
+test "Vectors keeps named vectors as the borrowed map" {
     var buf: [512]u8 = undefined;
     var w = Writer.init(&buf);
     // Vectors.vectors = 2 (NamedVectors), whose `vectors` map is field 1.
@@ -2209,12 +2166,8 @@ test "Vectors decodes named vectors as a map" {
     const vs = try Vectors.decode(&r);
     try testing.expect(vs == .named);
 
-    var it = vs.namedIterator();
-    var seen: usize = 0;
-    while (try it.next()) |nv| : (seen += 1) {
-        try testing.expectEqual(@as(usize, 2), nv.vector.dense.dim());
-    }
-    try testing.expectEqual(@as(usize, 2), seen);
+    // The map's bytes, borrowed as sent: field 2's body ends the message.
+    try testing.expect(vs.named.len > 0 and std.mem.endsWith(u8, w.written(), vs.named));
 }
 
 test "VERIFIED field numbers: the ones that were wrong before checking" {
