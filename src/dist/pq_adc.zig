@@ -412,73 +412,54 @@ test "the PQ8 ADC kernel starts on a cache line (findings 69)" {
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&Pq8Adc.score) % 64);
 }
 
+/// The ADC score of random codes under a table `build` makes for a random
+/// query, and `reference` against the vector those codes reconstruct.
+fn adcAgainstReconstruction(
+    comptime m_count: usize,
+    seed: u64,
+    build: *const fn ([]f32, []const f32, []const f32, usize) void,
+    reference: *const fn ([]const f32, []const f32) f64,
+) !struct { adc: f32, direct: f64 } {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const d = 64;
+    const sub_dim = d / m_count;
+
+    const codebook = try std.testing.allocator.alloc(f32, m_count * 256 * sub_dim);
+    defer std.testing.allocator.free(codebook);
+    for (codebook) |*x| x.* = rnd.floatNorm(f32);
+
+    var query: [d]f32 = undefined;
+    for (&query) |*x| x.* = rnd.floatNorm(f32);
+
+    const table = try std.testing.allocator.alloc(f32, m_count * 256);
+    defer std.testing.allocator.free(table);
+    build(table, &query, codebook, m_count);
+
+    var code: [m_count]u8 = undefined;
+    for (&code) |*c| c.* = rnd.int(u8);
+
+    // Reconstruct the vector the codes name.
+    var recon: [d]f32 = undefined;
+    for (0..m_count) |m| {
+        const cent = codebook[(m * 256 + code[m]) * sub_dim ..][0..sub_dim];
+        @memcpy(recon[m * sub_dim ..][0..sub_dim], cent);
+    }
+    return .{ .adc = Pq8Adc.score(table, &code), .direct = reference(&query, &recon) };
+}
+
 test "PQ8 dot table reconstructs the dot product against the quantized vector" {
     // The defining property of ADC: summing the table entries for a vector's
     // codes must equal the dot product against that vector's reconstruction.
-    var prng = std.Random.DefaultPrng.init(0x5150);
-    const rnd = prng.random();
-    const d = 64;
-    const m_count = 8;
-    const sub_dim = d / m_count;
-
-    const codebook = try std.testing.allocator.alloc(f32, m_count * 256 * sub_dim);
-    defer std.testing.allocator.free(codebook);
-    for (codebook) |*x| x.* = rnd.floatNorm(f32);
-
-    var query: [d]f32 = undefined;
-    for (&query) |*x| x.* = rnd.floatNorm(f32);
-
-    const table = try std.testing.allocator.alloc(f32, m_count * 256);
-    defer std.testing.allocator.free(table);
-    Pq8Adc.buildTableDot(table, &query, codebook, m_count);
-
-    var code: [m_count]u8 = undefined;
-    for (&code) |*c| c.* = rnd.int(u8);
-
-    // Reconstruct the vector the codes name, then take a plain dot product.
-    var recon: [d]f32 = undefined;
-    for (0..m_count) |m| {
-        const cent = codebook[(m * 256 + code[m]) * sub_dim ..][0..sub_dim];
-        @memcpy(recon[m * sub_dim ..][0..sub_dim], cent);
-    }
-    const direct = @import("reference.zig").dotWide(&query, &recon);
-    const via_adc = Pq8Adc.score(table, &code);
-
-    try std.testing.expect(@abs(@as(f64, via_adc) - direct) < 1e-4);
+    const r = try adcAgainstReconstruction(8, 0x5150, Pq8Adc.buildTableDot, @import("reference.zig").dotWide);
+    try std.testing.expect(@abs(@as(f64, r.adc) - r.direct) < 1e-4);
 }
 
 test "PQ8 euclid table reconstructs the negated squared distance" {
-    var prng = std.Random.DefaultPrng.init(0x5151);
-    const rnd = prng.random();
-    const d = 64;
-    const m_count = 16;
-    const sub_dim = d / m_count;
-
-    const codebook = try std.testing.allocator.alloc(f32, m_count * 256 * sub_dim);
-    defer std.testing.allocator.free(codebook);
-    for (codebook) |*x| x.* = rnd.floatNorm(f32);
-
-    var query: [d]f32 = undefined;
-    for (&query) |*x| x.* = rnd.floatNorm(f32);
-
-    const table = try std.testing.allocator.alloc(f32, m_count * 256);
-    defer std.testing.allocator.free(table);
-    Pq8Adc.buildTableEuclid(table, &query, codebook, m_count);
-
-    var code: [m_count]u8 = undefined;
-    for (&code) |*c| c.* = rnd.int(u8);
-
-    var recon: [d]f32 = undefined;
-    for (0..m_count) |m| {
-        const cent = codebook[(m * 256 + code[m]) * sub_dim ..][0..sub_dim];
-        @memcpy(recon[m * sub_dim ..][0..sub_dim], cent);
-    }
-    const direct = @import("reference.zig").euclidWide(&query, &recon);
-    const via_adc = Pq8Adc.score(table, &code);
-    try std.testing.expect(@abs(@as(f64, via_adc) - direct) < 1e-4);
-
+    const r = try adcAgainstReconstruction(16, 0x5151, Pq8Adc.buildTableEuclid, @import("reference.zig").euclidWide);
+    try std.testing.expect(@abs(@as(f64, r.adc) - r.direct) < 1e-4);
     // And the sign convention: higher must still be better.
-    try std.testing.expect(via_adc <= 0.0);
+    try std.testing.expect(r.adc <= 0.0);
 }
 
 test "PQ4 FastScan block matches its scalar reference at every register width" {
