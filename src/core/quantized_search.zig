@@ -347,22 +347,54 @@ test "the quantized scorer gives the traversal a prefetch" {
     try std.testing.expect(scorer.prefetch != null);
 }
 
+/// What the two-stage tests share: `n` random points in a collection of
+/// `capacity`, indexed and quantized under `mode`, with scratch for a pool of
+/// `pool`. Initialised in place, since the searches borrow its fields.
+const TwoStage = struct {
+    c: Collection,
+    prng: std.Random.DefaultPrng,
+    hs: hnsw.Index.Scratch,
+    qs: quantized.QueryScratch,
+
+    const Options = struct {
+        n: usize,
+        capacity: usize,
+        pool: usize,
+        mode: quant_mod.Mode,
+        seed: u64,
+    };
+
+    fn init(self: *TwoStage, comptime dim: usize, o: Options) !void {
+        self.c = try makeCollection(dim, .dot, o.capacity);
+        errdefer self.c.deinit();
+        self.prng = std.Random.DefaultPrng.init(o.seed);
+        try tu.upsertRandom(&self.c, self.prng.random(), dim, 0, o.n);
+        try buildIndex(&self.c, .serial, 1);
+        try quantize(&self.c, o.mode);
+        self.hs = try hnsw.Index.Scratch.init(testing.allocator, o.capacity, o.pool);
+        errdefer self.hs.deinit(testing.allocator);
+        self.qs = try quantized.QueryScratch.init(testing.allocator, dim, o.pool);
+    }
+
+    fn deinit(self: *TwoStage) void {
+        self.qs.deinit(testing.allocator);
+        self.hs.deinit(testing.allocator);
+        self.c.deinit();
+    }
+
+    fn scratch(self: *TwoStage) Scratch {
+        return .{ .hnsw = &self.hs, .quant = &self.qs, .alloc = testing.allocator };
+    }
+};
+
 test "§6.7 two-stage search: quantized traversal plus rescore matches fp32 closely" {
     const dim = 64;
     const n = 1500;
-    var c = try makeCollection(dim, .dot, 2048);
-    defer c.deinit();
-
-    var prng = std.Random.DefaultPrng.init(0x977);
-    const rnd = prng.random();
-    try tu.upsertRandom(&c, rnd, dim, 0, n);
-    try buildIndex(&c, .serial, 1);
-    try quantize(&c, .scalar);
-
-    var hs = try hnsw.Index.Scratch.init(testing.allocator, 2048, 512);
-    defer hs.deinit(testing.allocator);
-    var qs = try quantized.QueryScratch.init(testing.allocator, dim, 512);
-    defer qs.deinit(testing.allocator);
+    var f: TwoStage = undefined;
+    try f.init(dim, .{ .n = n, .capacity = 2048, .pool = 512, .mode = .scalar, .seed = 0x977 });
+    defer f.deinit();
+    const c = &f.c;
+    const rnd = f.prng.random();
 
     const k = 10;
     const queries = 60;
@@ -373,15 +405,15 @@ test "§6.7 two-stage search: quantized traversal plus rescore matches fp32 clos
 
         var tb: [k]Candidate = undefined;
         var truth = heap.TopK.init(&tb, k);
-        bruteForce(&c, &q, &truth);
+        bruteForce(c, &q, &truth);
         const t = truth.finish();
 
         var gb: [128]Candidate = undefined;
         var got = heap.TopK.init(&gb, k);
         try searchQuantized(
-            &c,
+            c,
             .{ .query = &q, .ef = 128, .limit = k, .quant = .{ .oversampling = 4.0 } },
-            .{ .hnsw = &hs, .quant = &qs, .alloc = testing.allocator },
+            f.scratch(),
             &got,
         );
         hits += tu.countShared(got.finish(), t);
@@ -398,29 +430,23 @@ test "§6.7: every --rescore-prefetch mode returns the same answer" {
     // asks for one line of it and `whole` for all sixteen.
     const dim = 256;
     const n = 1200;
-    var c = try makeCollection(dim, .dot, 2048);
-    defer c.deinit();
-    var prng = std.Random.DefaultPrng.init(0x1111);
-    const rnd = prng.random();
-    try tu.upsertRandom(&c, rnd, dim, 0, n);
-    try buildIndex(&c, .serial, 1);
-    try quantize(&c, .scalar);
-    var hs = try hnsw.Index.Scratch.init(testing.allocator, 2048, 512);
-    defer hs.deinit(testing.allocator);
-    var qs = try quantized.QueryScratch.init(testing.allocator, dim, 512);
-    defer qs.deinit(testing.allocator);
+    var f: TwoStage = undefined;
+    try f.init(dim, .{ .n = n, .capacity = 2048, .pool = 512, .mode = .scalar, .seed = 0x1111 });
+    defer f.deinit();
+    const c = &f.c;
+    const rnd = f.prng.random();
     for (0..20) |_| {
         var q: [dim]f32 = undefined;
         for (&q) |*x| x.* = rnd.floatNorm(f32);
         var want_buf: [128]Candidate = undefined;
         var want = heap.TopK.init(&want_buf, 10);
-        try searchQuantized(&c, .{ .query = &q, .ef = 128, .limit = 10 }, .{ .hnsw = &hs, .quant = &qs, .alloc = testing.allocator }, &want);
+        try searchQuantized(c, .{ .query = &q, .ef = 128, .limit = 10 }, f.scratch(), &want);
         const expected = want.finish();
         try testing.expectEqual(@as(usize, 10), expected.len);
         for ([_]RescorePrefetch{ .first, .whole }) |mode| {
             var got_buf: [128]Candidate = undefined;
             var got = heap.TopK.init(&got_buf, 10);
-            try searchQuantized(&c, .{ .query = &q, .ef = 128, .limit = 10, .quant = .{ .rescore_prefetch = mode } }, .{ .hnsw = &hs, .quant = &qs, .alloc = testing.allocator }, &got);
+            try searchQuantized(c, .{ .query = &q, .ef = 128, .limit = 10, .quant = .{ .rescore_prefetch = mode } }, f.scratch(), &got);
             try testing.expectEqualSlices(Candidate, expected, got.finish());
         }
     }
@@ -442,18 +468,11 @@ test "§6.7: with rescore on, a wide `ef` reaches the fp32 answer" {
     // `limit`-sized pool fails.
     const dim = 64;
     const n = 2000;
-    var c = try makeCollection(dim, .dot, 2560);
-    defer c.deinit();
-    var prng = std.Random.DefaultPrng.init(0x42f2);
-    const rnd = prng.random();
-    try tu.upsertRandom(&c, rnd, dim, 0, n);
-    try buildIndex(&c, .serial, 1);
-    try quantize(&c, .scalar);
-
-    var hs = try hnsw.Index.Scratch.init(testing.allocator, 2560, 1024);
-    defer hs.deinit(testing.allocator);
-    var qs = try quantized.QueryScratch.init(testing.allocator, dim, 1024);
-    defer qs.deinit(testing.allocator);
+    var f: TwoStage = undefined;
+    try f.init(dim, .{ .n = n, .capacity = 2560, .pool = 1024, .mode = .scalar, .seed = 0x42f2 });
+    defer f.deinit();
+    const c = &f.c;
+    const rnd = f.prng.random();
 
     const k = 10;
     const queries = 40;
@@ -465,7 +484,7 @@ test "§6.7: with rescore on, a wide `ef` reaches the fp32 answer" {
 
         var tb: [k]Candidate = undefined;
         var truth = heap.TopK.init(&tb, k);
-        bruteForce(&c, &q, &truth);
+        bruteForce(c, &q, &truth);
         const want = truth.finish();
 
         // Sized to `ef`: stage 1 builds its heap in this buffer, so anything
@@ -474,9 +493,9 @@ test "§6.7: with rescore on, a wide `ef` reaches the fp32 answer" {
         var sb: [ef]Candidate = undefined;
         var got_h = heap.TopK.init(&sb, k);
         try searchQuantized(
-            &c,
+            c,
             .{ .query = &q, .ef = ef, .limit = k },
-            .{ .hnsw = &hs, .quant = &qs, .alloc = testing.allocator },
+            f.scratch(),
             &got_h,
         );
         hits += tu.countShared(want, got_h.finish());
@@ -494,18 +513,11 @@ test "§6.7: with rescore on, oversampling below ef changes nothing" {
     // d=1536 was worth ten points of recall@10.
     const dim = 256;
     const n = 1500;
-    var c = try makeCollection(dim, .dot, 2048);
-    defer c.deinit();
-    var prng = std.Random.DefaultPrng.init(0x5c8a);
-    const rnd = prng.random();
-    try tu.upsertRandom(&c, rnd, dim, 0, n);
-    try buildIndex(&c, .serial, 1);
-    try quantize(&c, .scalar);
-
-    var hs = try hnsw.Index.Scratch.init(testing.allocator, 2048, 512);
-    defer hs.deinit(testing.allocator);
-    var qs = try quantized.QueryScratch.init(testing.allocator, dim, 512);
-    defer qs.deinit(testing.allocator);
+    var f: TwoStage = undefined;
+    try f.init(dim, .{ .n = n, .capacity = 2048, .pool = 512, .mode = .scalar, .seed = 0x5c8a });
+    defer f.deinit();
+    const c = &f.c;
+    const rnd = f.prng.random();
 
     const k = 10;
     const ef = 128;
@@ -516,18 +528,18 @@ test "§6.7: with rescore on, oversampling below ef changes nothing" {
         var ab: [ef]Candidate = undefined;
         var none = heap.TopK.init(&ab, k);
         try searchQuantized(
-            &c,
+            c,
             .{ .query = &q, .ef = ef, .limit = k, .quant = .{ .oversampling = 1.0 } },
-            .{ .hnsw = &hs, .quant = &qs, .alloc = testing.allocator },
+            f.scratch(),
             &none,
         );
 
         var bb: [ef]Candidate = undefined;
         var over = heap.TopK.init(&bb, k);
         try searchQuantized(
-            &c,
+            c,
             .{ .query = &q, .ef = ef, .limit = k, .quant = .{ .oversampling = 4.0 } },
-            .{ .hnsw = &hs, .quant = &qs, .alloc = testing.allocator },
+            f.scratch(),
             &over,
         );
 
@@ -541,29 +553,22 @@ test "§6.7: with rescore on, oversampling below ef changes nothing" {
 test "§6.7: quantization.ignore falls back to the fp32 path" {
     const dim = 32;
     const n = 400;
-    var c = try makeCollection(dim, .dot, 512);
-    defer c.deinit();
-    var prng = std.Random.DefaultPrng.init(0x1a1a);
-    const rnd = prng.random();
-    try tu.upsertRandom(&c, rnd, dim, 0, n);
-    try buildIndex(&c, .serial, 1);
-    try quantize(&c, .{ .binary = .one });
-
-    var hs = try hnsw.Index.Scratch.init(testing.allocator, 512, 256);
-    defer hs.deinit(testing.allocator);
-    var qs = try quantized.QueryScratch.init(testing.allocator, dim, 256);
-    defer qs.deinit(testing.allocator);
+    var f: TwoStage = undefined;
+    try f.init(dim, .{ .n = n, .capacity = 512, .pool = 256, .mode = .{ .binary = .one }, .seed = 0x1a1a });
+    defer f.deinit();
+    const c = &f.c;
+    const rnd = f.prng.random();
 
     var q: [dim]f32 = undefined;
     for (&q) |*x| x.* = rnd.floatNorm(f32);
 
     var ab: [32]Candidate = undefined;
     var ignored = heap.TopK.init(&ab, 10);
-    try searchQuantized(&c, .{ .query = &q, .ef = 128, .limit = 10, .quant = .{ .use = .ignore } }, .{ .hnsw = &hs, .quant = &qs, .alloc = testing.allocator }, &ignored);
+    try searchQuantized(c, .{ .query = &q, .ef = 128, .limit = 10, .quant = .{ .use = .ignore } }, f.scratch(), &ignored);
 
     var bb: [32]Candidate = undefined;
     var plain = heap.TopK.init(&bb, 10);
-    search(&c, &q, 128, .approximate, &hs, &plain);
+    search(c, &q, 128, .approximate, &f.hs, &plain);
 
     const a = ignored.finish();
     const b = plain.finish();
@@ -670,18 +675,11 @@ test "§6.7: the (oversampling, rescore) frontier for binary quantization" {
     //     exist so the headline numbers are not measured here.
     const dim = 64;
     const n = 1200;
-    var c = try makeCollection(dim, .dot, 2048);
-    defer c.deinit();
-    var prng = std.Random.DefaultPrng.init(0x2b2b);
-    const rnd = prng.random();
-    try tu.upsertRandom(&c, rnd, dim, 0, n);
-    try buildIndex(&c, .serial, 1);
-    try quantize(&c, .{ .binary = .one });
-
-    var hs = try hnsw.Index.Scratch.init(testing.allocator, 2048, 2048);
-    defer hs.deinit(testing.allocator);
-    var qs = try quantized.QueryScratch.init(testing.allocator, dim, 2048);
-    defer qs.deinit(testing.allocator);
+    var f: TwoStage = undefined;
+    try f.init(dim, .{ .n = n, .capacity = 2048, .pool = 2048, .mode = .{ .binary = .one }, .seed = 0x2b2b });
+    defer f.deinit();
+    const c = &f.c;
+    const rnd = f.prng.random();
 
     const k = 10;
     const queries = 40;
@@ -704,19 +702,19 @@ test "§6.7: the (oversampling, rescore) frontier for binary quantization" {
 
             var tb: [k]Candidate = undefined;
             var truth = heap.TopK.init(&tb, k);
-            bruteForce(&c, q, &truth);
+            bruteForce(c, q, &truth);
             const t = truth.finish();
 
             inline for ([_]bool{ true, false }) |do_rescore| {
                 var gb: [1024]Candidate = undefined;
                 var got = heap.TopK.init(&gb, k);
                 try searchQuantized(
-                    &c,
+                    c,
                     .{ .query = q, .ef = 128, .limit = k, .quant = .{
                         .rescore = do_rescore,
                         .oversampling = ov,
                     } },
-                    .{ .hnsw = &hs, .quant = &qs, .alloc = testing.allocator },
+                    f.scratch(),
                     &got,
                 );
                 const shared = tu.countShared(got.finish(), t);
