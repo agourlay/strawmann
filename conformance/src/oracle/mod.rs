@@ -254,9 +254,9 @@ pub struct Neighbour {
 /// deterministic tie-break the ground truth itself would vary between runs on
 /// any dataset containing duplicate vectors — which §4.3 notes is "most real
 /// ones".
-/// The allocating form, kept as the readable entry point and used by the
-/// tests; `compute` goes through `top_k_into` so the buffer is reused.
-#[allow(dead_code)]
+/// The allocating form, for the tests; `compute` goes through `top_k_into`
+/// so the buffer is reused.
+#[cfg(test)]
 pub fn top_k(
     metric: Metric,
     base: &[f32],

@@ -92,10 +92,9 @@ Each maps to a spec section by name.
 §8.6's metamorphic properties are **not** a subcommand: `differ` runs them
 itself (five whenever T1 runs, `quantization_dominance` beside T4 (where it
 is part of T4's verdict)) because they are assertions about a running engine
-rather than a separate exercise of one. Six of the seven run; `filter_subsetting`
-waits on per-condition ground truth (docs/workloads.md, W12 point 3) and on this
-client sending a `Filter`, not on the engine, which serves filtered search since
-2026-09-03. Their result is recorded as a tier in
+rather than a separate exercise of one. Six of the seven run; filter subsetting
+is not implemented, since this client sends no `Filter` to compare a filtered
+answer against (the engine serves filtered search since 2026-09-03). Their result is recorded as a tier in
 the conformance row, so it is in the hash the sink checks.
 
 ### `oracle`. Because neither engine is ground truth
@@ -143,7 +142,7 @@ bugs:
 - **offset consistency**, `query(limit=L, offset=O)` equals `query(limit=L+O)[O..]`,
   with a request that actually carries `offset = limit`
 - **idempotent upsert**, re-upserting identical points changes nothing observable
-- **filter subsetting**, filtered ⊆ unfiltered ∩ matching (phase 3)
+- **filter subsetting**, filtered ⊆ unfiltered ∩ matching (phase 3, not implemented)
 
 The positional ones (prefix, offset, batch order, idempotent upsert) are
 judged up to ε-ties with the same rule T1 uses, and self-retrieval accepts a
@@ -164,11 +163,11 @@ the other":
 | ground truth | exact k-NN under the metric (fp64 oracle) | qrels / human judgements |
 | metrics | recall@k, MRDE | nDCG@10, MRR |
 
-Only the geometric half runs. `evaluate_semantic`, `ndcg_at_k` and `mrr` are
-implemented and unit-tested but **no command reaches them**, because none of
-§4.2's dataset tiers ship qrels. So no run emits nDCG or MRR today, and nothing
-should claim otherwise, the functions carry `#[allow(dead_code)]` with that
-reason attached rather than sitting silently unreferenced.
+Both halves run, the semantic one only where a corpus ships qrels: the BEIR
+text corpora of W15. There `evaluate_semantic` reports each engine's nDCG@10
+and MRR@10 beside the oracle's, reported rather than gated, since a legitimate
+tie swap can move nDCG. None of the vector tiers of §4.2 ship qrels, so their
+runs emit no nDCG or MRR.
 
 ### `relevance`. The other half of every qps
 

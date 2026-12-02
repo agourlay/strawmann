@@ -3291,8 +3291,8 @@ the row licenses no claim (`ConformanceRow::build_identity_known`)."
 /// is a finding."
 /// §8.6's properties, run against both engines.
 ///
-/// Six of the seven §8.6 lists; `filter_subsetting` is phase 3 and needs a
-/// payload index neither engine is being asked for here.
+/// Six of the seven §8.6 lists; filter subsetting is phase 3 and not
+/// implemented.
 ///
 /// Five of these were implemented, unit-tested, and invoked by nothing. Only
 /// `prefix_property` and `offset_consistency` ever ran, while §8.9 described CI

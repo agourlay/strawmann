@@ -44,7 +44,6 @@ impl Vectors {
     /// Taking a prefix is the only safe subset: ground truth indexes into
     /// base-file row order (§4.3), so a sampled subset would renumber every
     /// point and silently invalidate every neighbour id.
-    #[allow(dead_code)]
     pub fn prefix(&self, n: usize) -> Vectors {
         let n = n.min(self.n);
         Vectors {
@@ -372,54 +371,9 @@ pub static DATASETS: std::sync::LazyLock<Vec<DatasetSpec>> = std::sync::LazyLock
     serde_json::from_str(DESCRIPTOR).expect("conformance/datasets/datasets.json is malformed")
 });
 
-/// Lookup by name, for callers that have a name rather than a tier.
-#[allow(dead_code)]
-pub fn find(name: &str) -> Option<&'static DatasetSpec> {
-    DATASETS.iter().find(|d| d.name == name)
-}
-
 /// Datasets whose files are pinned and therefore fetchable.
 pub fn available() -> impl Iterator<Item = &'static DatasetSpec> {
     DATASETS.iter().filter(|d| d.status == Status::Available)
-}
-
-/// §4.1's rule about which workloads may use random vectors.
-///
-/// > "Random vectors remain acceptable for W0–W2 (plumbing and ingest) and
-/// > nothing else. Uniform high-dimensional noise has no cluster structure, so
-/// > graph shape, recall curves, and cache behaviour are all unrepresentative."
-///
-/// §4.2's rule as a predicate. Enforced in practice by
-/// `bench/harness/workloads.py`, which routes every search row through the
-/// dataset's own query file (`query_collection`) and leaves only W0–W2 on
-/// generated vectors; this is the statement of the rule that the Rust side can
-/// assert against when it grows a workload runner of its own.
-#[allow(dead_code)]
-pub fn random_vectors_acceptable(workload: &str) -> bool {
-    matches!(workload, "W0" | "W1" | "W2")
-}
-
-/// §4.1's other rule, enforced rather than documented.
-///
-/// > "**`bfb` always generates random query vectors.** `get_dense_queries`
-/// > calls `random_dense_vector` unconditionally — `--fbin` supplies the *base*
-/// > set only... bfb is the *load generator* — throughput, latency, tail
-/// > behaviour, concurrency. The `conformance/` harness ... is the *relevance
-/// > generator* ... Never let one report the other's numbers."
-///
-/// §4.1's rule as a guard. Nothing in this binary can violate it — the
-/// conformance harness is the relevance generator by construction — so it has
-/// no call site here and is kept as the executable form of the rule.
-#[allow(dead_code)]
-pub fn reject_relevance_from_bfb(source: &str) -> Result<(), String> {
-    if source == "bfb" {
-        return Err(
-            "bfb cannot produce relevance numbers: its queries are random and `--search-quality` is \
-             self-referential (§4.1). Use the conformance harness."
-                .into(),
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -544,6 +498,7 @@ mod tests {
 
     #[test]
     fn dataset_table_matches_section_4_2() {
+        let find = |name: &str| DATASETS.iter().find(|d| d.name == name);
         let sift = find("sift1m").unwrap();
         assert_eq!(sift.dim, 128);
         assert_eq!(sift.metric, Some(crate::oracle::Metric::Euclid));
@@ -558,23 +513,5 @@ mod tests {
         // §4.2's cross-modal entry, where query and base distributions differ.
         let ood = find("text2image-10m").unwrap();
         assert!(ood.role.contains("OOD") || ood.role.contains("cross-modal"));
-    }
-
-    #[test]
-    fn random_vectors_are_only_acceptable_for_plumbing_and_ingest() {
-        // §4.1: "Random vectors remain acceptable for W0–W2 ... and nothing else."
-        assert!(random_vectors_acceptable("W0"));
-        assert!(random_vectors_acceptable("W2"));
-        assert!(!random_vectors_acceptable("W3"));
-        assert!(!random_vectors_acceptable("W9"));
-        assert!(!random_vectors_acceptable("W10"));
-    }
-
-    #[test]
-    fn bfb_may_not_report_relevance() {
-        // §4.1: "Never let one report the other's numbers."
-        assert!(reject_relevance_from_bfb("conformance").is_ok());
-        let e = reject_relevance_from_bfb("bfb").unwrap_err();
-        assert!(e.contains("self-referential"));
     }
 }

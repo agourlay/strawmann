@@ -464,17 +464,6 @@ pub struct Table {
 }
 
 impl Table {
-    /// Not yet called: `calibrate` currently writes `docs/tolerance.md` and the
-    /// differ takes its ε from `--epsilon`. This is how a differ run will look
-    /// the value up per (metric, dim) once the table is passed rather than a
-    /// single number.
-    #[allow(dead_code)]
-    pub fn get(&self, metric: Metric, dim: usize) -> Option<&Epsilon> {
-        self.entries
-            .iter()
-            .find(|e| e.metric == metric && e.dim == dim)
-    }
-
     /// Render `docs/tolerance.md`.
     ///
     /// §8.4 requires the tolerance be "justified in `docs/tolerance.md` with
@@ -667,23 +656,12 @@ mod tests {
     }
 
     #[test]
-    fn table_lookup_is_per_metric_and_per_dim() {
+    fn different_dims_get_different_epsilons() {
+        // Summation error grows with d, so one ε per (metric, dim).
         let d = Distribution::default();
-        let t = Table {
-            entries: vec![
-                calibrate(Metric::Cosine, 768, d.clone(), d.clone(), 4.0),
-                calibrate(Metric::Cosine, 1536, d.clone(), d.clone(), 4.0),
-            ],
-        };
-        assert!(t.get(Metric::Cosine, 768).is_some());
-        assert!(t.get(Metric::Cosine, 1536).is_some());
-        assert!(t.get(Metric::Cosine, 128).is_none());
-        assert!(t.get(Metric::Dot, 768).is_none());
-        // Different dims get different ε, since summation error grows with d.
-        assert_ne!(
-            t.get(Metric::Cosine, 768).unwrap().value,
-            t.get(Metric::Cosine, 1536).unwrap().value
-        );
+        let a = calibrate(Metric::Cosine, 768, d.clone(), d.clone(), 4.0);
+        let b = calibrate(Metric::Cosine, 1536, d.clone(), d, 4.0);
+        assert_ne!(a.value, b.value);
     }
 
     #[test]

@@ -355,50 +355,6 @@ pub fn quantization_dominance(points: &[(f64, f64)]) -> PropertyResult {
     ok("quantization_dominance")
 }
 
-/// §8.6: "**Filter subsetting:** filtered results ⊆ unfiltered results ∩ points
-/// matching the filter (phase 3)."
-/// **Not run**: this client never sends a `Filter` (`Engine::query_full`),
-/// so neither engine is asked for a filtered query in any current run. Not
-/// because filtering is a §1 non-goal -- it is not on that list, and
-/// strawmann has served it since 2026-09-03 -- but because the oracle has no
-/// per-condition ground truth yet (docs/workloads.md, W12 point 3). The
-/// other six §8.6 properties all execute (`main::run_metamorphic` and the
-/// T4 block).
-#[allow(dead_code)]
-pub fn filter_subsetting(
-    filtered: &[Returned],
-    unfiltered: &[Returned],
-    matching: &[u32],
-) -> PropertyResult {
-    let matching: std::collections::HashSet<u32> = matching.iter().copied().collect();
-    let n = filtered.len().min(unfiltered.len());
-    if n == 0 {
-        return nothing_to_check("filter_subsetting");
-    }
-    for qi in 0..n {
-        let unf: std::collections::HashSet<u32> = unfiltered[qi].ids.iter().copied().collect();
-        for &id in &filtered[qi].ids {
-            if !matching.contains(&id) {
-                return fail(
-                    "filter_subsetting",
-                    format!("query {qi}: returned {id}, which does not match the filter"),
-                );
-            }
-            // Note: filtered results need not be a subset of an *unfiltered
-            // top-k*, since filtering can surface points the unfiltered top-k
-            // did not reach. The containment only holds when the unfiltered
-            // list is the full ranking, which is what the caller must pass.
-            if !unf.is_empty() && !unf.contains(&id) {
-                return fail(
-                    "filter_subsetting",
-                    format!("query {qi}: returned {id}, absent from the unfiltered ranking"),
-                );
-            }
-        }
-    }
-    ok("filter_subsetting")
-}
-
 /// Run every property that applies to a pair of engines and report which held
 /// where.
 ///
@@ -663,18 +619,6 @@ mod tests {
         let res = quantization_dominance(&[(1.0, 0.90), (4.0, 0.50)]);
         assert!(!res.held);
         assert!(res.detail.contains("fell"));
-    }
-
-    #[test]
-    fn filter_subsetting_rejects_a_non_matching_result() {
-        let filtered = vec![r(&[1, 3])];
-        let unfiltered = vec![r(&[1, 2, 3, 4])];
-        assert!(filter_subsetting(&filtered, &unfiltered, &[1, 3, 5]).held);
-
-        let bad = vec![r(&[1, 2])];
-        let res = filter_subsetting(&bad, &unfiltered, &[1, 3, 5]);
-        assert!(!res.held);
-        assert!(res.detail.contains("does not match the filter"));
     }
 
     #[test]

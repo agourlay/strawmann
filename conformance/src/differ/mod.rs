@@ -1394,33 +1394,6 @@ impl ConformanceRow {
     }
 }
 
-/// The gate §8 describes, as a function.
-///
-/// This is the *specification* of the gate and is unit-tested as one;
-/// `bench/harness/results.py:insert_perf` is the copy that actually runs,
-/// because the perf rows live in SQLite on the Python side. Two implementations
-/// of one rule is a risk, and the mitigation is that this one is executable and
-/// tested rather than prose.
-#[allow(dead_code)]
-pub fn accept_performance_row(
-    conformance: &ConformanceRow,
-    claimed_hash: u64,
-) -> Result<(), String> {
-    if conformance.hash() != claimed_hash {
-        return Err(
-            "performance row's conformance hash does not match any passing run (§8): rejected"
-                .into(),
-        );
-    }
-    if !conformance.licenses_performance_claim() {
-        return Err(format!(
-            "conformance reached {:?}, which does not license a performance claim: §8.5 T1 is the tier that does",
-            conformance.tier_reached()
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2004,14 +1977,10 @@ mod tests {
     fn t1_is_the_tier_that_licenses_a_performance_claim() {
         let mut row = row_with(&[(Tier::T0Wire, true), (Tier::T1ExactValue, true)]);
         assert!(row.licenses_performance_claim());
-        assert!(accept_performance_row(&row, row.hash()).is_ok());
-
-        // §8: a perf row carrying the wrong hash is rejected, not flagged.
-        assert!(accept_performance_row(&row, row.hash() ^ 1).is_err());
 
         // And T0 alone does not license anything.
         row.tiers[1].passed = false;
-        assert!(accept_performance_row(&row, row.hash()).is_err());
+        assert!(!row.licenses_performance_claim());
     }
 
     #[test]
@@ -2126,7 +2095,6 @@ mod licensing_tests {
         r.strawmann_commit = "unknown".into();
         assert!(!r.licenses_performance_claim());
         assert!(!r.licenses_comparative_claim());
-        assert!(accept_performance_row(&r, r.hash()).is_err());
         let mut r = row_with(&green);
         r.qdrant_version = "unpinned".into();
         assert!(!r.licenses_performance_claim());
