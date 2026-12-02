@@ -20,7 +20,6 @@
 //!     compatibility surface of §2 re-emits a message it received.
 
 const std = @import("std");
-const builtin = @import("builtin");
 
 pub const WireType = enum(u3) {
     varint = 0,
@@ -121,12 +120,6 @@ pub const Reader = struct {
         return (try self.varint()) != 0;
     }
 
-    /// ZigZag-decoded sint32/sint64.
-    pub fn zigzag64(self: *Reader) Error!i64 {
-        const v = try self.varint();
-        return @bitCast((v >> 1) ^ (~(v & 1) +% 1));
-    }
-
     pub fn fixed32(self: *Reader) Error!u32 {
         if (self.remaining() < 4) return Error.Truncated;
         const v = std.mem.readInt(u32, self.buf[self.pos..][0..4], .little);
@@ -190,52 +183,6 @@ pub const Reader = struct {
             .length_delimited => _ = try self.bytes(),
             else => return Error.InvalidWireType,
         }
-    }
-
-    /// **The fp32 fast path.** §6.2:
-    ///
-    ///   "`DenseVector.data` decode: bounds-check, then one memcpy into the
-    ///    destination slot in the vector arena. Never element-wise. Handle
-    ///    unaligned source with unaligned loads."
-    ///
-    /// §2 explains why a memcpy is sufficient and not merely convenient:
-    /// "`repeated float data = 1` inside `DenseVector` is packed in proto3 →
-    /// arrives as one length-delimited little-endian `f32` run. On x86-64 this
-    /// is byte-identical to our in-memory layout."
-    ///
-    /// Returns the number of floats written. `dst` must be large enough; the
-    /// caller knows the collection's dimension and checks the count against it.
-    pub fn packedFloatsInto(self: *Reader, dst: []f32) Error!usize {
-        // The memcpy below is only valid because the wire's little-endian f32
-        // run is byte-identical to our in-memory layout. On a big-endian target
-        // it would silently produce reversed floats: no error, no crash, just
-        // wrong vectors and therefore wrong neighbours. Assert it at compile
-        // time so that build fails instead of that run lying.
-        comptime std.debug.assert(builtin.target.cpu.arch.endian() == .little);
-        const raw = try self.bytes();
-        if (raw.len % 4 != 0) return Error.InvalidPackedLength;
-        const count = raw.len / 4;
-        if (count > dst.len) return Error.InvalidLength;
-        // One memcpy. `dst` is 64 B aligned arena storage, `raw` points into a
-        // network frame with no alignment guarantee, so this is an unaligned
-        // load / aligned store, which is what `@memcpy` compiles to.
-        @memcpy(std.mem.sliceAsBytes(dst[0..count]), raw);
-        return count;
-    }
-
-    /// Borrow a packed float run without copying, when the alignment happens to
-    /// permit it. Returns null when the source is not 4-byte aligned, in which
-    /// case the caller must use `packedFloatsInto`.
-    ///
-    /// Used on the *query* path, where the vector is read once and discarded:
-    /// there is no arena slot to land in, so a copy would be pure overhead.
-    /// §2 warns "the payload is not guaranteed 4-byte aligned in the frame
-    /// buffer", hence the null case rather than an unchecked cast.
-    pub fn packedFloatsBorrow(self: *Reader) Error!?[]const f32 {
-        const raw = try self.bytes();
-        if (raw.len % 4 != 0) return Error.InvalidPackedLength;
-        if (@intFromPtr(raw.ptr) % @alignOf(f32) != 0) return null;
-        return @alignCast(std.mem.bytesAsSlice(f32, raw));
     }
 };
 
@@ -369,8 +316,8 @@ pub const Writer = struct {
         try self.fixed32(@bitCast(v));
     }
 
-    /// Packed repeated float, the encode-side counterpart of
-    /// `packedFloatsInto`, and one memcpy for the same reason.
+    /// Packed repeated float: one memcpy, since the wire's little-endian `f32`
+    /// run is byte-identical to the in-memory layout (`messages.DenseVector`).
     pub fn writePackedFloats(self: *Writer, field: u32, v: []const f32) Writer.Error!void {
         std.debug.assert(field > 0);
         if (v.len == 0) return;
@@ -490,51 +437,6 @@ test "tag rejects field 0 and proto2 group wire types" {
     try std.testing.expectError(Error.InvalidWireType, r2.tag());
 }
 
-test "packed floats decode with a single memcpy and reject bad lengths" {
-    const src = [_]f32{ 1.0, -2.5, 3.25, 1e30, -0.0 };
-    var buf: [128]u8 = undefined;
-    var w = Writer.init(&buf);
-    try w.writePackedFloats(1, &src);
-
-    var r = Reader.init(w.written());
-    const t = try r.tag();
-    try std.testing.expectEqual(WireType.length_delimited, t.wire_type);
-
-    var dst: [8]f32 = undefined;
-    const n = try r.packedFloatsInto(&dst);
-    try std.testing.expectEqual(@as(usize, 5), n);
-    try std.testing.expectEqualSlices(f32, &src, dst[0..5]);
-
-    // A byte length not divisible by 4 is malformed.
-    const bad = [_]u8{ (1 << 3) | 2, 3, 0x00, 0x00, 0x00 };
-    var rb = Reader.init(&bad);
-    _ = try rb.tag();
-    try std.testing.expectError(Error.InvalidPackedLength, rb.packedFloatsInto(&dst));
-
-    // More floats than the destination holds must be refused, not truncated:
-    // silently accepting a 1536-dim vector into a 768-dim collection would
-    // corrupt the neighbouring arena slot.
-    var tiny: [2]f32 = undefined;
-    var r2 = Reader.init(w.written());
-    _ = try r2.tag();
-    try std.testing.expectError(Error.InvalidLength, r2.packedFloatsInto(&tiny));
-}
-
-test "packedFloatsBorrow returns null on unaligned input rather than misreading" {
-    const src = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
-    // Build a buffer where the float payload lands at an odd offset.
-    var backing: [64]u8 align(4) = undefined;
-    var w = Writer.init(backing[1..]); // deliberately offset by 1
-    try w.writePackedFloats(1, &src);
-
-    var r = Reader.init(w.written());
-    _ = try r.tag();
-    const borrowed = try r.packedFloatsBorrow();
-    // Payload starts at backing[1] + 1 tag byte + 1 length byte = backing[3],
-    // which is not 4-byte aligned, so borrowing must decline.
-    try std.testing.expectEqual(@as(?[]const f32, null), borrowed);
-}
-
 test "skip advances past every wire type" {
     var buf: [128]u8 = undefined;
     var w = Writer.init(&buf);
@@ -648,18 +550,4 @@ test "nesting depth is bounded" {
     };
     try std.testing.expectEqual(Error.TooDeep, result);
     try std.testing.expect(depth < max_depth + 1);
-}
-
-test "zigzag decodes signed values" {
-    var buf: [16]u8 = undefined;
-    // ZigZag: 0->0, -1->1, 1->2, -2->3
-    const cases = [_]struct { u64, i64 }{
-        .{ 0, 0 }, .{ 1, -1 }, .{ 2, 1 }, .{ 3, -2 }, .{ 4294967294, 2147483647 },
-    };
-    for (cases) |c| {
-        var w = Writer.init(&buf);
-        try w.varint(c[0]);
-        var r = Reader.init(w.written());
-        try std.testing.expectEqual(c[1], try r.zigzag64());
-    }
 }

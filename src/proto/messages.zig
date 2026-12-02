@@ -32,6 +32,7 @@
 //! classic way benchmark projects become useless".
 
 const std = @import("std");
+const builtin = @import("builtin");
 const wire = @import("wire.zig");
 const payload = @import("../core/payload.zig");
 const Reader = wire.Reader;
@@ -151,7 +152,11 @@ pub const PointId = union(enum) {
 
 /// `DenseVector { repeated float data = 1; }`
 ///
-/// The decode is the fp32 fast path of §6.2, see `wire.packedFloatsInto`.
+/// The fp32 fast path of §6.2: "`DenseVector.data` decode: bounds-check, then
+/// one memcpy into the destination slot in the vector arena. Never
+/// element-wise." The packed run is "one length-delimited little-endian `f32`
+/// run. On x86-64 this is byte-identical to our in-memory layout" (§2), so the
+/// decode keeps the bytes and the arena copies them as they are.
 pub const DenseVector = struct {
     /// Borrowed raw bytes of the packed float run, still in the frame buffer.
     /// Kept as bytes rather than `[]const f32` because §2 warns the payload is
@@ -159,6 +164,10 @@ pub const DenseVector = struct {
     raw: []const u8,
 
     pub fn decode(r: *Reader) DecodeError!DenseVector {
+        // Byte-identical only on a little-endian target: on a big-endian one
+        // the copy would silently produce reversed floats, so no error, just
+        // wrong vectors and wrong neighbours. Fail the build instead.
+        comptime std.debug.assert(builtin.target.cpu.arch.endian() == .little);
         var raw: []const u8 = &.{};
         while (!r.atEnd()) {
             const t = try r.tag();
@@ -808,25 +817,6 @@ pub const ScrollPoints = struct {
         return if (f.isEmpty()) null else f;
     }
 };
-
-/// `WithPayloadSelector` / `WithVectorsSelector` both put a bool `enable` at
-/// field 1; the include/exclude variants are separate fields. Any of them means
-/// the client wants data we do not store, so "was anything requested" is the
-/// only distinction that matters here.
-fn decodeSelectorEnabled(r: *Reader) DecodeError!bool {
-    var any = false;
-    while (!r.atEnd()) {
-        const t = try r.tag();
-        switch (t.field) {
-            1 => any = try r.boolean(),
-            else => {
-                try r.skip(t.wire_type);
-                any = true;
-            },
-        }
-    }
-    return any;
-}
 
 /// §12 phase 2: `ScrollResponse{next_page_offset=1, result=2, time=3}`.
 pub const RetrievedPoint = struct {
