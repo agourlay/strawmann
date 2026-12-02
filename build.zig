@@ -156,6 +156,33 @@ fn buildOptions(b: *std.Build, o: BuildOptions) *std.Build.Module {
     return opts.createModule();
 }
 
+/// The tests of a root of its own (the CLI, `bench/micro/`, `bench/graphdiff/`),
+/// which `mod`'s tests never reach: built like `mod`'s, under LLVM and the
+/// same `--test-filter`.
+const RootTests = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    mod: *std.Build.Module,
+    options_mod: *std.Build.Module,
+    filters: []const []const u8,
+
+    fn tests(self: RootTests, b: *std.Build, path: []const u8) *std.Build.Step.Compile {
+        return b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = self.target,
+                .optimize = self.optimize,
+                .imports = &.{
+                    .{ .name = "strawmann", .module = self.mod },
+                    .{ .name = "build_options", .module = self.options_mod },
+                },
+            }),
+            .use_llvm = true,
+            .filters = self.filters,
+        });
+    }
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -268,42 +295,17 @@ pub fn build(b: *std.Build) void {
     const run_mod_tests = b.addRunArtifact(mod_tests);
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_mod_tests.step);
+    const roots = RootTests{ .target = target, .optimize = optimize, .mod = mod, .options_mod = options_mod, .filters = test_filters };
 
     // `src/main.zig` is a separate root, so `mod_tests` never reached it and
     // the CLI was the one module with no tests at all. It owns the flag table,
     // which is exactly the kind of parallel list that rots quietly.
-    const exe_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "strawmann", .module = mod },
-                .{ .name = "build_options", .module = options_mod },
-            },
-        }),
-        .use_llvm = true,
-        .filters = test_filters,
-    });
-    test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+    test_step.dependOn(&b.addRunArtifact(roots.tests(b, "src/main.zig")).step);
 
     // `bench/micro/` is a third root. Its hardware, kernel and perf-counter
     // modules carry tests that were unreachable from `zig build test` until
     // this step existed. Debug so the assertions inside them are live.
-    const bench_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("bench/micro/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "strawmann", .module = mod },
-                .{ .name = "build_options", .module = options_mod },
-            },
-        }),
-        .use_llvm = true,
-        .filters = test_filters,
-    });
-    test_step.dependOn(&b.addRunArtifact(bench_tests).step);
+    test_step.dependOn(&b.addRunArtifact(roots.tests(b, "bench/micro/main.zig")).step);
 
     // ---------------------------------------------------------------------
     // Microbenchmarks (§7.2 layers 1 and 2).
@@ -370,20 +372,7 @@ pub fn build(b: *std.Build) void {
 
     // Its own root, like `bench/micro/`, so its tests need their own step or
     // they are never run. Debug, so the diff's assertions are live.
-    const graph_diff_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("bench/graphdiff/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "strawmann", .module = mod },
-                .{ .name = "build_options", .module = options_mod },
-            },
-        }),
-        .use_llvm = true,
-        .filters = test_filters,
-    });
-    test_step.dependOn(&b.addRunArtifact(graph_diff_tests).step);
+    test_step.dependOn(&b.addRunArtifact(roots.tests(b, "bench/graphdiff/main.zig")).step);
 
     // ---------------------------------------------------------------------
     // §6.6.5 / §9, `zig build bench-isa` produces the whole matrix from one
