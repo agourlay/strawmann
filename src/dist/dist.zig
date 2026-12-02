@@ -13,7 +13,7 @@
 //!   dot_f16.zig        F16C convert vs AVX512-FP16 native
 //!   dot_i8.zig         VNNI / AVX-VNNI / vpmaddubsw fallback, sym + asym
 //!   hamming.zig        vpopcntq / vpshufb-LUT / Harley-Seal
-//!   pq_adc.zig         8-bit scalar LUT; 4-bit vpshufb FastScan
+//!   pq_adc.zig         8-bit scalar LUT (PQ8 ADC)
 //!   norm.zig           ingest-time normalisation
 //!   dispatch.zig       cpuid → vtable, selected once at startup
 //! ```

@@ -1,8 +1,8 @@
 //! The two instructions Zig has no builtin for, `vpshufb` and `vpdpbusd`, as
 //! inline assembly, and the predicates that say when each one compiles.
 //!
-//! One copy for the whole engine: the PQ FastScan kernel, the i8 dot kernels
-//! and TurboQuant's integer kernel all use these.
+//! One copy for the whole engine: the i8 dot kernels and TurboQuant's integer
+//! kernel use these.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,10 +10,9 @@ const builtin = @import("builtin");
 /// Is a 3-operand `vpshufb` available at `L` bytes?
 ///
 /// Zig has no portable builtin for a *runtime*-indexed vector shuffle
-/// (`@shuffle` requires a comptime mask), so the in-register table lookup that
-/// makes FastScan worth having has to be written as one instruction of inline
-/// assembly. Everything else falls back to the scalar loop, which is correct
-/// but is not FastScan.
+/// (`@shuffle` requires a comptime mask), so an in-register table lookup has
+/// to be written as one instruction of inline assembly. Everything else falls
+/// back to the scalar loop, which is correct but slow.
 ///
 /// VEX encoding (AVX) is required for the non-destructive 3-operand form; with
 /// only SSSE3 the instruction overwrites its table operand, which would force a
@@ -64,10 +63,8 @@ pub fn hasVnniAt(comptime bytes: usize) bool {
 ///
 /// This is exactly `vpshufb`'s semantics at every width: the instruction never
 /// crosses a 128-bit lane, so a 32- or 64-byte shuffle is two or four
-/// side-by-side 16-byte shuffles, each with its own table. That is what makes
-/// the wide form useful for FastScan, each lane can hold a *different*
-/// subquantizer's table and score it against that subquantizer's codes, so one
-/// AVX-512 instruction does 64 lookups over four subquantizers.
+/// side-by-side 16-byte shuffles, each with its own table, so one AVX-512
+/// instruction does 64 lookups over four independent tables.
 ///
 /// Note `vpshufb` zeroes the output byte when the index has bit 7 set. The
 /// callers here always mask to 4 bits first, so that behaviour is unreachable -

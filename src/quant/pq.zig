@@ -147,9 +147,8 @@ pub const Codebook = struct {
     }
 
     /// Bytes per encoded vector: one per subquantizer. `encode` and `decode`
-    /// write and read a byte per code whatever `centroids` is; a 4-bit
-    /// packing is `pq_adc.packFastScanBlock`'s interleaved block layout, which
-    /// no `Store` uses, and this accessor used to claim it for any codebook
+    /// write and read a byte per code whatever `centroids` is; nothing packs
+    /// 4-bit codes, and this accessor used to claim it for any codebook
     /// of 16 centroids, halving the footprint it reported.
     pub fn codeBytes(self: *const Codebook) usize {
         return self.m;

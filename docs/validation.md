@@ -307,7 +307,7 @@ had to scroll past to reach the comparison.
 | **M1** transport + differ | h2c/HPACK/gRPC hand-written, T0-T4 live |
 | **M2** storage | flat files and headers implemented and tested; **not reachable from the server**, and `load` refuses mapped placements |
 | **M3** HNSW | bulk build serial + parallel, flat level-0, Yellow→Green |
-| **M4/M5** quantization | SQ8, binary, PQ8 ADC wired to a collection; PQ4 FastScan is a kernel with tests (`dist/pq_adc.zig`) that no `Store` reaches |
+| **M4/M5** quantization | SQ8, binary, PQ8 ADC wired to a collection; PQ4 FastScan is not built (the unwired kernel was removed 2026-12-02) |
 | **M6** native transport | from the start; no nghttp2 on the build host |
 | **M7** payloads and filtering | payload storage, `SetPayload`, `CreateFieldIndex` (keyword, integer), filtered `QueryBatch` and `Scroll`, `with_payload` (`src/core/payload.zig`); the matching set is scored directly when `selected² < ef·m0·n` and traversed under the predicate otherwise. W12 runs with the index on both engines; its cost model is not yet documented (M7's second exit criterion) |
 | **M8** NUMA | not implemented; **§10** marks it optional, and it is untestable on the build host: one NUMA node, so its exit criterion (a two-socket scaling curve) needs hardware that is not here |
