@@ -20,7 +20,7 @@ pairs for sift1m and h-and-m (T4).
 
 | # | Finding | Where | Open question | Moves with |
 |---|---------|-------|---------------|------------|
-| 74 | SQ8 lead lost at high `ef` | dbpedia, h-and-m | twice Qdrant's DRAM per query, on 0.7 fewer cores | engine work |
+| 74 | SQ8 lead lost at high `ef` | dbpedia, h-and-m | twice Qdrant's demand DRAM per query | engine work |
 | 75 | Per-query cost on wide rows | laion, h-and-m | what bounds IPC, and the cores a batch loses | engine work |
 | 76 | W14-2bit carries no ratio | sift1m | none on this side | qdrant#11882, then a repin |
 | 7 | 1% selectivity has no recall trade | h-and-m | occupancy; whether to offer a trade | a decision |
@@ -63,10 +63,12 @@ Ranked by what a wrong or missing number costs.
 - **Taken.** Prefetching Stage 2's rescore rows whole (ab-1112, now the
   default): +1.7 to +2.1% and -16 to -18% demand DRAM. dbpedia W6's demand
   DRAM read 2,444 KiB on 1110 and reads 2,092 on 1130.
-- **Ruled out.** `--workers 8` (decisions.md, "The 1112 A/B chain's flags").
-- **Open.** Two levers, neither measured apart: SQ8's demand DRAM per query
-  (1.7x to 2.0x Qdrant's, at IPC 0.56 to 0.65) and the 0.5 to 0.9 cores
-  strawmANN leaves idle on these rows.
+- **Ruled out.** The eighth core. `--workers 8` on dbpedia-100K's ladder
+  (ab-1112) read W6 +3.1%, ef256 +2.3% and ef512 +1.4% while cycles per
+  query rose 5 to 10%: the rows are bound by memory, and another worker
+  shares the same stall (decisions.md, "The 1112 A/B chain's flags").
+- **Open.** SQ8's demand DRAM per query, 1.7x to 2.0x Qdrant's at IPC 0.56
+  to 0.65. The cores-busy ratio is how the loss shows, not a lever.
 
 **75. Per-query cost on wide rows.**
 
