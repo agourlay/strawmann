@@ -79,10 +79,12 @@ MIXED_STAMP = "mixed"
 def noise_band(rsd: float, arms: int = 1, min_effect: float = MIN_EFFECT) -> float:
     """The relative change that clears the noise floor, for `rsd` per arm.
 
-    One definition, used by both consumers. `regression.py` compares one
-    engine against itself (`arms=1`): `max(3*rsd, 2%)`. `report.py` ratios two
-    engines measured with the same spread (`arms=2`), so the spreads add in
-    quadrature: `3*sqrt(2)*rsd`, with the same floor. The two files each had
+    One definition, used by both consumers, and both pass `arms=2`.
+    `regression.py` compares a baseline run against a candidate run and
+    `report.py` ratios two engines: either way two independent measurements
+    with the same spread, so the spreads add in quadrature: `3*sqrt(2)*rsd`,
+    floored at 2%. `arms=1` (`max(3*rsd, 2%)`) is the band for one
+    measurement against a known value, which no consumer has. The two files each had
     their own arithmetic and `docs/validation.md` described a third (`3*rsd`,
     no floor); this is now the only place the threshold is written down.
     """
@@ -368,7 +370,7 @@ def cmd_measure(args) -> int:
     print(f"  {'row':<12} {'reps':>4} {'rsd':>7} {'detectable at 3 sigma':>24}")
     for row in sorted(n.rsd):
         s = n.rsd[row]
-        thr = noise_band(s)
+        thr = noise_band(s, arms=2)
         print(f"  {row:<12} {n.reps[row]:>4} {s * 100:>6.2f}% {thr * 100:>22.1f}%")
     thin = [r for r, c in n.reps.items() if c < 3]
     if thin:
@@ -477,7 +479,9 @@ def cmd_compare(args) -> int:
             verdict, colour = "no noise estimate", DIM
             unknown += 1
         else:
-            thr = noise_band(s)
+            # A baseline and a candidate are two independent measurements,
+            # each with this spread, so the band is the two-arm one.
+            thr = noise_band(s, arms=2)
             if abs(d) <= thr:
                 verdict, colour = f"inconclusive (<{thr * 100:.1f}%)", DIM
                 inconclusive += 1

@@ -1073,6 +1073,31 @@ class NoiseTests(unittest.TestCase):
             self.assertIn("offered rate changed", line)
             self.assertNotIn("improvement", line)
 
+    def test_compare_bands_a_change_with_both_runs_spread(self):
+        """A baseline and a candidate are two noisy measurements, so the band is
+        `noise_band(rsd, arms=2)`: at 1% rsd a 3.5% change is inside 4.2%, where
+        the one-arm band (3%) called it an improvement."""
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg = _reload(root)["regression"]
+            self._rep(root, "old", [_row("W3", 1000.0)])
+            self._rep(root, "new", [_row("W3", 1035.0)])
+            noise = root / "noise.json"
+            noise.write_text(json.dumps({"rsd": {"W3": 0.01}, "reps": {"W3": 3},
+                                         "source": "synthetic", "discarded": [],
+                                         "arms": ["new", "old"]}))
+            args = type("A", (), {"baseline": "old", "candidate": "new",
+                                  "noise": str(noise)})()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = reg.cmd_compare(args)
+            out = buf.getvalue()
+            self.assertEqual(rc, 0, out)
+            self.assertIn("inconclusive (<4.2%)", out)
+            self.assertIn("0 improvement(s)", out)
+
     def test_an_open_loop_row_at_the_same_rate_still_gets_a_verdict(self):
         """The exemption is the reference *moving*, not the row being open-loop:
         two runs at one offered rate are comparable, and a row that cannot ever

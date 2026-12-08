@@ -50,10 +50,12 @@ repetitions passed §7.1 and none was discarded.
 | W13 | scroll / pagination | 1.25% | 3.8% | 5.3% |
 
 The threshold has one definition, `regression.noise_band(rsd, arms)`:
-`max(3·rsd, 2%)` for one engine against itself (`regression.py`, the "one
-engine" column), and `max(3·√2·rsd, 2%)` for a ratio between two engines
-measured with the same spread (`report.py`, the "two engines" column, whose
-spreads add in quadrature).
+`max(3·rsd, 2%)` for one measurement against a known value (the "one engine"
+column, `arms=1`), and `max(3·√2·rsd, 2%)` for two independent measurements
+with the same spread, whose spreads add in quadrature (the "two engines"
+column, `arms=2`). Both consumers use `arms=2`: `report.py` ratios two
+engines, and `regression.py` compares a baseline run against a candidate run,
+which is two measurements of one engine and just as noisy.
 
 **Nine of the fourteen rows sit at the 2% floor**, which is the interesting
 result: the limit on what the comparison may call is no longer this machine, it
