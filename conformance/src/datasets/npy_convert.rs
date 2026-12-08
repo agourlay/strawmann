@@ -71,8 +71,8 @@ fn f16_to_f32(bits: u16) -> f32 {
     match exp {
         // Subnormal (and zero): 2^-14 x frac/1024, i.e. frac x 2^-24.
         0 => sign * frac * f32::from_bits(0x3380_0000),
-        // Inf and NaN. NaN keeps its payload rather than being canonicalised,
-        // so a corrupt input stays distinguishable from a legitimate one.
+        // Inf and NaN. Every NaN becomes the canonical `f32::NAN`, payload
+        // and sign dropped: it is still a NaN, so corrupt input stays visible.
         0x1f => {
             if frac == 0.0 {
                 sign * f32::INFINITY
@@ -409,6 +409,8 @@ mod tests {
         assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
         assert_eq!(f16_to_f32(0xfc00), f32::NEG_INFINITY);
         assert!(f16_to_f32(0x7e00).is_nan());
+        // Canonicalised: the payload and sign of a NaN are not kept.
+        assert_eq!(f16_to_f32(0xfd01).to_bits(), f32::NAN.to_bits());
     }
 
     #[test]
