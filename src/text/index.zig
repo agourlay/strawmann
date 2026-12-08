@@ -53,9 +53,10 @@ const Doc = struct {
 /// allocates nothing once its buffers have grown to the collection (§6.3).
 pub const SearchScratch = struct {
     gpa: std.mem.Allocator,
-    /// Per point, the score accumulated so far. A point holding a query term
-    /// scores above zero (exact statistics keep `df <= N`, so `idf > 0`), so
-    /// zero means untouched, and every touched entry is zeroed again after.
+    /// Per point, the score accumulated so far. `search` skips a term whose
+    /// idf is zero (in f32 it is once `df == N` above about 8.4M points), so
+    /// every contribution is above zero (`k1 >= 0`): zero means untouched,
+    /// and every touched entry is zeroed again after.
     acc: []f32 = &.{},
     touched: std.ArrayList(u32) = .empty,
     terms: std.ArrayList(u32) = .empty,
@@ -234,6 +235,9 @@ pub const TextIndex = struct {
         const may_be_stale = self.stale_postings > 0;
         for (scratch.terms.items) |term| {
             const term_idf = self.idf(term);
+            // A zero contribution would leave the point looking untouched, and
+            // the next term would append it to `touched` a second time.
+            if (term_idf == 0) continue;
             for (self.postings.items[term].items) |p| {
                 if (may_be_stale) {
                     const d = self.docs.items[p.point];
@@ -304,6 +308,20 @@ test "statistics are exact through overwrite and delete" {
     try testing.expectEqual(@as(u32, 0), idx.df.items[idx.term_ids.get("alpha").?]);
     // Its stale postings never come back.
     try testing.expectEqual(@as(usize, 0), (try testSearch(&idx, "alpha", null)).len);
+}
+
+test "a term whose idf rounds to zero does not count a point twice" {
+    var idx = TextIndex.init(testing.allocator, .{});
+    defer idx.deinit();
+    try idx.set(0, texts(&.{"alpha beta"}));
+    try idx.set(1, texts(&.{"alpha"}));
+    // `df == N` above about 8.4M points makes the idf exactly zero in f32.
+    idx.documents = 1 << 24;
+    idx.df.items[idx.term_ids.get("alpha").?] = 1 << 24;
+    const hits = try testSearch(&idx, "alpha beta", null);
+    try testing.expectEqual(@as(usize, 1), hits.len);
+    try testing.expectEqual(@as(u32, 0), hits[0].id);
+    try testing.expect(hits[0].score > 0);
 }
 
 test "an array of values without tokens is not a document, as in Qdrant since 8cec8ad" {
