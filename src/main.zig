@@ -524,7 +524,6 @@ pub fn main(init: std.process.Init) !void {
         return error.BadArgument;
     };
 
-    // §6.3 / §7.1: pinning is explicit and declared. I/O threads take the low
     // `--probe` answers "what is this host, and what can it do?" without
     // binding a port or allocating a collection, so `scripts/doctor.py` can ask
     // the real binary rather than reimplementing the capability checks and
@@ -556,6 +555,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // §6.3 / §7.1: pinning is explicit and declared. Workers take the low
+    // CPUs of the pool, one each; I/O threads take the spare ones.
+    //
     // The CPU pool `--pin` draws from. `--cpus` names it explicitly; without
     // it the pool is 0.. as before, which is only correct when every core is
     // interchangeable.
@@ -634,7 +636,8 @@ pub fn main(init: std.process.Init) !void {
             "\nstats: accepted={d} connections_refused={d} requests={d} submit_full={d}\n",
             .{ st.accepted, st.connections_refused, st.requests, st.submit_full },
         ) catch "";
-        // A closing stats line on stderr; a failed write has nowhere to go.
+        // A closing stats line on stdout, after the banner; a failed write
+        // has nowhere to go.
         w.print("{s}", .{line}) catch {};
         w.flush() catch |e| std.log.debug("flush stats line: {t}", .{e});
     }

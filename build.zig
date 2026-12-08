@@ -102,7 +102,7 @@ const isa_matrix = [_]IsaTarget{
         .model = &std.Target.x86.cpu.x86_64_v4,
         .add = &.{ .avx512vnni, .avx512vpopcntdq, .avx512vbmi, .avx512bitalg, .avx512ifma },
         .sub = &.{.prefer_256_bit},
-        .doc = "x86_64_v4 + VNNI + VPOPCNTDQ + VBMI + BITALG at 512-bit: everything the engine can use",
+        .doc = "x86_64_v4 + VNNI + VPOPCNTDQ + VBMI + BITALG + IFMA at 512-bit: everything the engine can use",
     },
 };
 
@@ -304,7 +304,8 @@ pub fn build(b: *std.Build) void {
 
     // `bench/micro/` is a third root. Its hardware, kernel and perf-counter
     // modules carry tests that were unreachable from `zig build test` until
-    // this step existed. Debug so the assertions inside them are live.
+    // this step existed. Built at `-Doptimize` like the rest, so in the
+    // default Debug the assertions inside them are live.
     test_step.dependOn(&b.addRunArtifact(roots.tests(b, "bench/micro/main.zig")).step);
 
     // ---------------------------------------------------------------------
@@ -371,7 +372,8 @@ pub fn build(b: *std.Build) void {
     graph_diff_step.dependOn(&run_graph_diff.step);
 
     // Its own root, like `bench/micro/`, so its tests need their own step or
-    // they are never run. Debug, so the diff's assertions are live.
+    // they are never run. Built at `-Doptimize`, so in the default Debug the
+    // diff's assertions are live.
     test_step.dependOn(&b.addRunArtifact(roots.tests(b, "bench/graphdiff/main.zig")).step);
 
     // ---------------------------------------------------------------------

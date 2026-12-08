@@ -511,7 +511,7 @@ pub const Connection = struct {
 
     /// Replenish the connection receive window once it has drained past half.
     ///
-    /// §61: "keep the connection-level window topped up aggressively." Waiting
+    /// §6.1: "keep the connection-level window topped up aggressively." Waiting
     /// until the window is exhausted would serialise the upload; topping up at
     /// the halfway mark keeps the client writing continuously.
     pub fn maybeTopUpWindow(self: *Connection, out: *OutBuf) Error!void {
