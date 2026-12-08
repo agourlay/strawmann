@@ -3,7 +3,7 @@
 //! | mode | encoding | distance | notes |
 //! |---|---|---|---|
 //! | `product-x{4,8,16,32,64}` | PQ, 8 bit/subquantizer | LUT ADC, scalar gather baseline | k-means codebooks trained on a sample |
-//! | PQ4 / FastScan | 4 bit, `vpshufb`-based LUT | in-register table lookup | stretch goal; the version that actually competes |
+//! | PQ4 / FastScan | 4 bit, `vpshufb`-based LUT | in-register table lookup | stretch goal; not built (removed in 647e683) |
 //!
 //! ## What `product-xN` means
 //!

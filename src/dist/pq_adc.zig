@@ -30,14 +30,11 @@ const common = @import("common.zig");
 /// `m` is the number of subquantizers, fixed per collection. The lookup table
 /// is `m × 256` f32, built once per query.
 pub const Pq8Adc = struct {
-    pub const centroids = 256;
-    pub const bits = 8;
-
     /// Score one database vector: `Σ_m table[m][code[m]]`.
     ///
     /// `code` is `m` bytes and `table` is `m × C` row-major, where `C` is
     /// **derived from the two lengths** rather than fixed at 256. PQ8 uses
-    /// C=256 and PQ4 uses C=16, but a codebook trained with fewer centroids is
+    /// C=256, but a codebook trained with fewer centroids is
     /// a legitimate configuration (and is what keeps tests fast); hardcoding
     /// 256 would turn that into an assertion failure at the call site rather
     /// than a supported case.

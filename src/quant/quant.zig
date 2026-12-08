@@ -5,7 +5,7 @@
 //! | `scalar` | int8, global quantile bounds (bfb uses 0.99) | VNNI `vpdpbusd` where available | symmetric and asymmetric, both measured |
 //! | `binary` | 1 bit/dim, sign-based | XOR + `@popCount` | fastest; needs oversampling + rescore |
 //! | `product-x{4,8,16,32,64}` | PQ, 8 bit/subquantizer | LUT ADC | k-means codebooks trained on a sample |
-//! | PQ4 / FastScan | 4 bit, `vpshufb` LUT | in-register lookup | stretch goal |
+//! | PQ4 / FastScan | 4 bit, `vpshufb` LUT | in-register lookup | stretch goal; not built (removed in 647e683) |
 //!
 //! §6.7 also fixes two behaviours that are not about accuracy at all:
 //!
