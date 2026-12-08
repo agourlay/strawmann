@@ -1684,99 +1684,136 @@ pub fn repairUnreachable(alloc: std.mem.Allocator, g: *Graph) !usize {
 
     const seen = try alloc.alloc(bool, n);
     defer alloc.free(seen);
-    @memset(seen, false);
     var queue = std.ArrayList(u32).empty;
     defer queue.deinit(alloc);
-
-    try descentSeeds(alloc, g, seen, &queue);
-    try flood(alloc, g, 0, seen, &queue);
-
-    // In-degree at level 0, maintained as edges move. The first version of
-    // this pass overwrote the donor's last slot when its list was full, and
-    // that evicts an edge: if the evicted target's only in-edge was the one
-    // just removed, and its id is lower than the orphan being repaired, the
-    // loop has already passed it and it stays unreachable. One node of 20,000
-    // did exactly that. So an edge may only be evicted when its target has
-    // another, and the count is kept honest as the pass goes. Only in-edges
-    // from reachable nodes count: one from an orphan the pass cannot link
-    // would keep nothing reachable.
     const in_deg = try alloc.alloc(u32, n);
     defer alloc.free(in_deg);
-    @memset(in_deg, 0);
-    for (0..n) |i| {
-        if (!seen[i]) continue;
-        for (g.level0Slice(@intCast(i))) |nb| {
-            if (nb == empty_neighbour) break;
-            if (nb < n) in_deg[nb] += 1;
-        }
-    }
+    // Nodes this call linked, whose new in-edge is never evicted, so each
+    // eviction can be undone without disturbing another.
+    const added = try alloc.alloc(bool, n);
+    defer alloc.free(added);
+    @memset(added, false);
+    // Targets an eviction once stranded: no edge to them is evicted again.
+    const pinned = try alloc.alloc(bool, n);
+    defer alloc.free(pinned);
+    @memset(pinned, false);
+    const Eviction = struct { donor: u32, slot: u32, target: u32, orphan: u32 };
+    var evictions = std.ArrayList(Eviction).empty;
+    defer evictions.deinit(alloc);
 
-    // A donor must itself be reachable, or the edge links one orphan to
-    // another and neither becomes findable. Orphans are repaired in id order
-    // and marked `seen` as they go, so a later orphan may legitimately be
-    // donated to by an earlier repaired one.
     var linked: usize = 0;
-    for (0..n) |i| {
-        const orphan: u32 = @intCast(i);
-        if (seen[orphan]) continue;
+    // Each round after the first pins at least one node, so this ends.
+    while (true) {
+        try reflood(alloc, g, seen, &queue);
 
-        // Candidate donors, nearest first: the orphan's own out-neighbours are
-        // close to it by construction, so the edge added is a short one. The
-        // entry point is the guarantee of termination — it is always reachable.
-        var placed = false;
-        var cand: [2]u32 = .{ empty_neighbour, g.entry_point };
-        for (g.level0Slice(orphan)) |nb| {
-            if (nb == empty_neighbour) break;
-            if (nb < n and seen[nb]) {
-                cand[0] = nb;
-                break;
+        // In-degree at level 0, maintained as edges move. The first version
+        // of this pass overwrote the donor's last slot when its list was
+        // full, and that evicts an edge: if the evicted target's only
+        // in-edge was the one just removed, and its id is lower than the
+        // orphan being repaired, the loop has already passed it and it stays
+        // unreachable. One node of 20,000 did exactly that. So an edge may
+        // only be evicted when its target has another, and the count is kept
+        // honest as the pass goes. Only in-edges from reachable nodes count:
+        // one from an orphan the pass cannot link would keep nothing
+        // reachable.
+        @memset(in_deg, 0);
+        for (0..n) |i| {
+            if (!seen[i]) continue;
+            for (g.level0Slice(@intCast(i))) |nb| {
+                if (nb == empty_neighbour) break;
+                if (nb < n) in_deg[nb] += 1;
             }
         }
-        for (cand) |donor| {
-            if (donor == empty_neighbour or donor >= n) continue;
-            const list = g.neighbours(donor, 0);
-            // A free slot costs no other node an edge.
-            for (list) |*slot| {
-                if (slot.* == orphan) {
-                    placed = true;
-                    break;
-                }
-                if (slot.* == empty_neighbour) {
-                    slot.* = orphan;
-                    in_deg[orphan] += 1;
-                    placed = true;
+
+        // A donor must itself be reachable, or the edge links one orphan to
+        // another and neither becomes findable. Orphans are repaired in id
+        // order and marked `seen` as they go, so a later orphan may
+        // legitimately be donated to by an earlier repaired one.
+        for (0..n) |i| {
+            const orphan: u32 = @intCast(i);
+            if (seen[orphan]) continue;
+
+            // Candidate donors, nearest first: the orphan's own out-neighbours
+            // are close to it by construction, so the edge added is a short
+            // one. The entry point is the guarantee of termination: it is
+            // always reachable.
+            var placed = false;
+            var cand: [2]u32 = .{ empty_neighbour, g.entry_point };
+            for (g.level0Slice(orphan)) |nb| {
+                if (nb == empty_neighbour) break;
+                if (nb < n and seen[nb]) {
+                    cand[0] = nb;
                     break;
                 }
             }
-            if (placed) break;
-            // Full: evict, but only an edge whose target keeps another, and
-            // only if the target is still reached without it. The in-degree
-            // is the cheap filter; it cannot tell that a target's other
-            // in-edge comes from a node reachable only through the target,
-            // so the eviction is tried and the graph flooded again, and
-            // undone if the target was lost. Evictions are rare (a donor
-            // with a free slot or a spare edge comes first), so the floods
-            // are too.
-            for (list) |*slot| {
-                const target = slot.*;
-                if (!(target < n and in_deg[target] > 1)) continue;
-                slot.* = orphan;
-                try reflood(alloc, g, seen, &queue);
-                if (!seen[target]) {
-                    slot.* = target;
-                    try reflood(alloc, g, seen, &queue);
-                    continue;
+            for (cand) |donor| {
+                if (donor == empty_neighbour or donor >= n) continue;
+                const list = g.neighbours(donor, 0);
+                // A free slot costs no other node an edge.
+                for (list) |*slot| {
+                    if (slot.* == orphan) {
+                        placed = true;
+                        break;
+                    }
+                    if (slot.* == empty_neighbour) {
+                        slot.* = orphan;
+                        in_deg[orphan] += 1;
+                        placed = true;
+                        break;
+                    }
                 }
-                in_deg[target] -= 1;
-                in_deg[orphan] += 1;
-                placed = true;
-                break;
+                if (placed) break;
+                // Full: evict, but only an edge whose target keeps another,
+                // that this call did not add, to a target never stranded.
+                for (list, 0..) |*slot, si| {
+                    const target = slot.*;
+                    if (target < n and in_deg[target] > 1 and !added[target] and !pinned[target]) {
+                        in_deg[target] -= 1;
+                        slot.* = orphan;
+                        in_deg[orphan] += 1;
+                        try evictions.append(alloc, .{ .donor = donor, .slot = @intCast(si), .target = target, .orphan = orphan });
+                        placed = true;
+                        break;
+                    }
+                }
+                if (placed) break;
             }
-            if (placed) break;
+            if (!placed) continue; // every candidate's edges are load-bearing
+            seen[orphan] = true;
+            added[orphan] = true;
+            linked += 1;
         }
-        if (!placed) continue; // every candidate's edges are load-bearing
-        seen[orphan] = true;
-        linked += 1;
+
+        // The in-degree cannot tell that a target's other in-edge comes from
+        // a node reachable only through the target, so an eviction can still
+        // strand it. Flood once and undo each eviction whose target was lost,
+        // pinning the target, then run the pass again for what is still
+        // unreached. If every evicted target is reached, every node that was
+        // reached still is: along its old path, each edge is intact or was
+        // evicted, and an evicted edge's target is reached some other way.
+        // Evictions are rare, so this is usually the one flood.
+        if (evictions.items.len == 0) break;
+        try reflood(alloc, g, seen, &queue);
+        // Every eviction still in place is checked, not only this round's:
+        // undoing one can strand the target of one kept earlier.
+        var undone = false;
+        var k: usize = 0;
+        while (k < evictions.items.len) {
+            const e = evictions.items[k];
+            if (seen[e.target]) {
+                k += 1;
+                continue;
+            }
+            const list = g.neighbours(e.donor, 0);
+            std.debug.assert(list[e.slot] == e.orphan);
+            list[e.slot] = e.target;
+            added[e.orphan] = false;
+            pinned[e.target] = true;
+            linked -= 1;
+            undone = true;
+            _ = evictions.swapRemove(k);
+        }
+        if (!undone) break;
     }
     return linked;
 }
