@@ -207,8 +207,16 @@ def analyse(root: Path, night: Path, dataset: str, sm: str, qd: str, prev: str |
         rc = subprocess.run([claude, "-p", prompt, "--output-format", "stream-json",
                              "--verbose", "--allowedTools", ANALYSIS_TOOLS],
                             cwd=root, stdout=fo, stderr=fe, env=child_env()).returncode
-    out.write_text(analysis_text(stream.read_text(errors="replace")))
-    lines = out.read_text(errors="replace").count("\n")
+    text = analysis_text(stream.read_text(errors="replace"))
+    if not text.strip():
+        # A redo that fails must not cost the analysis that was already there.
+        log(f"analysis exited {rc} with no text; {out.name} left as it was "
+            f"(every message in {stream.name})")
+        return
+    tmp = out.with_suffix(".md.tmp")
+    tmp.write_text(text)
+    tmp.replace(out)
+    lines = text.count("\n")
     log(f"analysis exited {rc} ({lines} lines in {out}; every message in {stream.name})")
 
 
@@ -290,6 +298,14 @@ def main(argv: list[str], root: Path = ROOT) -> int:
     ap.add_argument("date", help="YYYY-MM-DD, which names the labels and the night directory")
     ap.add_argument("dataset", nargs="?", default="sift1m")
     args = ap.parse_args(argv)
+    # `labels` slices the string, so `2026-12-8` made `sm-...-128`. Round-
+    # tripped, because `fromisoformat` also takes `20261208`.
+    try:
+        ok = dt.date.fromisoformat(args.date).isoformat() == args.date
+    except ValueError:
+        ok = False
+    if not ok:
+        ap.error(f"date {args.date!r}: want YYYY-MM-DD, zero-padded")
 
     import fullrun
     sm, qd = labels(args.date, args.dataset)

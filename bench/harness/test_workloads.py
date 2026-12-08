@@ -3303,6 +3303,35 @@ class NightrunTests(unittest.TestCase):
                          ("sm-dbp1m-perf-1001", "qd-dbp1m-perf-1001"))
         self.assertEqual(self.n.family("glove-100"), "glove-100-perf")
 
+    def test_a_date_that_would_mislabel_the_night_is_refused(self):
+        """`labels` slices the string: `2026-12-8` made `sm-sift-perf-128`."""
+        for bad in ("2026-12-8", "20261208", "2026-13-01"):
+            with self.assertRaises(SystemExit, msg=bad), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.n.main([bad, "sift1m"], root=self.root)
+            self.assertIn("YYYY-MM-DD", err.getvalue())
+
+    def _analyse(self, night, stream_lines, rc=0):
+        def run(cmd, stdout=None, **_k):
+            stdout.write("".join(json.dumps(e) + "\n" for e in stream_lines))
+            return mock.Mock(returncode=rc)
+        logged = []
+        with mock.patch.object(self.n.shutil, "which", return_value="/x/claude"), \
+                mock.patch.object(self.n.subprocess, "run", run):
+            self.n.analyse(self.root, night, "sift1m", "sm", "qd", None, logged.append)
+        return logged
+
+    def test_a_failed_analysis_redo_keeps_the_analysis_there(self):
+        night = self.root / "bench/results/night-20261112-sift1m"
+        night.mkdir(parents=True)
+        (night / "analysis.md").write_text("the first analysis\n")
+        logged = self._analyse(night, [{"type": "error"}], rc=1)
+        self.assertEqual((night / "analysis.md").read_text(), "the first analysis\n")
+        self.assertIn("left as it was", logged[-1])
+        self._analyse(night, [{"type": "result", "result": "the redo\n"}])
+        self.assertEqual((night / "analysis.md").read_text(), "the redo\n")
+        self.assertEqual(sorted(p.name for p in night.glob("*.tmp")), [])
+
     def test_a_second_run_of_one_night_refuses_rather_than_sharing_a_log(self):
         """A failed launch's analysis was still running when its directory was
         removed and a second launch recreated it, so a stray "analysis exited 0"
