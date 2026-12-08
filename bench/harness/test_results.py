@@ -1465,6 +1465,33 @@ class ResultsSinkTests(unittest.TestCase):
         self.assertEqual(got, {"W12-sel1": 1.0, "W12-sel10": 0.99},
                          "each grade joins its own sweep, not the other's")
 
+    def test_the_sink_joins_recall_on_the_reports_key(self):
+        """`recall_for` read the collection and `recall_joinable` off the row
+        alone, while `compare.recall_key_of` falls back to §4's table for the
+        collection and ANDs the table's joinability: a row with no
+        `collection` was refused by the sink and joined by the report, and a
+        row the table marks unjoinable was joined by the sink."""
+        import contextlib
+        import io
+        res = self.res
+        root = Path(self.tmp.name)
+        w3 = _row("W3", 4000.0, ef=128)
+        del w3["collection"]
+        # W11 mutates bench2; the row says joinable, the table says not.
+        w11 = _row("W11", 1200.0, ef=128, collection="bench2", recall_joinable=True)
+        d = self._sift_label("arm", [w3, w11])
+        (d / "recall.sift1m.bench2.json").write_text(json.dumps({
+            "collection": "bench2", "dataset": "sift1m", "oversampling": None,
+            "rescore": None, "points": [{"ef": 128, "recall_at_10": 0.98,
+                                         "recall_at_1": 0.99}]}))
+        db = res.connect(":memory:")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            res.ingest_run(db, "arm", root)
+        got = dict(db.execute("SELECT workload, recall_at_10 FROM perf").fetchall())
+        self.assertEqual(got, {"W3": 0.98})
+        self.assertIn("refused by design: W11 on bench2", err.getvalue())
+
     def test_a_w15_row_carries_its_variants_ndcg_into_the_sink(self):
         """`ndcg_at_10` has been a perf column since the schema, and nothing
         filled it: W15 on a judged corpus measures it beside recall@10."""

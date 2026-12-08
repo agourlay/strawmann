@@ -474,7 +474,11 @@ def ingest_run(db, label: str, root: Path) -> int:
     sweeps: dict = {}
 
     def recall_for(r: dict) -> dict | None:
-        coll, ef = r.get("collection"), r.get("ef")
+        # `compare.recall_key_of`, the report's key: a row without a
+        # `collection` falls back to §4's table, and a row the table marks
+        # unjoinable stays so. Read here from the row alone, the sink joined
+        # some rows the report did not, and refused others it joined.
+        coll, ef, joinable = compare.recall_key_of(r, r.get("id", ""))
         # An exhaustive search returns the true neighbours, so its recall@10 is
         # 1.0 by construction — and the construction is checked, not assumed:
         # this row is only ingested at all if its conformance run passed T1,
@@ -487,7 +491,7 @@ def ingest_run(db, label: str, root: Path) -> int:
         # text-relevance run of the row's own k1/b/filter variant.
         if str(r.get("id", "")).startswith("W15"):
             return recall_mod.load_text_recall(label, dataset, r["id"])
-        if not coll or ef is None or not r.get("recall_joinable", True):
+        if not coll or ef is None or not joinable:
             return None
         # W7 searches at oversampling 4; a sweep recorded at 1 is a different
         # search, so the join key carries the row's quantization params — and
@@ -551,9 +555,9 @@ def ingest_run(db, label: str, root: Path) -> int:
             accepted += 1
         except RejectedRow as e:
             rejected += 1
-            refused.append((r["id"], r.get("collection") or "", str(e)))
+            refused.append((r["id"], compare.recall_key_of(r, r["id"])[0] or "", str(e)))
 
-    joinable = {r["id"]: r.get("recall_joinable", True) for r in rows}
+    joinable = {r["id"]: compare.recall_key_of(r, r["id"])[2] for r in rows}
     # The headline is for a refusal the gate caught, not for rows that can
     # never carry recall and say so below ("refused by design").
     caught = [(rid, why) for rid, _c, why in refused if joinable.get(rid, True)]
@@ -568,7 +572,7 @@ def ingest_run(db, label: str, root: Path) -> int:
             print(f"  run the differ with --json bench/results/{label}/conformance.json to "
                   "produce the green row these need", file=sys.stderr)
         without = [(rid, coll) for rid, coll, why in refused if "without recall" in why]
-        # Split by the row's own `recall_joinable`: a row that mutates its
+        # Split by `recall_joinable` (the row's, and §4's): a row that mutates its
         # collection can never have a sweep, and naming it among the rows whose
         # sweep is "not on disk" sent readers of three nights looking for a
         # file that exists (bench2's sweep is on disk; W11 wrote over bench2).
