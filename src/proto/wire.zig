@@ -159,7 +159,11 @@ pub const Reader = struct {
     }
 
     pub fn tag(self: *Reader) Error!Tag {
-        const t = try self.varint32();
+        // A tag is a uint32; truncating a wider varint would alias some huge
+        // field number onto a small, valid one.
+        const v = try self.varint();
+        if (v > std.math.maxInt(u32)) return Error.InvalidFieldNumber;
+        const t: u32 = @intCast(v);
         const field = t >> 3;
         if (field == 0) return Error.InvalidFieldNumber;
         const wt: WireType = @fromBackingInt(@intCast(@as(u3, @truncate(t))));
@@ -435,6 +439,13 @@ test "tag rejects field 0 and proto2 group wire types" {
     const group = [_]u8{(1 << 3) | 3};
     var r2 = Reader.init(&group);
     try std.testing.expectError(Error.InvalidWireType, r2.tag());
+}
+
+test "tag rejects a varint wider than 32 bits" {
+    // 2^32 | (1 << 3): its low 32 bits read as field 1, varint.
+    const wide = [_]u8{ 0x88, 0x80, 0x80, 0x80, 0x10 };
+    var r = Reader.init(&wide);
+    try std.testing.expectError(Error.InvalidFieldNumber, r.tag());
 }
 
 test "skip advances past every wire type" {
