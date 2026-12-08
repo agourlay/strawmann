@@ -129,8 +129,7 @@ def steps() -> list[Step]:
         Step("readme-table-current", "the generated tables in README.md and "
                                      "docs/comparison-<dataset>.md must match the measured "
                                      "results, not a transcription of them",
-             [str(ROOT / "bench/harness/compare.py"), "strawmann", "qdrant",
-              "--check-readme"]),
+             [str(ROOT / "bench/harness/compare.py"), "--check-published"]),
 
         # The stdlib half of the harness has unit tests that need no engine,
         # dataset or measured results: the recall-equality rule on ratios, the

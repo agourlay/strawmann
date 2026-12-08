@@ -2618,7 +2618,7 @@ def readme_is_current(blocks: dict[str, str], have_results: bool,
         current = s.split(begin, 1)[1].split(end, 1)[0].strip()
         if current != blocks[kind].strip():
             print(f"{name}'s {kind} table is stale.", file=sys.stderr)
-            print("Run: bench/harness/compare.py strawmann qdrant --write-readme",
+            print(f"Run: bench/harness/compare.py {a_label} {b_label} --write-readme",
                   file=sys.stderr)
             problems += 1
             continue
@@ -2649,6 +2649,58 @@ def readme_is_current(blocks: dict[str, str], have_results: bool,
 
 
 
+#: A published report's file name, as `fullrun` copies it into docs/reports/:
+#: `report-<dataset>-<sm label>-vs-<qd label>-<YYYY-MM-DD-HHMM>.html`.
+PUBLISHED_REPORT = re.compile(
+    r"^report-(?P<dataset>.+?)-(?P<a>sm-.+)-vs-(?P<b>qd-.+)-(?P<at>\d{4}-\d{2}-\d{2}-\d{4})\.html$")
+
+
+def published_pairs(reports: Path) -> list[tuple[str, str]]:
+    """The label pair behind each dataset's newest published report.
+
+    The gate used to check the labels `strawmann` and `qdrant`, which no run
+    has written since labels became per corpus: it printed "no measured
+    results" and passed on every host, checking nothing.
+    """
+    newest: dict[str, tuple[str, str, str]] = {}
+    for f in sorted(reports.glob("report-*.html")):
+        m = PUBLISHED_REPORT.match(f.name)
+        if m and m["at"] >= newest.get(m["dataset"], ("",))[0]:
+            newest[m["dataset"]] = (m["at"], m["a"], m["b"])
+    return [(a, b) for _at, a, b in (newest[d] for d in sorted(newest))]
+
+
+def use_context_of(a_label: str) -> None:
+    """The context the rows were measured under, not the shell's."""
+    import workloads
+    with contextlib.suppress(OSError, json.JSONDecodeError):
+        workloads.use_run_context(json.loads(
+            (ROOT / "bench/results" / a_label / "run.json").read_text()).get("harness"))
+
+
+def check_pair(a_label: str, b_label: str) -> int:
+    """`--check-readme` for one pair: its generated blocks against the docs.
+    Lenient loading: a stale or unlicensed set is reported, not fatal."""
+    use_context_of(a_label)
+    a, b = load(a_label, False), load(b_label, False)
+    blocks = blocks_for(a_label, b_label, a, b)
+    dataset = dataset_of(a_label) or dataset_of(b_label) or "sift1m"
+    return readme_is_current(blocks, bool(a) and bool(b), a_label, b_label, dataset)
+
+
+def check_published(reports: Path) -> int:
+    """`--check-published`: `--check-readme` for every published pair."""
+    pairs = published_pairs(reports)
+    if not pairs:
+        print(f"no published report under {reports}", file=sys.stderr)
+        return 1
+    rc = 0
+    for a_label, b_label in pairs:
+        print(f"== {a_label} vs {b_label}")
+        rc = max(rc, check_pair(a_label, b_label))
+    return rc
+
+
 def main(argv: list[str]) -> int:
     # argparse, like the rest of the harness. Flags used to be collected into a
     # set and anything unrecognised dropped, so a misspelt `--write-readmee`
@@ -2656,36 +2708,40 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         prog="compare.py", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("a_label")
-    ap.add_argument("b_label")
+    ap.add_argument("a_label", nargs="?")
+    ap.add_argument("b_label", nargs="?")
     out = ap.add_mutually_exclusive_group()
     out.add_argument("--readme", action="store_true",
                      help="print the generated blocks instead of the full table")
     out.add_argument("--write-readme", action="store_true",
                      help="splice them into README.md and the per-dataset document")
     out.add_argument("--check-readme", action="store_true",
-                     help="gate step: fail if a generated block is stale")
+                     help="fail if a generated block is stale")
+    out.add_argument("--check-published", action="store_true",
+                     help="gate step: --check-readme for every pair in docs/reports/, "
+                          "no labels")
     try:
         args = ap.parse_args(argv[1:])
+        if args.check_published:
+            if args.a_label or args.b_label:
+                ap.error("--check-published takes no labels")
+            return check_published(ROOT / "docs/reports")
+        if not (args.a_label and args.b_label):
+            ap.error("two labels are required")
     except SystemExit as e:
         return int(e.code or 0)
 
     a_label, b_label = args.a_label, args.b_label
-    # The context the rows were measured under, not the shell's.
-    import workloads
-    with contextlib.suppress(OSError, json.JSONDecodeError):
-        workloads.use_run_context(json.loads(
-            (ROOT / "bench/results" / a_label / "run.json").read_text()).get("harness"))
-    lenient = args.check_readme
-    a, b = load(a_label, not lenient), load(b_label, not lenient)
+    if args.check_readme:
+        return check_pair(a_label, b_label)
+    use_context_of(a_label)
+    a, b = load(a_label, True), load(b_label, True)
 
-    if args.readme or args.write_readme or args.check_readme:
+    if args.readme or args.write_readme:
         blocks = blocks_for(a_label, b_label, a, b)
         dataset = dataset_of(a_label) or dataset_of(b_label) or "sift1m"
         if args.write_readme:
             return splice_readme(blocks, dataset)
-        if args.check_readme:
-            return readme_is_current(blocks, bool(a) and bool(b), a_label, b_label, dataset)
         print(blocks["compare-table"])
         print()
         print(blocks["compare-full"])

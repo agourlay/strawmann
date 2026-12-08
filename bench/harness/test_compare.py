@@ -2765,3 +2765,35 @@ class DatasetTestsNoteTests(unittest.TestCase):
         import report
         self.assertIn("own conditions", report.CAVEATS["W16-ef128"])
         self.assertIn("W16-upload", report.UPLOAD_ROWS)
+
+
+class PublishedPairsTests(unittest.TestCase):
+    """The README gate checks the pairs docs/reports/ publishes, not two label
+    names no run writes any more."""
+
+    def test_newest_report_per_dataset_names_the_pair(self):
+        import compare
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name in (
+                "report-laion-small-clip-sm-laion-perf-1102-vs-qd-laion-perf-1102-2026-11-02-0100.html",
+                "report-laion-small-clip-sm-laion-perf-1130-vs-qd-laion-perf-1130-2026-12-01-0524.html",
+                "report-sift1m-sm-sift-perf-1201-vs-qd-sift-perf-1201-2026-12-01-1730.html",
+                "README.md",
+            ):
+                (d / name).write_text("")
+            self.assertEqual(compare.published_pairs(d), [
+                ("sm-laion-perf-1130", "qd-laion-perf-1130"),
+                ("sm-sift-perf-1201", "qd-sift-perf-1201"),
+            ])
+
+    def test_no_published_report_fails_the_gate(self):
+        import compare
+        with tempfile.TemporaryDirectory() as tmp, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(compare.check_published(Path(tmp)), 1)
+
+    def test_check_published_takes_no_labels(self):
+        import compare
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertNotEqual(compare.main(["compare.py", "a", "b", "--check-published"]), 0)
