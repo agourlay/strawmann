@@ -2741,7 +2741,14 @@ fn drainChunk(coll: *Collection, threads: usize) bool {
     coll.drain_to.store(to, .release);
     coll.write_lock.unlock();
 
-    build_hnsw.drainLive(coll.alloc, g, scorerFor(coll), from, to, threads) catch return false;
+    build_hnsw.drainLive(coll.alloc, g, scorerFor(coll), from, to, threads) catch {
+        // Nothing was published, so the chunk is tail again: an overwrite in
+        // it must not count against the graph (`noteOverwrite`).
+        coll.write_lock.lock();
+        coll.drain_to.store(coll.graph_count.load(.acquire), .release);
+        coll.write_lock.unlock();
+        return false;
+    };
 
     // Published as `insertLive` publishes one node: the graph's count last,
     // with release, so a reader that loads it finds every node below it
@@ -5348,6 +5355,32 @@ test "the drainer leaves a tail past the rebuild ratio to the rebuild" {
     drainTail(&c, 2);
     try testing.expectEqual(@as(usize, 500), c.graph.?.count);
     try testing.expect(!c.drain_running.load(.acquire));
+}
+
+test "a drain that fails gives its chunk back to the tail" {
+    if (build_options.live_insert) return error.SkipZigTest;
+    const dim = 4;
+    var c = try makeCollection(dim, .euclid, 256);
+    defer c.deinit();
+    var v = [_]f32{ 1, 2, 3, 4 };
+    for (0..105) |i| {
+        v[0] = @floatFromInt(i);
+        _ = try c.upsert(.{ .num = i }, &v);
+        if (i == 99) try buildIndex(&c, .serial, 1);
+    }
+    try testing.expect(!needsRebuild(&c));
+    // The drain's first allocation fails.
+    const real = c.alloc;
+    var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    c.alloc = failing.allocator();
+    const drained = drainChunk(&c, 1);
+    c.alloc = real;
+    try testing.expect(!drained);
+    try testing.expectEqual(@as(usize, 100), c.graph_count.load(.acquire));
+    try testing.expectEqual(c.graph_count.load(.acquire), c.drain_to.load(.acquire));
+    // So an overwrite in the chunk it gave up is the tail's business.
+    _ = try c.upsert(.{ .num = 102 }, &v);
+    try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
 }
 
 test "an overwrite of a row being drained counts against the graph" {
