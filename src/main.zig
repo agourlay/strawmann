@@ -598,13 +598,10 @@ pub fn main(init: std.process.Init) !void {
     // and wrap onto the workers' cores when nothing is: with `--workers 8
     // --io-threads 1` on eight cores the I/O thread shares the first worker's,
     // which costs that worker its 14% and buys the other seven a full core.
-    const worker_cpus = pool[0..opts.workers];
-    const spare = n_cpus - opts.workers;
-    const io_cpus = if (spare >= opts.io_threads)
-        pool[opts.workers .. opts.workers + opts.io_threads]
-    else
-        pool[0..opts.io_threads];
-    const io_shares = spare < opts.io_threads;
+    const layout = cpuLayout(pool[0..n_cpus], opts.workers, opts.io_threads);
+    const worker_cpus = layout.workers;
+    const io_cpus = layout.io;
+    const io_shares = layout.io_shares;
 
     // §6.5 builds on "all cores", which means the set this server was given,
     // not the single core of whichever worker happened to handle the upsert
@@ -763,6 +760,43 @@ fn dispatchToWorker(ctx: *anyopaque, req: *const net.server.Request, out: *net.s
         break :blk s;
     };
     return api.handle(@ptrCast(&worker_contexts[slot]), req, out);
+}
+
+const CpuLayout = struct { workers: []const usize, io: []const usize, io_shares: bool };
+
+/// Splits `cpus` (at least `workers` long) between the threads: a CPU per
+/// worker first, then the spare CPUs to the I/O threads, or the workers' when
+/// too few are spare. With fewer CPUs than I/O threads, `io` is shorter than
+/// `io_threads`, and `ioMain` leaves the threads past its end unpinned.
+fn cpuLayout(cpus: []const usize, workers: usize, io_threads: usize) CpuLayout {
+    const spare = cpus.len - workers;
+    if (spare >= io_threads) return .{
+        .workers = cpus[0..workers],
+        .io = cpus[workers..][0..io_threads],
+        .io_shares = false,
+    };
+    return .{
+        .workers = cpus[0..workers],
+        .io = cpus[0..@min(io_threads, cpus.len)],
+        .io_shares = true,
+    };
+}
+
+test "cpuLayout gives I/O threads the spare CPUs, else the workers', never past the list" {
+    const cpus = [_]usize{ 4, 5, 6 };
+    const spare = cpuLayout(&cpus, 2, 1);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 5 }, spare.workers);
+    try std.testing.expectEqualSlices(usize, &.{6}, spare.io);
+    try std.testing.expect(!spare.io_shares);
+
+    const shared = cpuLayout(&cpus, 3, 2);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 5 }, shared.io);
+    try std.testing.expect(shared.io_shares);
+
+    // `--cpus 4-5 --workers 1 --io-threads 4`: only the two listed CPUs.
+    const short = cpuLayout(cpus[0..2], 1, 4);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 5 }, short.io);
+    try std.testing.expect(short.io_shares);
 }
 
 /// Parse a Linux-style CPU list — `4-11`, `0,2,4-6` — into `out`.
