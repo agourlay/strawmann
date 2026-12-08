@@ -1043,17 +1043,26 @@ fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     if (sp.filter_raw != null) return err(req, .unimplemented, "SetPayload selected by filter (only by id list)");
     if (sp.ids_raw == null) return err(req, .invalid_argument, "points_selector is required");
 
+    // Qdrant's `set_payload` (lib/shard/src/update/payload.rs at e58b886f3)
+    // applies the ids in chunks of `PAYLOAD_OP_BATCH_SIZE` = 32, and after a
+    // chunk answers `No point with id ... found` (NOT_FOUND) if any of its
+    // ids was missing: the chunk's existing points keep the new payload, and
+    // later chunks are not applied. Same here.
+    const chunk = 32;
+    var missing = false;
+    var i: usize = 0;
     var it = sp.idIterator();
-    while (it.next() catch |e| return decodeErr(req, e)) |pid| {
+    while (it.next() catch |e| return decodeErr(req, e)) |pid| : (i += 1) {
         const external = toExternalId(pid) orelse
             return err(req, .invalid_argument, "malformed point id");
         const found = coll.setPayload(external, sp.payload_raw orelse &.{}, msg.SetPayloadPoints.payload_field) catch |e| return switch (e) {
             core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
             else => err(req, .internal, "set payload failed"),
         };
-        // Qdrant: `No point with id ... found`, NOT_FOUND.
-        if (!found) return err(req, .not_found, "point not found");
+        if (!found) missing = true;
+        if (missing and i % chunk == chunk - 1) return err(req, .not_found, "point not found");
     }
+    if (missing) return err(req, .not_found, "point not found");
     return writeOperationResponse(req, out, coll, if (sp.wait) .completed else .acknowledged);
 }
 

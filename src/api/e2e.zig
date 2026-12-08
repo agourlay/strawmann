@@ -4076,6 +4076,34 @@ test "e2e: SetPayload merges keys, and a filter sees the merged value" {
     }
     const missing = try c.call("/qdrant.Points/SetPayload", w2.written(), &out);
     try testing.expectEqual(grpc.Status.not_found, missing.status);
+
+    // As Qdrant's chunks of 32: a missing id fails the request after its
+    // chunk's existing points took the payload, and later chunks are not
+    // applied. Ids 99 (missing), then 0 thirty-one times, then 1.
+    var w3 = wire.Writer.init(&req_buf);
+    try w3.writeStringField(1, "sp");
+    try w3.writeBoolField(2, true);
+    try writePayloadEntry(&w3, "a", "yyy");
+    {
+        const sel = try w3.beginNested(5, 2);
+        const list = try w3.beginNested(1, 2);
+        for (0..33) |k| {
+            const pid = try w3.beginNested(1, 2);
+            try w3.writeVarintFieldAlways(1, if (k == 0) 99 else if (k < 32) 0 else 1);
+            try w3.endNested(pid);
+        }
+        try w3.endNested(list);
+        try w3.endNested(sel);
+    }
+    const partial = try c.call("/qdrant.Points/SetPayload", w3.written(), &out);
+    try testing.expectEqual(grpc.Status.not_found, partial.status);
+    const pq = try c.call("/qdrant.Points/QueryBatch", try buildFilteredQuery(&req_buf, "sp", &q, .{
+        .with_payload = true,
+        .filter = .{ .keyword = "yyy" },
+    }), &out);
+    try testing.expectEqual(grpc.Status.ok, pq.status);
+    try testing.expectEqual(@as(usize, 1), try readFirstBatchPayloads(pq.body, &pts));
+    try testing.expectEqual(@as(u64, 0), pts[0].id);
 }
 
 test "e2e: filter constructs outside the keyword/integer match are refused by name" {
