@@ -322,6 +322,19 @@ def survey(d: Dataset, root: Path, check_digest: bool = True) -> list[FileState]
     return out
 
 
+def to_fetch(states: list[FileState], root: Path) -> list[File]:
+    """The files `fetch` must transfer, with any wrong-digest file removed.
+
+    A file of the right size and the wrong digest has to go first: `curl
+    --continue-at -` resumes from its full length, fetches nothing, and the
+    digest fails again on every run.
+    """
+    for s in states:
+        if s.wrong_digest:
+            s.file.local(root).unlink(missing_ok=True)
+    return [s.file for s in states if not s.present]
+
+
 # --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
@@ -579,7 +592,7 @@ def cmd_fetch(args) -> int:
         if d.status != "available":
             continue
         total += d.total_bytes
-        todo += [s.file for s in survey(d, DATA_ROOT) if not s.present]
+        todo += to_fetch(survey(d, DATA_ROOT), DATA_ROOT)
     if not todo:
         print(f"all {human(total)} present and verified")
         return 0
@@ -977,6 +990,16 @@ def cmd_self_test(args) -> int:
         # broke. `inventory` has to carry it separately or the row reads clean.
         row = inventory([d], root, check_digest=False)[0]
         assert row["stale_links"] == 1, "inventory carries it to the doctor"
+
+        # Right size, wrong digest: removed before the transfer, or curl's
+        # resume would fetch nothing. A good file is left alone.
+        good, bad = (File("one", n, "", 4, "0" * 64) for n in ("good", "bad"))
+        (root / "one" / "good").write_bytes(b"g" * 4)
+        (root / "one" / "bad").write_bytes(b"b" * 4)
+        todo = to_fetch([FileState(good, True, False), FileState(bad, False, True)], root)
+        assert todo == [bad], "only the corrupt file is fetched"
+        assert not bad.local(root).exists(), "and it is gone before curl sees it"
+        assert good.local(root).exists(), "a present file is not touched"
 
     # The descriptor itself: `check.py` calls this the consistency gate, so the
     # claims it makes about every entry are asserted rather than assumed.
