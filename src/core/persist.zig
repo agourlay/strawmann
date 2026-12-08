@@ -24,7 +24,6 @@ const ExternalId = ids.ExternalId;
 /// refactor was meant to avoid creating.
 const makeCollection = collection.makeCollection;
 const buildIndex = collection.buildIndex;
-const quantize = collection.quantize;
 const scroll_mod = @import("scroll.zig");
 const payload_mod = @import("payload.zig");
 const wire = @import("../proto/wire.zig");
@@ -1072,7 +1071,7 @@ test "a quantized collection is refused by save rather than reloaded as fp32" {
     var q_buf: [128]u8 = undefined;
     const q_dir = storage.testPath(&q_buf, "quant-refused");
     try testing.expectError(error.QuantizedNotPersisted, save(&c, q_dir));
-    try quantize(&c, .scalar);
+    try buildIndex(&c, .serial, 1);
     try testing.expectError(error.QuantizedNotPersisted, save(&c, q_dir));
 }
 
@@ -1266,22 +1265,6 @@ test "a rebuild retires the old graph rather than freeing it under a search" {
     var out = heap.TopK.init(&buf, 10);
     search(&c, c.space.rowConst(3), 64, .approximate, &scratch, &out);
     try testing.expectEqual(@as(usize, 10), out.finish().len);
-}
-
-test "a re-quantize retires the old store" {
-    const dim = 16;
-    var c = try makeCollection(dim, .dot, 256);
-    defer c.deinit();
-    var prng = std.Random.DefaultPrng.init(0xf2f2);
-    const rnd = prng.random();
-    try tu.upsertRandom(&c, rnd, dim, 0, 100);
-
-    try quantize(&c, .scalar);
-    try testing.expectEqual(@as(usize, 0), c.retired_quant.items.len);
-    try quantize(&c, .{ .binary = .one });
-    try testing.expectEqual(@as(usize, 1), c.retired_quant.items.len);
-    // The live store is the new one.
-    try testing.expect(c.quant.load(.acquire).?.* == .binary);
 }
 
 test "§12 scroll pages through id order, not arrival order" {

@@ -380,7 +380,7 @@ pub const VectorSpace = struct {
     /// comment cannot prevent.
     ///
     /// Not covered by `beginInPlace`'s drain: the callers are the build
-    /// thread (`quantize`), which holds no `SearchGuard`, so the first
+    /// thread (`buildQuantStore`), which holds no `SearchGuard`, so the first
     /// overwrite can land while this is mid-row with the flag unobserved.
     /// That torn row is harmless here, and only here: it went on
     /// `overwrite_log`, and `buildIndex` re-encodes every logged row from
@@ -505,7 +505,7 @@ pub const Collection = struct {
     ///
     /// A pointer, published atomically, rather than the `Store` by value it
     /// used to be. `Store` is a tagged union several words wide, and
-    /// `quantize` assigned it whole while `searchQuantized` read it whole from
+    /// the build assigned it whole while `searchQuantized` read it whole from
     /// another thread with no lock between them, so a reader could observe
     /// the new tag with the old payload (or half of each): a `.scalar` tag
     /// over a `.binary` codes slice, dereferenced as scalar codes. A pointer
@@ -1059,7 +1059,7 @@ pub const Collection = struct {
 /// the write already holds. A concurrent stage-1 read of the row being
 /// re-encoded may see a mixed code and mis-score that one candidate for that
 /// one query; it can never see freed memory, since the store is only ever
-/// replaced by `quantize`, which retires rather than frees.
+/// replaced by `publishQuantStore`, which retires rather than frees.
 ///
 /// Held under `SearchGuard` for the same reason `search` is: this thread
 /// holds the write lock, not the guard, and `reclaimRetired` frees a retired
@@ -1081,8 +1081,9 @@ fn noteOverwrite(self: *Collection, offset: u32, vec: []const f32) void {
     defer guard.end();
     if (self.quant.load(.acquire)) |store| {
         store.encodeRow(offset, vec);
-        // `quantize` swaps the store under the write lock this thread holds,
-        // so the store just written is still the published one: it was not
+        // `publishQuantStore` swaps the store under the write lock this
+        // thread holds, so the store just written is still the published one:
+        // it was not
         // retired under this write, let alone freed.
         std.debug.assert(self.quant.load(.acquire) == store);
     }
@@ -2150,8 +2151,8 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // A failure here fails the build, like every other allocation in it: the
     // `catch {}` that used to sit here published the graph over the codes of
     // the *previous* build, zero for every row appended since, on a
-    // collection that told its client it was quantized. `quantize` publishes
-    // nothing on error, so the previous store stays served, the errdefers
+    // collection that told its client it was quantized. `buildQuantStore`
+    // publishes nothing on error, so the previous store stays served, the errdefers
     // above drop the graph and close the log, and the caller
     // (`ensureIndexBuilding`) returns the collection to `.absent` for the
     // next poll to retry. Built here and published with the graph below.
@@ -2202,8 +2203,8 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // The lock is what closes the read-to-publish window. An overwrite that
     // landed after the builder read its row is in the graph and (until here)
     // in the codes at the row's *old* position, and `noteOverwrite` encoded
-    // it into the store that was current at the time, which `quantize` has
-    // just retired. Every such row is on `overwrite_log`, so: re-encode it
+    // it into the store that was current at the time, which
+    // `publishQuantStore` has just retired. Every such row is on `overwrite_log`, so: re-encode it
     // into the store about to be served, and count it as pending for the
     // graph about to be served, exactly as an overwrite after publish would
     // be counted. Nothing can be added to the log while the lock is held, so
@@ -2287,27 +2288,17 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     _ = reclaimRetired(coll);
 }
 
-/// What `quantize` hands the builder: the collection, plus one row of scratch
-/// to widen into. Single-threaded by construction, since `quantize` runs
-/// inside the build lock.
+/// What `buildQuantStore` hands the builder: the collection, plus one row of
+/// scratch to widen into. Single-threaded by construction, since the build
+/// runs inside the build lock.
 const SourceCtx = struct {
     coll: *const Collection,
     scratch: []f32,
 };
 
-/// Attach a quantized store to the collection, training on what is ingested.
-pub fn quantize(coll: *Collection, mode: quant_mod.Mode) !void {
-    return quantizeWith(coll, mode, 1);
-}
-
-/// `quantize` with `threads` for the parts of the build that parallelise
-/// without changing the store (PQ training and encoding, `quantized.
-/// BuildOptions.threads`). The index build passes its own thread count.
-pub fn quantizeWith(coll: *Collection, mode: quant_mod.Mode, threads: usize) !void {
-    try publishQuantStore(coll, try buildQuantStore(coll, mode, threads));
-}
-
-/// Train and encode a store from the arena, publishing nothing.
+/// Train and encode a store from the arena, publishing nothing. `threads`
+/// is for the parts of the build that parallelise without changing the
+/// store (PQ training and encoding, `quantized.BuildOptions.threads`).
 fn buildQuantStore(coll: *Collection, mode: quant_mod.Mode, threads: usize) !quantized.Store {
     // Quantization trains and encodes from fp32. On a narrow collection that
     // means widening each row into scratch: quantizing an already-narrow store
@@ -2347,22 +2338,10 @@ fn buildQuantStore(coll: *Collection, mode: quant_mod.Mode, threads: usize) !qua
 fn publishQuantStore(coll: *Collection, store_in: quantized.Store) !void {
     var store = store_in;
     errdefer store.deinit(coll.alloc);
-
-    // A `.none` store (mode `.none`) is published as *no* store, so
+    // `buildIndex` builds a store only for a mode other than `.none`, so
     // `choosePath` never sends a query down the quantized path to score
     // against nothing.
-    if (store == .none) {
-        coll.write_lock.lock();
-        defer coll.write_lock.unlock();
-        if (coll.quant.swap(null, .seq_cst)) |old| {
-            coll.retired_quant.append(coll.alloc, old) catch |e| {
-                // Unreachable in practice, capacity was reserved below on the
-                // last publish; kept alive rather than freed under a reader.
-                std.log.warn("retire quantized store: {t}; leaking it", .{e});
-            };
-        }
-        return;
-    }
+    std.debug.assert(store != .none);
 
     // Reserve the retire slot *before* publishing, so the publish cannot fail
     // halfway: swapping in the new store and then failing to record the old
@@ -4711,13 +4690,15 @@ test "the quantized store is published as one pointer and retired, never freed, 
     const rnd = prng.random();
     try tu.upsertRandom(&c, rnd, 8, 0, 200);
     try testing.expect(c.quant.load(.acquire) == null);
-    try quantize(&c, .scalar);
+    c.quant_mode = .scalar;
+    try buildIndex(&c, .serial, 1);
     const first = c.quant.load(.acquire).?;
     try testing.expect(first.* == .scalar);
 
     // A reader that loaded `first` and is still scoring against it.
     const guard = SearchGuard.begin(&c);
-    try quantize(&c, .{ .binary = .one });
+    c.quant_mode = .{ .binary = .one };
+    try buildIndex(&c, .serial, 1);
     const second = c.quant.load(.acquire).?;
     try testing.expect(second != first);
     try testing.expect(second.* == .binary);
@@ -4727,7 +4708,8 @@ test "the quantized store is published as one pointer and retired, never freed, 
     try testing.expect(first.* == .scalar);
     try testing.expectEqual(@as(usize, 0), reclaimRetired(&c));
     guard.end();
-    try testing.expectEqual(@as(usize, 1), reclaimRetired(&c));
+    // The store and the graph retired with it.
+    try testing.expectEqual(@as(usize, 2), reclaimRetired(&c));
 }
 
 test "an overwrite in the builder's read-to-publish window lands in the published codes and counter" {

@@ -18,7 +18,6 @@ const makeCollection = collection.makeCollection;
 const buildIndex = collection.buildIndex;
 const search = collection.search;
 const bruteForce = collection.bruteForce;
-const quantize = collection.quantize;
 const quantized = @import("quantized.zig");
 const quant_mod = @import("../quant/quant.zig");
 const heap = @import("../index/heap.zig");
@@ -140,7 +139,7 @@ pub fn searchQuantized(
         // or a request that ignores it, the ordinary path.
         .brute, .graph => null,
     } orelse {
-        // Also a `quantize` that unpublished after `choosePath` saw a store.
+        // Also a store unpublished after `choosePath` saw one.
         // The fp32 path answers the same question, with the filter and the
         // exact scan's gate it applies everywhere else.
         collection.searchFiltered(coll, query, ef, .approximate, hnsw_scratch, req.filter, out);
@@ -360,8 +359,8 @@ const TwoStage = struct {
         errdefer self.c.deinit();
         self.prng = std.Random.DefaultPrng.init(o.seed);
         try tu.upsertRandom(&self.c, self.prng.random(), dim, 0, o.n);
+        self.c.quant_mode = o.mode;
         try buildIndex(&self.c, .serial, 1);
-        try quantize(&self.c, o.mode);
         self.hs = try hnsw.Index.Scratch.init(testing.allocator, o.capacity, o.pool);
         errdefer self.hs.deinit(testing.allocator);
         self.qs = try quantized.QueryScratch.init(testing.allocator, dim, o.pool);
@@ -627,8 +626,8 @@ test "points written after the build are found on the quantized path too" {
             for (&v) |*x| x.* = rnd.floatNorm(f32) * 0.1;
             _ = try c.upsert(.{ .num = i }, &v);
         }
+        c.quant_mode = mode;
         try buildIndex(&c, .serial, 1);
-        try quantize(&c, mode);
 
         // A tail well under `rebuild_ratio`, so the collection stays `.ready`
         // and the quantized traversal is still the chosen path.
