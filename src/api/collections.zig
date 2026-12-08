@@ -347,14 +347,8 @@ fn collectionStatus(s: core.collection.Status) msg.CollectionStatus {
     };
 }
 
-/// §2: "**`optimizer_status` must be present and `Ok`** in `CollectionInfo`,
-/// and `points_count` / `indexed_vectors_count` should be truthful, several
-/// bfb code paths and human eyeballs read them."
-///
-/// `CollectionInfo { CollectionStatus status = 1; OptimizerStatus optimizer_status = 2;
-///                   uint64 vectors_count = 3; uint64 segments_count = 4;
-///                   CollectionConfig config = 5; map payload_schema = 6;
-///                   uint64 points_count = 7; uint64 indexed_vectors_count = 8; }`
+/// The `payload_schema` entries of a `CollectionInfo` (field 8), one per
+/// field index.
 fn writePayloadSchema(w: *wire.Writer, coll: *core.Collection) wire.Writer.Error!void {
     coll.payload.lockFields();
     defer coll.payload.unlockFields();
@@ -369,6 +363,15 @@ fn writePayloadSchema(w: *wire.Writer, coll: *core.Collection) wire.Writer.Error
     }
 }
 
+/// §2: "**`optimizer_status` must be present and `Ok`** in `CollectionInfo`,
+/// and `points_count` / `indexed_vectors_count` should be truthful, several
+/// bfb code paths and human eyeballs read them."
+///
+/// `CollectionInfo { CollectionStatus status = 1; OptimizerStatus optimizer_status = 2;
+///                   uint64 segments_count = 4; CollectionConfig config = 7;
+///                   map payload_schema = 8; optional uint64 points_count = 9;
+///                   optional uint64 indexed_vectors_count = 10; }` (3, 5 and 6
+/// reserved; collections.proto at Qdrant e58b886f3).
 pub fn getCollectionInfo(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     var r = wire.Reader.init(body);
     const name = readNameOnly(&r) catch |e| return decodeErr(req, e);
@@ -557,11 +560,11 @@ pub const QuantParse = union(enum) {
 
 /// Parse `QuantizationConfig { oneof { ScalarQuantization scalar = 1;
 ///                                      ProductQuantization product = 2;
-///                                      BinaryQuantization binary = 3; } }`.
+///                                      BinaryQuantization binary = 3;
+///                                      TurboQuantization turbo = 4; } }`.
 ///
-/// §6.7: "Match bfb's flags, minus the Qdrant-proprietary `turbo*` variants
-/// (return a clear error; document the exclusion so nobody accidentally
-/// compares against them)."
+/// `TurboQuantization turbo = 4` too: §6.7 first excluded the `turbo*`
+/// variants, and they are in scope since 2026-09-30 (decisions.md).
 ///
 /// Every sub-message field is read rather than skipped, because each one that
 /// is skipped is a knob a client can turn without the engine noticing (§1's
@@ -694,7 +697,3 @@ fn parseQuantizationConfig(raw: []const u8) QuantParse {
 fn malformedQuant(why: []const u8) QuantParse {
     return .{ .rejected = .{ .status = .invalid_argument, .why = why } };
 }
-
-// =========================================================================
-// qdrant.Points/Upsert
-// =========================================================================

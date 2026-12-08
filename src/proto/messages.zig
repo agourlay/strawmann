@@ -7,7 +7,7 @@
 //! is a switch over field tags with no indirection."
 //!
 //! Field numbers below are transcribed from the Qdrant 1.19 `.proto` files
-//! (vendored under `proto/` for reference, deliberately not compiled). Getting
+//! (read from Qdrant's source, not vendored and not compiled). Getting
 //! one wrong is a silent wire incompatibility, so each struct carries the
 //! numbers as comments beside the fields and `T0` of §8.5 checks the resulting
 //! bytes against a real Qdrant response.
@@ -1766,8 +1766,9 @@ pub const HnswConfigDiff = struct {
                 //     which is `--build-threads` here (a server flag, not a
                 //     per-collection one) and does not change what a query
                 //     returns;
-                //   6 `payload_m`: M for the per-payload-block graphs, and
-                //     there are no payloads (§2 phase 2, unbuilt), so no such graphs;
+                //   6 `payload_m`: M for the extra links Qdrant builds per
+                //     indexed payload value; filtered search here plans over
+                //     the one graph and builds no such links;
                 //   7 `inline_storage`: whether vectors are stored inline
                 //     with the links, a graph layout knob, and §6.5 fixes the
                 //     layout.

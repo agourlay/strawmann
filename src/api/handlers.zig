@@ -601,13 +601,14 @@ pub const Rpc = enum {
     /// §2 phase 3, "any payload flag without `--skip-field-indices`": the RPC
     /// whose refusal made W12 a row this engine declined.
     points_create_field_index,
+    /// By a list of ids; a filter selector is refused by name.
+    points_delete,
 
     // Listed in §2 against a bfb flag, scheduled for a later phase. These are
     // *deferred*, not refused, and the distinction is what the error message
     // has to convey.
     collections_list,
     collections_update,
-    points_delete,
     points_get,
 
     // §2: "bfb searches via `QueryBatch`, not `Search`", and its table maps
@@ -720,11 +721,12 @@ pub fn ok(req: *const server.Request, body: []const u8) server.Completion {
 /// to work out which call it was.
 ///
 /// It also has to point at the right part of the spec. §2's compatibility table
-/// lists RPCs bfb reaches that are deferred to a later phase, `Points/Scroll`,
-/// `Points/Delete`, `Collections/List`, and those are *scheduled*, not
-/// refused. §1's non-goals are refused outright. Sending a client chasing "§1
-/// non-goals" for a phase-2 RPC is a wrong answer that reads like a right one,
-/// and W13 (scroll) walks straight into it.
+/// lists RPCs bfb reaches that are deferred to a later phase
+/// (`Collections/List`, `Collections/Update`, `Points/Get`; the `deferred`
+/// members of `Rpc`), and those are *scheduled*, not refused. §1's non-goals
+/// are refused outright. Sending a client chasing "§1 non-goals" for a
+/// later-phase RPC is a wrong answer that reads like a right one, and W13
+/// (scroll) walked straight into it while Scroll was deferred.
 fn unimplementedRpc(
     req: *const server.Request,
     path: grpc.Path,
@@ -791,17 +793,6 @@ fn healthCheck(req: *const server.Request, out: *server.ResponseBuf) server.Comp
     return c;
 }
 
-// =========================================================================
-// qdrant.Collections
-// =========================================================================
-
-/// §6.2: "Upsert decode writes **directly into final storage**, the point's
-/// vector lands in `vectors.bin`'s mapped arena, not in an intermediate
-/// `Vec<f32>`."
-///
-/// The one unavoidable copy is the memcpy out of the network frame into the
-/// arena row, which `DenseVector.copyInto` performs. There is no intermediate
-/// list of points and no per-point allocation.
 /// Qdrant's default when a request does not say: rescore on, except for
 /// TurboQuant at 4 bits (`quantized_vectors.rs:198-203`), whose scores it
 /// serves as they are.
@@ -812,6 +803,17 @@ fn defaultRescore(coll: *const core.Collection) bool {
     };
 }
 
+// =========================================================================
+// qdrant.Points/Upsert
+// =========================================================================
+
+/// §6.2: "Upsert decode writes **directly into final storage**, the point's
+/// vector lands in `vectors.bin`'s mapped arena, not in an intermediate
+/// `Vec<f32>`."
+///
+/// The one unavoidable copy is the memcpy out of the network frame into the
+/// arena row, which `DenseVector.copyInto` performs. There is no intermediate
+/// list of points and no per-point allocation.
 fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     var r = wire.Reader.init(body);
     const up = msg.UpsertPoints.decode(&r) catch |e| return decodeErr(req, e);
@@ -1222,10 +1224,11 @@ test "point ids: every UUID spelling Qdrant accepts maps to the same id" {
 
 /// §2: "**`bfb` searches via `QueryBatch`, not `Search`.**"
 ///
-/// M1 answers every query by brute force. §6.5's `exact: true` path and the
-/// default path are therefore the same code here, which is the honest state of
-/// the engine at this milestone rather than a shortcut: `indexed_vectors_count`
-/// reports 0, so a client that checks can tell.
+/// Each query is answered by `searchOne`: the graph, the quantized two-stage
+/// path, or an exact scan (`exact: true`, or a collection under
+/// `full_scan_threshold`). An all-exact batch is gathered into one pass
+/// (`runGatheredExact`); any other batch of several is fanned out over the
+/// workers when the engine's batch fan-out is on, else answered in order.
 fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     var r = wire.Reader.init(body);
     const qb = msg.QueryBatchPoints.decode(&r) catch |e| return decodeErr(req, e);
@@ -2074,44 +2077,16 @@ fn fullScanPreferred(coll: *const core.Collection) bool {
     return coll.count() < fullScanThresholdPoints(coll);
 }
 
-/// Whether to score a filter's matching set outright instead of traversing
-/// the graph under it.
-///
-/// A filtered traversal admits to the result heap and never prunes the
-/// frontier until that heap is *full* (`hnsw.Index.Filter`), so it only stops
-/// early once it has met `ef` admitted points — and it meets them at the
-/// filter's selectivity. Expected nodes visited is therefore `ef / s` for
-/// selectivity `s`, each scoring `m0` neighbours, and below some `s` that
-/// exceeds the graph and the walk visits everything.
-///
-/// Measured, not argued: W12's 200-of-200,000 keyword filter
-/// (s = 0.001) ran at 4.5 qps where a *full fp32 scan* of five times the data
-/// (W9, 1M points) runs at 192 — six million distance computations per query
-/// for a set of 200 points the index had already named. The dispatch had
-/// compared the matching set against `full_scan_threshold`, which is a
-/// statement about unfiltered scans (10 KB is 20 points at d=128) and says
-/// nothing about when a filtered traversal stops working.
-///
-/// So compare the two costs directly, using the *exact* count the index gives
-/// rather than Qdrant's estimate:
-///
-///     plain      = selected
-///     traversal  = (ef / (selected / n)) * m0
-///
-/// and plain wins exactly when `selected² < ef · m0 · n`. At n = 200,000,
-/// ef = 128, m0 = 32 the crossover is a matching set of 28,621: W12's 200
-/// scores directly, and a filter admitting half the collection still
-/// traverses, which is the regime where the heap fills and the traversal is
-/// the cheaper answer.
-///
-/// A filter no posting list answers has no count to compare (`select`
-/// returns null) and is evaluated against the blobs during a traversal; a
-/// selective one degenerates there exactly as this fixes for the indexed
-/// case, which is the cost `docs/spec.md` records for an unindexed filter.
 /// How an indexed filter's query is answered: score the matching set, walk the
 /// graph ACORN-1 style (`hnsw.Index.expandTwoHop`), or walk it scoring every
 /// neighbour.
 pub const FilteredPlan = enum { scan, two_hop, walk };
+
+/// `filteredPlan` prefers the exact scan for a filter admitting fewer than
+/// one point in this many, while the scan costs less than
+/// `selective_scan_bias` times the two-hop walk.
+const selective_scan_below = 20;
+const selective_scan_bias = 3;
 
 /// The plan for a filter the index counted exactly.
 ///
@@ -2135,12 +2110,41 @@ pub const FilteredPlan = enum { scan, two_hop, walk };
 /// at ef 512 is ~21,600), so the scan wins while the matching set is smaller
 /// than that. Below the floor the choice is the one it always was, between
 /// the scan and the plain walk.
-/// `filteredPlan` prefers the exact scan for a filter admitting fewer than
-/// one point in this many, while the scan costs less than
-/// `selective_scan_bias` times the two-hop walk.
-const selective_scan_below = 20;
-const selective_scan_bias = 3;
-
+///
+/// Whether to score a filter's matching set outright instead of traversing
+/// the graph under it.
+///
+/// A filtered traversal admits to the result heap and never prunes the
+/// frontier until that heap is *full* (`hnsw.Index.Filter`), so it only stops
+/// early once it has met `ef` admitted points, and it meets them at the
+/// filter's selectivity. Expected nodes visited is therefore `ef / s` for
+/// selectivity `s`, each scoring `m0` neighbours, and below some `s` that
+/// exceeds the graph and the walk visits everything.
+///
+/// Measured, not argued: W12's 200-of-200,000 keyword filter
+/// (s = 0.001) ran at 4.5 qps where a *full fp32 scan* of five times the data
+/// (W9, 1M points) runs at 192: six million distance computations per query
+/// for a set of 200 points the index had already named. The dispatch had
+/// compared the matching set against `full_scan_threshold`, which is a
+/// statement about unfiltered scans (10 KB is 20 points at d=128) and says
+/// nothing about when a filtered traversal stops working.
+///
+/// So compare the two costs directly, using the *exact* count the index gives
+/// rather than Qdrant's estimate:
+///
+///     plain      = selected
+///     traversal  = (ef / (selected / n)) * m0
+///
+/// and plain wins exactly when `selected² < ef · m0 · n`. At n = 200,000,
+/// ef = 128, m0 = 32 the crossover is a matching set of 28,621: W12's 200
+/// scores directly, and a filter admitting half the collection still
+/// traverses, which is the regime where the heap fills and the traversal is
+/// the cheaper answer.
+///
+/// A filter no posting list answers has no count to compare (`select`
+/// returns null) and is evaluated against the blobs during a traversal; a
+/// selective one degenerates there exactly as this fixes for the indexed
+/// case, which is the cost `docs/spec.md` records for an unindexed filter.
 fn filteredPlan(selected: usize, bound: usize, ef: usize, m0: usize, dim: usize) FilteredPlan {
     const reach = std.math.mul(usize, selected, @max(m0, 1)) catch std.math.maxInt(usize);
     if (reach >= bound) {
