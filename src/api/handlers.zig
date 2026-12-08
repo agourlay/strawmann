@@ -955,8 +955,9 @@ fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const u8,
     };
 
     // Built synchronously, so it is complete whether or not `wait` was
-    // asked; the status says what happened rather than what was asked.
-    return writeOperationResponse(req, out, coll, .completed);
+    // asked; the status reports `wait` as upsert's does, which is what
+    // Qdrant answers (Acknowledged without it).
+    return writeOperationResponse(req, out, coll, if (cf.wait) .completed else .acknowledged);
 }
 
 /// `textIndexOptions`'s answer: the options to build, or the refusal.
@@ -1025,7 +1026,7 @@ fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8, out
             return err(req, .invalid_argument, "malformed point id");
         _ = coll.delete(external);
     }
-    return writeOperationResponse(req, out, coll, .completed);
+    return writeOperationResponse(req, out, coll, if (dp.wait) .completed else .acknowledged);
 }
 
 /// §2 phase 2: `/qdrant.Points/SetPayload`, `--set-payload`. Merges the

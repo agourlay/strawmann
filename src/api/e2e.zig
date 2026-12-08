@@ -2908,6 +2908,56 @@ fn readFirstBatchPayloads(body: []const u8, pts: []PointPayload) !usize {
     return n;
 }
 
+/// `UpdateResult.status` of a `PointsOperationResponse`.
+fn readUpdateStatus(body: []const u8) !u64 {
+    var r = wire.Reader.init(body);
+    _ = try r.tag();
+    var ur = try r.nested();
+    var status: u64 = 0;
+    while (!ur.atEnd()) {
+        const ut = try ur.tag();
+        if (ut.field == 2) status = try ur.varint() else try ur.skip(ut.wire_type);
+    }
+    return status;
+}
+
+test "e2e: Delete and CreateFieldIndex report wait as upsert does, Acknowledged without it" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 12]u8 = undefined;
+    var out: [1 << 12]u8 = undefined;
+
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "ws", 4, 3), &out);
+    for ([_]bool{ false, true }) |wait| {
+        const want: u64 = if (wait) 2 else 1; // Completed, Acknowledged
+
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, "ws");
+        try w.writeBoolField(2, wait);
+        const sel = try w.beginNested(3, 2); // points
+        const ids = try w.beginNested(1, 2); // PointsIdsList
+        const pid = try w.beginNested(1, 2);
+        try w.writeVarintFieldAlways(1, 7);
+        try w.endNested(pid);
+        try w.endNested(ids);
+        try w.endNested(sel);
+        const del = try c.call("/qdrant.Points/Delete", w.written(), &out);
+        try testing.expectEqual(grpc.Status.ok, del.status);
+        try testing.expectEqual(want, try readUpdateStatus(del.body));
+
+        var wf = wire.Writer.init(&req_buf);
+        try wf.writeStringField(1, "ws");
+        try wf.writeBoolField(2, wait);
+        try wf.writeStringField(3, if (wait) "a" else "b");
+        try wf.writeVarintFieldAlways(4, 0);
+        const cf = try c.call("/qdrant.Points/CreateFieldIndex", wf.written(), &out);
+        try testing.expectEqual(grpc.Status.ok, cf.status);
+        try testing.expectEqual(want, try readUpdateStatus(cf.body));
+    }
+}
+
 /// `CreateFieldIndexCollection { collection_name = 1; wait = 2; field_name = 3;
 /// field_type = 4 }`, the call bfb makes before uploading with `-k`.
 fn buildCreateFieldIndex(buf: []u8, name: []const u8, field: []const u8, field_type: u64) ![]const u8 {
