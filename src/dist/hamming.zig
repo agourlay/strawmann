@@ -67,15 +67,6 @@ pub fn Hamming(comptime L: usize) type {
             // vector length.
             return @intCast(common.accumulate(L, 4, V, a, b, Op{}));
         }
-
-        /// Internal similarity for binary quantization: `−hamming`.
-        ///
-        /// Negated so that "higher is better" holds uniformly across every
-        /// kernel in `dist/` and the top-k heap never needs to know which
-        /// encoding produced its scores.
-        pub fn similarity(a: []const u64, b: []const u64) f32 {
-            return -@as(f32, @floatFromInt(call(a, b)));
-        }
     };
 }
 
@@ -219,13 +210,4 @@ test "packSigns then signDotFromHamming reproduces the sign dot product" {
         expect += sx * sy;
     }
     try std.testing.expectEqual(expect, signDotFromHamming(d, native.call(&pa, &pb)));
-}
-
-test "similarity is negated so higher is better" {
-    var a: [4]u64 = @splat(0);
-    var b: [4]u64 = @splat(0);
-    b[0] = 0xff; // 8 bits differ
-    try std.testing.expectEqual(@as(f32, -8.0), native.similarity(&a, &b));
-    try std.testing.expectEqual(@as(f32, 0.0), native.similarity(&a, &a));
-    try std.testing.expect(native.similarity(&a, &a) > native.similarity(&a, &b));
 }

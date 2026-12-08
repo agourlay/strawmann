@@ -14,9 +14,8 @@
 //!    validated mode with its own tolerance, never silently substituted into
 //!    the conformance path."
 //!
-//! So the expansion lives here too, as `EuclidExpanded`, but it is a distinct
-//! type with its own name, its own tolerance, and a doc comment saying what it
-//! costs. It can never be reached by accident from the default path.
+//! So the expansion is not implemented; `reference.zig`'s test quantifies what
+//! it would cost.
 
 const std = @import("std");
 const common = @import("common.zig");
@@ -92,37 +91,6 @@ pub fn Manhattan(comptime L: usize, comptime NACC: usize) type {
 
         pub fn call(a: []const f32, b: []const f32) f32 {
             return -common.accumulate(L, NACC, V, a, b, Op{});
-        }
-    };
-}
-
-/// **Not on the conformance path.** `−(|a|² + |b|² − 2·a·b)`, using a
-/// precomputed `|a|²` for the stored vector.
-///
-/// This turns L2 into a dot product, which matters because it lets the Euclid
-/// path reuse the (VNNI-accelerated, quantization-friendly) dot kernel instead
-/// of needing its own. The cost is catastrophic cancellation for near
-/// neighbours, precisely the vectors a k-NN search cares about, because it
-/// subtracts two large nearly-equal quantities to obtain a small one.
-///
-/// §8.3 permits this "as a separate, separately-validated mode with its own
-/// tolerance". Callers must opt in explicitly and must not compare its output
-/// against Qdrant's Euclid scores under the §8.4 ε calibrated for the direct
-/// form. `reference.zig`'s test quantifies the gap: several orders of magnitude
-/// of relative error on vectors far from the origin but close to each other.
-pub fn EuclidExpanded(comptime L: usize, comptime NACC: usize) type {
-    return struct {
-        pub const lanes = L;
-        pub const accumulators = NACC;
-        pub const on_conformance_path = false;
-
-        const DotK = @import("dot_f32.zig").Dot(L, NACC);
-
-        /// `a_sq` is `Σaᵢ²` for the *query*, `b_sq` for the stored vector -
-        /// normally precomputed once at ingest and kept beside the vector.
-        pub fn call(a: []const f32, b: []const f32, a_sq: f32, b_sq: f32) f32 {
-            @setFloatMode(.optimized);
-            return -(a_sq + b_sq - 2.0 * DotK.call(a, b));
         }
     };
 }
@@ -209,28 +177,4 @@ test "self-distance is zero for euclid and manhattan" {
     for (&v) |*x| x.* = rnd.floatNorm(f32);
     try std.testing.expectEqual(@as(f32, 0.0), euclid_native.call(&v, &v));
     try std.testing.expectEqual(@as(f32, 0.0), manhattan_native.call(&v, &v));
-}
-
-test "EuclidExpanded is off the conformance path and measurably worse" {
-    try std.testing.expect(!EuclidExpanded(8, 8).on_conformance_path);
-
-    // Reproduce §8.3's warning as a number: far from origin, close together.
-    const n = 256;
-    var a: [n]f32 = undefined;
-    var b: [n]f32 = undefined;
-    for (0..n) |i| {
-        a[i] = 500.0 + @as(f32, @floatFromInt(i)) * 0.5;
-        b[i] = a[i] + 0.002;
-    }
-    const a_sq = reference.squaredLength(&a);
-    const b_sq = reference.squaredLength(&b);
-
-    const truth = reference.euclidWide(&a, &b);
-    const direct = euclid_native.call(&a, &b);
-    const expanded = EuclidExpanded(8, 8).call(&a, &b, a_sq, b_sq);
-
-    const err_direct = @abs(@as(f64, direct) - truth) / @abs(truth);
-    const err_expanded = @abs(@as(f64, expanded) - truth) / @abs(truth);
-    try std.testing.expect(err_direct < 1e-4);
-    try std.testing.expect(err_expanded > err_direct * 50.0);
 }

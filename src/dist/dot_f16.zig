@@ -24,9 +24,7 @@
 //! on anything we did wrong.
 //!
 //! Qdrant makes the same choice for the same reason, so matching it is also
-//! what conformance requires. Native f16 accumulation is available behind
-//! `DotF16Native` for the microbenchmark, so the cost of the accuracy can be
-//! quoted rather than assumed.
+//! what conformance requires.
 
 const std = @import("std");
 const common = @import("common.zig");
@@ -150,42 +148,6 @@ pub fn ManhattanF16(comptime L: usize, comptime NACC: usize) type {
     };
 }
 
-/// **Not on the conformance path.** f16 dot with f16 accumulation.
-///
-/// Exists so the microbenchmark can quote the throughput of native AVX512-FP16
-/// accumulation against the accuracy it costs, rather than leaving the
-/// trade-off as an assertion in a comment. See the module doc: at d=768 the
-/// accumulation error consumes essentially the whole significand.
-pub fn DotF16Native(comptime L: usize, comptime NACC: usize) type {
-    return struct {
-        pub const lanes = L;
-        pub const accumulators = NACC;
-        pub const on_conformance_path = false;
-
-        const H = @Vector(L, f16);
-
-        const Op = struct {
-            pub const Total = f16;
-
-            pub inline fn step(_: Op, acc: H, a: *const [L]f16, b: *const [L]f16) H {
-                @setFloatMode(.optimized);
-                const av: H = a.*;
-                const bv: H = b.*;
-                return common.mulAdd(H, av, bv, acc);
-            }
-
-            pub inline fn tail(_: Op, s: f16, x: *const f16, y: *const f16) f16 {
-                @setFloatMode(.optimized);
-                return s + x.* * y.*;
-            }
-        };
-
-        pub fn call(a: []const f16, b: []const f16) f32 {
-            return @floatCast(common.accumulate(L, NACC, H, a, b, Op{}));
-        }
-    };
-}
-
 pub const dot_native = DotF16(common.nativeLanes(f32), common.default_accumulators);
 pub const euclid_native = EuclidF16(common.nativeLanes(f32), common.default_accumulators);
 pub const manhattan_native = ManhattanF16(common.nativeLanes(f32), common.default_accumulators);
@@ -242,35 +204,6 @@ test "f16 self-distance is exactly zero" {
     var v: [768]f16 = undefined;
     for (&v) |*x| x.* = @floatCast(rnd.floatNorm(f32));
     try std.testing.expectEqual(@as(f32, 0.0), euclid_native.call(&v, &v));
-}
-
-test "native f16 accumulation is measurably worse, which is why it is off the path" {
-    // Quantifies the module doc's claim rather than asserting it. At d=1536 the
-    // f16 accumulator should lose several orders of magnitude of relative
-    // accuracy against the f32-accumulating kernel.
-    try std.testing.expect(!DotF16Native(8, 8).on_conformance_path);
-
-    var prng = std.Random.DefaultPrng.init(0xacc);
-    const rnd = prng.random();
-    const d = 1536;
-    var a: [d]f16 = undefined;
-    var b: [d]f16 = undefined;
-    // All-positive inputs so the errors accumulate rather than cancelling,
-    // which is the realistic worst case for a normalised embedding's squared
-    // terms and makes the test deterministic in its verdict.
-    for (&a, &b) |*x, *y| {
-        x.* = @floatCast(@abs(rnd.floatNorm(f32)) + 0.5);
-        y.* = @floatCast(@abs(rnd.floatNorm(f32)) + 0.5);
-    }
-    const truth = refDotF16(&a, &b);
-    const wide_acc = dot_native.call(&a, &b);
-    const narrow_acc = DotF16Native(8, 8).call(&a, &b);
-
-    const err_wide = @abs(@as(f64, wide_acc) - truth) / truth;
-    const err_narrow = @abs(@as(f64, narrow_acc) - truth) / truth;
-
-    try std.testing.expect(err_wide < 1e-5);
-    try std.testing.expect(err_narrow > err_wide * 10.0);
 }
 
 test "f16 manhattan matches a widened scalar reference" {
