@@ -1749,16 +1749,28 @@ pub fn repairUnreachable(alloc: std.mem.Allocator, g: *Graph) !usize {
                 }
             }
             if (placed) break;
-            // Full: evict, but only an edge whose target keeps another.
+            // Full: evict, but only an edge whose target keeps another, and
+            // only if the target is still reached without it. The in-degree
+            // is the cheap filter; it cannot tell that a target's other
+            // in-edge comes from a node reachable only through the target,
+            // so the eviction is tried and the graph flooded again, and
+            // undone if the target was lost. Evictions are rare (a donor
+            // with a free slot or a spare edge comes first), so the floods
+            // are too.
             for (list) |*slot| {
                 const target = slot.*;
-                if (target < n and in_deg[target] > 1) {
-                    in_deg[target] -= 1;
-                    slot.* = orphan;
-                    in_deg[orphan] += 1;
-                    placed = true;
-                    break;
+                if (!(target < n and in_deg[target] > 1)) continue;
+                slot.* = orphan;
+                try reflood(alloc, g, seen, &queue);
+                if (!seen[target]) {
+                    slot.* = target;
+                    try reflood(alloc, g, seen, &queue);
+                    continue;
                 }
+                in_deg[target] -= 1;
+                in_deg[orphan] += 1;
+                placed = true;
+                break;
             }
             if (placed) break;
         }
@@ -1767,6 +1779,15 @@ pub fn repairUnreachable(alloc: std.mem.Allocator, g: *Graph) !usize {
         linked += 1;
     }
     return linked;
+}
+
+/// `seen` recomputed from scratch: the descent's seeds and everything they
+/// reach at level 0.
+fn reflood(alloc: std.mem.Allocator, g: *const Graph, seen: []bool, queue: *std.ArrayList(u32)) !void {
+    @memset(seen, false);
+    queue.clearRetainingCapacity();
+    try descentSeeds(alloc, g, seen, queue);
+    try flood(alloc, g, 0, seen, queue);
 }
 
 /// Nodes reachable at level 0, following out-edges, from every node the
@@ -1832,6 +1853,22 @@ test "repair does not evict a reachable node's only reachable in-edge" {
 
     try testing.expectEqual(@as(usize, 2), try repairUnreachable(testing.allocator, &g));
     try testing.expectEqual(@as(usize, 6), (try reachability(testing.allocator, &g)).reachable);
+}
+
+test "repair does not evict an edge whose target's other in-edge hangs below it" {
+    // m0 = 2. 0 is the entry and full: 0 -> 1, 2. 1's second in-edge comes
+    // from 3, which is reachable only through 1, so in-degree 2 does not mean
+    // 1 survives losing 0 -> 1. Orphan 4 links from 0, which has to evict:
+    // 0 -> 1 strands 1 and 3; 0 -> 2 is safe, since 3 -> 2 still reaches 2.
+    var g = try Graph.init(testing.allocator, .{ .m = 2, .m0 = 2 }, 5);
+    defer g.deinit();
+    g.count = 5;
+    g.entry_point = 0;
+    const lists = [_][]const u32{ &.{ 1, 2 }, &.{3}, &.{}, &.{ 1, 2 }, &.{0} };
+    for (lists, 0..) |l, i| @memcpy(g.level0Slice(@intCast(i))[0..l.len], l);
+
+    try testing.expectEqual(@as(usize, 1), try repairUnreachable(testing.allocator, &g));
+    try testing.expectEqual(@as(usize, 5), (try reachability(testing.allocator, &g)).reachable);
 }
 
 test "almost every node is reachable, not merely out-linked" {
