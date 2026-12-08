@@ -2,7 +2,7 @@ push   rbp
 mov    rbp,rsp
 sub    rsp,0x10
 cmp    rdx,0x40
-jae    1002caf <sm_dot_u8i8+0x5f>
+jae    1002ccf <sm_dot_u8i8+0x5f>
 pxor   xmm0,xmm0
 movdqa XMMWORD PTR [rbp-0x30],xmm0
 xor    ecx,ecx
@@ -20,7 +20,7 @@ xorps  xmm3,xmm3
 pxor   xmm12,xmm12
 pxor   xmm9,xmm9
 pxor   xmm1,xmm1
-jmp    1002fe1 <sm_dot_u8i8+0x391>
+jmp    1003001 <sm_dot_u8i8+0x391>
 pxor   xmm4,xmm4
 xor    eax,eax
 xorps  xmm3,xmm3
@@ -190,7 +190,7 @@ lea    rcx,[rax+0x40]
 sub    rax,0xffffffffffffff80
 cmp    rax,rdx
 mov    rax,rcx
-jbe    1002d10 <sm_dot_u8i8+0xc0>
+jbe    1002d30 <sm_dot_u8i8+0xc0>
 movdqa XMMWORD PTR [rbp-0x10],xmm12
 movaps XMMWORD PTR [rbp-0x20],xmm3
 movdqa xmm3,XMMWORD PTR [rbp-0x30]
@@ -199,9 +199,9 @@ mov    rax,rcx
 or     rax,0x10
 cmp    rax,rdx
 movdqa XMMWORD PTR [rbp-0x80],xmm1
-jbe    1003012 <sm_dot_u8i8+0x3c2>
+jbe    1003032 <sm_dot_u8i8+0x3c2>
 mov    r8,rcx
-jmp    10030be <sm_dot_u8i8+0x46e>
+jmp    10030de <sm_dot_u8i8+0x46e>
 pxor   xmm4,xmm4
 cs nop WORD PTR [rax+rax*1+0x0]
 movdqu xmm1,XMMWORD PTR [rdi+rcx*1]
@@ -237,7 +237,7 @@ lea    r8,[rcx+0x10]
 add    rcx,0x20
 cmp    rcx,rdx
 mov    rcx,r8
-jbe    1003020 <sm_dot_u8i8+0x3d0>
+jbe    1003040 <sm_dot_u8i8+0x3d0>
 movdqa xmm1,XMMWORD PTR [rbp-0x60]
 paddd  xmm1,XMMWORD PTR [rbp-0x40]
 paddd  xmm1,XMMWORD PTR [rbp-0x10]
@@ -262,11 +262,11 @@ paddd  xmm0,xmm1
 movd   eax,xmm0
 mov    rcx,r8
 sub    rcx,rdx
-jae    10031d1 <sm_dot_u8i8+0x581>
+jae    10031f1 <sm_dot_u8i8+0x581>
 mov    r9d,edx
 sub    r9d,r8d
 and    r9d,0x3
-je     100316b <sm_dot_u8i8+0x51b>
+je     100318b <sm_dot_u8i8+0x51b>
 cs nop WORD PTR [rax+rax*1+0x0]
 nop    DWORD PTR [rax+0x0]
 movzx  r10d,BYTE PTR [rdi+r8*1]
@@ -275,9 +275,9 @@ imul   r11d,r10d
 add    eax,r11d
 add    r8,0x1
 add    r9,0xffffffffffffffff
-jne    1003150 <sm_dot_u8i8+0x500>
+jne    1003170 <sm_dot_u8i8+0x500>
 cmp    rcx,0xfffffffffffffffc
-ja     10031d1 <sm_dot_u8i8+0x581>
+ja     10031f1 <sm_dot_u8i8+0x581>
 cs nop WORD PTR [rax+rax*1+0x0]
 nop    DWORD PTR [rax+rax*1+0x0]
 movzx  ecx,BYTE PTR [rdi+r8*1]
@@ -298,7 +298,7 @@ imul   eax,ecx
 add    eax,r10d
 add    r8,0x4
 cmp    rdx,r8
-jne    1003180 <sm_dot_u8i8+0x530>
+jne    10031a0 <sm_dot_u8i8+0x530>
 add    rsp,0x10
 pop    rbp
 ret

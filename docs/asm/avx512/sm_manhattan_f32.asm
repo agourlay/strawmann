@@ -1,89 +1,88 @@
-cmp    rdx,0x80
-jae    1003210 <sm_manhattan_f32+0x30>
-vxorps xmm2,xmm2,xmm2
-xor    ecx,ecx
-vxorps xmm7,xmm7,xmm7
-vxorps xmm1,xmm1,xmm1
-vxorps xmm4,xmm4,xmm4
-vxorps xmm5,xmm5,xmm5
-vxorps xmm6,xmm6,xmm6
-vxorps xmm3,xmm3,xmm3
-vxorps xmm0,xmm0,xmm0
-jmp    1003337 <sm_manhattan_f32+0x157>
-vxorps xmm0,xmm0,xmm0
-xor    eax,eax
-vbroadcastss zmm8,DWORD PTR [rip+0xffffffffffffd1c8]        # 10003e8 <__anon_3724+0x28>
-vxorps xmm3,xmm3,xmm3
-vxorps xmm6,xmm6,xmm6
-vxorps xmm5,xmm5,xmm5
-vxorps xmm4,xmm4,xmm4
-vxorps xmm1,xmm1,xmm1
-vxorps xmm7,xmm7,xmm7
-vxorps xmm2,xmm2,xmm2
-nop    DWORD PTR [rax+0x0]
-vmovups zmm9,ZMMWORD PTR [rdi+rax*4]
-vmovups zmm10,ZMMWORD PTR [rdi+rax*4+0x40]
-vmovups zmm11,ZMMWORD PTR [rdi+rax*4+0x80]
-vmovups zmm12,ZMMWORD PTR [rdi+rax*4+0xc0]
-vsubps zmm9,zmm9,ZMMWORD PTR [rsi+rax*4]
-vandps zmm9,zmm9,zmm8
-vaddps zmm6,zmm9,zmm6
-vsubps zmm9,zmm10,ZMMWORD PTR [rsi+rax*4+0x40]
-vandps zmm9,zmm9,zmm8
-vaddps zmm5,zmm9,zmm5
-vsubps zmm9,zmm11,ZMMWORD PTR [rsi+rax*4+0x80]
-vandps zmm9,zmm9,zmm8
-vsubps zmm10,zmm12,ZMMWORD PTR [rsi+rax*4+0xc0]
-vaddps zmm4,zmm9,zmm4
-vandps zmm9,zmm10,zmm8
-vmovups zmm10,ZMMWORD PTR [rdi+rax*4+0x100]
-vsubps zmm10,zmm10,ZMMWORD PTR [rsi+rax*4+0x100]
-vaddps zmm1,zmm9,zmm1
-vandps zmm9,zmm10,zmm8
-vmovups zmm10,ZMMWORD PTR [rdi+rax*4+0x140]
-vsubps zmm10,zmm10,ZMMWORD PTR [rsi+rax*4+0x140]
-vaddps zmm7,zmm9,zmm7
-vandps zmm9,zmm10,zmm8
-vmovups zmm10,ZMMWORD PTR [rdi+rax*4+0x180]
-vsubps zmm10,zmm10,ZMMWORD PTR [rsi+rax*4+0x180]
-vaddps zmm2,zmm9,zmm2
-vandps zmm9,zmm10,zmm8
-vmovups zmm10,ZMMWORD PTR [rdi+rax*4+0x1c0]
-vsubps zmm10,zmm10,ZMMWORD PTR [rsi+rax*4+0x1c0]
-vaddps zmm3,zmm9,zmm3
-vandps zmm9,zmm10,zmm8
-vaddps zmm0,zmm9,zmm0
-lea    rcx,[rax+0x80]
-add    rax,0x100
-cmp    rax,rdx
-mov    rax,rcx
-jbe    1003240 <sm_manhattan_f32+0x60>
 push   rbp
 mov    rbp,rsp
+cmp    rdx,0x80
+jae    100326f <sm_manhattan_f32+0x6f>
+vxorps xmm2,xmm2,xmm2
+xor    ecx,ecx
+vxorps xmm1,xmm1,xmm1
+vxorps xmm3,xmm3,xmm3
+vxorps xmm0,xmm0,xmm0
 mov    rax,rcx
 or     rax,0x10
 cmp    rax,rdx
-jbe    100334c <sm_manhattan_f32+0x16c>
-mov    rax,rcx
-jmp    100338a <sm_manhattan_f32+0x1aa>
-vbroadcastss zmm8,DWORD PTR [rip+0xffffffffffffd092]        # 10003e8 <__anon_3724+0x28>
-cs nop WORD PTR [rax+rax*1+0x0]
-vmovups zmm9,ZMMWORD PTR [rdi+rcx*4]
-vsubps zmm9,zmm9,ZMMWORD PTR [rsi+rcx*4]
-vandps zmm9,zmm9,zmm8
-vaddps zmm6,zmm9,zmm6
+ja     10033bf <sm_manhattan_f32+0x1bf>
+vbroadcastss zmm4,DWORD PTR [rip+0xffffffffffffd187]        # 10003c0 <__anon_3755+0x28>
+nop    DWORD PTR [rax+0x0]
+vmovups zmm5,ZMMWORD PTR [rdi+rcx*4]
+vsubps zmm5,zmm5,ZMMWORD PTR [rsi+rcx*4]
+vandps zmm5,zmm5,zmm4
+vaddps zmm0,zmm5,zmm0
 lea    rax,[rcx+0x10]
 add    rcx,0x20
 cmp    rcx,rdx
 mov    rcx,rax
-jbe    1003360 <sm_manhattan_f32+0x180>
-vaddps zmm6,zmm7,zmm6
-vaddps zmm2,zmm2,zmm5
-vaddps zmm3,zmm4,zmm3
-vaddps zmm3,zmm3,zmm6
+jbe    1003240 <sm_manhattan_f32+0x40>
+jmp    10033c2 <sm_manhattan_f32+0x1c2>
+vxorps xmm0,xmm0,xmm0
+xor    ecx,ecx
+vbroadcastss zmm3,DWORD PTR [rip+0xffffffffffffd141]        # 10003c0 <__anon_3755+0x28>
+vxorps xmm2,xmm2,xmm2
+vxorps xmm4,xmm4,xmm4
+vxorps xmm5,xmm5,xmm5
+vxorps xmm6,xmm6,xmm6
+vxorps xmm7,xmm7,xmm7
+vxorps xmm1,xmm1,xmm1
+vxorps xmm8,xmm8,xmm8
+nop    DWORD PTR [rax+0x0]
+mov    rax,rcx
+vmovups zmm9,ZMMWORD PTR [rdi+rcx*4]
+vmovups zmm10,ZMMWORD PTR [rdi+rcx*4+0x40]
+vmovups zmm11,ZMMWORD PTR [rdi+rcx*4+0x80]
+vmovups zmm12,ZMMWORD PTR [rdi+rcx*4+0xc0]
+vsubps zmm9,zmm9,ZMMWORD PTR [rsi+rcx*4]
+vandps zmm9,zmm9,zmm3
+vaddps zmm0,zmm9,zmm0
+vsubps zmm9,zmm10,ZMMWORD PTR [rsi+rcx*4+0x40]
+vandps zmm9,zmm9,zmm3
+vaddps zmm5,zmm9,zmm5
+vsubps zmm9,zmm11,ZMMWORD PTR [rsi+rcx*4+0x80]
+vandps zmm9,zmm9,zmm3
+vsubps zmm10,zmm12,ZMMWORD PTR [rsi+rcx*4+0xc0]
+vaddps zmm6,zmm9,zmm6
+vandps zmm9,zmm10,zmm3
+vmovups zmm10,ZMMWORD PTR [rdi+rcx*4+0x100]
+vsubps zmm10,zmm10,ZMMWORD PTR [rsi+rcx*4+0x100]
+vaddps zmm7,zmm9,zmm7
+vandps zmm9,zmm10,zmm3
+vmovups zmm10,ZMMWORD PTR [rdi+rcx*4+0x140]
+vsubps zmm10,zmm10,ZMMWORD PTR [rsi+rcx*4+0x140]
+vaddps zmm1,zmm9,zmm1
+vandps zmm9,zmm10,zmm3
+vmovups zmm10,ZMMWORD PTR [rdi+rcx*4+0x180]
+vsubps zmm10,zmm10,ZMMWORD PTR [rsi+rcx*4+0x180]
+vaddps zmm8,zmm9,zmm8
+vandps zmm9,zmm10,zmm3
+vmovups zmm10,ZMMWORD PTR [rdi+rcx*4+0x1c0]
+vsubps zmm10,zmm10,ZMMWORD PTR [rsi+rcx*4+0x1c0]
+vaddps zmm4,zmm9,zmm4
+vandps zmm9,zmm10,zmm3
+vaddps zmm2,zmm9,zmm2
+add    rcx,0x80
+add    rax,0x100
+cmp    rax,rdx
+jbe    10032a0 <sm_manhattan_f32+0xa0>
+vaddps zmm5,zmm5,zmm8
+vaddps zmm3,zmm6,zmm4
+vaddps zmm2,zmm7,zmm2
+vaddps zmm2,zmm5,zmm2
+mov    rax,rcx
+or     rax,0x10
+cmp    rax,rdx
+jbe    100322f <sm_manhattan_f32+0x2f>
+mov    rax,rcx
 vaddps zmm0,zmm1,zmm0
+vaddps zmm0,zmm3,zmm0
 vaddps zmm0,zmm2,zmm0
-vaddps zmm0,zmm0,zmm3
 vextractf64x4 ymm1,zmm0,0x1
 vaddps zmm0,zmm0,zmm1
 vextractf128 xmm1,ymm0,0x1
@@ -94,12 +93,12 @@ vmovshdup xmm1,xmm0
 vaddss xmm0,xmm0,xmm1
 mov    rcx,rax
 sub    rcx,rdx
-jae    1003487 <sm_manhattan_f32+0x2a7>
+jae    10034a7 <sm_manhattan_f32+0x2a7>
 mov    r8d,edx
 sub    r8d,eax
 and    r8d,0x3
-je     100341a <sm_manhattan_f32+0x23a>
-vbroadcastss xmm1,DWORD PTR [rip+0xffffffffffffcfeb]        # 10003e8 <__anon_3724+0x28>
+je     100343a <sm_manhattan_f32+0x23a>
+vbroadcastss xmm1,DWORD PTR [rip+0xffffffffffffcfa3]        # 10003c0 <__anon_3755+0x28>
 nop    DWORD PTR [rax]
 vmovss xmm2,DWORD PTR [rdi+rax*4]
 vsubss xmm2,xmm2,DWORD PTR [rsi+rax*4]
@@ -107,10 +106,10 @@ vandps xmm2,xmm2,xmm1
 vaddss xmm0,xmm2,xmm0
 inc    rax
 dec    r8
-jne    1003400 <sm_manhattan_f32+0x220>
+jne    1003420 <sm_manhattan_f32+0x220>
 cmp    rcx,0xfffffffffffffffc
-ja     1003487 <sm_manhattan_f32+0x2a7>
-vbroadcastss xmm1,DWORD PTR [rip+0xffffffffffffcfbf]        # 10003e8 <__anon_3724+0x28>
+ja     10034a7 <sm_manhattan_f32+0x2a7>
+vbroadcastss xmm1,DWORD PTR [rip+0xffffffffffffcf77]        # 10003c0 <__anon_3755+0x28>
 nop    DWORD PTR [rax+0x0]
 vmovss xmm2,DWORD PTR [rdi+rax*4]
 vmovss xmm3,DWORD PTR [rdi+rax*4+0x4]
@@ -130,8 +129,8 @@ vandps xmm2,xmm2,xmm1
 vaddss xmm0,xmm2,xmm0
 add    rax,0x4
 cmp    rdx,rax
-jne    1003430 <sm_manhattan_f32+0x250>
-vxorps xmm0,xmm0,DWORD BCST [rip+0xffffffffffffcf53]        # 10003e4 <__anon_3724+0x24>
+jne    1003450 <sm_manhattan_f32+0x250>
+vxorps xmm0,xmm0,DWORD BCST [rip+0xffffffffffffcf0b]        # 10003bc <__anon_3755+0x24>
 pop    rbp
 vzeroupper
 ret

@@ -1,7 +1,7 @@
 push   rbp
 mov    rbp,rsp
 cmp    rdx,0x40
-jae    100286d <sm_dot_u8u8+0x5d>
+jae    100288d <sm_dot_u8u8+0x5d>
 pxor   xmm0,xmm0
 movdqa XMMWORD PTR [rbp-0x20],xmm0
 xor    r8d,r8d
@@ -19,7 +19,7 @@ pxor   xmm12,xmm12
 pxor   xmm13,xmm13
 pxor   xmm15,xmm15
 pxor   xmm1,xmm1
-jmp    1002a87 <sm_dot_u8u8+0x277>
+jmp    1002aa7 <sm_dot_u8u8+0x277>
 pxor   xmm4,xmm4
 xor    eax,eax
 pxor   xmm12,xmm12
@@ -135,7 +135,7 @@ lea    r8,[rax+0x40]
 sub    rax,0xffffffffffffff80
 cmp    rax,rdx
 mov    rax,r8
-jbe    10028c0 <sm_dot_u8u8+0xb0>
+jbe    10028e0 <sm_dot_u8u8+0xb0>
 movdqa XMMWORD PTR [rbp-0x70],xmm13
 movdqa XMMWORD PTR [rbp-0x80],xmm14
 movdqa XMMWORD PTR [rbp-0x50],xmm15
@@ -146,10 +146,10 @@ mov    rax,r8
 or     rax,0x10
 movdqa xmm15,xmm1
 cmp    rax,rdx
-jbe    1002ac6 <sm_dot_u8u8+0x2b6>
+jbe    1002ae6 <sm_dot_u8u8+0x2b6>
 mov    rcx,r8
 movdqa xmm13,xmm14
-jmp    1002b3b <sm_dot_u8u8+0x32b>
+jmp    1002b5b <sm_dot_u8u8+0x32b>
 pxor   xmm4,xmm4
 movdqa xmm13,xmm14
 nop
@@ -177,7 +177,7 @@ lea    rcx,[r8+0x10]
 add    r8,0x20
 cmp    r8,rdx
 mov    r8,rcx
-jbe    1002ad0 <sm_dot_u8u8+0x2c0>
+jbe    1002af0 <sm_dot_u8u8+0x2c0>
 movdqa xmm1,XMMWORD PTR [rbp-0x40]
 paddd  xmm1,XMMWORD PTR [rbp-0x30]
 paddd  xmm1,XMMWORD PTR [rbp-0x70]
@@ -201,11 +201,11 @@ paddd  xmm0,xmm1
 movd   eax,xmm0
 mov    r8,rcx
 sub    r8,rdx
-jae    1002c40 <sm_dot_u8u8+0x430>
+jae    1002c60 <sm_dot_u8u8+0x430>
 mov    r9d,edx
 sub    r9d,ecx
 and    r9d,0x3
-je     1002bdb <sm_dot_u8u8+0x3cb>
+je     1002bfb <sm_dot_u8u8+0x3cb>
 nop    DWORD PTR [rax+0x0]
 movzx  r10d,BYTE PTR [rdi+rcx*1]
 movzx  r11d,BYTE PTR [rsi+rcx*1]
@@ -213,9 +213,9 @@ imul   r11d,r10d
 add    eax,r11d
 add    rcx,0x1
 add    r9,0xffffffffffffffff
-jne    1002bc0 <sm_dot_u8u8+0x3b0>
+jne    1002be0 <sm_dot_u8u8+0x3b0>
 cmp    r8,0xfffffffffffffffc
-ja     1002c40 <sm_dot_u8u8+0x430>
+ja     1002c60 <sm_dot_u8u8+0x430>
 cs nop WORD PTR [rax+rax*1+0x0]
 nop    DWORD PTR [rax+rax*1+0x0]
 movzx  r8d,BYTE PTR [rdi+rcx*1]
@@ -236,7 +236,7 @@ imul   eax,r8d
 add    eax,r10d
 add    rcx,0x4
 cmp    rdx,rcx
-jne    1002bf0 <sm_dot_u8u8+0x3e0>
+jne    1002c10 <sm_dot_u8u8+0x3e0>
 pop    rbp
 ret
 cs nop WORD PTR [rax+rax*1+0x0]

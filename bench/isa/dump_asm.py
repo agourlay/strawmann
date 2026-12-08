@@ -97,6 +97,25 @@ def split_symbols(text: str, arm: str) -> list[Kernel]:
     return out
 
 
+#: Arms built for AVX-VNNI without AVX-512: every `vpdpbusd` must be the VEX
+#: encoding, which objdump prints as `{vex} vpdpbusd`. A bare one is the EVEX
+#: (AVX512_VNNI) form, which LLVM emits unless asked, and which a part with
+#: AVX-VNNI and no AVX-512 (Alder Lake) cannot execute.
+VEX_ONLY_ARMS = ("avx2-vnni",)
+
+
+def encoding_violations(kernels: list[Kernel]) -> list[str]:
+    """Each EVEX `vpdpbusd` in an arm whose target cannot execute EVEX."""
+    out: list[str] = []
+    for k in kernels:
+        if k.arm not in VEX_ONLY_ARMS:
+            continue
+        for ln in k.lines:
+            if "vpdpbusd" in ln and "{vex}" not in ln:
+                out.append(f"{k.arm}/{k.name}: EVEX encoding on a VEX-only arm: {ln.strip()}")
+    return out
+
+
 def summary(kernels: list[Kernel]) -> str:
     """Emitted-instruction counts per (arm, kernel).
 
@@ -134,6 +153,9 @@ def build(staging: Path, objdump: str) -> list[Kernel]:
         all_kernels.extend(kernels)
     if not all_kernels:
         raise SystemExit(f"no asm-probe binaries under {ISA_DIR}; run 'zig build bench-isa'")
+    bad = encoding_violations(all_kernels)
+    if bad:
+        raise SystemExit("\n".join(bad))
     (staging / "SUMMARY.md").write_text(summary(all_kernels))
     return all_kernels
 

@@ -1,7 +1,7 @@
 push   rbp
 mov    rbp,rsp
 cmp    rdx,0x100
-jae    1002d9c <sm_dot_u8i8+0x5c>
+jae    1002dbc <sm_dot_u8i8+0x5c>
 vpxor  xmm1,xmm1,xmm1
 xor    eax,eax
 vpxor  xmm13,xmm13,xmm13
@@ -19,7 +19,7 @@ vpxor  xmm0,xmm0,xmm0
 vpxor  xmm9,xmm9,xmm9
 vpxor  xmm4,xmm4,xmm4
 vpxor  xmm11,xmm11,xmm11
-jmp    1002fc8 <sm_dot_u8i8+0x288>
+jmp    1002fe8 <sm_dot_u8i8+0x288>
 vpxor  xmm0,xmm0,xmm0
 xor    ecx,ecx
 vpxor  xmm9,xmm9,xmm9
@@ -106,13 +106,13 @@ lea    rax,[rcx+0x100]
 add    rcx,0x200
 cmp    rcx,rdx
 mov    rcx,rax
-jbe    1002df0 <sm_dot_u8i8+0xb0>
+jbe    1002e10 <sm_dot_u8i8+0xb0>
 mov    rcx,rax
 or     rcx,0x40
 cmp    rcx,rdx
-jbe    1002fe0 <sm_dot_u8i8+0x2a0>
+jbe    1003000 <sm_dot_u8i8+0x2a0>
 mov    rcx,rax
-jmp    100305e <sm_dot_u8i8+0x31e>
+jmp    100307e <sm_dot_u8i8+0x31e>
 nop    DWORD PTR [rax+0x0]
 vpmovzxbd zmm16,XMMWORD PTR [rdi+rax*1+0x20]
 vpmovzxbd zmm17,XMMWORD PTR [rdi+rax*1+0x10]
@@ -134,7 +134,7 @@ lea    rcx,[rax+0x40]
 sub    rax,0xffffffffffffff80
 cmp    rax,rdx
 mov    rax,rcx
-jbe    1002fe0 <sm_dot_u8i8+0x2a0>
+jbe    1003000 <sm_dot_u8i8+0x2a0>
 vpaddd zmm12,zmm12,zmm13
 vpaddd zmm9,zmm12,zmm9
 vpaddd zmm8,zmm9,zmm8
@@ -161,11 +161,11 @@ vpaddd xmm0,xmm0,xmm1
 vmovd  eax,xmm0
 mov    r8,rcx
 sub    r8,rdx
-jae    10031cc <sm_dot_u8i8+0x48c>
+jae    10031ec <sm_dot_u8i8+0x48c>
 mov    r9d,edx
 sub    r9d,ecx
 and    r9d,0x7
-je     1003119 <sm_dot_u8i8+0x3d9>
+je     1003139 <sm_dot_u8i8+0x3d9>
 nop    DWORD PTR [rax]
 movzx  r10d,BYTE PTR [rdi+rcx*1]
 movsx  r11d,BYTE PTR [rsi+rcx*1]
@@ -173,9 +173,9 @@ imul   r11d,r10d
 add    eax,r11d
 inc    rcx
 dec    r9
-jne    1003100 <sm_dot_u8i8+0x3c0>
+jne    1003120 <sm_dot_u8i8+0x3c0>
 cmp    r8,0xfffffffffffffff8
-ja     10031cc <sm_dot_u8i8+0x48c>
+ja     10031ec <sm_dot_u8i8+0x48c>
 data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
 movzx  r8d,BYTE PTR [rdi+rcx*1]
 movsx  r9d,BYTE PTR [rsi+rcx*1]
@@ -211,7 +211,7 @@ add    eax,r9d
 add    eax,r8d
 add    rcx,0x8
 cmp    rdx,rcx
-jne    1003130 <sm_dot_u8i8+0x3f0>
+jne    1003150 <sm_dot_u8i8+0x3f0>
 pop    rbp
 vzeroupper
 ret

@@ -95,12 +95,34 @@ pub inline fn shuffleBytes(comptime L: usize, tbl: @Vector(L, u8), idx: @Vector(
 /// LLVM schedule and unroll around it is the entire point of keeping
 /// independent accumulator chains.
 pub inline fn vpdpbusd(comptime L: usize, acc: @Vector(L / 4, i32), a: @Vector(L, u8), b: @Vector(L, i8)) @Vector(L / 4, i32) {
+    // LLVM assembles a bare `vpdpbusd` to the EVEX (AVX512_VNNI) encoding; the
+    // AVX-VNNI (VEX) one needs the `{vex}` pseudo-prefix. Without it the
+    // `avx2-vnni` arm ran an AVX-512 instruction: SIGILL on a part with
+    // AVX-VNNI and no AVX-512 (Alder Lake), and the wrong instruction
+    // measured on one with both. VEX also cannot name ymm16-31, hence `x`.
+    if (comptime usesVexVnni(L)) {
+        return asm ("{vex} vpdpbusd %[b], %[a], %[acc]"
+            : [acc] "=x" (-> @Vector(L / 4, i32)),
+            : [_] "0" (acc),
+              [a] "x" (a),
+              [b] "x" (b),
+        );
+    }
     return asm ("vpdpbusd %[b], %[a], %[acc]"
         : [acc] "=v" (-> @Vector(L / 4, i32)),
         : [_] "0" (acc),
           [a] "v" (a),
           [b] "v" (b),
     );
+}
+
+/// Whether `vpdpbusd` over `L` byte lanes must take the VEX (AVX-VNNI)
+/// encoding: the target has AVX-VNNI and not the AVX512_VNNI + VL pair the
+/// EVEX form at this width needs. The 512-bit form only exists as EVEX.
+pub fn usesVexVnni(comptime L: usize) bool {
+    if (L == 64) return false;
+    const evex_ok = builtin.target.cpu.has(.x86, .avx512vnni) and builtin.target.cpu.has(.x86, .avx512vl);
+    return !evex_ok and builtin.target.cpu.has(.x86, .avxvnni);
 }
 
 test "shuffleBytes never crosses a 128-bit lane, at any width" {

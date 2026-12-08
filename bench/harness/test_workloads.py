@@ -5228,3 +5228,24 @@ class IsaSweepOwnServersTests(unittest.TestCase):
                 self.assertRaises(SystemExit):
             self.isa.run_arm(arm, ["W3"], 1, 6334, "4-11")
         self.assertEqual(seen, {"data_dir": True})
+
+
+class DumpAsmEncodingTests(unittest.TestCase):
+    """`bench/isa/dump_asm.py` refuses an EVEX `vpdpbusd` on the avx2-vnni arm."""
+
+    def setUp(self):
+        path = Path(__file__).resolve().parents[1] / "isa" / "dump_asm.py"
+        spec = importlib.util.spec_from_file_location("dump_asm", path)
+        self.mod = importlib.util.module_from_spec(spec)
+        # `@dataclass` looks its module up in `sys.modules`.
+        with mock.patch.dict(sys.modules, {"dump_asm": self.mod}):
+            spec.loader.exec_module(self.mod)
+
+    def test_a_bare_vpdpbusd_on_the_vex_arm_is_refused(self):
+        k = self.mod.Kernel("avx2-vnni", "sm_dot_u8i8", ["vpdpbusd ymm2,ymm4,ymm8"])
+        self.assertEqual(len(self.mod.encoding_violations([k])), 1)
+
+    def test_the_vex_form_and_other_arms_pass(self):
+        ok = self.mod.Kernel("avx2-vnni", "sm_dot_u8i8", ["{vex} vpdpbusd ymm2,ymm4,ymm8"])
+        evex = self.mod.Kernel("avx512-vnni", "sm_dot_u8i8", ["vpdpbusd zmm2,zmm4,zmm8"])
+        self.assertEqual(self.mod.encoding_violations([ok, evex]), [])

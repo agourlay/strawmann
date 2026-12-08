@@ -3,7 +3,7 @@ mov    rbp,rsp
 and    rsp,0xffffffffffffffe0
 sub    rsp,0x140
 cmp    rdx,0x80
-jae    10027f0 <sm_dot_u8u8+0x70>
+jae    1002820 <sm_dot_u8u8+0x70>
 vpxor  xmm0,xmm0,xmm0
 vmovdqa YMMWORD PTR [rsp+0x60],ymm0
 xor    eax,eax
@@ -22,7 +22,7 @@ vpxor  xmm4,xmm4,xmm4
 vmovdqa YMMWORD PTR [rsp+0x20],ymm0
 vpxor  xmm6,xmm6,xmm6
 vpxor  xmm1,xmm1,xmm1
-jmp    1002a4d <sm_dot_u8u8+0x2cd>
+jmp    1002a7d <sm_dot_u8u8+0x2cd>
 vpxor  xmm4,xmm4,xmm4
 xor    ecx,ecx
 vpxor  xmm0,xmm0,xmm0
@@ -133,7 +133,7 @@ lea    rax,[rcx+0x80]
 add    rcx,0x100
 cmp    rcx,rdx
 mov    rcx,rax
-jbe    1002850 <sm_dot_u8u8+0xd0>
+jbe    1002880 <sm_dot_u8u8+0xd0>
 vmovdqa YMMWORD PTR [rsp+0xc0],ymm2
 vmovdqa YMMWORD PTR [rsp+0xe0],ymm12
 vmovdqa YMMWORD PTR [rsp+0x100],ymm11
@@ -149,10 +149,10 @@ mov    rcx,rax
 or     rcx,0x20
 vmovdqa ymm2,ymm1
 cmp    rcx,rdx
-jbe    1002ab4 <sm_dot_u8u8+0x334>
+jbe    1002ae4 <sm_dot_u8u8+0x334>
 mov    rcx,rax
 vmovdqa ymm11,ymm12
-jmp    1002b26 <sm_dot_u8u8+0x3a6>
+jmp    1002b56 <sm_dot_u8u8+0x3a6>
 vmovdqa ymm11,ymm12
 nop    DWORD PTR [rax+0x0]
 vpmovzxbd ymm0,QWORD PTR [rdi+rax*1+0x10]
@@ -175,7 +175,7 @@ lea    rcx,[rax+0x20]
 add    rax,0x40
 cmp    rax,rdx
 mov    rax,rcx
-jbe    1002ac0 <sm_dot_u8u8+0x340>
+jbe    1002af0 <sm_dot_u8u8+0x340>
 vmovdqa ymm0,YMMWORD PTR [rsp+0x100]
 vpaddd ymm0,ymm0,YMMWORD PTR [rsp]
 vpaddd ymm0,ymm14,ymm0
@@ -202,11 +202,11 @@ vpaddd xmm0,xmm0,xmm1
 vmovd  eax,xmm0
 mov    r8,rcx
 sub    r8,rdx
-jae    1002c8c <sm_dot_u8u8+0x50c>
+jae    1002cbc <sm_dot_u8u8+0x50c>
 mov    r9d,edx
 sub    r9d,ecx
 and    r9d,0x7
-je     1002bd9 <sm_dot_u8u8+0x459>
+je     1002c09 <sm_dot_u8u8+0x459>
 nop    DWORD PTR [rax]
 movzx  r10d,BYTE PTR [rdi+rcx*1]
 movzx  r11d,BYTE PTR [rsi+rcx*1]
@@ -214,9 +214,9 @@ imul   r11d,r10d
 add    eax,r11d
 inc    rcx
 dec    r9
-jne    1002bc0 <sm_dot_u8u8+0x440>
+jne    1002bf0 <sm_dot_u8u8+0x440>
 cmp    r8,0xfffffffffffffff8
-ja     1002c8c <sm_dot_u8u8+0x50c>
+ja     1002cbc <sm_dot_u8u8+0x50c>
 data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
 movzx  r8d,BYTE PTR [rdi+rcx*1]
 movzx  r9d,BYTE PTR [rsi+rcx*1]
@@ -252,7 +252,7 @@ add    eax,r9d
 add    eax,r8d
 add    rcx,0x8
 cmp    rdx,rcx
-jne    1002bf0 <sm_dot_u8u8+0x470>
+jne    1002c20 <sm_dot_u8u8+0x470>
 mov    rsp,rbp
 pop    rbp
 vzeroupper

@@ -1,13 +1,13 @@
 push   rbp
 mov    rbp,rsp
 cmp    rdx,0x100
-jae    1002b64 <sm_dot_u8i8+0x24>
+jae    1002bb4 <sm_dot_u8i8+0x24>
 vpxor  xmm1,xmm1,xmm1
 xor    eax,eax
 vpxor  xmm2,xmm2,xmm2
 vpxor  xmm3,xmm3,xmm3
 vpxor  xmm0,xmm0,xmm0
-jmp    1002bec <sm_dot_u8i8+0xac>
+jmp    1002c3c <sm_dot_u8i8+0xac>
 vpxor  xmm0,xmm0,xmm0
 xor    ecx,ecx
 vpxor  xmm3,xmm3,xmm3
@@ -30,13 +30,13 @@ lea    rax,[rcx+0x100]
 add    rcx,0x200
 cmp    rcx,rdx
 mov    rcx,rax
-jbe    1002b80 <sm_dot_u8i8+0x40>
+jbe    1002bd0 <sm_dot_u8i8+0x40>
 mov    rcx,rax
 or     rcx,0x40
 cmp    rcx,rdx
-jbe    1002c00 <sm_dot_u8i8+0xc0>
+jbe    1002c50 <sm_dot_u8i8+0xc0>
 mov    rcx,rax
-jmp    1002c24 <sm_dot_u8i8+0xe4>
+jmp    1002c74 <sm_dot_u8i8+0xe4>
 nop    DWORD PTR [rax]
 vmovups zmm4,ZMMWORD PTR [rdi+rax*1]
 vmovups zmm5,ZMMWORD PTR [rsi+rax*1]
@@ -45,7 +45,7 @@ lea    rcx,[rax+0x40]
 sub    rax,0xffffffffffffff80
 cmp    rax,rdx
 mov    rax,rcx
-jbe    1002c00 <sm_dot_u8i8+0xc0>
+jbe    1002c50 <sm_dot_u8i8+0xc0>
 vpaddd zmm1,zmm3,zmm1
 vpaddd zmm0,zmm1,zmm0
 vpaddd zmm0,zmm0,zmm2
@@ -60,11 +60,11 @@ vpaddd xmm0,xmm0,xmm1
 vmovd  eax,xmm0
 mov    r8,rcx
 sub    r8,rdx
-jae    1002d4c <sm_dot_u8i8+0x20c>
+jae    1002d9c <sm_dot_u8i8+0x20c>
 mov    r9d,edx
 sub    r9d,ecx
 and    r9d,0x7
-je     1002c99 <sm_dot_u8i8+0x159>
+je     1002ce9 <sm_dot_u8i8+0x159>
 nop    DWORD PTR [rax+rax*1+0x0]
 movzx  r10d,BYTE PTR [rdi+rcx*1]
 movsx  r11d,BYTE PTR [rsi+rcx*1]
@@ -72,9 +72,9 @@ imul   r11d,r10d
 add    eax,r11d
 inc    rcx
 dec    r9
-jne    1002c80 <sm_dot_u8i8+0x140>
+jne    1002cd0 <sm_dot_u8i8+0x140>
 cmp    r8,0xfffffffffffffff8
-ja     1002d4c <sm_dot_u8i8+0x20c>
+ja     1002d9c <sm_dot_u8i8+0x20c>
 data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
 movzx  r8d,BYTE PTR [rdi+rcx*1]
 movsx  r9d,BYTE PTR [rsi+rcx*1]
@@ -110,7 +110,7 @@ add    eax,r9d
 add    eax,r8d
 add    rcx,0x8
 cmp    rdx,rcx
-jne    1002cb0 <sm_dot_u8i8+0x170>
+jne    1002d00 <sm_dot_u8i8+0x170>
 pop    rbp
 vzeroupper
 ret

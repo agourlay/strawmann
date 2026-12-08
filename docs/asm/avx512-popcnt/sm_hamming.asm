@@ -1,13 +1,13 @@
 push   rbp
 mov    rbp,rsp
 cmp    rdx,0x20
-jae    1001bf1 <sm_hamming+0x21>
+jae    1001c81 <sm_hamming+0x21>
 vpxor  xmm1,xmm1,xmm1
 xor    eax,eax
 vpxor  xmm2,xmm2,xmm2
 vpxor  xmm3,xmm3,xmm3
 vpxor  xmm0,xmm0,xmm0
-jmp    1001c8e <sm_hamming+0xbe>
+jmp    1001d1e <sm_hamming+0xbe>
 vpxor  xmm0,xmm0,xmm0
 xor    ecx,ecx
 vpxor  xmm3,xmm3,xmm3
@@ -34,13 +34,13 @@ lea    rax,[rcx+0x20]
 add    rcx,0x40
 cmp    rcx,rdx
 mov    rcx,rax
-jbe    1001c10 <sm_hamming+0x40>
+jbe    1001ca0 <sm_hamming+0x40>
 mov    rcx,rax
 or     rcx,0x8
 cmp    rcx,rdx
-jbe    1001ca0 <sm_hamming+0xd0>
+jbe    1001d30 <sm_hamming+0xd0>
 mov    rcx,rax
-jmp    1001cca <sm_hamming+0xfa>
+jmp    1001d5a <sm_hamming+0xfa>
 nop
 vmovdqu64 zmm4,ZMMWORD PTR [rsi+rax*8]
 vpxorq zmm4,zmm4,ZMMWORD PTR [rdi+rax*8]
@@ -50,7 +50,7 @@ lea    rcx,[rax+0x8]
 add    rax,0x10
 cmp    rax,rdx
 mov    rax,rcx
-jbe    1001ca0 <sm_hamming+0xd0>
+jbe    1001d30 <sm_hamming+0xd0>
 vpaddq zmm1,zmm3,zmm1
 vpaddq zmm0,zmm1,zmm0
 vpaddq zmm0,zmm0,zmm2
@@ -63,11 +63,11 @@ vpaddq xmm0,xmm0,xmm1
 vmovq  rax,xmm0
 mov    r8,rcx
 sub    r8,rdx
-jae    1001df5 <sm_hamming+0x225>
+jae    1001e85 <sm_hamming+0x225>
 mov    r9d,edx
 sub    r9d,ecx
 and    r9d,0x7
-je     1001d38 <sm_hamming+0x168>
+je     1001dc8 <sm_hamming+0x168>
 nop    DWORD PTR [rax+0x0]
 mov    r10,QWORD PTR [rsi+rcx*8]
 xor    r10,QWORD PTR [rdi+rcx*8]
@@ -75,9 +75,9 @@ popcnt r10,r10
 add    rax,r10
 inc    rcx
 dec    r9
-jne    1001d20 <sm_hamming+0x150>
+jne    1001db0 <sm_hamming+0x150>
 cmp    r8,0xfffffffffffffff8
-ja     1001df5 <sm_hamming+0x225>
+ja     1001e85 <sm_hamming+0x225>
 data16 data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
 mov    r8,QWORD PTR [rsi+rcx*8]
 mov    r9,QWORD PTR [rsi+rcx*8+0x8]
@@ -117,7 +117,7 @@ add    rax,r9
 add    rax,r10
 add    rcx,0x8
 cmp    rdx,rcx
-jne    1001d50 <sm_hamming+0x180>
+jne    1001de0 <sm_hamming+0x180>
 pop    rbp
 vzeroupper
 ret

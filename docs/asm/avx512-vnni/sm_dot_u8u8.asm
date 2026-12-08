@@ -1,7 +1,7 @@
 push   rbp
 mov    rbp,rsp
 cmp    rdx,0x100
-jae    10028fc <sm_dot_u8u8+0x5c>
+jae    100291c <sm_dot_u8u8+0x5c>
 vpxor  xmm1,xmm1,xmm1
 xor    eax,eax
 vpxor  xmm11,xmm11,xmm11
@@ -19,7 +19,7 @@ vpxor  xmm0,xmm0,xmm0
 vpxor  xmm10,xmm10,xmm10
 vpxor  xmm5,xmm5,xmm5
 vpxor  xmm13,xmm13,xmm13
-jmp    1002ac8 <sm_dot_u8u8+0x228>
+jmp    1002ae8 <sm_dot_u8u8+0x228>
 vpxor  xmm0,xmm0,xmm0
 xor    ecx,ecx
 vpxor  xmm10,xmm10,xmm10
@@ -90,13 +90,13 @@ lea    rax,[rcx+0x100]
 add    rcx,0x200
 cmp    rcx,rdx
 mov    rcx,rax
-jbe    1002950 <sm_dot_u8u8+0xb0>
+jbe    1002970 <sm_dot_u8u8+0xb0>
 mov    rcx,rax
 or     rcx,0x40
 cmp    rcx,rdx
-jbe    1002ae0 <sm_dot_u8u8+0x240>
+jbe    1002b00 <sm_dot_u8u8+0x240>
 mov    rcx,rax
-jmp    1002b46 <sm_dot_u8u8+0x2a6>
+jmp    1002b66 <sm_dot_u8u8+0x2a6>
 nop    DWORD PTR [rax+0x0]
 vpmovzxbd zmm16,XMMWORD PTR [rdi+rax*1+0x30]
 vpmovzxbd zmm17,XMMWORD PTR [rdi+rax*1+0x20]
@@ -114,7 +114,7 @@ lea    rcx,[rax+0x40]
 sub    rax,0xffffffffffffff80
 cmp    rax,rdx
 mov    rax,rcx
-jbe    1002ae0 <sm_dot_u8u8+0x240>
+jbe    1002b00 <sm_dot_u8u8+0x240>
 vpaddd zmm11,zmm12,zmm11
 vpaddd zmm10,zmm11,zmm10
 vpaddd zmm8,zmm10,zmm8
@@ -141,11 +141,11 @@ vpaddd xmm0,xmm0,xmm1
 vmovd  eax,xmm0
 mov    r8,rcx
 sub    r8,rdx
-jae    1002cbc <sm_dot_u8u8+0x41c>
+jae    1002cdc <sm_dot_u8u8+0x41c>
 mov    r9d,edx
 sub    r9d,ecx
 and    r9d,0x7
-je     1002c09 <sm_dot_u8u8+0x369>
+je     1002c29 <sm_dot_u8u8+0x369>
 data16 cs nop WORD PTR [rax+rax*1+0x0]
 movzx  r10d,BYTE PTR [rdi+rcx*1]
 movzx  r11d,BYTE PTR [rsi+rcx*1]
@@ -153,9 +153,9 @@ imul   r11d,r10d
 add    eax,r11d
 inc    rcx
 dec    r9
-jne    1002bf0 <sm_dot_u8u8+0x350>
+jne    1002c10 <sm_dot_u8u8+0x350>
 cmp    r8,0xfffffffffffffff8
-ja     1002cbc <sm_dot_u8u8+0x41c>
+ja     1002cdc <sm_dot_u8u8+0x41c>
 data16 data16 data16 cs nop WORD PTR [rax+rax*1+0x0]
 movzx  r8d,BYTE PTR [rdi+rcx*1]
 movzx  r9d,BYTE PTR [rsi+rcx*1]
@@ -191,7 +191,7 @@ add    eax,r9d
 add    eax,r8d
 add    rcx,0x8
 cmp    rdx,rcx
-jne    1002c20 <sm_dot_u8u8+0x380>
+jne    1002c40 <sm_dot_u8u8+0x380>
 pop    rbp
 vzeroupper
 ret
