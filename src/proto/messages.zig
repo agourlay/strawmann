@@ -1257,7 +1257,8 @@ pub const CreateFieldIndexCollection = struct {
                 // it computes and are read; the keyword and integer ones
                 // (`is_tenant, on_disk, enable_hnsw, prefix, memory`) tune an
                 // index whose only representation here is a posting list, and
-                // are accepted and ignored, like `WriteOrdering`.
+                // are accepted and ignored, like `WriteOrdering`. Every
+                // variant's `nested` changes what is indexed, and is refused.
                 5 => {
                     var sub = try r.nested();
                     while (!sub.atEnd()) {
@@ -1266,6 +1267,10 @@ pub const CreateFieldIndexCollection = struct {
                             1 => {
                                 var tp = try sub.nested();
                                 out.text_params = try TextIndexParams.decode(&tp);
+                            },
+                            2...8 => {
+                                var vp = try sub.nested();
+                                try refuseNestedIndex(&vp, nested_field[pt.field]);
                             },
                             else => try sub.skip(pt.wire_type),
                         }
@@ -1278,6 +1283,23 @@ pub const CreateFieldIndexCollection = struct {
         if (out.field_name.len == 0) return invalidArgument("field_name is required");
         return out;
     }
+
+    /// The field number of `optional string nested` in each
+    /// `PayloadIndexParams` variant, by the variant's oneof field number:
+    /// Integer 7, Keyword 6, Float 5, Geo 4, Bool 4, Datetime 5, Uuid 5
+    /// (VERIFIED, collections.proto at Qdrant e58b886f3). Text's is 13, read
+    /// by `TextIndexParams`.
+    const nested_field = [_]u32{ 0, 13, 7, 6, 5, 4, 4, 5, 5 };
+
+    /// An array-element (`nested`) index is not built here; refuse it by
+    /// name rather than build a flat index over the same path.
+    fn refuseNestedIndex(r: *Reader, field: u32) DecodeError!void {
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            if (t.field == field) return unimplemented("nested (array element) payload indexes");
+            try r.skip(t.wire_type);
+        }
+    }
 };
 
 /// `TextIndexParams { TokenizerType tokenizer = 1; optional bool lowercase = 2;
@@ -1285,8 +1307,9 @@ pub const CreateFieldIndexCollection = struct {
 /// optional bool on_disk = 5; optional StopwordsSet stopwords = 6;
 /// optional bool phrase_matching = 7; optional StemmingAlgorithm stemmer = 8;
 /// optional bool ascii_folding = 9; optional bool enable_hnsw = 10;
-/// optional Memory memory = 11; optional TextScoringParams scoring = 12; }`
-/// (VERIFIED, collections.proto at Qdrant 850859ec9). Everything a client
+/// optional Memory memory = 11; optional TextScoringParams scoring = 12;
+/// optional string nested = 13; }` (VERIFIED, collections.proto at Qdrant
+/// 850859ec9; `nested` at e58b886f3). Everything a client
 /// sent is recorded, so the handler can refuse what is outside decisions.md's
 /// scope by name rather than build a different index.
 pub const TextIndexParams = struct {
@@ -1385,6 +1408,7 @@ pub const TextIndexParams = struct {
                     }
                     out.scoring = @fromBackingInt(@intCast(kind));
                 },
+                13 => return unimplemented("nested (array element) payload indexes"),
                 // `on_disk`, `phrase_matching`, `enable_hnsw`, `memory`:
                 // placement and the phrase index, neither of which changes a
                 // BM25 score; `scoring` forces phrase matching on in Qdrant.
@@ -1824,6 +1848,23 @@ test "§1 non-goals produce Unimplemented naming the construct, not silence" {
     var r = Reader.init(w.written());
     try testing.expectError(DecodeError.Unimplemented, Vector.decode(&r));
     try testing.expectEqualStrings("sparse vectors", unimplemented_detail);
+}
+
+test "a nested (array element) field index is refused by name, in every variant" {
+    // Each `PayloadIndexParams` variant with its `nested` field set.
+    for (1..9) |variant| {
+        var buf: [64]u8 = undefined;
+        var w = Writer.init(&buf);
+        try w.writeStringField(3, "offers");
+        const pip = try w.beginNested(5, 2);
+        const vp = try w.beginNested(@intCast(variant), 2);
+        try w.writeStringField(CreateFieldIndexCollection.nested_field[variant], "offers");
+        try w.endNested(vp);
+        try w.endNested(pip);
+        var r = Reader.init(w.written());
+        try testing.expectError(DecodeError.Unimplemented, CreateFieldIndexCollection.decode(&r));
+        try testing.expectEqualStrings("nested (array element) payload indexes", unimplemented_detail);
+    }
 }
 
 test "every rejected Query variant names itself" {
