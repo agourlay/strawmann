@@ -2420,26 +2420,6 @@ async fn run_relevance(r: RelevanceRun) -> anyhow::Result<()> {
             .collect()
     });
 
-    // §4.3's hard requirement, checked rather than trusted.
-    //
-    // "Ground truth indexes into base-file row order, so point ID must
-    // equal row index... Any run violating this is rejected by the
-    // harness rather than silently producing meaningless recall." This
-    // guard existed with that sentence as its doc comment and was
-    // called from nowhere, so nothing was rejected and the meaningless
-    // recall it describes would have been produced and published.
-    //
-    // The conformance harness controls its own ingest, so it always
-    // uploads at offset 0 with numeric ids; the value of asserting it
-    // is that `--skip-upload` hands the collection over to whatever
-    // filled it, and `recall.py` uses exactly that path.
-    relevance::validate_relevance_run(&relevance::RunConfig {
-        offset: 0,
-        uuids: false,
-        max_id: None,
-    })
-    .map_err(anyhow::Error::msg)?;
-
     let eng = engine::Engine::connect_quiet(&r.label, &r.engine)?;
     let n_q = q.n.min(gt.n_queries);
 

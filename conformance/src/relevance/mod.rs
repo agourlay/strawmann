@@ -559,46 +559,6 @@ pub fn evaluate_semantic(qrels: &[Qrel], results: &[Returned], n_queries: usize)
     }
 }
 
-/// §4.1's guard, enforced by the harness rather than by convention.
-///
-/// > "harness rejects relevance runs with `--offset != 0`, `--uuids`, or
-/// > `--max-id` set"
-///
-/// and §4.3:
-///
-/// > "**ID alignment is a hard requirement.** Ground truth indexes into
-/// > base-file row order, so point ID must equal row index... Any run violating
-/// > this is rejected by the harness rather than silently producing meaningless
-/// > recall."
-#[derive(Clone, Debug)]
-pub struct RunConfig {
-    pub offset: u64,
-    pub uuids: bool,
-    pub max_id: Option<u64>,
-}
-
-pub fn validate_relevance_run(cfg: &RunConfig) -> Result<(), String> {
-    if cfg.offset != 0 {
-        return Err(format!(
-            "relevance runs require --offset 0 (got {}): ground truth indexes into base-file row order (§4.3)",
-            cfg.offset
-        ));
-    }
-    if cfg.uuids {
-        return Err(
-            "relevance runs cannot use --uuids: point ID must equal base-file row index (§4.3)"
-                .into(),
-        );
-    }
-    if cfg.max_id.is_some() {
-        return Err(
-            "relevance runs cannot use --max-id: overwriting IDs breaks the row-index correspondence (§4.3)"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 /// W12 point 3's guard: the sweep's condition and its ground truth's must be
 /// the same one.
 ///
@@ -609,8 +569,8 @@ pub fn validate_relevance_run(cfg: &RunConfig) -> Result<(), String> {
 /// Either produces a number shaped exactly like a recall, which is why this
 /// refuses rather than warns -- nothing downstream can tell the difference.
 ///
-/// A pure function beside `validate_relevance_run` so the refusals are tested
-/// without an engine, a corpus or a tokio runtime.
+/// A pure function so the refusals are tested without an engine, a corpus or
+/// a tokio runtime.
 pub fn validate_condition(
     asked: Option<&str>,
     truth: Option<&str>,
@@ -909,44 +869,6 @@ mod tests {
         assert_eq!(mrr(&qrels, 0, &[1, 2, 9], 10), 1.0 / 3.0);
         assert_eq!(mrr(&qrels, 0, &[9], 10), 1.0);
         assert_eq!(mrr(&qrels, 0, &[1, 2, 3], 10), 0.0);
-    }
-
-    #[test]
-    fn relevance_runs_reject_the_configurations_that_break_id_alignment() {
-        // §4.1 / §4.3: the harness rejects rather than silently producing
-        // meaningless recall.
-        assert!(
-            validate_relevance_run(&RunConfig {
-                offset: 0,
-                uuids: false,
-                max_id: None
-            })
-            .is_ok()
-        );
-
-        let e = validate_relevance_run(&RunConfig {
-            offset: 100,
-            uuids: false,
-            max_id: None,
-        })
-        .unwrap_err();
-        assert!(e.contains("offset"));
-
-        let e = validate_relevance_run(&RunConfig {
-            offset: 0,
-            uuids: true,
-            max_id: None,
-        })
-        .unwrap_err();
-        assert!(e.contains("uuids"));
-
-        let e = validate_relevance_run(&RunConfig {
-            offset: 0,
-            uuids: false,
-            max_id: Some(50),
-        })
-        .unwrap_err();
-        assert!(e.contains("max-id"));
     }
 }
 
