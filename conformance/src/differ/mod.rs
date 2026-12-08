@@ -26,6 +26,8 @@
 //! > by convention — the results sink rejects a perf row whose conformance hash
 //! > doesn't match a passing run."
 
+pub mod calibrate;
+pub mod run;
 pub mod tolerance;
 
 use crate::oracle::{GroundTruth, Metric};

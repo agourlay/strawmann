@@ -26,6 +26,8 @@
 //! either engine and the "holds for one but not the other" comparison is a
 //! matter of calling them twice.
 
+pub mod run;
+
 use crate::differ::tolerance::Epsilon;
 use crate::oracle::{Metric, preprocess};
 use crate::relevance::Returned;
