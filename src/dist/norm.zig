@@ -64,12 +64,12 @@
 //! only (README), so `pathFor` returns `.scalar` off x86 and the conformance
 //! claim is made for x86-64 only; see the `pathFor` note and its test.
 //!
-//! In 1.19.0 all three paths then take a real `sqrt` and **divide** every
-//! component by it (`vector.into_iter().map(|x| x / length)`). Qdrant `dev`
-//! after 2026-08 (PR #8650) changed the AVX path to multiply by
-//! `1.0 / length.sqrt()`; that is a *later* version than the one docs/comparison-sift1m.md
-//! pins, so it is not reproduced here. When the comparison target moves, the
-//! `Scale` switch below is the one line to flip.
+//! Every path then takes a real `sqrt`. The SSE and scalar paths **divide**
+//! every component by it (`vector.into_iter().map(|x| x / length)`). The AVX
+//! path **multiplies** by `1.0 / length.sqrt()`: Qdrant PR #8650 (36f6f69fe,
+//! 2026-08-12) changed it, and the pinned `dev` commit (e58b886f3, docs/reports/README.md)
+//! contains that change. 1.19.0 divided on all three; `scaleFor` is where a
+//! pin on the other side of #8650 would be told apart.
 //!
 //! Zig's default float mode is `.strict`, which guarantees no FMA contraction,
 //! no reassociation and no vectorised reduction; the absence of a
@@ -110,9 +110,16 @@ pub const Path = enum {
 };
 
 /// How the components are scaled once the vector is known to need it.
-/// 1.19.0 divides on every path; see the module doc for the `dev` change.
 const Scale = enum { divide, reciprocal_multiply };
-const scale: Scale = .divide;
+
+/// The pinned Qdrant's scaling on `path`: the AVX path multiplies by the
+/// reciprocal since #8650, the SSE and scalar paths still divide.
+fn scaleFor(path: Path) Scale {
+    return switch (path) {
+        .avx => .reciprocal_multiply,
+        .sse, .scalar => .divide,
+    };
+}
 
 /// The path Qdrant 1.19.0 takes for a vector of `dim` components **on this
 /// host**, from the same facts its `is_x86_feature_detected!` consults.
@@ -308,13 +315,12 @@ pub fn normalizeInPlaceOn(path: Path, v: []f32) bool {
     const squared_len = squaredLengthOn(path, v);
     if (isLengthZeroOrNormalized(squared_len)) return false;
 
-    // A real square root and a real division, per §8.3. `rsqrtps` and its
+    // A real square root, and a real division or a real reciprocal, per
+    // §8.3: whichever the pinned Qdrant does on this path. `rsqrtps` and its
     // ~12-bit approximation would blow the tolerance to ~1e-3, three orders of
-    // magnitude past the ε we are trying to earn. Newton-Raphson refinement of
-    // rsqrt would get closer but still not bit-match a divide, and this is
-    // ingest-time code where the divide is free.
+    // magnitude past the ε we are trying to earn.
     const length = @sqrt(squared_len);
-    switch (scale) {
+    switch (scaleFor(path)) {
         .divide => for (v) |*x| {
             x.* = x.* / length;
         },
@@ -742,19 +748,31 @@ test "the AVX and SSE length replicas are bit-exact against the by-hand transcri
 }
 
 test "the normalised vector, not only the length, is bit-exact per path" {
-    // The path decides the branch and the divisor; the divide itself is
+    // The path decides the branch and the scaling; the scaling itself is
     // per-component IEEE and identical everywhere. So a vector normalised by
-    // the by-hand length must equal the path's output bit for bit.
+    // the by-hand length must equal the path's output bit for bit: the AVX
+    // path multiplies by `1 / length` (Qdrant #8650), the SSE path divides.
     var prng = std.Random.DefaultPrng.init(0x5151);
     const rnd = prng.random();
     var v: [1000]f32 = undefined;
+    var differs: usize = 0;
     for (0..16) |_| {
         for (&v) |*x| x.* = rnd.floatNorm(f32) * 4.0;
-        var got = v;
-        _ = normalizeInPlaceOn(.avx, &got);
-        const len = @sqrt(avxLengthByHand(&v));
-        for (v, got) |x, g| try std.testing.expectEqual(x / len, g);
+        var avx = v;
+        _ = normalizeInPlaceOn(.avx, &avx);
+        const avx_inv = 1.0 / @sqrt(avxLengthByHand(&v));
+        for (v, avx) |x, g| try std.testing.expectEqual(x * avx_inv, g);
+
+        var sse = v;
+        _ = normalizeInPlaceOn(.sse, &sse);
+        const sse_len = @sqrt(squaredLengthSse(&v));
+        for (v, sse) |x, g| try std.testing.expectEqual(x / sse_len, g);
+
+        // The two scalings are not the same rounding: if they never differed
+        // the AVX half of this test could not tell them apart.
+        for (v) |x| differs += @intFromBool(x * avx_inv != x / @sqrt(avxLengthByHand(&v)));
     }
+    try std.testing.expect(differs > 0);
 }
 
 test "d=1536 near the 1e-6 boundary: the branch follows the AVX sum, and the scalar sum would disagree" {

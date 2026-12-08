@@ -100,20 +100,30 @@ impl Metric {
 /// normalised at all.
 ///
 /// And in **Qdrant's order**, which is not the scalar loop. On every host in
-/// the comparison (AVX+FMA, §7.1) and at every dimension ≥ 32, Qdrant 1.19
+/// the comparison (AVX+FMA, §7.1) and at every dimension ≥ 32, Qdrant
 /// takes `cosine_preprocess_avx`, as strawmANN's `src/dist/norm.zig` does bit
 /// for bit. Until 2026-09-28 this function used the scalar order. At d=2048 a
 /// strict left-to-right f32 sum scales every stored vector by up to ~2e-6, so
 /// the oracle scored a vector against itself at 1.0000019 and swapped two
 /// h-and-m neighbours 1.7e-7 apart at rank 10, where both engines agreed with
 /// each other and with an exact cosine: T1 failed on the oracle's error.
+///
+/// The scaling follows the path too: from d=32 the pinned Qdrant (dev
+/// e58b886f3, after PR #8650) multiplies by `1.0 / length.sqrt()`; the SSE
+/// and scalar paths still divide. `src/dist/norm.zig`'s `scaleFor` is the
+/// engine's copy of this choice.
 pub fn cosine_preprocess(v: &[f32]) -> Vec<f32> {
     let length = squared_length(v);
     if length < f32::EPSILON || (length - 1.0).abs() <= 1.0e-6 {
         return v.to_vec();
     }
-    let length = length.sqrt();
-    v.iter().map(|x| x / length).collect()
+    if v.len() >= 32 {
+        let inv_length = 1.0 / length.sqrt();
+        v.iter().map(|x| x * inv_length).collect()
+    } else {
+        let length = length.sqrt();
+        v.iter().map(|x| x / length).collect()
+    }
 }
 
 /// `Σ xᵢ²` in the order Qdrant 1.19's `CosineMetric::preprocess` computes it on
@@ -1201,6 +1211,35 @@ mod tests {
         // Below d=32 Qdrant takes the SSE order, below d=16 the scalar one.
         assert_eq!(squared_length(&v[..20]), squared_length_sse(&v[..20]));
         assert_eq!(squared_length(&v[..8]), squared_length_scalar(&v[..8]));
+    }
+
+    #[test]
+    fn cosine_scales_by_the_reciprocal_from_d32_and_divides_below() {
+        // The pinned Qdrant multiplies by `1 / sqrt(len)` on its AVX path
+        // (#8650) and divides on SSE and scalar. The two round differently on
+        // some components, so pin each side bit for bit and check the
+        // vectors were ones where the choice shows.
+        let mut state = 0x2545_f491u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f32 / u32::MAX as f32) * 8.0 - 4.0
+        };
+        let mut differs = 0;
+        for dim in [20usize, 1536] {
+            for _ in 0..8 {
+                let v: Vec<f32> = (0..dim).map(|_| next()).collect();
+                let len = squared_length(&v).sqrt();
+                let out = cosine_preprocess(&v);
+                for (x, o) in v.iter().zip(&out) {
+                    let want = if dim >= 32 { x * (1.0 / len) } else { x / len };
+                    assert_eq!(o.to_bits(), want.to_bits());
+                    differs += usize::from((x * (1.0 / len)).to_bits() != (x / len).to_bits());
+                }
+            }
+        }
+        assert!(differs > 0);
     }
 
     #[test]
