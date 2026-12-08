@@ -589,7 +589,13 @@ def fold(passes: list[list[dict]]) -> tuple[list[dict], dict, list[str]]:
 #: intervals is not an interval on the median.
 RECALL_NUMERIC = ("recall_at_1", "recall_at_10", "recall_at_100",
                   "mean_relative_distance_error", "smoke_qps",
-                  "short_lists", "impossible_scores")
+                  "short_lists")
+
+#: `recall.corpus_disagreement`'s counters: a ground-truth defect, not a
+#: measurement. Folded by max, so one pass of three that saw the defect keeps
+#: the folded sweep from joining; a median folded it to 0, and `unknown_ids`
+#: was pass 1's.
+RECALL_DEFECTS = ("impossible_scores", "unknown_ids")
 
 
 def acorn_applies_to(reps: list[str]) -> bool:
@@ -726,6 +732,10 @@ def fold_recall(dest: Path, reps: list[str], notes: list[str]) -> None:
                 vals = [g.get(key) for g in group]
                 if any(isinstance(v, (int, float)) for v in vals):
                     pt[key] = _median(vals)
+            for key in RECALL_DEFECTS:
+                vals = [v for g in group if isinstance(v := g.get(key), (int, float))]
+                if vals:
+                    pt[key] = max(vals)
             # The matched-point count differs per build (bfb draws the keyword
             # payloads unseeded), so a folded sweep carries the range, not pass
             # 1's count quoted as if it were the three.

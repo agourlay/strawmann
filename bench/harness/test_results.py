@@ -760,6 +760,32 @@ class NoiseTests(unittest.TestCase):
             self.assertEqual(doc["label"], "lbl")
             self.assertEqual(doc["folded_from"], reps)
 
+    def test_a_ground_truth_defect_in_one_pass_survives_the_fold(self):
+        """`impossible_scores` was medianed and `unknown_ids` was pass 1's, so
+        a defect seen in one pass of three folded to 0 and the sweep joined."""
+        import importlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _reload(root)
+            agg = importlib.reload(importlib.import_module("aggregate"))
+            import recall
+            reps = []
+            for i, (imp, unk) in enumerate(((0, 0), (0, 2), (3, 0)), start=1):
+                d = root / f"bench/results/lbl-rep{i}"
+                d.mkdir(parents=True)
+                (d / "recall.sift1m.bench2.json").write_text(json.dumps(
+                    {"collection": "bench2", "dataset": "sift1m",
+                     "oversampling": None, "rescore": None,
+                     "points": [{"ef": 128, "recall_at_10": 0.99,
+                                 "impossible_scores": imp, "unknown_ids": unk}]}))
+                reps.append(f"lbl-rep{i}")
+            dest = root / "bench/results/lbl"
+            dest.mkdir(parents=True)
+            agg.fold_recall(dest, reps, [])
+            pt = json.loads((dest / "recall.sift1m.bench2.json").read_text())["points"][0]
+            self.assertEqual((pt["impossible_scores"], pt["unknown_ids"]), (3, 2))
+            self.assertEqual(recall.load_recall_json("lbl", "sift1m", "bench2"), {})
+
     def test_a_folded_label_carries_w15s_recall(self):
         """`--reps 3` publishes the fold, and the sink refuses a row with a qps
         and no recall: W15's recall has to reach the folded label."""
