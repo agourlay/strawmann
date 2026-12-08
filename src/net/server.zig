@@ -138,8 +138,7 @@ pub const ResponseBuf = struct {
 
 const lock = @import("../lock.zig");
 
-/// Re-exported so callers that already have a `server.Mutex` keep working.
-pub const Mutex = lock.Mutex;
+const Mutex = lock.Mutex;
 const Futex = struct {
     const wait = lock.futexWait;
     const wake = lock.futexWake;

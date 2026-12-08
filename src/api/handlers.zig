@@ -28,6 +28,7 @@ const net = @import("../net/net.zig");
 const core = @import("../core/core.zig");
 const text_mod = @import("../text/text.zig");
 const collections = @import("collections.zig");
+const lock = @import("../lock.zig");
 const index = @import("../index/index.zig");
 const dist = @import("../dist/dist.zig");
 
@@ -48,7 +49,7 @@ pub const Status = grpc.Status;
 /// ... immutable during search").
 pub const Engine = struct {
     alloc: std.mem.Allocator,
-    mutex: server.Mutex = .{},
+    mutex: lock.Mutex = .{},
     collections: std.ArrayList(*core.Collection) = .empty,
 
     /// §2: "several bfb code paths and human eyeballs read them."
