@@ -2025,6 +2025,13 @@ class ReportHostTests(ReportCase):
             self.assertIn("different conformance rows", lic["headline"])
             html = report.build(runs, "t")
             self.assertNotIn("comparison is licensed", html)
+            # One rule: the card and `compare.licence` read the row and the
+            # refusal from `compare.conformance_row`, not two copies of it.
+            compare = importlib.import_module("compare")
+            with mock.patch.object(compare, "conformance_row",
+                                   return_value=(CONF_T3, False)):
+                self.assertTrue(report.licence_of(runs)["comparative"])
+                self.assertEqual(compare.licence("a", "b")["banner"], "")
 
     def test_a_floor_from_one_engine_bands_nothing(self):
         """A ratio's band is both arms' spread, and one arm's is not it.
