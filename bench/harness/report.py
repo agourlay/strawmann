@@ -1862,12 +1862,12 @@ def licence_of(runs: list[Run]) -> dict:
     were ever shown to compute the same answers. Absent conformance is reported
     as absent, which is itself the finding on this host today.
     """
-    conf = next((r.conformance for r in runs if r.conformance), {})
-    # `compare.licence` refuses a pair whose arms carry different conformance
-    # rows; this card used to take the first arm's and say "licensed" under a
-    # top banner saying UNLICENSED.
-    hashes = {r.conformance.get("hash") for r in runs if r.conformance}
-    if len(hashes) > 1:
+    # `compare.conformance_row`, the row and the refusal `compare.licence`
+    # uses: this card used to take the first arm's and say "licensed" under a
+    # top banner saying UNLICENSED, and then kept its own copy of the rule.
+    conf, mismatch = compare.conformance_row(runs[0].label, runs[-1].label)
+    if mismatch:
+        hashes = {r.conformance.get("hash") for r in runs if r.conformance}
         return {
             "known": True,
             "delta": None,
@@ -3536,9 +3536,7 @@ def build(runs: list[Run], title: str) -> str:
         # How many passes each arm folded, when every arm folded the same
         # number. `None` for a single-pass run and for a mismatched pair, which
         # the page then describes as unrepeated rather than guessing a count.
-        reps=(lambda ns: ns.pop() if len(ns) == 1 else None)(
-            {(r.meta or {}).get("reps") for r in runs}
-            if all(isinstance((r.meta or {}).get("reps"), int) for r in runs) else {None}),
+        reps=reps_of(runs),
         shared_host=shared_host,
         bandwidth=bandwidth,
         n_dirty=int((df["foreign"] != "").sum()),

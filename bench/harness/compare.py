@@ -351,6 +351,14 @@ def tier_passed(t: dict) -> bool:
     return bool(t.get("passed", t.get("pass")))
 
 
+def conformance_row(a_label: str, b_label: str) -> tuple[dict, bool]:
+    """The conformance row a pair is licensed by, and whether the two labels
+    carry different rows (one comparison needs one row). Either arm's when
+    only one has it. `licence` and the report's card both read it here."""
+    ca, cb = read_json(a_label, "conformance.json"), read_json(b_label, "conformance.json")
+    return ca or cb, bool(ca and cb and ca.get("hash") != cb.get("hash"))
+
+
 def licence(a_label: str, b_label: str) -> dict:
     """What §8 says these numbers may be used for.
 
@@ -360,8 +368,7 @@ def licence(a_label: str, b_label: str) -> dict:
     ratio between them means something. The tables printed ratios on
     `licenses_perf` alone, which is the first half of §8's sentence.
     """
-    ca, cb = read_json(a_label, "conformance.json"), read_json(b_label, "conformance.json")
-    conf = ca or cb
+    conf, mismatch = conformance_row(a_label, b_label)
     out = {"present": bool(conf), "perf": bool(conf.get("licenses_perf")),
            "comparative": bool(conf.get("licenses_comparative")),
            "tier": conf.get("tier_reached"), "hash": conf.get("hash"),
@@ -371,9 +378,10 @@ def licence(a_label: str, b_label: str) -> dict:
                          "conformance.json). §8: no performance number is publishable "
                          "without one, and none of these is a comparative claim."
                          + conformance_recovery(a_label, b_label))
-    elif ca and cb and ca.get("hash") != cb.get("hash"):
+    elif mismatch:
+        cb = read_json(b_label, "conformance.json")
         out["banner"] = (f"UNLICENSED: the two labels carry different conformance rows "
-                         f"({ca.get('hash')} vs {cb.get('hash')}); one comparison needs one row.")
+                         f"({conf.get('hash')} vs {cb.get('hash')}); one comparison needs one row.")
         out["comparative"] = False
     elif not out["comparative"]:
         out["banner"] = (f"NOT A LICENSED COMPARATIVE CLAIM: the differ reached "
@@ -398,7 +406,6 @@ def licence(a_label: str, b_label: str) -> dict:
     #
     # A conformance row with no `tiers` list predates the differ recording them
     # and cannot claim T1 and T2 passed, so it keeps the conservative refusal.
-    mismatch = bool(ca and cb and ca.get("hash") != cb.get("hash"))
     # A text row lists T1 and T2 once per engine and marks report-only lines
     # `skipped`: a tier has passed when every line that gates did.
     passed: dict[str, bool] = {}
