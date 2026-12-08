@@ -598,7 +598,13 @@ pub const Connection = struct {
             .rst_stream => blk: {
                 if (h.length != 4) return Error.FrameSizeError;
                 if (h.stream_id == 0) return Error.ProtocolError;
-                const i = self.findStream(h.stream_id) orelse break :blk .progress;
+                const i = self.findStream(h.stream_id) orelse {
+                    // RFC 9113 §5.1: RST_STREAM on an idle stream is a
+                    // connection error; on a closed one it is dropped. Same
+                    // rule as DATA and WINDOW_UPDATE.
+                    if (h.stream_id > self.last_stream_id) return Error.ProtocolError;
+                    break :blk .progress;
+                };
                 break :blk self.dropStream(i);
             },
             .ping => blk: {
@@ -1864,10 +1870,12 @@ test "RST_STREAM on an undispatched stream frees it and still reports the reset"
     try testing.expectEqual(@as(usize, idx), r.event.reset);
     try testing.expectEqual(StreamState.idle, c.streams[idx].state);
 
-    // RST_STREAM on stream 0 is a connection error, and on an unknown stream
-    // it is nothing at all.
+    // RST_STREAM on stream 0 is a connection error, on a closed stream it is
+    // nothing at all, and on an idle one (never opened) it is a connection
+    // error too (RFC 9113 §5.1).
     try testing.expectError(Error.ProtocolError, c.readFrame(testRstFrame(&rb, 0, .cancel), &out));
-    try testing.expectEqual(Event.progress, (try c.readFrame(testRstFrame(&rb, 99, .cancel), &out)).event);
+    try testing.expectEqual(Event.progress, (try c.readFrame(testRstFrame(&rb, 1, .cancel), &out)).event);
+    try testing.expectError(Error.ProtocolError, c.readFrame(testRstFrame(&rb, 99, .cancel), &out));
 }
 
 test "a refused HEADERS still decodes its block, so the dynamic table stays in sync" {
