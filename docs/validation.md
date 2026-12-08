@@ -15,7 +15,7 @@ These are checks the project runs on itself and passes.
 
 | what | how |
 |---|---|
-| Correctness against truth | T1 graded against an fp64 exhaustive oracle, not against Qdrant. Exact search is bit-identical to the oracle on both dataset tiers. |
+| Correctness against truth | T1 graded against an fp64 exhaustive oracle, not against Qdrant. Exact search returns the oracle's ids (up to ε-ties) on both dataset tiers, with scores within the calibrated ε of the fp64 values (not bit-identical: dbpedia records a 1.501e-7 deviation). |
 | Ground truth itself | Recomputed in fp64 and diffed against the published SIFT1M GT: 999,889 of 1,000,000 neighbours agree, and all 111 differences are boundary ties. |
 | Tolerance | ε calibrated from measured cross-ISA spread (§8.4), never chosen. Where no calibrated cell exists for a (metric, dim) the differ uses §8.4's analytic summation-error floor and records `epsilon_source: floor`; sift1m (euclid, d=128) has a calibrated cell whose value equals the floor, because the measured cross-ISA spread was exactly zero on integer-valued SIFT distances (`docs/tolerance.md`); the runs from `rel-0908` on record `epsilon_source: calibrated`, the two before it (`rel-0903`, `rel-0907`) `floor`, and each report says which it used. |
 | Wire compatibility | The same pinned `qdrant-client` drives both engines, so any difference is server-side by construction (§8.5). |
