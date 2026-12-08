@@ -117,6 +117,14 @@ fn decodeId(in: *const [id_record_size]u8) !ids.ExternalId {
 pub fn save(coll: *const Collection, dir: []const u8) !void {
     if (coll.quant_mode != .none or coll.quant.load(.acquire) != null) return error.QuantizedNotPersisted;
     try Persistence.ensureDir(dir);
+    // The files below are written only when there is something to put in
+    // them, and `load` reads whichever exist. One left by an earlier save
+    // into the same dir would come back as this collection's graph or
+    // payloads, so they go first.
+    for ([_][]const u8{ "payload.bin", "payload.schema", "graph.bin" }) |name| {
+        var rbuf: [512]u8 = undefined;
+        storage.removeFile(try Persistence.path(&rbuf, dir, name));
+    }
     const n = coll.id_space.count();
     // Every arena write below is `n * stride` bytes out of a buffer sized for
     // `capacity * stride`, so a count past capacity would read past the arena.
@@ -961,6 +969,47 @@ test "§6.4: hnsw_m, ef_construct and both id kinds survive the round-trip" {
     reloaded.index_state.store(.absent, .release);
     try buildIndex(&reloaded, .serial, 1);
     try testing.expectEqual(@as(usize, 24), reloaded.graph.?.params.m);
+}
+
+test "§6.4: a save over an earlier one leaves none of its optional files behind" {
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "resave");
+    var v = [_]f32{ 1, 0, 0, 0 };
+    // A: a graph, a payload and an index.
+    {
+        var a = try makeCollection(4, .euclid, 64);
+        defer a.deinit();
+        var ebuf: [64]u8 = undefined;
+        for (0..20) |i| {
+            var w = wire.Writer.init(&ebuf);
+            const entry = try w.beginNested(3, 2);
+            try w.writeStringField(1, "a");
+            const val = try w.beginNested(2, 2);
+            try w.writeStringField(payload_mod.value_string, "x");
+            try w.endNested(val);
+            try w.endNested(entry);
+            v[1] = @floatFromInt(i);
+            _ = try a.upsertWithPayload(.{ .num = i }, &v, w.written(), 3);
+        }
+        try a.createPayloadIndex("a", .keyword);
+        try buildIndex(&a, .serial, 1);
+        try save(&a, dir);
+    }
+    // B: none of them, saved into the same dir.
+    var b = try makeCollection(4, .euclid, 64);
+    defer b.deinit();
+    for (0..5) |i| {
+        v[1] = @floatFromInt(i);
+        _ = try b.upsert(.{ .num = i }, &v);
+    }
+    try save(&b, dir);
+
+    var reloaded = try load(testing.allocator, "test", dir, .pinned);
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(usize, 5), reloaded.count());
+    try testing.expect(reloaded.graph == null);
+    try testing.expectEqual(@as(usize, 0), reloaded.payload.with_payload);
+    try testing.expectEqual(@as(usize, 0), reloaded.payload.fields.items.len);
 }
 
 test "§6.4: a truncated deleted.bits is refused, not read as random tombstones" {
