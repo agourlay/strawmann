@@ -5435,14 +5435,15 @@ test "e2e: a gathered exact batch answers what the same queries answer one at a 
     var req_buf: [1 << 16]u8 = undefined;
     var out: [1 << 16]u8 = undefined;
 
+    // `full_scan_threshold` left at Qdrant's default (the test builder sets
+    // 0 unless told otherwise), and the collection small enough to sit under
+    // it: that makes every query on it exact, and so the batch gathered.
     {
-        const body = try buildCreateCollection(&req_buf, "gather", 4, 3);
+        const body = try buildCreateCollectionWith(&req_buf, "gather", 4, 3, .{ .full_scan_threshold = null });
         const resp = try c.call("/qdrant.Collections/Create", body, &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
     }
 
-    // Small enough to sit under `full_scan_threshold`, which is what makes
-    // every query on it exact and so makes this the gathered path.
     var prng = std.Random.DefaultPrng.init(0x6A17);
     const rnd = prng.random();
     const n = 64;
@@ -5498,12 +5499,15 @@ test "e2e: a gathered exact batch answers what the same queries answer one at a 
         qs[i] = &qv[i];
     }
     const limit = 2;
+    const before = api.batches_gathered.load(.monotonic);
     const gathered = blk: {
         const body = try buildQueryBatch(&req_buf, "gather", &qs, limit);
         const resp = try c.call("/qdrant.Points/QueryBatch", body, &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
         break :blk try parse(resp.body);
     };
+    // The batch did take the gathered path.
+    try testing.expectEqual(before + 1, api.batches_gathered.load(.monotonic));
     try testing.expectEqual(@as(usize, 4), gathered.queries);
     try testing.expectEqual(@as(usize, 4 * limit), gathered.total);
 
@@ -5515,6 +5519,7 @@ test "e2e: a gathered exact batch answers what the same queries answer one at a 
         const resp = try c.call("/qdrant.Points/QueryBatch", body, &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
         const solo = try parse(resp.body);
+        try testing.expectEqual(before + 1, api.batches_gathered.load(.monotonic));
         try testing.expectEqual(@as(usize, 1), solo.queries);
         try testing.expectEqual(@as(usize, limit), solo.total);
         for (0..limit) |k| {

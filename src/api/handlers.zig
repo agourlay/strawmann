@@ -1342,6 +1342,7 @@ fn runGatheredExact(
         n += 1;
     }
     if (n < 2) return null; // one query is not a gather
+    _ = batches_gathered.fetchAdd(1, .monotonic);
 
     ctx.workspace.ensureGather(ctx.engine.alloc, coll) catch {
         held.release();
@@ -1842,6 +1843,9 @@ const BatchJob = struct {
 /// Batches that were fanned out (not those that took the sequential path).
 /// A test reads it to prove the parallel path ran; nothing else does.
 pub var batches_fanned_out: std.atomic.Value(u64) = .init(0);
+/// Batches answered by `runGatheredExact`. A test reads it to prove the
+/// gathered path ran; nothing else does.
+pub var batches_gathered: std.atomic.Value(u64) = .init(0);
 /// Exact queries answered through `collection.exact_gather`, for the tests
 /// that pin `--exact-gather` on and off.
 pub var exact_queries_gathered: std.atomic.Value(u64) = .init(0);
