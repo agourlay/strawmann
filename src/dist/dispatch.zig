@@ -150,7 +150,7 @@ pub fn hostMaxTier() Tier {
     // wider register state via XCR0, or the instructions fault despite CPUID
     // advertising them. Only now is `XGETBV` safe to issue.
     const xcr0 = xgetbv0();
-    const avx_state = (xcr0 & 0x4) != 0; // YMM
+    const avx_state = ymmEnabled(xcr0);
     const avx512_state = (xcr0 & 0xe0) == 0xe0; // opmask + ZMM_Hi256 + Hi16_ZMM
 
     const leaf7 = cpuidCount(7, 0);
@@ -198,8 +198,19 @@ fn probeHostAvxFma() bool {
     // Same XCR0 gate as `hostMaxTier`: the OS must have enabled YMM state or
     // the instructions fault, and std_detect refuses to report `avx` (and so
     // `fma`) without it.
-    const xcr0 = xgetbv0();
+    return ymmEnabled(xgetbv0());
+}
+
+/// The OS saves both XMM (bit 1) and YMM (bit 2) state, which AVX needs: the
+/// upper halves are meaningless without the lower.
+fn ymmEnabled(xcr0: u64) bool {
     return (xcr0 & 0x6) == 0x6;
+}
+
+test "ymmEnabled needs both the SSE and the AVX state bits" {
+    try std.testing.expect(ymmEnabled(0x7));
+    try std.testing.expect(!ymmEnabled(0x5));
+    try std.testing.expect(!ymmEnabled(0x3));
 }
 
 const CpuidResult = struct { eax: u32, ebx: u32, ecx: u32, edx: u32 };
