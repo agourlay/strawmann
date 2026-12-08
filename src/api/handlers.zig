@@ -1107,12 +1107,13 @@ fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: *ser
         pred = preparePredicate(ctx, coll, f, &pred_state).filter;
     }
 
-    // The page is bounded by the per-worker scratch, not by the client's
-    // `limit`. An unbounded limit would otherwise size an allocation from a
-    // wire field, the same shape of bug as the unbounded `hnsw_ef`.
-    const cap = @min(sp.limit, ctx.workspace.scroll_ids.len);
-    std.debug.assert(cap <= ctx.workspace.scroll_ids.len);
-    const page = core.scroll.scrollFiltered(coll, start, pred, ctx.workspace.scroll_ids[0..cap]) catch
+    // The page is bounded by the per-worker scratch, and a larger `limit` is
+    // refused as QueryBatch refuses one: clamping it would answer a short
+    // page with a cursor, which a client reads as "fewer than you asked
+    // for, more to come" rather than as a refusal.
+    if (sp.limit > ctx.workspace.scroll_ids.len)
+        return err(req, .invalid_argument, "limit exceeds this server's maximum of " ++ max_limit_text);
+    const page = core.scroll.scrollFiltered(coll, start, pred, ctx.workspace.scroll_ids[0..sp.limit]) catch
         return err(req, .internal, "scroll failed");
 
     var w = wire.Writer.init(out.available());

@@ -1486,6 +1486,21 @@ test "e2e: Scroll refuses what it cannot answer rather than answering emptily" {
     const resp = try c.call("/qdrant.Points/Scroll", w.written(), &out);
     try testing.expectEqual(grpc.Status.unimplemented, resp.status);
     try testing.expectEqualStrings("vector retrieval in results (phase 2)", resp.message);
+
+    // A limit above the server's page size: refused, as QueryBatch refuses
+    // one, not clamped into a short page with a cursor.
+    for ([_]u64{ 4096, 4097 }) |limit| {
+        var wl = wire.Writer.init(&req_buf);
+        try wl.writeStringField(1, "s");
+        try wl.writeVarintField(4, limit);
+        const lr = try c.call("/qdrant.Points/Scroll", wl.written(), &out);
+        if (limit == 4096) {
+            try testing.expectEqual(grpc.Status.ok, lr.status);
+        } else {
+            try testing.expectEqual(grpc.Status.invalid_argument, lr.status);
+            try testing.expectEqualStrings("limit exceeds this server's maximum of 4096", lr.message);
+        }
+    }
 }
 
 const ScrollPage = struct {
