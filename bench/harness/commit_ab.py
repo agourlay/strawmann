@@ -13,7 +13,7 @@ records its own foreign load, and a host whose governor or boost a reboot
 reset is refused (`--lax` to measure on it anyway). Usage:
 
     commit_ab.py --server-cpus 4-11 --client-cpus 0-3 [--reps 3]
-                 [--dataset laion-small-clip] [--commits A B ...]
+                 --commits A B ... [--dataset laion-small-clip]
                  [--flags NAME='--filtered-plan scan' ...] [--upload W12-upload]
 
 An arm is a commit (`b3ca8d2`), a named commit (`scan=HEAD`, so one commit can
@@ -41,9 +41,6 @@ import fullrun
 import recall
 import workloads
 
-#: findings 69's range, oldest first: the 0930 build, the drainer-on-upsert
-#: commit, either side of the wide-row prefetch, and the 1003 build.
-COMMITS = ("1fb2e43", "0509410", "b3ca8d2^", "b3ca8d2", "f346aea")
 ROWS = ("W4", "W10-ef128")
 PORT = 6334
 WORKTREES = Path.home() / ".cache/strawmann/ab"
@@ -307,7 +304,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--server-cpus", required=True)
     ap.add_argument("--client-cpus", required=True)
     ap.add_argument("--dataset", default="laion-small-clip")
-    ap.add_argument("--commits", nargs="+", default=list(COMMITS),
+    # Required: the default was findings 69's October range, which a bare
+    # invocation would have built and measured as if it were the question.
+    ap.add_argument("--commits", nargs="+", required=True,
                     help="arms: COMMIT, NAME=COMMIT or NAME=/path/to/strawmann")
     ap.add_argument("--flags", action="append", default=[], metavar="NAME=FLAGS",
                     help="server flags for one arm, e.g. scan='--filtered-plan scan'")

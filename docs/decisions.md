@@ -1169,8 +1169,9 @@ at a different level.
 
 ### The measurement that settles it
 
-`bench/harness/upload_order_ab.py`, the real engine and the real upload, three
-passes per arm, changing one flag:
+`bench/harness/upload_order_ab.py` (removed once this settled; it is in the
+history), the real engine and the real upload, three passes per arm, changing
+one flag:
 
 | arm | ef 128 | ef 256 | ef 512 |
 |---|--:|--:|--:|

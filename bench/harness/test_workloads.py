@@ -3950,8 +3950,17 @@ class CommitAbTests(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()), \
                 mock.patch.object(self.ab.ab_common, "prepare") as prep:
             self.ab.main(["commit_ab.py", "--server-cpus", "4-11", "--client-cpus", "0-3",
-                          "--upload", "W12-upload", "--recall-tests"])
+                          "--commits", "HEAD", "--upload", "W12-upload", "--recall-tests"])
         prep.assert_not_called()
+
+    def test_commits_are_required(self):
+        """The default was findings 69's October range: a bare invocation built
+        and measured five commits nobody asked about."""
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err, \
+                mock.patch.object(self.ab.ab_common, "prepare") as prep:
+            self.ab.main(["commit_ab.py", "--server-cpus", "4-11", "--client-cpus", "0-3"])
+        prep.assert_not_called()
+        self.assertIn("--commits", err.getvalue())
 
     def test_a_reset_governor_refuses_and_foreign_load_does_not(self):
         def gate(out, rc=1):
@@ -3970,7 +3979,8 @@ class CommitAbTests(unittest.TestCase):
         with gate("Traceback\n"):
             self.assertEqual(self.ab.ab_common.host_setting_failures(),
                              ["bench/setup.py check failed"])
-        argv = ["commit_ab.py", "--server-cpus", "4-11", "--client-cpus", "0-3"]
+        argv = ["commit_ab.py", "--server-cpus", "4-11", "--client-cpus", "0-3",
+                "--commits", "HEAD"]
         with gate(reset), contextlib.redirect_stderr(io.StringIO()) as err, \
                 mock.patch.object(self.ab.ab_common, "prepare") as prep:
             self.assertEqual(self.ab.main(argv), 1)
