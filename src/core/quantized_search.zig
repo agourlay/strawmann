@@ -126,36 +126,27 @@ pub fn searchQuantized(
     const guard = collection.SearchGuard.begin(coll);
     defer guard.end();
 
-    switch (collection.choosePath(coll, .approximate, qp.use)) {
-        // Without a graph there is nothing for the quantized traversal to
-        // accelerate, and brute-forcing quantized codes then rescoring would be
-        // strictly worse than brute-forcing fp32 directly.
-        // `.approximate` above: this path never chooses the exact scan.
-        .exact => unreachable,
-        .brute => {
-            collection.bruteForceRangeFiltered(coll, query, 0, @intCast(coll.id_space.count()), req.filter, out);
-            return;
-        },
-        // No store, or the request asked to ignore it: the ordinary path.
-        .graph => {
-            collection.searchFiltered(coll, query, ef, .approximate, hnsw_scratch, req.filter, out);
-            return;
-        },
-        .quantized => {},
-    }
-
-    const g = collection.publishedGraph(coll).?;
-    // Loaded once, under the guard, and used for the whole query.
-    // `choosePath` saw a store, and a store, once published, is only ever
-    // retired (never freed) while a guard is held, so this cannot be null and
-    // cannot dangle. Re-reading `coll.quant` later could observe a
+    // Loaded once, under the guard, and used for the whole query. A store,
+    // once published, is only ever retired (never freed) while a guard is
+    // held, so it cannot dangle. Re-reading `coll.quant` later could observe a
     // replacement mid-query and score stage 1 against two different codebooks.
-    const store = coll.quant.load(.seq_cst) orelse {
-        // A `quantize` that unpublished between `choosePath` and here: fall
-        // back to the fp32 path, which answers the same question.
-        search(coll, query, ef, .approximate, hnsw_scratch, out);
+    const store = switch (collection.choosePath(coll, .approximate, qp.use)) {
+        // `.approximate`: this path never chooses the exact scan.
+        .exact => unreachable,
+        .quantized => coll.quant.load(.seq_cst),
+        // Without a graph there is nothing for the quantized traversal to
+        // accelerate, and brute-forcing quantized codes then rescoring would
+        // be strictly worse than brute-forcing fp32 directly. With no store,
+        // or a request that ignores it, the ordinary path.
+        .brute, .graph => null,
+    } orelse {
+        // Also a `quantize` that unpublished after `choosePath` saw a store.
+        // The fp32 path answers the same question, with the filter and the
+        // exact scan's gate it applies everywhere else.
+        collection.searchFiltered(coll, query, ef, .approximate, hnsw_scratch, req.filter, out);
         return;
     };
+    const g = collection.publishedGraph(coll).?;
     // Points written since the last build are in neither the graph nor the
     // codes, so they are scanned in fp32 at the end exactly as `search` does.
     //
@@ -574,6 +565,47 @@ test "§6.7: quantization.ignore falls back to the fp32 path" {
     const b = plain.finish();
     try testing.expectEqual(b.len, a.len);
     for (a, b) |x, y| try testing.expectEqual(y.id, x.id);
+}
+
+fn oddOnly(_: *const anyopaque, node: u32) bool {
+    return node % 2 == 1;
+}
+
+/// `searchQuantized` with `filter` against `collection.searchFiltered`: same
+/// ids, and only admitted ones.
+fn expectFilteredAsFp32(c: *const Collection, q: []const f32, quant: QuantParams, sc: Scratch) !void {
+    const filter: hnsw.Index.Filter = .{ .pred = oddOnly, .ctx = c };
+    var ab: [32]Candidate = undefined;
+    var got = heap.TopK.init(&ab, 10);
+    try searchQuantized(c, .{ .query = q, .ef = 128, .limit = 10, .quant = quant, .filter = filter }, sc, &got);
+    var bb: [32]Candidate = undefined;
+    var want = heap.TopK.init(&bb, 10);
+    collection.searchFiltered(c, q, 128, .approximate, sc.hnsw, filter, &want);
+    const a = got.finish();
+    const b = want.finish();
+    try testing.expectEqual(@as(usize, 10), a.len);
+    try testing.expectEqual(b.len, a.len);
+    for (a, b) |x, y| {
+        try testing.expectEqual(y.id, x.id);
+        try testing.expect(x.id % 2 == 1);
+    }
+}
+
+test "§6.7: a quantized search that falls back to fp32 keeps its filter" {
+    const dim = 16;
+    var f: TwoStage = undefined;
+    try f.init(dim, .{ .n = 300, .capacity = 512, .pool = 256, .mode = .scalar, .seed = 0xf17 });
+    defer f.deinit();
+    var q: [dim]f32 = undefined;
+    for (&q) |*x| x.* = f.prng.random().floatNorm(f32);
+    // A graph, and the store ignored.
+    try expectFilteredAsFp32(&f.c, &q, .{ .use = .ignore }, f.scratch());
+
+    // No graph: the exact scan.
+    var c = try makeCollection(dim, .dot, 512);
+    defer c.deinit();
+    try tu.upsertRandom(&c, f.prng.random(), dim, 0, 300);
+    try expectFilteredAsFp32(&c, &q, .{}, f.scratch());
 }
 
 test "points written after the build are found on the quantized path too" {
