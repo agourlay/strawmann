@@ -362,15 +362,17 @@ fn take_k(metric: Metric, k: usize, all: &mut Vec<Neighbour>) -> Vec<Neighbour> 
     // relying on sort stability is what makes the result independent of the
     // sort algorithm — which is exactly what lets the partial sort below be
     // substituted for a full one without changing a single output byte.
+    //
+    // `total_cmp`, so a NaN score still yields a total order (it was
+    // `partial_cmp(..).unwrap_or(Equal)`, which is not transitive around a
+    // NaN). `+ 0.0` turns -0.0 into +0.0 first, so the two zeros still tie
+    // and fall to the id, as they did under `partial_cmp`.
+    let key = |n: &Neighbour| n.score + 0.0;
     let cmp = |a: &Neighbour, b: &Neighbour| {
         let ord = if lower_better {
-            a.score
-                .partial_cmp(&b.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            key(a).total_cmp(&key(b))
         } else {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            key(b).total_cmp(&key(a))
         };
         ord.then(a.id.cmp(&b.id))
     };
@@ -1212,6 +1214,31 @@ mod tests {
         // Below d=32 Qdrant takes the SSE order, below d=16 the scalar one.
         assert_eq!(squared_length(&v[..20]), squared_length_sse(&v[..20]));
         assert_eq!(squared_length(&v[..8]), squared_length_scalar(&v[..8]));
+    }
+
+    #[test]
+    fn take_k_orders_totally_even_with_nan_and_signed_zeros() {
+        let n = |id: u32, score: f64| Neighbour { id, score };
+        let all = vec![
+            n(0, 1.0),
+            n(1, f64::NAN),
+            n(2, 0.0),
+            n(3, -0.0),
+            n(4, 2.0),
+            n(5, f64::NAN),
+        ];
+        // Partitioned at every k, the result is the prefix of the full order.
+        let full = take_k(Metric::Euclid, all.len(), &mut all.clone());
+        let ids: Vec<u32> = full.iter().map(|x| x.id).collect();
+        // The zeros tie and fall to the id; NaN sorts after every number.
+        assert_eq!(ids, vec![2, 3, 0, 4, 1, 5]);
+        for k in 1..all.len() {
+            let got: Vec<u32> = take_k(Metric::Euclid, k, &mut all.clone())
+                .iter()
+                .map(|x| x.id)
+                .collect();
+            assert_eq!(got, ids[..k], "k={k}");
+        }
     }
 
     #[test]
