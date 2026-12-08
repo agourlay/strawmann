@@ -34,6 +34,7 @@
 //! Ties: the oracle orders equal scores by point id. Qdrant's order among equal
 //! scores is undefined, which is what the differ's tie-aware tiers are for.
 
+pub mod run;
 mod stopwords_english;
 
 use std::collections::{HashMap, HashSet};
