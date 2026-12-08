@@ -16,9 +16,9 @@ two forced plans: h-and-m 1116 read W16 at 0.18x to 0.38x of Qdrant, 12 to
 Each arm's W16 recall is swept once (`commit_ab.py --recall-tests`), so the
 summary says which plan keeps it. `--fit` reads W12 only.
 
-Throughput only: a dev A/B records no recall. The scan is exact, so a two-hop
-width that wins on q/s still has to clear the recall the conformance pass
-measures before the model may pick it.
+The W12 ladder is throughput only: its A/B records no recall. The scan is
+exact, so a two-hop width that wins on q/s still has to clear the recall the
+conformance pass measures before the model may pick it.
 
     planner_ab.py --server-cpus 4-11 --client-cpus 0-3 [--datasets sift1m ...]
     planner_ab.py --fit [--tag planner-ab-1103]
