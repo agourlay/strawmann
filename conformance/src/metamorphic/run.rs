@@ -2,6 +2,7 @@
 
 use crate::differ;
 use crate::engine::{self, SearchOpts};
+use crate::report::{metamorphic_tier, query_first};
 use crate::{datasets, metamorphic, oracle};
 
 /// §8.6: "Each is asserted against strawmann alone, and the interesting ones
@@ -51,28 +52,10 @@ pub async fn run_metamorphic(
 
     for e in engines {
         let mut props = Vec::new();
-        let small = e
-            .query(
-                collection,
-                &queries.data,
-                nq,
-                queries.dim,
-                limit as u64,
-                SearchOpts::exact(),
-            )
-            .await?;
+        let small = query_first(e, collection, queries, nq, limit, SearchOpts::exact()).await?;
         // limit + 5 at offset 0, and 5 at offset `limit`: §8.6's
         // `query(limit=L, offset=O) == query(limit=L+O)[O..]` with L=5, O=limit.
-        let large = e
-            .query(
-                collection,
-                &queries.data,
-                nq,
-                queries.dim,
-                (limit + 5) as u64,
-                SearchOpts::exact(),
-            )
-            .await?;
+        let large = query_first(e, collection, queries, nq, limit + 5, SearchOpts::exact()).await?;
         // §8.6: "Prefix property: top_k is a prefix of top_(k+1)."
         props.push(metamorphic::prefix_property(&small, &large, eps));
 
@@ -80,19 +63,18 @@ pub async fn run_metamorphic(
         // compared against the tail of the longer offset-free list. This was
         // `offset_consistency(&small, &large, 0)`: two offset-free lists at
         // offset zero, i.e. `x == x`.
-        let offset = e
-            .query(
-                collection,
-                &queries.data,
-                nq,
-                queries.dim,
-                5,
-                SearchOpts {
-                    offset: limit as u64,
-                    ..SearchOpts::exact()
-                },
-            )
-            .await?;
+        let offset = query_first(
+            e,
+            collection,
+            queries,
+            nq,
+            5,
+            SearchOpts {
+                offset: limit as u64,
+                ..SearchOpts::exact()
+            },
+        )
+        .await?;
         props.push(metamorphic::offset_consistency(&offset, &large, limit, eps));
 
         // §8.6: "`score(x, x)` is maximal, and exact top-1 for an indexed
@@ -130,26 +112,8 @@ pub async fn run_metamorphic(
         let spec = engine::CollectionSpec::new(base.dim as u64, m, base.n as u64);
         e.load(&perm_fwd, base, spec, Some(&fwd), 600).await?;
         e.load(&perm_rev, base, spec, Some(&rev), 600).await?;
-        let from_fwd = e
-            .query(
-                &perm_fwd,
-                &queries.data,
-                nq,
-                queries.dim,
-                limit as u64,
-                SearchOpts::exact(),
-            )
-            .await?;
-        let from_rev = e
-            .query(
-                &perm_rev,
-                &queries.data,
-                nq,
-                queries.dim,
-                limit as u64,
-                SearchOpts::exact(),
-            )
-            .await?;
+        let from_fwd = query_first(e, &perm_fwd, queries, nq, limit, SearchOpts::exact()).await?;
+        let from_rev = query_first(e, &perm_rev, queries, nq, limit, SearchOpts::exact()).await?;
         props.push(metamorphic::permutation_invariance(
             &from_fwd, &from_rev, eps,
         ));
@@ -186,16 +150,7 @@ pub async fn run_metamorphic(
         e.upsert(collection, &base.data[..n_re * base.dim], n_re, base.dim)
             .await?;
         let after = e.count(collection).await?;
-        let requeried = e
-            .query(
-                collection,
-                &queries.data,
-                nq,
-                queries.dim,
-                limit as u64,
-                SearchOpts::exact(),
-            )
-            .await?;
+        let requeried = query_first(e, collection, queries, nq, limit, SearchOpts::exact()).await?;
         props.push(metamorphic::idempotent_upsert(
             &small, &requeried, before, after, eps,
         ));
@@ -203,44 +158,9 @@ pub async fn run_metamorphic(
         results.push(props);
     }
 
-    let mut lines: Vec<String> = Vec::new();
-    let mut strawmann_failed: Vec<String> = Vec::new();
-    for (i, p) in results[0].iter().enumerate() {
-        let q = &results[1][i];
-        let c = metamorphic::Comparison {
-            property: p.name,
-            strawmann: p.held,
-            qdrant: q.held,
-        };
-        println!("  {}", c.describe());
-        if !p.held {
-            println!("    strawmann: {}", p.detail);
-            strawmann_failed.push(format!("{}: {}", p.name, p.detail));
-        }
-        if !q.held {
-            println!("    qdrant:    {}", q.detail);
-        }
-        lines.push(format!(
-            "{}={}/{}",
-            p.name,
-            if p.held { "ok" } else { "FAIL" },
-            if q.held { "ok" } else { "FAIL" }
-        ));
+    let (console, tier) = metamorphic_tier(&results[0], &results[1]);
+    for line in console {
+        println!("{line}");
     }
-    Ok(differ::TierResult {
-        advisory: false,
-        tier: differ::Tier::Metamorphic,
-        passed: strawmann_failed.is_empty(),
-        detail: format!(
-            "{} properties (strawmann/qdrant): {}{}",
-            results[0].len(),
-            lines.join(", "),
-            if strawmann_failed.is_empty() {
-                String::new()
-            } else {
-                format!(" — strawmann violated: {}", strawmann_failed.join("; "))
-            }
-        ),
-        distribution: None,
-    })
+    Ok(tier)
 }

@@ -3,6 +3,7 @@
 //! fixtures strawmANN's tokenizer and stemmer are checked against.
 
 use crate::common::{write_file, write_json};
+use crate::report::{connect_both, text_licenses, text_row_json, text_tier_line};
 use crate::{differ, engine, relevance, text};
 use std::path::{Path, PathBuf};
 /// One line of the text conformance row.
@@ -569,10 +570,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         truth,
     } = load_text_inputs(&a.text, a.truth.as_deref(), a.limit, None)?;
     let params = a.text.params();
-    let engines = [
-        engine::Engine::connect("strawmann", &a.strawmann)?,
-        engine::Engine::connect("qdrant", &a.qdrant)?,
-    ];
+    let engines = connect_both(&a.strawmann, &a.qdrant)?;
     if !a.skip_upload {
         for eng in &engines {
             load_text_collection(eng, &a.collection, &a.field, params, &docs, 900).await?;
@@ -767,21 +765,9 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         }
     }
 
-    let licenses = tiers.iter().all(|t| t.pass || t.skipped);
+    let licenses = text_licenses(&tiers);
     for t in &tiers {
-        println!(
-            "{} {:<36} {:<9} {}",
-            if t.skipped {
-                "NOTE"
-            } else if t.pass {
-                "PASS"
-            } else {
-                "FAIL"
-            },
-            t.tier,
-            t.engine,
-            t.detail
-        );
+        println!("{}", text_tier_line(t));
     }
     println!(
         "engines agree on the exact order of {same_order}/{} queries (ties may differ)",
@@ -821,42 +807,14 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
             query_checksum,
             tiers: &tiers,
         };
-        let t1 = tiers
-            .iter()
-            .find(|t| t.tier == "T1 score value" && t.engine == "strawmann");
-        let row = serde_json::json!({
-            // The fields `results.py` records, as the vector differ writes
-            // them: the sink licenses a text row from its strawmANN T1.
-            "hash": format!("{:016x}", conf.hash()),
-            "dataset": a.dataset,
-            "metric": "BM25",
-            "dim": 0,
-            "qdrant_version": qdrant_version,
-            "strawmann_commit": strawmann_commit,
-            "isa_build": isa_build,
-            "tier_reached": conf.tier_reached(),
-            "licenses_perf": conf.licenses_perf(),
-            "base_checksum": format!("{corpus_checksum:016x}"),
-            "detail": t1.map(|t| t.detail.clone()).unwrap_or_default(),
-            "max_delta": strawmann_max_rel,
-            // T1's tolerance, in the vector row's fields, so the report states
-            // the delta against it; `text-t1` tells it which sentence to use.
-            "epsilon": a.value_epsilon,
-            "epsilon_relative": true,
-            "epsilon_source": "text-t1",
-            "oracle_revision": text::ORACLE_REVISION,
-            "corpus_checksum": format!("{corpus_checksum:016x}"),
-            "query_checksum": format!("{query_checksum:016x}"),
-            "lowercase": params.lowercase,
-            "english_stopwords": params.english_stopwords,
-            "english_stemmer": params.english_stemmer,
-            "k1": a.text.k1, "b": a.text.b, "limit": a.limit,
-            "value_epsilon": a.value_epsilon, "tie_epsilon": a.tie_epsilon,
-            "tiers": tiers,
-            "same_order": same_order, "queries": queries.len(),
-            "semantic": semantic,
-            "licenses_comparative": licenses,
-        });
+        let row = text_row_json(
+            &conf,
+            strawmann_max_rel,
+            same_order,
+            queries.len(),
+            &semantic,
+            licenses,
+        );
         write_json(path, &row)?;
     }
     anyhow::ensure!(licenses, "text conformance failed");

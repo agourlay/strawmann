@@ -2,6 +2,7 @@
 
 use crate::common::{parse_max_tier, parse_metric, read_vectors, write_json};
 use crate::engine::{self, SearchOpts};
+use crate::report::{connect_both, differ_row_json, differ_verdict_lines, query_first, report};
 use crate::{differ, metamorphic, oracle, relevance};
 use std::path::{Path, PathBuf};
 
@@ -86,17 +87,6 @@ fn dataset_name(explicit: &str, base_path: &Path) -> String {
         .unwrap_or_else(|| base_path.display().to_string())
 }
 
-/// Print one tier's line and add it to the row.
-fn report(tiers: &mut Vec<differ::TierResult>, r: differ::TierResult) {
-    println!(
-        "{}: {} - {}",
-        r.tier.as_str(),
-        if r.passed { "PASS" } else { "FAIL" },
-        r.detail
-    );
-    tiers.push(r);
-}
-
 /// §8.5 — drive both engines through identical operation sequences.
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
@@ -132,10 +122,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // produce meaningless recall.
     gt.check_inputs(&base.data, &queries.data, m)?;
 
-    let engines = [
-        engine::Engine::connect("strawmann", strawmann_url)?,
-        engine::Engine::connect("qdrant", qdrant_url)?,
-    ];
+    let engines = connect_both(strawmann_url, qdrant_url)?;
 
     let collection = "conformance";
     for e in &engines {
@@ -190,26 +177,24 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // nothing else produces, bound into the hash as a distinct identity.
     let (ours_exact, theirs_exact) = if max_tier >= 1 {
         (
-            engines[0]
-                .query(
-                    collection,
-                    &queries.data,
-                    queries.n,
-                    queries.dim,
-                    limit as u64,
-                    SearchOpts::exact(),
-                )
-                .await?,
-            engines[1]
-                .query(
-                    collection,
-                    &queries.data,
-                    queries.n,
-                    queries.dim,
-                    limit as u64,
-                    SearchOpts::exact(),
-                )
-                .await?,
+            query_first(
+                &engines[0],
+                collection,
+                &queries,
+                queries.n,
+                limit,
+                SearchOpts::exact(),
+            )
+            .await?,
+            query_first(
+                &engines[1],
+                collection,
+                &queries,
+                queries.n,
+                limit,
+                SearchOpts::exact(),
+            )
+            .await?,
         )
     } else {
         (Vec::new(), Vec::new())
@@ -257,26 +242,24 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
 
     if max_tier >= 3 {
         // --- T3: ANN statistical equivalence ---
-        let ours_ann = engines[0]
-            .query(
-                collection,
-                &queries.data,
-                queries.n,
-                queries.dim,
-                limit as u64,
-                SearchOpts::ann(128),
-            )
-            .await?;
-        let theirs_ann = engines[1]
-            .query(
-                collection,
-                &queries.data,
-                queries.n,
-                queries.dim,
-                limit as u64,
-                SearchOpts::ann(128),
-            )
-            .await?;
+        let ours_ann = query_first(
+            &engines[0],
+            collection,
+            &queries,
+            queries.n,
+            limit,
+            SearchOpts::ann(128),
+        )
+        .await?;
+        let theirs_ann = query_first(
+            &engines[1],
+            collection,
+            &queries,
+            queries.n,
+            limit,
+            SearchOpts::ann(128),
+        )
+        .await?;
         // Matched recall, not equal ef (§8.5): start at the shared 128, then
         // raise the less accurate engine (`differ::t3_next`).
         let eval =
@@ -297,16 +280,15 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
                 if ef == prev {
                     continue;
                 }
-                let got = engines[i]
-                    .query(
-                        collection,
-                        &queries.data,
-                        queries.n,
-                        queries.dim,
-                        limit as u64,
-                        SearchOpts::ann(ef),
-                    )
-                    .await?;
+                let got = query_first(
+                    &engines[i],
+                    collection,
+                    &queries,
+                    queries.n,
+                    limit,
+                    SearchOpts::ann(ef),
+                )
+                .await?;
                 if i == 0 {
                     ours = eval(&got);
                 } else {
@@ -358,32 +340,30 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
             // Quantized scores, then the same queries forced onto the fp32 path
             // via `ignore`. Rescore stays off: with it on we would measure the
             // rescorer, not the encoding.
-            let q = e
-                .query(
-                    &qcoll,
-                    &queries.data,
-                    queries.n,
-                    queries.dim,
-                    limit as u64,
-                    SearchOpts {
-                        quant: Some((false, false)),
-                        ..SearchOpts::ann(128)
-                    },
-                )
-                .await?;
-            let f = e
-                .query(
-                    &qcoll,
-                    &queries.data,
-                    queries.n,
-                    queries.dim,
-                    limit as u64,
-                    SearchOpts {
-                        quant: Some((true, false)),
-                        ..SearchOpts::ann(128)
-                    },
-                )
-                .await?;
+            let q = query_first(
+                e,
+                &qcoll,
+                &queries,
+                queries.n,
+                limit,
+                SearchOpts {
+                    quant: Some((false, false)),
+                    ..SearchOpts::ann(128)
+                },
+            )
+            .await?;
+            let f = query_first(
+                e,
+                &qcoll,
+                &queries,
+                queries.n,
+                limit,
+                SearchOpts {
+                    quant: Some((true, false)),
+                    ..SearchOpts::ann(128)
+                },
+            )
+            .await?;
             let label = if i == 0 { "strawmann" } else { "qdrant" };
 
             // §8.6: "Quantization dominance: with `rescore = true` and
@@ -397,20 +377,19 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
             // stayed flat from 1x to 16x.
             let mut curve: Vec<(f64, f64)> = Vec::new();
             for ov in [1.0f64, 2.0, 4.0, 8.0] {
-                let r = e
-                    .query(
-                        &qcoll,
-                        &queries.data,
-                        queries.n,
-                        queries.dim,
-                        limit as u64,
-                        SearchOpts {
-                            quant: Some((false, true)),
-                            oversampling: Some(ov),
-                            ..SearchOpts::ann(128)
-                        },
-                    )
-                    .await?;
+                let r = query_first(
+                    e,
+                    &qcoll,
+                    &queries,
+                    queries.n,
+                    limit,
+                    SearchOpts {
+                        quant: Some((false, true)),
+                        oversampling: Some(ov),
+                        ..SearchOpts::ann(128)
+                    },
+                )
+                .await?;
                 curve.push((
                     ov,
                     relevance::evaluate(&gt, &r, &eps, limit, Some(&rescorer)).recall_at_10,
@@ -491,87 +470,13 @@ the row licenses no claim (`ConformanceRow::build_identity_known`)."
     };
 
     if let Some(path) = json_out {
-        // The shape `results.py` records. Written from the row that was just
-        // built rather than restated, so the hash in the file is the hash the
-        // gate will check against.
-        let t1 = row
-            .tiers
-            .iter()
-            .find(|t| matches!(t.tier, differ::Tier::T1ExactValue));
-        let out = serde_json::json!({
-            "hash": format!("{:016x}", row.hash()),
-            // The *name*, not the path it happened to be read from: a row that
-            // records `/home/someone/.cache/...` cannot be matched against a
-            // perf row measured on another machine, and publishes a home
-            // directory while failing to identify the corpus.
-            "dataset": row.dataset,
-            "dataset_path": base_path.display().to_string(),
-            "metric": format!("{:?}", row.metric),
-            "dim": row.dim,
-            "qdrant_version": row.qdrant_version,
-            "strawmann_commit": row.strawmann_commit,
-            "isa_build": row.isa_build,
-            "tier_reached": row.tier_reached().map(|t| t.as_str().to_string()),
-            "licenses_perf": row.licenses_performance_claim(),
-            "licenses_comparative": row.licenses_comparative_claim(),
-            "epsilon": row.epsilon,
-            "epsilon_relative": row.epsilon_relative,
-            "epsilon_source": eps_source.as_str(),
-            "limit": row.limit,
-            "base_checksum": format!("{:016x}", row.base_checksum),
-            "query_checksum": format!("{:016x}", row.query_checksum),
-            "detail": t1.map(|t| t.detail.clone()).unwrap_or_default(),
-            // §8.9 names `max|Δscore|` and `p99|Δscore|` as row fields, and
-            // §8.4 says the point of measuring the distribution rather than a
-            // pass/fail bit is that "a run that passes with a max delta 10x
-            // worse than yesterday's is a regression". Both were computed,
-            // rendered into T1's `detail` sentence by `Distribution::describe`,
-            // and then dropped: `results.py` reads these two keys straight into
-            // the columns that hold them and found nothing, so the sink's
-            // `max_delta` and `p99_delta` were null for every row ever
-            // ingested. A number that only exists inside a formatted string is
-            // a number nothing downstream can compare against yesterday's.
-            "max_delta": t1.and_then(|t| t.distribution.as_ref()).map(|d| d.max),
-            "p99_delta": t1.and_then(|t| t.distribution.as_ref()).map(|d| d.p99),
-            "tiers": row.tiers.iter().map(|t| serde_json::json!({
-                "tier": t.tier.as_str(),
-                "passed": t.passed,
-                "detail": t.detail,
-                // The whole distribution, so the relative pair §8.4 wants for
-                // the magnitude-scaling metrics is there beside the absolute
-                // one rather than only in the prose.
-                "distribution": t.distribution,
-            })).collect::<Vec<_>>(),
-        });
+        let out = differ_row_json(&row, eps_source, base_path);
         write_json(path, &out)?;
         eprintln!("wrote {}", path.display());
     }
 
-    println!();
-    println!(
-        "conformance tier reached: {}",
-        differ::Tier::reached_label(row.tier_reached())
-    );
-    println!("conformance hash: {:016x}", row.hash());
-    if row.licenses_performance_claim() {
-        println!("§8: LICENSES single-engine performance rows (kernels, cost model, ISA");
-        println!("     matrix). They must carry the hash above.");
-    } else if !row.build_identity_known() {
-        println!("§8: does NOT license any performance number - the build under test is");
-        println!(
-            "     not identified (strawmann={}, qdrant={}).",
-            row.strawmann_commit, row.qdrant_version
-        );
-    } else {
-        println!("§8: does NOT license any performance number - T1 did not pass.");
-    }
-    if row.licenses_comparative_claim() {
-        println!("§7.4: LICENSES a strawmann-vs-Qdrant throughput or latency comparison:");
-        println!("      T3 passed, so the two engines are at equal recall.");
-    } else {
-        println!("§7.4: does NOT license a strawmann-vs-Qdrant throughput or latency");
-        println!("      comparison - T3 did not pass, so the engines are at unequal recall");
-        println!("      and the faster one may simply be searching less.");
+    for line in differ_verdict_lines(&row) {
+        println!("{line}");
     }
     Ok(())
 }

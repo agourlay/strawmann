@@ -28,6 +28,7 @@ mod fixtures;
 mod metamorphic;
 mod oracle;
 mod relevance;
+mod report;
 mod text;
 
 use clap::{Parser, Subcommand};
