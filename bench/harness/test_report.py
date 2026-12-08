@@ -742,6 +742,17 @@ class ReportHostTests(ReportCase):
             # A label that measured its own detail says nothing of the kind.
             self.assertIsNone(report.load_run("a-rep1").detail_of)
 
+    def test_each_engines_tail_is_counted_out_of_its_own_requests(self):
+        """The caption quoted both engines' tail counts out of the first
+        engine's request total."""
+        def run(label, times):
+            return self.report.Run(label, [], "", True, "h", detail={
+                "W4": {"results": {"search": {"full_timings": times}}}})
+        a = run("a", [0.001] * 97 + [0.004, 0.005, 0.100])
+        b = run("b", [0.001] * 45 + [0.002] * 5)
+        note = self.report.chart_latency_distribution([a, b])["note"]
+        self.assertIn("a 1 of 100; b 0 of 50 requests.", note)
+
     def test_a_text_licence_states_its_delta_against_the_oracle(self):
         """`text-differ`'s row has no vector ε, and the page crashed formatting
         one on every BM25 run; its delta is strawmANN against the oracle, which

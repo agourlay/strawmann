@@ -347,8 +347,10 @@ def chart_latency_distribution(runs: list[Run]) -> dict | None:
     # A max is one request; the count is the tail's weight, and the two answer
     # different questions about the same shape.
     mark = max(float(full.quantile(0.99)) for _, _, _, full in series)
+    # Each out of its own request count: the two arms need not have timed
+    # the same number, and both used to be quoted out of the first's.
     weights = "; ".join(
-        f"{r.label} {int((full > mark).sum()):,}"
+        f"{r.label} {int((full > mark).sum()):,} of {len(full):,}"
         for r, _i, _s, full in series)
     return dict(
         section="latency", title="W4: request latency distribution",
@@ -362,8 +364,8 @@ def chart_latency_distribution(runs: list[Run]) -> dict | None:
                           f"max {full.max():,.1f} ms" for r, _i, _s, full in series)
               + ". A distribution that looks better in the body can be the worse one "
                 f"past the clip — and a max is one request. Past {mark:,.1f} ms, the "
-                f"higher of the two p99s, each engine put: {weights} requests of "
-                f"{len(series[0][3]):,}." + single_pass_note([r for r, *_ in series])))
+                f"higher of the two p99s, each engine put: {weights} requests."
+                + single_pass_note([r for r, *_ in series])))
 
 def chart_server_vs_client(runs: list[Run]) -> dict | None:
     """Server-side time against client round trip, which separates queueing."""
