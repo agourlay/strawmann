@@ -789,7 +789,8 @@ def start_strawmann(server_cpus: str, port: int, log: Path,
     log.parent.mkdir(parents=True, exist_ok=True)
     fh = log.open("w")
     argv = maybe_scope(argv, STRAWMANN_SCOPE)
-    p = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT, cwd=ROOT)
+    with fh:
+        p = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT, cwd=ROOT)
     for _ in range(60):
         time.sleep(0.5)
         if p.poll() is not None:
@@ -798,6 +799,11 @@ def start_strawmann(server_cpus: str, port: int, log: Path,
             return None
         if "listening" in log.read_text() or "bind" in log.read_text():
             break
+    else:
+        # Alive and silent for 30 s used to fall through as started, and the
+        # first row's transport error was the only sign.
+        print(f"WARNING: strawmann (pid {p.pid}) has not said it is listening "
+              f"after 30 s; carrying on, see {log}", file=sys.stderr)
     time.sleep(1)
     print(f"  strawmann pid {p.pid} on cpus {server_cpus}, port {port}", flush=True)
     return p
@@ -919,6 +925,9 @@ def stop_strawmann(p: subprocess.Popen | None) -> None:
         p.wait(timeout=30)
     except subprocess.TimeoutExpired:
         p.kill()
+        # Reaped, so the next arm does not start beside a dying engine that
+        # still holds its port and its memory.
+        p.wait(timeout=30)
 
 
 # -------------------------------------------------------------------------

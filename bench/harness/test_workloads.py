@@ -2177,6 +2177,42 @@ class FullrunRowInvocationTests(FullrunCase):
         self.assertEqual(seen[0], ("docker", 30))
         self.assertTrue(all(t is not None and t <= 120 for _, t in seen))
 
+    def test_a_silent_strawmann_is_named_and_its_log_closed(self):
+        """Alive but never "listening" in 30 s returned as started with no word;
+        the parent also kept the log open for the whole run."""
+        f = self.f
+        handles = []
+
+        class Silent:
+            pid = 4242
+
+            def __init__(self, argv, stdout=None, **kw):
+                handles.append(stdout)
+
+            def poll(self):
+                return None
+
+        log = Path(self.tmp.name) / "srv" / "server.log"
+        with mock.patch.object(f.subprocess, "Popen", Silent), \
+                mock.patch.object(f.time, "sleep", lambda s: None), \
+                mock.patch.object(f, "maybe_scope", lambda argv, scope: argv), \
+                mock.patch.object(f, "wipe_strawmann_storage", lambda: None), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            p = f.start_strawmann("0-3", 6334, log, 2, 1000)
+        self.assertIsNotNone(p)
+        self.assertIn("has not said it is listening", err.getvalue())
+        self.assertTrue(handles[0].closed)
+
+    def test_a_killed_strawmann_is_reaped(self):
+        f = self.f
+        p = mock.Mock()
+        p.wait.side_effect = [f.subprocess.TimeoutExpired("x", 30), 0]
+        with mock.patch.object(f, "stop_scope", lambda scope: None):
+            f.stop_strawmann(p)
+        p.kill.assert_called_once()
+        self.assertEqual(p.wait.call_count, 2)
+
     def test_a_pid_is_not_a_port(self):
         """The conformance strawmANN on 6344 had pid 156334, which a substring
         test read as Qdrant's 6334, and the differ refused to start Qdrant."""
