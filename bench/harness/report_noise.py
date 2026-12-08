@@ -196,10 +196,12 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
     """Whether a ratio clears the noise floor, or is indistinguishable from 1.
 
     Two engines, so the spreads add: a 3σ threshold on the ratio is
-    `3 · √2 · rsd` either side of 1.0 (`regression.noise_band(rsd, arms=2)`,
-    the one definition of the threshold). The floor was measured on strawmann
-    alone, on this host, so using it for both sides assumes Qdrant is no
-    noisier, which is an assumption and is labelled as one.
+    `3 · √2 · rsd` (`regression.noise_band(rsd, arms=2)`, the one definition
+    of the threshold), where `rsd` combines both arms' folded floors
+    (`regression.floor_for`). The side of the band is `compare.band_side`,
+    symmetric in log space, the rule the README tables use: `abs(ratio - 1)`
+    called 0.81x inconclusive at band 0.21 while the README printed it as a
+    result, and dropped Qdrant leads from the summary's loss list.
 
     A ratio inside that band is not a small difference, it is *no measured
     difference*, and the entire point of having a floor is that the table says
@@ -224,7 +226,7 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
     measured = SIGMA * (2 ** 0.5) * noise[wid]
     what = ("minimum reportable effect" if band > measured + 1e-12
             else "measured noise floor")
-    if abs(ratio - 1.0) > band:
+    if compare.band_side(ratio, band) != 0:
         return f"clears the ±{band * 100:.0f}% {what}"
     # A band this wide is not a verdict, it is an admission.
     #

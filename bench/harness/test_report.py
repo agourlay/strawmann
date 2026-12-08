@@ -420,6 +420,16 @@ class ReportHostTests(ReportCase):
         self.assertIn("measured noise floor", v("W3", 1.5, {"W3": 0.05}))
         self.assertIn("no noise floor measured", v("W3", 1.5, {}))
 
+    def test_verdict_band_is_symmetric_in_log_space_like_the_readme(self):
+        """`abs(ratio - 1) > band` greyed 0.81x as inconclusive at band 0.21
+        while `compare.band_side` (the README) printed it as a result."""
+        v = self.report.ratio_verdict
+        rsd = {"W3": 0.21 / (3 * 2 ** 0.5)}                  # band 0.21
+        self.assertTrue(v("W3", 0.81, rsd).startswith("clears"))
+        self.assertTrue(v("W3", 1.22, rsd).startswith("clears"))
+        self.assertTrue(v("W3", 0.83, rsd).startswith("inconclusive"))
+        self.assertTrue(v("W3", 1.20, rsd).startswith("inconclusive"))
+
     def test_charts_refuse_what_compare_refuses(self):
         """The tables honoured `compare.py`'s refusals; the bar chart did not,
         so a skimmer got exactly the comparison every table declines to make."""
