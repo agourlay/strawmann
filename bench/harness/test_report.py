@@ -709,6 +709,29 @@ class ReportHostTests(ReportCase):
             html = report.build(runs, "t")
             self.assertIn("2026-09-03T02:00:31Z to 2026-09-03T02:52:50Z (2 passes)", html)
 
+    def test_a_folded_label_keeps_pass_ones_w4_timings(self):
+        """The fold copies no per-row detail, so `timings("W4")` was [] for
+        every folded label and the W4 latency charts left every reps-3 report."""
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            fx = Fixture(tmp)
+            _reload(tmp)
+            report = importlib.reload(self.report)
+            d = fx.label("a", [_row("W4", 4000)], good_stamp())
+            meta = json.loads((d / "run.json").read_text())
+            meta.update(reps=3, rep_labels=["a-rep1", "a-rep2", "a-rep3"])
+            (d / "run.json").write_text(json.dumps(meta))
+            p1 = fx.label("a-rep1", [_row("W4", 4100)], good_stamp())
+            (p1 / "W4.json").write_text(json.dumps({"results": {"search": {
+                "full_timings": [0.001, 0.002], "server_timings": [0.0005, 0.001]}}}))
+            run = report.load_run("a")
+            self.assertEqual(run.timings("W4"), [0.001, 0.002])
+            self.assertEqual(run.detail_of, "a-rep1")
+            chart = report.chart_latency_percentiles([run])
+            self.assertIn("pass a-rep1's, one pass, not folded", chart["note"])
+            # A label that measured its own detail says nothing of the kind.
+            self.assertIsNone(report.load_run("a-rep1").detail_of)
+
     def test_a_text_licence_states_its_delta_against_the_oracle(self):
         """`text-differ`'s row has no vector ε, and the page crashed formatting
         one on every BM25 run; its delta is strawmANN against the oracle, which

@@ -281,6 +281,9 @@ class Run:
     #: `conformance.json`: which §8.5 tier the two engines reached together,
     #: and therefore what these numbers are allowed to be used for.
     conformance: dict = field(default_factory=dict)
+    #: The pass a folded label's per-request detail was read from, or None
+    #: when the label measured it itself. One pass's timings, not a fold.
+    detail_of: str | None = None
 
     @property
     def n_ok(self) -> int:
@@ -399,18 +402,27 @@ def load_run(label: str) -> Run:
     env = ANSI.sub("", env_p.read_text()) if env_p.exists() else "(no env.txt recorded)"
     m = re.search(r"environment hash: ([0-9a-f]+)", env)
 
-    rows = json.loads(rows_p.read_text())
-    detail = {}
-    for r in rows:
-        p = d / f"{r['id']}.json"
-        if p.exists():
-            with contextlib.suppress(json.JSONDecodeError):
-                detail[r["id"]] = json.loads(p.read_text())
-
     def read_json(name: str) -> dict:
         return results_io.read_json(d / name)
 
     meta = read_json("run.json")
+    rows = json.loads(rows_p.read_text())
+    # A folded label holds no per-row detail: `aggregate.py` folds the rows,
+    # and per-request timings are not foldable. They are read from pass 1, as
+    # `collections.json` is, and `detail_of` says so; without this every
+    # reps-3 report lost its W4 latency charts.
+    reps = meta.get("rep_labels") or []
+    first = ROOT / "bench/results" / reps[0] if reps else None
+    detail, detail_of = {}, None
+    for r in rows:
+        for src in (d, first):
+            p = src / f"{r['id']}.json" if src else None
+            if p and p.exists():
+                with contextlib.suppress(json.JSONDecodeError):
+                    detail[r["id"]] = json.loads(p.read_text())
+                    if src is first:
+                        detail_of = reps[0]
+                break
     # `bench2`'s sweep, by (dataset, collection): `recall.json` used to be
     # read by name, and that name was also what `headline.py` wrote its
     # dbpedia cosine sweep to. `recall_mod.load_recall_json` checks the fields
@@ -422,7 +434,8 @@ def load_run(label: str) -> Run:
                recall_k100=read_json(
                    recall_mod.recall_path(label, dataset, "bench2", 100).name),
                conformance=read_json("conformance.json"),
-               collections=read_json("collections.json"))
+               collections=read_json("collections.json"),
+               detail_of=detail_of)
 
 
 # --------------------------------------------------------------------------

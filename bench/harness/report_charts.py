@@ -251,6 +251,12 @@ def chart_ef_sweep(runs: list[Run], df: pd.DataFrame) -> dict | None:
         html=fig_html(fig),
         note=segment_note(runs))
 
+def single_pass_note(runs: list[Run]) -> str:
+    """Which runs' per-request timings are one pass of a fold, not the fold:
+    the rows are medians of the passes, the timings cannot be."""
+    of = [f"{r.label}'s are pass {r.detail_of}'s" for r in runs if r.detail_of]
+    return (" Timings: " + "; ".join(of) + ", one pass, not folded.") if of else ""
+
 def chart_latency_percentiles(runs: list[Run]) -> dict | None:
     order = ["p50", "p95", "p99", "p99.9", "max"]
     qs = [0.50, 0.95, 0.99, 0.999, 1.0]
@@ -276,7 +282,8 @@ def chart_latency_percentiles(runs: list[Run]) -> dict | None:
         note="Client-observed round trip, queueing included. Log axis because p99.9 sits "
              "an order of magnitude above p50 and a linear axis flattens everything below "
              "it. W4 is a closed loop, so its tail is understated for whichever engine is "
-             "slower; the open-loop W4-sat rows are the honest tail.")
+             "slower; the open-loop W4-sat rows are the honest tail."
+             + single_pass_note(runs))
 
 def chart_latency_distribution(runs: list[Run]) -> dict | None:
     """Two latency distributions on one axis, as step outlines.
@@ -356,7 +363,7 @@ def chart_latency_distribution(runs: list[Run]) -> dict | None:
               + ". A distribution that looks better in the body can be the worse one "
                 f"past the clip — and a max is one request. Past {mark:,.1f} ms, the "
                 f"higher of the two p99s, each engine put: {weights} requests of "
-                f"{len(series[0][3]):,}."))
+                f"{len(series[0][3]):,}." + single_pass_note([r for r, *_ in series])))
 
 def chart_server_vs_client(runs: list[Run]) -> dict | None:
     """Server-side time against client round trip, which separates queueing."""
@@ -385,7 +392,8 @@ def chart_server_vs_client(runs: list[Run]) -> dict | None:
         html=fig_html(fig),
         note="The gap between the two lines is queueing and transport, not search. A "
              "server-side p99 that is flat while the client p99 climbs means the engine "
-             "is keeping up and the load generator is the queue.")
+             "is keeping up and the load generator is the queue."
+             + single_pass_note(runs))
 
 def chart_quantization_recall(runs: list[Run]) -> dict | None:
     """recall@10 against ef, one line per encoding, per engine.
