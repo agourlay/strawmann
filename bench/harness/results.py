@@ -342,7 +342,7 @@ def compare(db, workload):
         cur = latest.setdefault(chash, {}).get(eng)
         if cur is None or (when or "", rowid) > (cur[2], cur[3]):
             latest[chash][eng] = (rec, qps, when or "", rowid, comparative, tier)
-    from compare import RECALL_FLOOR
+    from compare import RECALL_FLOOR, RECALL_TOL
     pairs = [(h, d) for h, d in latest.items() if "strawmann" in d and "qdrant" in d]
     if pairs:
         # Newest pair by the later of the two measurements, then by rowid.
@@ -360,7 +360,7 @@ def compare(db, workload):
             # engines equal at 0.027 recall are equally wrong, not comparable.
             print(f"NOT COMPARABLE: recall@10 below {RECALL_FLOOR:.2f} on both engines "
                   f"({s_rec:.4f} vs {q_rec:.4f}).")
-        elif abs(s_rec - q_rec) > 0.01:
+        elif abs(s_rec - q_rec) > RECALL_TOL:
             print(f"NOT COMPARABLE: recall@10 differs ({s_rec:.4f} vs {q_rec:.4f}).")
             print("§7.4: QPS is compared at equal recall, never at equal ef.")
         elif not (s_qps > 0 and q_qps > 0):

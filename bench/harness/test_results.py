@@ -1746,6 +1746,25 @@ class ResultsSinkTests(unittest.TestCase):
         self.assertIn("NOT COMPARABLE", buf.getvalue())
         self.assertNotIn("x qdrant", buf.getvalue())
 
+    def test_compare_judges_equal_recall_by_compare_recall_tol(self):
+        """The sink hard-coded 0.01 where `compare.RECALL_TOL` is the rule."""
+        import compare
+        res = self.res
+        db = res.connect(":memory:")
+        res.insert_conformance(db, {**self.CONF, "tier_reached": "T3", "licenses_comparative": True})
+        base = {"workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
+                "strawmann_commit": "abcdef123456-dirty", "measured_at": "2026-02-01T00:00:00Z"}
+        res.insert_perf(db, {**base, "engine": "strawmann", "isa_build": "avx512",
+                             "qps": 3000.0, "recall_at_10": 0.98})
+        res.insert_perf(db, {**base, "engine": "qdrant", "isa_build": "avx512", "qps": 1000.0,
+                             "recall_at_10": 0.95, "strawmann_commit": None,
+                             "qdrant_version": "1.19.0"})
+        for tol, comparable in ((0.01, False), (0.05, True)):
+            buf = io.StringIO()
+            with mock.patch.object(compare, "RECALL_TOL", tol), contextlib.redirect_stdout(buf):
+                res.compare(db, "W3")
+            self.assertEqual("3.00x qdrant" in buf.getvalue(), comparable, tol)
+
     def test_a_zero_qps_arm_is_refused_rather_than_divided_by(self):
         """A row that served nothing is not a measurement, and `qps` is only
         ever filtered for `None` on the way in."""
