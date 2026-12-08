@@ -2469,13 +2469,29 @@ class MatchedLineTests(unittest.TestCase):
         """`report_data` imports compare, so this import is deferred; a stdlib
         caller without pandas still gets its block."""
         cmp = self.m["compare"]
-
-        class Boom:
-            @staticmethod
-            def load_run(label): raise RuntimeError("no pandas")
-
-        with mock.patch.dict("sys.modules", {"report_data": Boom}):
+        self._fake_rd([])
+        with mock.patch.dict("sys.modules", {"report_data": None}):
             self.assertIsNone(cmp.matched_line("a", "b"))
+
+    def test_a_licensed_label_with_no_rows_drops_the_line(self):
+        """Missing results past the licence check: `load_run`'s SystemExit."""
+        cmp = self.m["compare"]
+        self._fake_rd([])
+        (Path(self.tmp.name) / "bench/results/b/rows.json").unlink()
+        self.assertIsNone(cmp.matched_line("a", "b"))
+
+    def test_a_bug_behind_the_line_is_not_swallowed(self):
+        """`except (Exception, SystemExit)` turned any bug in the frontier code
+        into a silently missing equal-recall line."""
+        cmp = self.m["compare"]
+        rd = self._fake_rd([])
+
+        def boom(pa, pb):
+            raise TypeError("a bug")
+        rd.matched_ratios = staticmethod(boom)
+        with mock.patch.dict("sys.modules", {"report_data": rd}), \
+                self.assertRaises(TypeError):
+            cmp.matched_line("a", "b")
 
 
 class LandingBlockTests(unittest.TestCase):

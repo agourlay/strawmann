@@ -2293,15 +2293,20 @@ def matched_anchors(a_label: str, b_label: str) -> tuple[dict, dict, dict, int] 
     each refusal below is there."""
     if not licence(a_label, b_label).get("comparative"):
         return None
+    # What "results missing" raises, and only that: `load_run`'s SystemExit for
+    # a label with no rows.json, an unreadable or truncated file, and an
+    # import a stdlib caller cannot make. Anything else is a bug, and catching
+    # it silently dropped the equal-recall line from README and the landing
+    # panel with nothing said.
     try:
         import report_data as rd
         a, b = rd.load_run(a_label), rd.load_run(b_label)
-        if rd.matched_recall_refusal([a, b]):
-            return None
-        rows = rd.matched_ratios(rd.frontier_points(a, bfb_only=True),
-                                 rd.frontier_points(b, bfb_only=True))
-    except (Exception, SystemExit):  # noqa: BLE001  (no anchor line, never a failed compare)
+    except (SystemExit, ImportError, OSError, json.JSONDecodeError):
         return None
+    if rd.matched_recall_refusal([a, b]):
+        return None
+    rows = rd.matched_ratios(rd.frontier_points(a, bfb_only=True),
+                             rd.frontier_points(b, bfb_only=True))
     if len(rows) < 2:
         return None
     rows = sorted(rows, key=lambda r: r["recall"])
