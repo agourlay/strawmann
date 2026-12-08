@@ -4142,6 +4142,35 @@ class PlannerAbTests(unittest.TestCase):
                       self.pa.fit_line("laion", 512, {"scan": {32: 1.0}}, 1))
 
 
+class SharedConstantsTests(unittest.TestCase):
+    """One `ef` ladder and one load limit, each written once and imported."""
+
+    def test_the_ef_ladders_are_one_tuple(self):
+        import inspect
+        pa = importlib.import_module("planner_ab")
+        # Equal, not identical: other tests reload `workloads` under it.
+        self.assertEqual(pa.EFS, workloads.EF_LADDER)
+        self.assertIn("EFS = workloads.EF_LADDER\n", inspect.getsource(pa))
+        self.assertIs(workloads.W16_EF, workloads.EF_LADDER)
+        ids = {w.id for w in workloads.table()}
+        for prefix in ("W6-ef", "W10-ef", "W12-sel1-ef", "W12-sel10-ef"):
+            got = tuple(sorted(int(i[len(prefix):]) for i in ids
+                               if i.startswith(prefix) and i[len(prefix):].isdigit()))
+            self.assertEqual(got, workloads.EF_LADDER, prefix)
+        self.assertNotIn("(32, 64, 128, 256, 512)",
+                         inspect.getsource(workloads).replace(
+                             "EF_LADDER = (32, 64, 128, 256, 512)", ""))
+
+    def test_wait_quiet_waits_for_the_gates_load_limit(self):
+        import inspect
+        host_load = importlib.import_module("host_load")
+        setup = importlib.import_module("setup")
+        default = inspect.signature(host_load.wait_quiet).parameters["limit_pct"].default
+        self.assertEqual(default, setup.LOAD_PER_CORE_MAX_PCT)
+        self.assertIn("limit_pct: float = setup.LOAD_PER_CORE_MAX_PCT",
+                      inspect.getsource(host_load))
+
+
 class ReclaimAbTests(unittest.TestCase):
     """findings 62: a resident collection against one reclaimed and re-read."""
 

@@ -1815,9 +1815,13 @@ W16_COLLECTION = "bench16"
 #: sweep follows it, so the rows and their recall are one setting.
 W16_ACORN = False
 
+#: The `ef` ladder of W6's, W10's and W12's recall controls, and of
+#: `planner_ab.py`'s refit: one tuple, so the rungs cannot drift apart.
+EF_LADDER = (32, 64, 128, 256, 512)
+
 #: W16's ladder, W10's and W12's: a filtered recall moves with `ef` as W12-sel10's
 #: did (findings 48), so one point would say nothing about either curve.
-W16_EF = (32, 64, 128, 256, 512)
+W16_EF = EF_LADDER
 
 #: The widest `limit` a W16 search sends. Every recall this harness publishes
 #: is recall@10 (`recall.DEFAULT_LIMIT`, the sweeps' unsuffixed files, every
@@ -2050,7 +2054,7 @@ def table() -> list[Workload]:
     # were refused as drift. strawmANN pins its arena and took nine. On
     # qd-dbp1m-perf-0925, the first pair with this order, both rows took zero
     # major faults and folded at 0.3% and 0.2% (findings 2, closed).
-    for ef in (32, 64, 128, 256, 512):
+    for ef in EF_LADDER:
         rows.append(Workload(
             f"W6-ef{ef}", f"SQ8 recall control, ef={ef} (latency only)",
             flags("--collection-name", f"{C}6", "--skip-setup", "-n", QUERIES, "--search",
@@ -2094,7 +2098,7 @@ def table() -> list[Workload]:
 
     # W10, recall control: latency only. Recall at matched ef comes from
     # `conformance relevance`, never from bfb (§4.1); the two join on ef.
-    for ef in (32, 64, 128, 256, 512):
+    for ef in EF_LADDER:
         rows.append(Workload(
             f"W10-ef{ef}", f"recall control, ef={ef} (latency only)",
             flags("--collection-name", f"{C}2", "--skip-setup", "-n", QUERIES, "--search",
@@ -2187,7 +2191,7 @@ def table() -> list[Workload]:
                   *SATURATING_CLIENT, *W12_SEARCH_FLAGS),
             query_collection=f"{C}12", needs_payload_index=True,
             keyword_filter=("a", W12_KEYWORDS, None))
-          for ef in (32, 64, 128, 256, 512)],
+          for ef in EF_LADDER],
 
         *[Workload(
             f"W12-sel10-ef{ef}",
@@ -2204,7 +2208,7 @@ def table() -> list[Workload]:
                   *SATURATING_CLIENT, *W12_SEARCH_FLAGS),
             query_collection=f"{C}12", needs_payload_index=True,
             keyword_filter=("a", W12_KEYWORDS, W12_MATCH_ANY))
-          for ef in (32, 64, 128, 256, 512)],
+          for ef in EF_LADDER],
 
         # W16, the dataset's own filters, on the corpora that ship them; run
         # in a phase of their own (`isolated_groups`).

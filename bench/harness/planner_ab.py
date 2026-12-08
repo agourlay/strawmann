@@ -47,7 +47,7 @@ WORKLOADS = {"W12": ("W12-upload", "W12-sel10-ef{ef}", PLANS),
              "W16": ("W16-upload", "W16-ef{ef}", ("scan", "two_hop", "walk", "auto"))}
 #: The corpora that ship filtered tests, so carry W16.
 W16_DATASETS = ("laion-small-clip", "h-and-m-2048-angular-filters")
-EFS = (32, 64, 128, 256, 512)
+EFS = workloads.EF_LADDER
 #: `hnsw_m * 2` at the engine's default m of 16, which W12 does not override.
 M0 = 32
 

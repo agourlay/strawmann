@@ -46,10 +46,11 @@ def load_pct() -> int:
     return int(load_per_core_pct())
 
 
-def wait_quiet(limit_pct: int = 10, cap_s: int = 300) -> int:
+def wait_quiet(limit_pct: float = setup.LOAD_PER_CORE_MAX_PCT, cap_s: int = 300) -> int:
     """§7.1: do not start a timed row on a busy machine.
 
-    Polls every 15 s until the load per core is at most `limit_pct`, for at
+    Polls every 15 s until the load per core is at most `limit_pct` (the
+    gate's own `setup.LOAD_PER_CORE_MAX_PCT` unless told otherwise), for at
     most `cap_s`, and returns the seconds waited.
     """
     cores = os.cpu_count() or 1
