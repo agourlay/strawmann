@@ -32,6 +32,8 @@ pair's page here once the page is published: copy it in, then run
 | `arguana-...-perf-1130-...-2026-11-30-1740` | The current ArguAna BM25 comparison, the source of `comparison-arguana.md`, same pins and conditions. W15 1.36x, W15-sat 2.22x, filtered 1.89x, k0.9-b0.4 1.86x, b0 1.94x, all within 4% of 1111. |
 | `quora-...-perf-1130-...-2026-11-30-1805` | The current Quora BM25 comparison, the source of `comparison-quora.md`, same pins and conditions. W15 1.50x, W15-sat 2.20x, filtered 3.80x, k0.9-b0.4 1.93x, b0 1.90x, all within 5% of 1111. |
 
+All eight pages were re-rendered in place on 2026-12-08 from the same results, after the report fixes of that day: the vector pages gained the three W4 latency charts (pass 1's timings, a folded label had dropped them), the BM25 pages the load-time chart, and every page the note naming its noise floor. No ratio and no verdict changed.
+
 Only gated, licensed runs belong here. A `--lax` run or a smoke test says on its
 own page that it may not be quoted, so archiving one would add a page that
 exists to be disregarded.
