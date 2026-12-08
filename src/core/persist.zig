@@ -47,8 +47,6 @@ const idLess = scroll_mod.idLess;
 /// §6.4 marks rebuildable, the open-addressed id map, which holds no
 /// information `ids.bin` does not.
 pub const Persistence = struct {
-    dir: []const u8,
-
     /// `error.PathTooLong` rather than `unreachable`, because `dir` is
     /// `--data-dir` and its length is the operator's, not this file's. The
     /// bound is 512 bytes and Linux allows 4096, so a legal path overflows it;
