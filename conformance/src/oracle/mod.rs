@@ -1045,10 +1045,6 @@ pub struct GtDiff {
 }
 
 impl GtDiff {
-    pub fn max_overlap(&self) -> usize {
-        self.id_overlap_max
-    }
-
     /// The headline number: what fraction of the published neighbours we agree
     /// are neighbours at all, ignoring order entirely.
     pub fn overlap_fraction(&self) -> f64 {
@@ -1069,7 +1065,7 @@ impl GtDiff {
             self.interior,
             self.total_position_mismatches,
             self.id_overlap,
-            self.max_overlap(),
+            self.id_overlap_max,
             self.overlap_fraction(),
         )
     }
@@ -1371,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn is_correct_accepts_a_tie_at_the_boundary() {
+    fn judge_at_accepts_a_tie_at_the_boundary() {
         // §4.3: "Strict ID matching understates recall on any dataset
         // containing duplicate or near-duplicate vectors."
         let gt = gt(Metric::Euclid, 100, 3, vec![1, 2, 3], vec![0.5, 0.7, 0.9]);

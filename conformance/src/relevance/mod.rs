@@ -731,18 +731,16 @@ mod tests {
         let r = vec![ret(&[1, 7], &[0.5, 0.5])];
         let out = evaluate(&g, &r, &abs_eps(1e-6), 2, None);
         assert_eq!(out.recall_at_1, 1.0);
-        // Strict id matching would have scored the second position a miss.
-        let strict = recall_one(
-            &g,
-            0,
-            &r[0],
-            2,
-            &abs_eps(0.0),
-            2,
-            None,
-            &mut Tally::default(),
-        );
-        assert!(strict >= 0.5);
+        let at = |r: &Returned, eps: f64| {
+            recall_one(&g, 0, r, 2, &abs_eps(eps), 2, None, &mut Tally::default())
+        };
+        // An exact tie is a hit by itself: strict id matching would have
+        // scored point 7 a miss, and even ε = 0 does not.
+        assert_eq!(at(&r[0], 0.0), 1.0);
+        // A near tie is a hit only through ε: without it, point 7 is a miss.
+        let near = ret(&[1, 7], &[0.5, 0.500_000_1]);
+        assert_eq!(at(&near, 1e-6), 1.0);
+        assert_eq!(at(&near, 0.0), 0.5);
     }
 
     #[test]
