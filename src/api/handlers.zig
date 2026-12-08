@@ -184,10 +184,6 @@ pub const Engine = struct {
         return null;
     }
 
-    pub fn create(self: *Engine, name: []const u8, config: core.Config) !*core.Collection {
-        return (try self.createOrFind(name, config, .{})).coll;
-    }
-
     pub const Created = struct {
         coll: *core.Collection,
         /// False when the name was already taken and `coll` is that
@@ -1257,7 +1253,7 @@ fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     // Fan out when there is more than one query and room to hold the
     // results; otherwise the plain sequential path below.
     if (ctx.engine.batch_fanout) {
-        if (BatchJob.plan(req, qb, coll)) |job| return runBatchJob(ctx, req, job, held);
+        if (BatchJob.plan(req, qb)) |job| return runBatchJob(ctx, req, job, held);
     }
     defer held.release();
 
@@ -1277,7 +1273,7 @@ fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, out: 
 
     // `time` is filled in by the I/O thread from the measured elapsed time
     // (§2: "measured honestly at the RPC boundary"), so the handler writes
-    // nothing here. See `finishTime` in the completion path.
+    // nothing here. See `finishCompletion` in server.zig.
     return ok(req, out.commit(w.pos));
 }
 
@@ -1801,8 +1797,7 @@ const BatchJob = struct {
     /// Lay a job out in the request's spare bytes, or null when the batch
     /// is a single query or the candidates would not fit. `pageWant`
     /// refusals are left to the sequential path so the message is the same.
-    fn plan(req: *const server.Request, qb: msg.QueryBatchPoints, coll: *core.Collection) ?*BatchJob {
-        _ = coll;
+    fn plan(req: *const server.Request, qb: msg.QueryBatchPoints) ?*BatchJob {
         const spare = server.requestSpare(req);
         if (spare.len < @sizeOf(BatchJob)) return null;
         const job: *BatchJob = @ptrCast(@alignCast(spare.ptr));
@@ -2432,7 +2427,7 @@ test "engine create, find and drop" {
     defer e.deinit();
 
     try testing.expectEqual(@as(?*core.Collection, null), e.find("bench"));
-    const c = try e.create("bench", .{ .dim = 4, .metric = .dot, .capacity = 16 });
+    const c = (try e.createOrFind("bench", .{ .dim = 4, .metric = .dot, .capacity = 16 }, .{})).coll;
     try testing.expectEqual(c, e.find("bench").?);
     try testing.expect(e.drop("bench"));
     try testing.expect(!e.drop("bench"));
@@ -2447,7 +2442,7 @@ test "dropping a mapped collection removes its arena file" {
     _ = linux.mkdir(dir, 0o755); // EEXIST is fine
     var e = Engine.init(testing.allocator);
     defer e.deinit();
-    _ = try e.create("dropme", .{ .dim = 4, .metric = .dot, .capacity = 16, .placement = .cached, .dir = dir });
+    _ = try e.createOrFind("dropme", .{ .dim = 4, .metric = .dot, .capacity = 16, .placement = .cached, .dir = dir }, .{});
     var pbuf: [512]u8 = undefined;
     const path = core.Collection.arenaPath(&pbuf, dir, "dropme").?;
     var z: [513]u8 = undefined;
@@ -2462,8 +2457,8 @@ test "dropping a mapped collection removes its arena file" {
 test "creating an existing collection returns the existing one" {
     var e = Engine.init(testing.allocator);
     defer e.deinit();
-    const a = try e.create("x", .{ .dim = 4, .metric = .dot, .capacity = 8 });
-    const b = try e.create("x", .{ .dim = 8, .metric = .euclid, .capacity = 8 });
+    const a = (try e.createOrFind("x", .{ .dim = 4, .metric = .dot, .capacity = 8 }, .{})).coll;
+    const b = (try e.createOrFind("x", .{ .dim = 8, .metric = .euclid, .capacity = 8 }, .{})).coll;
     try testing.expectEqual(a, b);
     try testing.expectEqual(@as(usize, 4), b.config.dim);
 }
@@ -2475,7 +2470,7 @@ test "a collection held by a request is not freed under it" {
     // allocator check would have caught it.
     var e = Engine.init(testing.allocator);
     defer e.deinit();
-    _ = try e.create("held", .{ .dim = 4, .metric = .dot, .capacity = 8 });
+    _ = try e.createOrFind("held", .{ .dim = 4, .metric = .dot, .capacity = 8 }, .{});
 
     const held = e.acquire("held").?;
     try testing.expectEqual(@as(usize, 1), held.coll.users.load(.acquire));
@@ -2495,7 +2490,7 @@ test "a collection held by a request is not freed under it" {
 test "drop waits for a request that is already inside" {
     var e = Engine.init(testing.allocator);
     defer e.deinit();
-    _ = try e.create("busy", .{ .dim = 4, .metric = .dot, .capacity = 8 });
+    _ = try e.createOrFind("busy", .{ .dim = 4, .metric = .dot, .capacity = 8 }, .{});
 
     const held = e.acquire("busy").?;
 
@@ -2533,7 +2528,7 @@ test "a drop stops a build still running on the collection" {
     // What an uninterrupted build of this collection costs, for scale.
     var e = Engine.init(testing.allocator);
     defer e.deinit();
-    const full = try e.create("full", .{ .dim = dim, .metric = .dot, .capacity = n });
+    const full = (try e.createOrFind("full", .{ .dim = dim, .metric = .dot, .capacity = n }, .{})).coll;
     for (0..n) |i| {
         for (&v) |*x| x.* = rnd.float(f32);
         _ = try full.upsert(.{ .num = i }, &v);
@@ -2542,7 +2537,7 @@ test "a drop stops a build still running on the collection" {
     try core.collection.buildIndex(full, .parallel, 2);
     const full_ns = core.collection.monotonicNs() - t_full;
 
-    const c = try e.create("doomed", .{ .dim = dim, .metric = .dot, .capacity = n });
+    const c = (try e.createOrFind("doomed", .{ .dim = dim, .metric = .dot, .capacity = n }, .{})).coll;
     for (0..n) |i| {
         for (&v) |*x| x.* = rnd.float(f32);
         _ = try c.upsert(.{ .num = i }, &v);
@@ -2569,7 +2564,7 @@ test "a poll on a built collection with a tail starts the drainer, and --no-drai
         defer e.deinit();
         e.build_threads = 2;
         e.drain_tail = drain;
-        const c = try e.create("c", .{ .dim = dim, .metric = .dot, .capacity = 1200 });
+        const c = (try e.createOrFind("c", .{ .dim = dim, .metric = .dot, .capacity = 1200 }, .{})).coll;
         for (0..1000) |i| {
             for (&v) |*x| x.* = rnd.float(f32);
             _ = try c.upsert(.{ .num = i }, &v);
@@ -2607,7 +2602,7 @@ test "--build-prefetch reaches the scorer the engine's build and drainer use, an
         defer e.deinit();
         e.build_threads = 2;
         e.build_prefetch = pf;
-        const c = try e.create("c", .{ .dim = dim, .metric = .dot, .capacity = 300 });
+        const c = (try e.createOrFind("c", .{ .dim = dim, .metric = .dot, .capacity = 300 }, .{})).coll;
         for (0..300) |i| {
             for (&v, 0..) |*x, j| x.* = @floatFromInt((i * 7 + j * 13) % 17);
             _ = try c.upsert(.{ .num = i }, &v);
@@ -2674,7 +2669,7 @@ test "ensureIndexBuilding under a storm of polls joins every build it spawns" {
     var e = Engine.init(testing.allocator);
     defer e.deinit();
     e.build_mode = .serial;
-    const coll = try e.create("storm", .{ .dim = 4, .metric = .dot, .capacity = 64 });
+    const coll = (try e.createOrFind("storm", .{ .dim = 4, .metric = .dot, .capacity = 64 }, .{})).coll;
     var v = [_]f32{ 1, 0, 0, 0 };
     for (0..30) |i| _ = try coll.upsert(.{ .num = i }, &v);
 

@@ -215,10 +215,6 @@ pub const Writer = struct {
         return self.buf[0..self.pos];
     }
 
-    pub fn reset(self: *Writer) void {
-        self.pos = 0;
-    }
-
     fn need(self: *Writer, n: usize) Writer.Error!void {
         if (self.pos + n > self.buf.len) return Writer.Error.BufferTooSmall;
     }

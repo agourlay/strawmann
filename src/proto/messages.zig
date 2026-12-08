@@ -84,12 +84,11 @@ pub fn takeInvalidDetail() []const u8 {
 pub const HealthCheckReply = struct {
     title: []const u8, // 1
     version: []const u8, // 2
-    commit: ?[]const u8 = null, // 3, optional
+    // 3, `optional string commit`: never sent.
 
     pub fn encode(self: HealthCheckReply, w: *Writer) Writer.Error!void {
         try w.writeStringField(1, self.title);
         try w.writeStringField(2, self.version);
-        if (self.commit) |c| try w.writeStringField(3, c);
     }
 };
 
@@ -1619,11 +1618,6 @@ pub const QueryBatchResponseWriter = struct {
         try p.encode(self.w);
         try self.w.endNested(n);
     }
-
-    /// Write the trailing `time` field. Seconds, as f64.
-    pub fn finishTime(self: *QueryBatchResponseWriter, seconds: f64) Writer.Error!void {
-        try self.w.writeDoubleField(2, seconds);
-    }
 };
 
 /// `UpdateResult { uint64 operation_id = 1; UpdateStatus status = 2; }`
@@ -1781,24 +1775,6 @@ pub const HnswConfigDiff = struct {
             }
         }
         return out;
-    }
-};
-
-/// `Datatype { Default = 0; Float32 = 1; Uint8 = 2; Float16 = 3; }`
-pub const Datatype = enum(i32) {
-    default = 0,
-    float32 = 1,
-    uint8 = 2,
-    float16 = 3,
-
-    pub fn fromProto(v: i32) ?Datatype {
-        return switch (v) {
-            0 => .default,
-            1 => .float32,
-            2 => .uint8,
-            3 => .float16,
-            else => null,
-        };
     }
 };
 
@@ -2153,7 +2129,7 @@ test "VectorParams decodes size, distance and hnsw config" {
     try testing.expectEqual(@as(i32, 1), vp.distance);
     try testing.expectEqual(@as(?u64, 16), vp.hnsw_m);
     try testing.expectEqual(@as(?u64, 100), vp.hnsw_ef_construct);
-    try testing.expectEqual(Datatype.float32, Datatype.fromProto(vp.datatype).?);
+    try testing.expectEqual(@as(i32, 1), vp.datatype); // Float32
 }
 
 test "Vectors with neither field is .none, and the last oneof field wins" {
