@@ -18,6 +18,8 @@
 //! approximated: a recall scored against a condition the engine was never
 //! asked is the W12 defect over again.
 
+pub mod run;
+
 use anyhow::Context;
 use qdrant_client::qdrant::r#match::MatchValue;
 use qdrant_client::qdrant::{Condition, Filter, Range};

@@ -19,6 +19,8 @@
 //! > ideal distances — which degrades smoothly and distinguishes 'missed the
 //! > true neighbour by a hair' from 'returned something unrelated.'"
 
+pub mod run;
+
 use crate::differ::tolerance::Epsilon;
 use crate::oracle::{GroundTruth, Judgement, Rescorer};
 

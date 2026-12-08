@@ -23,6 +23,7 @@
 
 pub mod npy_convert;
 pub mod parquet_convert;
+pub mod run;
 
 use std::io::Read;
 use std::path::Path;
