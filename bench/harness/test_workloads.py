@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -4141,6 +4142,24 @@ class QdrantBuildAbTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.ab.parse_arms(bad)
 
+    def test_the_session_uploads_the_row_asked_for(self):
+        """Every session uploaded W2, so a W12 calibration measured its
+        searches against a collection W12-upload had not built."""
+        seen = []
+
+        def session(start, stop, upload, uri, results, body):
+            seen.append(upload.id)
+            return 0
+
+        args = types.SimpleNamespace(reps=1, rows=[], upload="W12-upload",
+                                     server_cpus="4-11")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(self.ab.ab_common, "session", session), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.ab.run_sessions(args, Path(tmp), {"a": Path("/x/qdrant")},
+                                                  []), 0)
+        self.assertEqual(seen, ["W12-upload"])
+
     def test_a_binary_the_harness_cannot_recognise_is_refused(self):
         """`base` ran as process `base` and was counted as foreign load."""
         arms = self.ab.parse_arms(["a=/x/base", "b=/x/qdrant-avx512", "c=/x/qdrant"])
@@ -4224,6 +4243,18 @@ class PlannerCalibrationTests(unittest.TestCase):
         be = self.c.break_even({32: 1.75, 128: 0.99, 512: 0.53}, 1.0)
         self.assertTrue(120 < be < 128, be)
         self.assertIsNone(self.c.break_even({32: 7.2, 128: 3.4, 512: 1.4}, 1.0))
+
+    def test_w12_upload_is_the_session_upload_not_a_measured_row(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(self.c, "RESULTS", Path(tmp)), \
+                mock.patch.object(self.c.subprocess, "run",
+                                  lambda cmd, **k: seen.append(cmd) or mock.Mock(returncode=0)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.c.run(Path("/x/qdrant"), "4-11", "0-3"), 0)
+        cmd = seen[0]
+        self.assertEqual(cmd[cmd.index("--upload") + 1], "W12-upload")
+        self.assertNotIn("W12-upload", cmd[cmd.index("--rows"):])
 
     def test_qdrant_build_ab_caps_the_settle(self):
         import fullrun

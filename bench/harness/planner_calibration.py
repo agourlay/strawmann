@@ -53,7 +53,9 @@ def plan() -> list[dict]:
 
 
 def rows() -> list[str]:
-    return ["W12-upload", *(f"W12-{g}-ef{ef}" for g in ("sel1", "sel10") for ef in EFS)]
+    """The measured rows. W12-upload is the session's upload (`--upload`), not
+    one of them: passed as a row, it ran on top of a W2 upload."""
+    return [f"W12-{g}-ef{ef}" for g in ("sel1", "sel10") for ef in EFS]
 
 
 def run(binary: Path, server_cpus: str, client_cpus: str) -> int:
@@ -62,8 +64,8 @@ def run(binary: Path, server_cpus: str, client_cpus: str) -> int:
         log = RESULTS / f"{r['tag']}-{r['dataset']}.log"
         cmd = [sys.executable, str(HERE / "qdrant_build_ab.py"), "--server-cpus", server_cpus,
                "--client-cpus", client_cpus, "--arm", f"{r['arm']}={binary}",
-               "--dataset", r["dataset"], "--rows", *rows(), "--reps", "1",
-               "--tag", r["tag"], "--settle-timeout", "20"]
+               "--dataset", r["dataset"], "--upload", "W12-upload", "--rows", *rows(),
+               "--reps", "1", "--tag", r["tag"], "--settle-timeout", "20"]
         with log.open("w") as fh:
             code = subprocess.run(cmd, env={**os.environ, **r["env"]}, stdout=fh,
                                   stderr=subprocess.STDOUT, cwd=HERE).returncode

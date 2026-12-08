@@ -6,7 +6,7 @@ for the two changes `docs/decisions.md` (2026-10-06) traced the largest
 gaps to: no software prefetch on dense fp32 vectors (sift1m W4, 16x the
 demand DRAM fills) and AVX2-only f32 kernels (dbpedia W3, 75% more
 instructions). Each arm is a binary built by the caller; each rep starts it
-on wiped storage, uploads W2, and measures the rows with perf counters,
+on wiped storage, uploads (W2 unless `--upload`), and measures the rows with perf counters,
 rotating the arm order every rep.
 
 Development-grade: no strawmANN, no §7.1 publication gate. Each row still
@@ -14,7 +14,7 @@ records its own foreign load. Usage:
 
     qdrant_build_ab.py --server-cpus 4-11 --client-cpus 0-3 \\
         --arm base=/path/to/qdrant --arm prefetch=/path/to/qdrant \\
-        [--dataset sift1m] [--rows W3 W4 W10-ef128] [--reps 3]
+        [--dataset sift1m] [--rows W3 W4 W10-ef128] [--reps 3] [--upload W12-upload]
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def run_sessions(args, out: Path, arms: dict[str, Path], rows: list[dict]) -> in
                 fullrun.settle(f"{arm} rep {rep} {wid}")
                 rows.append(commit_ab.measure(table[wid], uri, out, arm, rep))
 
-        if ab_common.session(start, lambda _e: fullrun.stop_qdrant(), table["W2"], uri,
+        if ab_common.session(start, lambda _e: fullrun.stop_qdrant(), table[args.upload], uri,
                              results, body):
             return 1
     return 0
@@ -90,6 +90,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--dataset", default="sift1m")
     ap.add_argument("--rows", nargs="+", default=list(ROWS))
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--upload", default="W2",
+                    help="the upload row each session starts with (W12-upload for W12)")
     ap.add_argument("--tag", default=f"qdrant-ab-{time.strftime('%m%d')}")
     ap.add_argument("--settle-timeout", type=float, default=None, metavar="S",
                     help="cap each pre-row settle; search-only rows leave no engine work "
