@@ -152,7 +152,8 @@ def noise_provenance(runs: list[Run]) -> dict:
     out["covered"] = sum(1 for i in ids if i in rsd)
     out["rows"] = len(ids)
     out["uncovered_ingest"] = [i for i in ids if i not in rsd and i in UPLOAD_ROWS]
-    ds_note = noise_dataset_mismatch(runs) or noise_engine_mismatch(runs)
+    ds_note = (noise_dataset_mismatch(runs) or noise_engine_mismatch(runs)
+               or noise_env_mismatch(runs))
     if ds_note:
         out["stamp_note"] = ds_note
         return out

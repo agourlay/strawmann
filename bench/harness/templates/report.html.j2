@@ -522,6 +522,8 @@
     The floor was measured on strawmANN alone; using it for both sides assumes Qdrant is
     no noisier, which is an assumption rather than a measurement.
     {%- endif %}</p>
+    {%- elif noise_prov.stamp_note %}
+    <p class="note">{{ noise_prov.stamp_note }}</p>
     {%- endif %}
     {%- for c in figures if c.section == 'throughput-more' %}
     <figure class="chart" style="margin-top:18px">

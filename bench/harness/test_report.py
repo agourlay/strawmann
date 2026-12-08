@@ -1979,6 +1979,29 @@ class ReportHostTests(ReportCase):
             noise.write_text(json.dumps({**floor, "env_hash": "0000000000000000"}))
             self.assertEqual(report.load_noise(runs), {})
             self.assertIn("environment hash", report.noise_env_mismatch(runs))
+            # The provenance says why, and the page neither describes the
+            # refused floor as the one the cells used nor hides the reason.
+            self.assertIn("environment hash", report.noise_provenance(runs)["stamp_note"])
+            html = report.build(runs, "t")
+            self.assertNotIn("sits inside the run-to-run noise", html)
+            self.assertIn("measured under another environment hash", html)
+
+    def test_the_page_describes_the_folded_floor_the_cells_use(self):
+        """`build` passed the global `noise.json` to the method note while the
+        cells read each label's folded floor: with no global file the note
+        never rendered, though every cell was banded."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, _df = self._pair(Path(tmp), [_row("W3", 4000)],
+                                          [_row("W3", 2000)], sw_a=[], sw_b=[])
+            self.assertFalse((report.ROOT / "bench/results/noise.json").exists())
+            for r in runs:
+                (report.ROOT / "bench/results" / r.label / "noise.json").write_text(
+                    json.dumps({"rsd": {"W3": 0.01}, "reps": {"W3": 3},
+                                "source": f"{r.label}: median of 3", "discarded": [],
+                                "harness_hash": stamp_hash(good_stamp()), "n_dirs": 3,
+                                "dataset": "sift1m"}))
+            self.assertEqual(set(report.load_noise(runs)), {"W3"})
+            self.assertIn("sits inside the run-to-run noise", report.build(runs, "t"))
 
     def test_two_conformance_rows_license_no_comparison_on_the_card(self):
         """`compare.licence` refuses a pair whose arms carry different rows;

@@ -3567,7 +3567,10 @@ def build(runs: list[Run], title: str) -> str:
         kpis=kpis(runs, df, summ),
         slower=grouped_losses(summ["losses"]),
         names=display_names(runs),
-        noise=load_noise(),
+        # The floor the cells were judged against: the folded per-label one,
+        # refused when it describes another corpus, engine or environment.
+        # The global file here told the method note about a floor no cell used.
+        noise=load_noise(runs),
         noise_prov=noise_provenance(runs),
         figures=build_figures(runs, df),
         # Whose stall time the pressure columns are, and which arms carried a
