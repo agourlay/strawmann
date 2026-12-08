@@ -51,16 +51,9 @@ pub const Selected = if (std.mem.eql(u8, build_options.visited_set, "bitmap"))
 else
     Generation;
 
-/// How the two are constructed differs (the bitmap needs a bound on its dirty
-/// list), so the search path asks here rather than knowing which it got.
-///
-/// The dirty list is sized to hold every word of the bitmap, which makes
-/// overflow impossible and the full-clear fallback dead: at 1M points that is
-/// 15,625 words, 62 KB, beside the bitmap's own 128 KB. Against the stamped
-/// array's 4 MB per worker that is still 21x smaller.
+/// Either implementation, so the search path need not know which it got.
 pub fn initSelected(alloc: std.mem.Allocator, capacity: usize) !Selected {
-    if (Selected == Bitmap) return Bitmap.init(alloc, capacity, (capacity + 63) / 64);
-    return Generation.init(alloc, capacity);
+    return Selected.init(alloc, capacity);
 }
 
 /// §6.5's default: a generation-stamped u32 array.
@@ -107,10 +100,6 @@ pub const Generation = struct {
     pub fn isVisited(self: *const Generation, id: u32) bool {
         return self.stamps[id] == self.epoch;
     }
-
-    pub fn footprintBytes(capacity: usize) usize {
-        return capacity * @sizeOf(u32);
-    }
 };
 
 /// The alternative §6.5 asks to measure against: a bitmap plus a dirty list.
@@ -121,20 +110,19 @@ pub const Generation = struct {
 /// ~2500 bits a query actually sets.
 pub const Bitmap = struct {
     bits: []u64,
-    /// Indices of words that have any bit set this query.
+    /// Indices of words that have any bit set this query. It holds every
+    /// word of the bitmap, so it cannot overflow: at 1M points that is 15,625
+    /// words, 62 KB, beside the bitmap's own 128 KB. Against the stamped
+    /// array's 4 MB per worker that is still 21x smaller.
     dirty: []u32,
     dirty_len: usize = 0,
-    /// Set when the dirty list overflowed, in which case the reset falls back
-    /// to a full clear. Sized generously, so this is a safety valve rather
-    /// than an expected path.
-    overflowed: bool = false,
 
-    pub fn init(alloc: std.mem.Allocator, capacity: usize, max_visited: usize) !Bitmap {
+    pub fn init(alloc: std.mem.Allocator, capacity: usize) !Bitmap {
         const words = (capacity + 63) / 64;
         const bits = try alloc.alloc(u64, words);
         errdefer alloc.free(bits);
         @memset(bits, 0);
-        const dirty = try alloc.alloc(u32, max_visited);
+        const dirty = try alloc.alloc(u32, words);
         return .{ .bits = bits, .dirty = dirty };
     }
 
@@ -144,13 +132,8 @@ pub const Bitmap = struct {
     }
 
     pub fn beginQuery(self: *Bitmap) void {
-        if (self.overflowed) {
-            @memset(self.bits, 0);
-        } else {
-            for (self.dirty[0..self.dirty_len]) |w| self.bits[w] = 0;
-        }
+        for (self.dirty[0..self.dirty_len]) |w| self.bits[w] = 0;
         self.dirty_len = 0;
-        self.overflowed = false;
     }
 
     pub fn testAndSet(self: *Bitmap, id: u32) bool {
@@ -161,13 +144,10 @@ pub const Bitmap = struct {
         // Record the word the first time any of its bits is set. Tracking words
         // rather than ids keeps the list 64× shorter in the common case where a
         // traversal visits clustered ids.
+        // A word is listed once per query, so the list never outgrows it.
         if (was == 0) {
-            if (self.dirty_len < self.dirty.len) {
-                self.dirty[self.dirty_len] = word;
-                self.dirty_len += 1;
-            } else {
-                self.overflowed = true;
-            }
+            self.dirty[self.dirty_len] = word;
+            self.dirty_len += 1;
         }
         self.bits[word] = was | bit;
         return true;
@@ -183,10 +163,6 @@ pub const Bitmap = struct {
 
     pub fn isVisited(self: *const Bitmap, id: u32) bool {
         return self.bits[id / 64] & (@as(u64, 1) << @intCast(id % 64)) != 0;
-    }
-
-    pub fn footprintBytes(capacity: usize, max_visited: usize) usize {
-        return ((capacity + 63) / 64) * @sizeOf(u64) + max_visited * @sizeOf(u32);
     }
 };
 
@@ -257,7 +233,7 @@ test "bitmap: matches the generation-stamped behaviour exactly" {
     const n = 4096;
     var g = try Generation.init(testing.allocator, n);
     defer g.deinit(testing.allocator);
-    var b = try Bitmap.init(testing.allocator, n, 1024);
+    var b = try Bitmap.init(testing.allocator, n);
     defer b.deinit(testing.allocator);
 
     var prng = std.Random.DefaultPrng.init(0x1517);
@@ -275,7 +251,7 @@ test "bitmap: matches the generation-stamped behaviour exactly" {
 }
 
 test "bitmap: dirty-list reset clears only what was touched" {
-    var b = try Bitmap.init(testing.allocator, 1 << 16, 64);
+    var b = try Bitmap.init(testing.allocator, 1 << 16);
     defer b.deinit(testing.allocator);
 
     b.beginQuery();
@@ -283,39 +259,11 @@ test "bitmap: dirty-list reset clears only what was touched" {
     _ = b.testAndSet(11); // same word, must not be listed twice
     _ = b.testAndSet(5000);
     try testing.expectEqual(@as(usize, 2), b.dirty_len);
-    try testing.expect(!b.overflowed);
 
     b.beginQuery();
     try testing.expect(!b.isVisited(10));
     try testing.expect(!b.isVisited(11));
     try testing.expect(!b.isVisited(5000));
-}
-
-test "bitmap: dirty-list overflow falls back to a full clear, still correct" {
-    // The safety valve. Correctness must not depend on the list being big
-    // enough, only performance.
-    var b = try Bitmap.init(testing.allocator, 1 << 14, 4);
-    defer b.deinit(testing.allocator);
-
-    b.beginQuery();
-    // Touch 20 distinct words with a list sized for 4.
-    for (0..20) |i| _ = b.testAndSet(@intCast(i * 64));
-    try testing.expect(b.overflowed);
-
-    b.beginQuery();
-    for (0..20) |i| try testing.expect(!b.isVisited(@intCast(i * 64)));
-}
-
-test "§11 open question 3: the footprints the comparison is about" {
-    // 1M points, as §6.5 quotes.
-    const n = 1_000_000;
-    const gen = Generation.footprintBytes(n);
-    const bmp = Bitmap.footprintBytes(n, 4000);
-
-    // §6.5: "4 MB per worker at 1M points".
-    try testing.expectEqual(@as(usize, 4_000_000), gen);
-    // The bitmap is ~32x smaller even counting a generous dirty list.
-    try testing.expect(bmp * 20 < gen);
 }
 
 test "the two implementations are indistinguishable through the interface search uses" {
@@ -327,7 +275,7 @@ test "the two implementations are indistinguishable through the interface search
     const n = 4096;
     var gen = try Generation.init(testing.allocator, n);
     defer gen.deinit(testing.allocator);
-    var bmp = try Bitmap.init(testing.allocator, n, (n + 63) / 64);
+    var bmp = try Bitmap.init(testing.allocator, n);
     defer bmp.deinit(testing.allocator);
 
     var prng = std.Random.DefaultPrng.init(0x5EED);
@@ -360,7 +308,7 @@ test "a query sees nothing the previous query marked" {
     const n = 512;
     var gen = try Generation.init(testing.allocator, n);
     defer gen.deinit(testing.allocator);
-    var bmp = try Bitmap.init(testing.allocator, n, (n + 63) / 64);
+    var bmp = try Bitmap.init(testing.allocator, n);
     defer bmp.deinit(testing.allocator);
 
     var prng = std.Random.DefaultPrng.init(0xC0FFEE);
@@ -380,16 +328,17 @@ test "a query sees nothing the previous query marked" {
     }
 }
 
-test "initSelected sizes the dirty list so it cannot overflow" {
-    // The full-clear fallback is a safety valve, and at this sizing it is dead
-    // code: a query cannot dirty more words than the bitmap has.
+test "a query may visit every point" {
+    // The bitmap's dirty list holds every word, so a query that visits all of
+    // them still resets.
     const n = 10_000;
-    var v = try initSelected(testing.allocator, n);
-    defer v.deinit(testing.allocator);
-    v.beginQuery();
-    for (0..n) |i| _ = v.testAndSet(@intCast(i));
-    if (Selected == Bitmap) try testing.expect(!v.overflowed);
-    for (0..n) |i| try testing.expect(v.isVisited(@intCast(i)));
-    v.beginQuery();
-    for (0..n) |i| try testing.expect(!v.isVisited(@intCast(i)));
+    inline for (.{ Generation, Bitmap }) |T| {
+        var v = try T.init(testing.allocator, n);
+        defer v.deinit(testing.allocator);
+        v.beginQuery();
+        for (0..n) |i| _ = v.testAndSet(@intCast(i));
+        for (0..n) |i| try testing.expect(v.isVisited(@intCast(i)));
+        v.beginQuery();
+        for (0..n) |i| try testing.expect(!v.isVisited(@intCast(i)));
+    }
 }
