@@ -168,8 +168,9 @@ def recall_path(label: str, dataset: str, collection: str,
                 grade: str | None = None) -> Path:
     """Where a sweep of `collection` on `dataset` at `limit` lives for `label`.
 
-    Keyed by all five, because `load_recall_json` joins on all five: a sweep
-    whose parameters differ from the row's is skipped. Any key left out of the
+    Keyed by all five, because `load_recall_json` joins on all five (the
+    limit given as its `limit` argument): a sweep whose parameters differ from
+    the row's is skipped. Any key left out of the
     path lets two sweeps collide, and the survivor is joined onto rows it did
     not measure.
 
@@ -290,8 +291,9 @@ def load_recall_json(label: str, dataset: str, collection: str,
                      oversampling: float | None = None,
                      rescore: bool | None = None,
                      grade: str | None = None,
-                     acorn: bool | None = None) -> dict:
-    """The sweep file for (`dataset`, `collection`), whole, or `{}`.
+                     acorn: bool | None = None,
+                     limit: int = DEFAULT_LIMIT) -> dict:
+    """The sweep file for (`dataset`, `collection`) at `limit`, whole, or `{}`.
 
     Only a file whose own `dataset` and `collection` fields say what the
     caller asked for, and whose contents do not contradict them
@@ -305,7 +307,11 @@ def load_recall_json(label: str, dataset: str, collection: str,
     # The parameterised name first, then the names sweeps used before it
     # existed. Every candidate is checked against its own fields below, so a
     # legacy file only answers for the parameters it actually recorded.
-    if grade is not None:
+    if limit != DEFAULT_LIMIT:
+        # Only the `.k<limit>` name: every legacy name is a limit-10 sweep.
+        candidates = [recall_path(label, dataset, collection, limit=limit,
+                                  oversampling=oversampling, rescore=rescore, grade=grade)]
+    elif grade is not None:
         # Only the graded name. The legacy names predate conditions entirely,
         # and an unfiltered sweep of `bench12` answers a different question
         # from a filtered row — the whole point of W12 point 3.
@@ -329,6 +335,11 @@ def load_recall_json(label: str, dataset: str, collection: str,
         if sweep_json.get("collection") != collection:
             continue
         if sweep_json.get("dataset", dataset) != dataset:
+            continue
+        # The width the search ran at: the engines search at `max(ef, limit)`,
+        # so a limit-100 sweep is not a limit-10 one. A file from before the
+        # field was recorded is a limit-10 sweep.
+        if sweep_json.get("limit", DEFAULT_LIMIT) != limit:
             continue
         # The grade too, in both directions: a sweep of another condition, or
         # an unfiltered one, does not speak for a filtered row and a filtered

@@ -111,6 +111,29 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(
             rc.load_recall("lbl", "sift1m", "bench2")[128]["recall_at_10"], 0.99)
 
+    def test_the_k100_sweep_is_held_to_the_same_checks(self):
+        """The report read `recall.<ds>.bench2.k100.json` with a plain JSON
+        read, so a k100 sweep of another corpus, or one whose ground truth
+        disagreed with the collection, was published as recall@100."""
+        rc = self.m["recall"]
+        p = rc.recall_path("lbl", "sift1m", "bench2", 100)
+        p.parent.mkdir(parents=True)
+        good = {"collection": "bench2", "dataset": "sift1m", "limit": 100,
+                "oversampling": None, "rescore": None,
+                "points": [{"ef": 128, "recall_at_100": 0.95}]}
+        p.write_text(json.dumps(good))
+        self.assertEqual(rc.load_recall_json("lbl", "sift1m", "bench2", limit=100), good)
+        # Not a limit-10 sweep, under either name.
+        self.assertEqual(rc.load_recall_json("lbl", "sift1m", "bench2"), {})
+        for bad in ({"dataset": "laion"}, {"limit": 10},
+                    {"points": [{"ef": 128, "unknown_ids": 3}]}):
+            p.write_text(json.dumps({**good, **bad}))
+            self.assertEqual(rc.load_recall_json("lbl", "sift1m", "bench2", limit=100),
+                             {}, bad)
+        # A limit-100 sweep under the limit-10 name does not answer for it.
+        rc.recall_path("lbl", "sift1m", "bench2").write_text(json.dumps(good))
+        self.assertEqual(rc.load_recall_json("lbl", "sift1m", "bench2"), {})
+
     def test_two_grades_of_one_collection_do_not_collide(self):
         """docs/workloads.md W12 point 2 puts two selectivity grades on one
         collection, so `bench12` has two sweeps and a row must join its own.

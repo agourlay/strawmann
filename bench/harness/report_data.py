@@ -431,8 +431,8 @@ def load_run(label: str) -> Run:
     return Run(label, rows, env, gate_pass_of(rows, env),
                m.group(1) if m else "unknown", detail,
                meta=meta, recall=recall_mod.load_recall_json(label, dataset, "bench2"),
-               recall_k100=read_json(
-                   recall_mod.recall_path(label, dataset, "bench2", 100).name),
+               recall_k100=recall_mod.load_recall_json(label, dataset, "bench2",
+                                                       limit=100),
                conformance=read_json("conformance.json"),
                collections=read_json("collections.json"),
                detail_of=detail_of)
