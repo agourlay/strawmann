@@ -1,14 +1,16 @@
 //! §6.4, storage layout, and the three memory placements.
 //!
+//! What `persist.save` writes (`docs/spec.md` §6.4 has the designed layout,
+//! of which these are the files that exist):
+//!
 //! ```
 //! collection/
-//!   meta.json           config, dim, distance, quant params, counts, format version
-//!   vectors.<name>.bin  header + aligned vector arena
-//!   graph.bin           header + level-0 neighbours + upper levels
-//!   quant.<name>.bin    quantized codes (+ codebooks / scales in header)
-//!   ids.bin             internal u32 → external id
-//!   idmap.bin           external id → internal u32 (open-addressed table, rebuildable)
-//!   deleted.bits        tombstone bitmap
+//!   vectors.bin     header (config, counts, format version) + aligned vector arena
+//!   ids.bin         internal offset → external id; the id map is rebuilt from it
+//!   deleted.bits    tombstone bitmap
+//!   payload.bin     payload blobs, length-prefixed, when any point has one
+//!   payload.schema  indexed fields, when there are any; postings are rebuilt
+//!   graph.bin       level-0 neighbours + upper levels, when a graph is built
 //! ```
 //!
 //! §6.4's rules, each of which this file implements:

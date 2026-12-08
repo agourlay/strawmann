@@ -440,7 +440,7 @@ pub const VectorSpace = struct {
     }
 };
 
-/// An in-memory collection. §6.4 persistence lives in `storage.zig`.
+/// An in-memory collection. §6.4 persistence lives in `persist.zig`.
 pub const Collection = struct {
     alloc: std.mem.Allocator,
     name: []u8,
