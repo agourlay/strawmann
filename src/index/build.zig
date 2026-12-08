@@ -1697,11 +1697,14 @@ pub fn repairUnreachable(alloc: std.mem.Allocator, g: *Graph) !usize {
     // just removed, and its id is lower than the orphan being repaired, the
     // loop has already passed it and it stays unreachable. One node of 20,000
     // did exactly that. So an edge may only be evicted when its target has
-    // another, and the count is kept honest as the pass goes.
+    // another, and the count is kept honest as the pass goes. Only in-edges
+    // from reachable nodes count: one from an orphan the pass cannot link
+    // would keep nothing reachable.
     const in_deg = try alloc.alloc(u32, n);
     defer alloc.free(in_deg);
     @memset(in_deg, 0);
     for (0..n) |i| {
+        if (!seen[i]) continue;
         for (g.level0Slice(@intCast(i))) |nb| {
             if (nb == empty_neighbour) break;
             if (nb < n) in_deg[nb] += 1;
@@ -1814,6 +1817,21 @@ pub fn reachability(alloc: std.mem.Allocator, g: *const Graph) !struct {
         .in_degree_zero = zero,
         .unreachable_with_out_edges = orphan_with_edges,
     };
+}
+
+test "repair does not evict a reachable node's only reachable in-edge" {
+    // m0 = 3. 0 is the entry and full; 1's second in-edge comes from 3, an
+    // orphan. Counting that edge, repairing orphan 2 evicted 0 -> 1, and 3
+    // then linked from 1, leaving 1 and 3 a cycle nothing reaches.
+    var g = try Graph.init(testing.allocator, .{ .m = 3, .m0 = 3 }, 6);
+    defer g.deinit();
+    g.count = 6;
+    g.entry_point = 0;
+    const lists = [_][]const u32{ &.{ 1, 4, 5 }, &.{ 0, 4 }, &.{}, &.{1}, &.{}, &.{} };
+    for (lists, 0..) |l, i| @memcpy(g.level0Slice(@intCast(i))[0..l.len], l);
+
+    try testing.expectEqual(@as(usize, 2), try repairUnreachable(testing.allocator, &g));
+    try testing.expectEqual(@as(usize, 6), (try reachability(testing.allocator, &g)).reachable);
 }
 
 test "almost every node is reachable, not merely out-linked" {
