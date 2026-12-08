@@ -1153,6 +1153,14 @@ fn ioMain(server: *Server, index: usize) void {
             if (c.active and !c.closing and c.h2c.goaway_received and drained(c)) closeConn(t, c, ci);
         }
     }
+    // `stop` clears `running` only after the workers are joined, but a
+    // completion pushed after this thread's last drain above would be lost
+    // when the loop exits on `running`: one more drain and a best-effort
+    // flush keep `stop`'s promise that each queued completion is written.
+    drainCompletions(t);
+    for (t.conns, 0..) |*c, ci| {
+        if (c.active and c.out.len > c.out_sent) flushOut(t, c, ci);
+    }
 }
 
 /// Nothing left to deliver: no request in flight, no response parked, and
