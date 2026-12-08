@@ -182,7 +182,8 @@ pub fn squared_length_avx(v: &[f32]) -> f32 {
 
 /// `simple_sse.rs::cosine_preprocess_sse`: four 4-lane `mulps` + `addps`
 /// accumulators over blocks of 16 (two roundings a step, no FMA), each reduced
-/// by `hsum128_ps_sse` (`(x0+x1)+(x2+x3)`) and the four partials added left to
+/// by `hsum128_ps_sse` (`movehl` then `shuffle 0x55`, so `(x0+x2)+(x1+x3)`,
+/// as `norm.zig`'s `hsum128`) and the four partials added left to
 /// right, then the `dim % 16` tail.
 pub fn squared_length_sse(v: &[f32]) -> f32 {
     let n = v.len();
@@ -198,7 +199,7 @@ pub fn squared_length_sse(v: &[f32]) -> f32 {
         }
         i += 16;
     }
-    let h = |x: [f32; 4]| (x[0] + x[1]) + (x[2] + x[3]);
+    let h = |x: [f32; 4]| (x[0] + x[2]) + (x[1] + x[3]);
     let mut length = h(acc[0]) + h(acc[1]) + h(acc[2]) + h(acc[3]);
     for &x in &v[m..] {
         length += x * x;
@@ -1211,6 +1212,18 @@ mod tests {
         // Below d=32 Qdrant takes the SSE order, below d=16 the scalar one.
         assert_eq!(squared_length(&v[..20]), squared_length_sse(&v[..20]));
         assert_eq!(squared_length(&v[..8]), squared_length_scalar(&v[..8]));
+    }
+
+    #[test]
+    fn the_sse_lanes_are_reduced_in_hsum128_order() {
+        // `hsum128_ps_sse` adds lanes 0+2 and 1+3 first. Squared lanes
+        // [2^24, 1, 0, 1]: (2^24 + 0) + (1 + 1) is exact, while
+        // (2^24 + 1) + (0 + 1) loses both ones to round-half-even.
+        let mut v = vec![0.0f32; 16];
+        v[0] = 4096.0;
+        v[1] = 1.0;
+        v[3] = 1.0;
+        assert_eq!(squared_length_sse(&v), 16_777_218.0);
     }
 
     #[test]
