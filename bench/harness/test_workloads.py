@@ -2161,6 +2161,22 @@ class FullrunRowInvocationTests(FullrunCase):
         self.assertTrue(v)
         self.assertTrue(v.failed)
 
+    def test_ports_in_use_survives_a_host_without_docker(self):
+        """`docker ps` ran bare: no Docker crashed every run with
+        FileNotFoundError, and a hung daemon hung it. It goes through `sh`."""
+        f = self.f
+        seen = []
+
+        def missing(argv, timeout=600, **kw):
+            seen.append((argv[0], timeout))
+            return 127, f"[Errno 2] No such file or directory: '{argv[0]}'"
+
+        with mock.patch.object(f, "sh", missing), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsInstance(f.ports_in_use(), list)
+        self.assertEqual(seen[0], ("docker", 30))
+        self.assertTrue(all(t is not None and t <= 120 for _, t in seen))
+
     def test_a_pid_is_not_a_port(self):
         """The conformance strawmANN on 6344 had pid 156334, which a substring
         test read as Qdrant's 6334, and the differ refused to start Qdrant."""

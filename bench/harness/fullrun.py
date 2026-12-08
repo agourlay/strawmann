@@ -662,9 +662,10 @@ def ports_in_use() -> list[str]:
     building the engine and uploading a corpus. Our own leftover container is
     named and removed rather than reported; anything else is somebody's.
     """
-    ours = subprocess.run(["docker", "ps", "-q", "-f", f"name=^{QDRANT_CONTAINER}$"],
-                          capture_output=True, text=True)
-    if ours.returncode == 0 and ours.stdout.strip():
+    # Through `sh`, which has a timeout and answers 127 where docker is not
+    # installed: a host without Docker crashed here, and a hung daemon hung.
+    rc, ours = sh(["docker", "ps", "-q", "-f", f"name=^{QDRANT_CONTAINER}$"], 30)
+    if rc == 0 and ours.strip():
         print(f"  removing a leftover {QDRANT_CONTAINER} from an interrupted run",
               flush=True)
         sh(["docker", "rm", "-f", QDRANT_CONTAINER], 120)
@@ -677,9 +678,8 @@ def ports_in_use() -> list[str]:
             try:
                 sk.bind(("0.0.0.0", port))
             except OSError:
-                who = subprocess.run(["ss", "-ltnp", f"sport = :{port}"],
-                                     capture_output=True, text=True)
-                detail = " ".join(who.stdout.split()[-1:]) if who.returncode == 0 else ""
+                rc, who = sh(["ss", "-ltnp", f"sport = :{port}"], 30)
+                detail = " ".join(who.split()[-1:]) if rc == 0 else ""
                 busy.append(f"{port}{' ' + detail if detail else ''}")
     return busy
 
