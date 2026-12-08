@@ -163,13 +163,14 @@ pub const FrameHeader = struct {
     }
 };
 
-/// Settings we advertise, and the ones the peer has told us about.
+/// Settings we advertise, and the ones the peer has told us about. Of the
+/// peer's, only the window and frame sizes are kept: nothing here would read
+/// the others.
 pub const Settings = struct {
     /// One source of truth with the decoder: `hpack.Decoder` refuses a
     /// dynamic table size update above this, so advertising anything else
     /// would break a peer that took us at our word.
     header_table_size: u32 = hpack.default_table_size,
-    enable_push: bool = false,
     max_concurrent_streams: u32 = default_max_streams,
     initial_window_size: u32 = default_window,
     max_frame_size: u32 = default_max_frame,
@@ -182,12 +183,10 @@ pub const Settings = struct {
     /// large auth token or tracing baggage used to lose every in-flight
     /// stream to a limit it had no way to know.
     ///
-    /// The peer's value is recorded and nothing reads it: what we send is
-    /// `:status`, `content-type`, `grpc-status` and a `grpc-message` the
-    /// encoder already bounds at 512 bytes of header block (`grpc.zig`), so
-    /// there is no size decision here for a peer's limit to inform. This
-    /// comment used to say the value sized what we send, which described a
-    /// use the field has never had.
+    /// The peer's value is not kept: what we send is `:status`,
+    /// `content-type`, `grpc-status` and a `grpc-message` the encoder already
+    /// bounds at 512 bytes of header block (`grpc.zig`), so there is no size
+    /// decision here for a peer's limit to inform.
     max_header_list_size: u32 = 32 * 1024,
 
     /// §6.1: "Advertise a large `SETTINGS_INITIAL_WINDOW_SIZE` (e.g. 8 MiB)".
@@ -653,12 +652,10 @@ pub const Connection = struct {
             const id: SettingId = @fromBackingInt(@intCast(std.mem.readInt(u16, payload[i..][0..2], .big)));
             const value = std.mem.readInt(u32, payload[i + 2 ..][0..4], .big);
             switch (id) {
-                .header_table_size => self.peer.header_table_size = value,
-                .enable_push => {
-                    if (value > 1) return Error.ProtocolError;
-                    self.peer.enable_push = value == 1;
-                },
-                .max_concurrent_streams => self.peer.max_concurrent_streams = value,
+                // RFC 9113 §6.5.2: ENABLE_PUSH is 0 or 1. Its value, the
+                // table size (the encoder never inserts), the stream limit
+                // (we open none) and the header list size are not used.
+                .enable_push => if (value > 1) return Error.ProtocolError,
                 .initial_window_size => {
                     if (value > 0x7fffffff) return Error.FlowControlError;
                     // RFC 9113 §6.9.2: a change to this setting adjusts the
@@ -679,7 +676,6 @@ pub const Connection = struct {
                     if (value < 16384 or value > 16777215) return Error.ProtocolError;
                     self.peer.max_frame_size = value;
                 },
-                .max_header_list_size => self.peer.max_header_list_size = value,
                 else => {}, // unknown settings are ignored
             }
         }
@@ -1218,6 +1214,24 @@ test "SETTINGS is acked and a peer initial_window_size change adjusts open strea
     const ack = FrameHeader.parse(out.buf[0..frame_header_len]);
     try testing.expectEqual(FrameType.settings, ack.frame_type);
     try testing.expect(ack.hasFlag(Flags.ack));
+}
+
+test "SETTINGS_ENABLE_PUSH above 1 is a protocol error, 0 and 1 are acked" {
+    var tc = try TestConn.init(4, 1024);
+    defer tc.deinit();
+    const c = &tc.c;
+    c.preface_seen = true;
+    var out = tc.out();
+
+    var frame_buf: [frame_header_len + 6]u8 = undefined;
+    (FrameHeader{ .length = 6, .frame_type = .settings, .flags = 0, .stream_id = 0 }).write(frame_buf[0..frame_header_len]);
+    std.mem.writeInt(u16, frame_buf[frame_header_len..][0..2], @backingInt(SettingId.enable_push), .big);
+    for ([_]u32{ 0, 1 }) |v| {
+        std.mem.writeInt(u32, frame_buf[frame_header_len + 2 ..][0..4], v, .big);
+        try testing.expectEqual(frame_buf.len, (try c.readFrame(&frame_buf, &out)).consumed);
+    }
+    std.mem.writeInt(u32, frame_buf[frame_header_len + 2 ..][0..4], 2, .big);
+    try testing.expectError(Error.ProtocolError, c.readFrame(&frame_buf, &out));
 }
 
 test "PING is echoed with ACK and the payload preserved" {
