@@ -36,7 +36,7 @@ from pathlib import Path
 
 import ab_common
 import fullrun
-from ab_common import COMMON, cpu_set, stop_perf, warn_other_engines  # noqa: F401  re-exported
+from ab_common import COMMON, stop_perf
 
 import procstat
 import workloads

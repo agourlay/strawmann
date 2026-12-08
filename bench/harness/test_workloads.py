@@ -3866,7 +3866,7 @@ class QdrantRunModeTests(unittest.TestCase):
 
 class W9CpuSetTests(unittest.TestCase):
     def test_cpu_lists_parse(self):
-        ab = importlib.import_module("w9_ab")
+        ab = importlib.import_module("ab_common")
         self.assertEqual(ab.cpu_set("0-3"), {0, 1, 2, 3})
         self.assertEqual(ab.cpu_set("0-1,8,10-11"), {0, 1, 8, 10, 11})
         # One parser for the drivers, `fullrun` and the report: this one used
@@ -4332,7 +4332,7 @@ class RunContextTests(unittest.TestCase):
 
 class DriverRobustnessTests(unittest.TestCase):
     def test_a_perf_that_will_not_stop_is_killed(self):
-        ab = importlib.import_module("w9_ab")
+        ab = importlib.import_module("ab_common")
         rec = subprocess.Popen(["sh", "-c", "trap '' INT; sleep 30"])
         time.sleep(0.2)
         t0 = time.monotonic()
@@ -4349,7 +4349,7 @@ class DriverRobustnessTests(unittest.TestCase):
             self.assertIn("stream7", (out / "summary.txt").read_text())
 
     def test_a_second_engine_process_is_named(self):
-        ab = importlib.import_module("w9_ab")
+        ab = importlib.import_module("ab_common")
         out = io.StringIO()
         with mock.patch.object(ab.procstat, "engine_processes",
                                lambda: [(10, "qdrant-3c4f"), (42, "strawmann")]), \
