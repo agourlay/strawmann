@@ -4665,7 +4665,7 @@ test "an overwrite re-encodes the quantized row in place" {
     // codes still described its old vector would be admitted to the rescore
     // set on the strength of a position it no longer holds, so a query at
     // its new position could miss it entirely.
-    for ([_]quant_mod.Mode{ .scalar, .{ .binary = .one }, .{ .product = .x4 } }) |mode| {
+    for ([_]quant_mod.Mode{ .scalar, .{ .binary = .one }, .{ .product = .x4 }, .{ .turbo = .b4 } }) |mode| {
         const dim = 16;
         var c = try makeCollection(dim, .dot, 1024);
         defer c.deinit();

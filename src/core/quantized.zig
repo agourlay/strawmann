@@ -53,18 +53,20 @@ pub const Store = union(enum) {
         codes: []u8,
         row_bytes: usize,
         scalars: []quant.turbo.Scalars,
+        /// `model.scratchLen()` of encoder scratch for `setRow`, which runs
+        /// under the collection's write lock and so never shares it. Allocated
+        /// with the store: an allocation per overwrite that could fail left
+        /// the row's old codes in place with no error.
+        write_scratch: []f64,
 
         pub fn row(self: *const Turbo, offset: u32) []const u8 {
             return self.codes[@as(usize, offset) * self.row_bytes ..][0..self.row_bytes];
         }
 
-        /// An overwritten row, encoded against the trained model. Allocates
-        /// its scratch: the write path is not the query path.
-        fn setRow(self: *Turbo, alloc: std.mem.Allocator, offset: u32, vec: []const f32) void {
-            const scratch = alloc.alloc(f64, self.model.scratchLen()) catch return;
-            defer alloc.free(scratch);
+        /// An overwritten row, encoded against the trained model.
+        fn setRow(self: *Turbo, offset: u32, vec: []const f32) void {
             const dst = self.codes[@as(usize, offset) * self.row_bytes ..][0..self.row_bytes];
-            self.scalars[offset] = self.model.encode(vec, dst, scratch);
+            self.scalars[offset] = self.model.encode(vec, dst, self.write_scratch);
         }
     };
 
@@ -123,7 +125,7 @@ pub const Store = union(enum) {
             .none => {},
             .scalar => |*s| s.setRow(offset, vec),
             .binary => |*b| b.setRow(offset, vec),
-            .turbo => |*t| t.setRow(std.heap.page_allocator, offset, vec),
+            .turbo => |*t| t.setRow(offset, vec),
             .product => |*p| quant.pq.encode(&p.codebook, p.codes[@as(usize, offset) * p.codebook.m ..][0..p.codebook.m], vec),
         }
     }
@@ -147,6 +149,7 @@ pub const Store = union(enum) {
                 t.model.deinit(alloc);
                 alloc.free(t.codes);
                 alloc.free(t.scalars);
+                alloc.free(t.write_scratch);
             },
         }
         self.* = .none;
@@ -266,7 +269,9 @@ fn buildTurbo(alloc: std.mem.Allocator, src: Source, capacity: usize, bits: quan
     const scalars = alloc.alloc(quant.turbo.Scalars, capacity) catch return Error.OutOfMemory;
     errdefer alloc.free(scalars);
     @memset(scalars, .{ .sf = 0, .l2 = 0, .xm = 0 });
-    var store = Store.Turbo{ .model = model, .codes = codes, .row_bytes = row_bytes, .scalars = scalars };
+    const write_scratch = alloc.alloc(f64, model.scratchLen()) catch return Error.OutOfMemory;
+    errdefer alloc.free(write_scratch);
+    var store = Store.Turbo{ .model = model, .codes = codes, .row_bytes = row_bytes, .scalars = scalars, .write_scratch = write_scratch };
     try encodeAllTurbo(alloc, &store, src, opts.threads);
     return .{ .turbo = store };
 }
