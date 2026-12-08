@@ -939,12 +939,13 @@ def ratio_value(rs: str | None) -> float | None:
         return None
 
 
-#: The rows that put data into a collection, in table order. `W12-upload`
-#: records no phase split — it is declined by one engine — so it appears only
-#: when it has something to show.
-BUILD_ROWS = ["W0-upload", "W1", "W2", "W6-upload", "W7-upload", "W7-2bit-upload",
-              "W7-1p5bit-upload", "W8-upload", "W14-1bit-upload", "W14-1p5bit-upload",
-              "W14-2bit-upload", "W14-4bit-upload", "W12-upload", "W16-upload"]
+#: The rows that put data into a collection, in table order: `UPLOAD_ROWS`.
+#: A second hand-kept list differed only by `W15-upload`, which a6d9760 added
+#: to `UPLOAD_ROWS` as an ingest row and not here, so the BM25 pages lost the
+#: load-time chart though the row records both phases. Not intended, so one
+#: list. `W12-upload` records no phase split (it is declined by one engine),
+#: so it appears only when it has something to show.
+BUILD_ROWS = list(UPLOAD_ROWS)
 
 #: The encodings §4 measures, the collection each lives in, and a hue.
 #:

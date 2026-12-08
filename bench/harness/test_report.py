@@ -685,6 +685,16 @@ class ReportHostTests(ReportCase):
             self.assertIn('"pattern":{"shape"', chart["html"])
             self.assertNotIn('"fgcolor"', chart["html"])
 
+    def test_the_bm25_upload_has_a_load_time_chart(self):
+        """`BUILD_ROWS` was a hand copy of `UPLOAD_ROWS` without `W15-upload`,
+        so a BM25 page drew no load-time chart for a row recording both phases."""
+        self.assertEqual(list(self.report.BUILD_ROWS), list(self.report.UPLOAD_ROWS))
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(
+                Path(tmp), [_row("W15-upload", None, upload_s=0.55, index_wait_s=3.0)],
+                [_row("W15-upload", None, upload_s=0.06, index_wait_s=4.0)])
+            self.assertIsNotNone(report.chart_build(runs, df))
+
     def test_a_folded_label_measures_over_all_its_passes(self):
         """The fold copied pass 1's run.json, so the page's "measured" window
         was a third of the run and the record introduced itself as -rep1."""
