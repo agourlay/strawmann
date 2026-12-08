@@ -249,8 +249,8 @@ def run_arm(arm: Arm, rows: list[str], rep: int, port: int,
     if "--data-dir" in argv:
         # The engine does not make it, and a fresh cache root has none.
         Path(argv[argv.index("--data-dir") + 1]).mkdir(parents=True, exist_ok=True)
-    srv = subprocess.Popen(argv, stdout=(out / "server.log").open("w"),
-                           stderr=subprocess.STDOUT)
+    with (out / "server.log").open("w") as log:
+        srv = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
     STARTED.add(srv.pid)
     try:
         time.sleep(3)
@@ -277,6 +277,8 @@ def run_arm(arm: Arm, rows: list[str], rep: int, port: int,
             srv.wait(timeout=15)
         except subprocess.TimeoutExpired:
             srv.kill()
+            # Reaped, so the next arm's port check does not race a dying server.
+            srv.wait(timeout=15)
         if srv.poll() is not None:
             STARTED.discard(srv.pid)
     return out

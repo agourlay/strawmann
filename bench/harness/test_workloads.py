@@ -5328,6 +5328,47 @@ class IsaSweepOwnServersTests(unittest.TestCase):
         self.assertEqual(seen, {"data_dir": True})
 
 
+    def test_a_hung_server_is_killed_and_reaped_and_its_log_closed(self):
+        arm = self.isa.arms(["avx2"])[0]
+        seen = {}
+
+        class Hung:
+            pid = 999_999_999
+            returncode = 1
+
+            def __init__(self, argv, stdout=None, **_k):
+                seen["log"] = stdout
+                self.waits = 0
+
+            def poll(self):
+                return 1
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                seen["killed"] = True
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                seen["waits"] = self.waits
+                if self.waits == 1:
+                    raise subprocess.TimeoutExpired("srv", timeout)
+                return 1
+
+        with mock.patch.object(self.isa, "RESULTS", Path(self.tmp.name) / "isa"), \
+                mock.patch.object(self.isa, "server_argv", lambda *_a: ["strawmann"]), \
+                mock.patch.object(self.isa, "kill_stale_servers", list), \
+                mock.patch.object(self.isa, "port_is_free", lambda _p: True), \
+                mock.patch.object(self.isa.subprocess, "Popen", Hung), \
+                mock.patch.object(self.isa.time, "sleep", lambda _s: None), \
+                self.assertRaises(SystemExit):
+            self.isa.run_arm(arm, ["W3"], 1, 6334, "4-11")
+        self.assertTrue(seen["log"].closed)
+        self.assertTrue(seen["killed"])
+        self.assertEqual(seen["waits"], 2)
+
+
 class DumpAsmEncodingTests(unittest.TestCase):
     """`bench/isa/dump_asm.py` refuses an EVEX `vpdpbusd` on the avx2-vnni arm."""
 
