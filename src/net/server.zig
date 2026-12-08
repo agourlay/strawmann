@@ -1916,3 +1916,73 @@ test "a client GOAWAY still gets its in-flight response, and new streams are ref
     try testing.expect(saw_rst3);
     try testing.expect(ended1);
 }
+
+/// Parks its request until `GatedDispatch.open` is set, so a test can order
+/// the worker's completion against the I/O thread's exit.
+const GatedDispatch = struct {
+    var entered: std.atomic.Value(bool) = .init(false);
+    var open: std.atomic.Value(bool) = .init(false);
+
+    fn dispatch(ctx: *anyopaque, req: *const Request, out: *ResponseBuf) Completion {
+        entered.store(true, .release);
+        while (!open.load(.acquire)) {
+            var ts = linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+        }
+        return emptyOkDispatch(ctx, req, out);
+    }
+};
+
+fn waitFor(flag: *const std.atomic.Value(bool)) !void {
+    for (0..5000) |_| {
+        if (flag.load(.acquire)) return;
+        var ts = linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    return error.Timeout;
+}
+
+test "an I/O thread that stops with a completion queued still writes it" {
+    // The window `stop` cannot close on its own: a worker pushes its last
+    // completion after the I/O thread's final in-loop drain, and `running`
+    // goes false before the loop looks again. Forced here by stopping the
+    // I/O thread by hand while the worker is parked, then letting the
+    // worker finish, then running `ioMain` once with `running` already
+    // false, so only the drain after the loop can deliver the response.
+    GatedDispatch.entered.store(false, .release);
+    GatedDispatch.open.store(false, .release);
+    const s = try startTestServer(GatedDispatch.dispatch);
+    const io_threads = s.srv.io_threads;
+    defer {
+        GatedDispatch.open.store(true, .release);
+        s.srv.stop();
+        s.srv.io_threads = io_threads;
+        s.srv.deinit();
+    }
+    var cl = try RawClient.connect(s.port);
+    defer cl.close();
+
+    try cl.sendRequest(1, "/a");
+    try waitFor(&GatedDispatch.entered);
+
+    s.srv.running.store(false, .release);
+    notify(s.srv.io[0].event_fd);
+    io_threads[0].join();
+    // `stop` joins nothing that was joined here.
+    s.srv.io_threads = io_threads[0..0];
+
+    const t = &s.srv.io[0];
+    const before = t.completions.seq.load(.acquire);
+    GatedDispatch.open.store(true, .release);
+    for (0..5000) |_| {
+        if (t.completions.seq.load(.acquire) != before) break;
+        var ts = linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    } else return error.Timeout;
+
+    ioMain(s.srv, 0);
+    _ = try cl.expectFrame(1, .headers);
+    _ = try cl.expectFrame(1, .data);
+    const trailers = try cl.expectFrame(1, .headers);
+    try testing.expect(trailers.header.hasFlag(h2.Flags.end_stream));
+}
