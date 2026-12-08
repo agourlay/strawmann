@@ -3979,6 +3979,14 @@ class CommitAbTests(unittest.TestCase):
         with gate("Traceback\n"):
             self.assertEqual(self.ab.ab_common.host_setting_failures(),
                              ["bench/setup.py check failed"])
+        hung = subprocess.TimeoutExpired(["setup.py"], 120)
+        with mock.patch.object(self.ab.ab_common.subprocess, "run", side_effect=hung) as run:
+            self.assertEqual(self.ab.ab_common.host_setting_failures(),
+                             ["bench/setup.py check timed out"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 120)
+        with gate("x"), mock.patch.object(self.ab.ab_common.workloads,
+                                          "transient_gate_failure", return_value=True):
+            self.assertEqual(self.ab.ab_common.host_setting_failures(), [])
         argv = ["commit_ab.py", "--server-cpus", "4-11", "--client-cpus", "0-3",
                 "--commits", "HEAD"]
         with gate(reset), contextlib.redirect_stderr(io.StringIO()) as err, \

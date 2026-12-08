@@ -68,15 +68,20 @@ def host_setting_failures() -> list[str]:
     while the night after it refused. Foreign load is left to each row's own
     record, as before.
     """
-    gate = subprocess.run([sys.executable, str(workloads.ROOT / "bench/setup.py"), "check"],
-                          capture_output=True, text=True)
+    try:
+        gate = subprocess.run([sys.executable, str(workloads.ROOT / "bench/setup.py"), "check"],
+                              capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return ["bench/setup.py check timed out"]
     if gate.returncode == 0:
         return []
     out = re.sub(r"\x1b\[[0-9;]*m", "", gate.stdout + gate.stderr)
-    fails = [ln.strip() for ln in out.splitlines() if "FAIL" in ln]
-    if not fails:  # a crash or a timeout, not a verdict
-        return ["bench/setup.py check failed"]
-    return [ln for ln in fails if "NOT quiescent" not in ln]
+    # The rule of what waiting can clear is `workloads`', not a second copy.
+    if workloads.transient_gate_failure(out):
+        return []
+    fails = [ln.strip() for ln in out.splitlines()
+             if "FAIL" in ln and "NOT quiescent" not in ln]
+    return fails or ["bench/setup.py check failed"]  # a crash, not a verdict
 
 
 def warn_other_engines() -> None:
