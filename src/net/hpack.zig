@@ -290,13 +290,6 @@ pub fn huffmanDecode(out: []u8, src: []const u8) Error!usize {
     return n;
 }
 
-/// Upper bound on the decoded length of `n` Huffman-encoded bytes.
-///
-/// The shortest code is 5 bits, so 8 bits can produce at most 8/5 symbols.
-pub fn huffmanMaxDecodedLen(n: usize) usize {
-    return n * 8 / 5 + 1;
-}
-
 // =========================================================================
 // Integer coding (RFC 7541 §5.1)
 // =========================================================================
@@ -577,11 +570,11 @@ pub const Decoder = struct {
             @memcpy(dst, raw);
             return dst;
         }
-        const dst = try self.alloc(huffmanMaxDecodedLen(raw.len));
+        // Decode straight into what is left of the arena: reserving the 8/5
+        // bound first refused a value whose decoded size fits.
+        const dst = self.arena[self.arena_used..];
         const n = try huffmanDecode(dst, raw);
-        // Give back the unused tail so the arena is not wasted on the
-        // conservative bound.
-        self.arena_used -= dst.len - n;
+        self.arena_used += n;
         return dst[0..n];
     }
 
@@ -1061,6 +1054,25 @@ test "decoder bounds the header count" {
         n += encodeInteger(buf[n..], 7, 0x80, 2); // :method GET
     }
     try testing.expectError(Error.TooManyHeaders, dec.decode(buf[0..n]));
+}
+
+test "a Huffman value is held to its decoded size, not the 8/5 bound" {
+    var dec = Decoder.init();
+    // 21000 bytes of `&` (an 8-bit code) decode to 21000 bytes; the bound,
+    // 33601, is more than the 32 KiB arena.
+    const raw_len = 21000;
+    var buf: [raw_len + 16]u8 = undefined;
+    buf[0] = 0x00; // literal without indexing, new name
+    buf[1] = 5;
+    @memcpy(buf[2..7], "x-big");
+    var n: usize = 7;
+    n += encodeInteger(buf[n..], 7, 0x80, raw_len);
+    @memset(buf[n..][0..raw_len], 0xf8);
+    n += raw_len;
+    const h = try dec.decode(buf[0..n]);
+    try testing.expectEqual(@as(usize, 1), h.len);
+    try testing.expectEqual(@as(usize, raw_len), h[0].value.len);
+    try testing.expectEqual(@as(u8, '&'), h[0].value[raw_len - 1]);
 }
 
 test "a literal naming a dynamic entry survives table compaction later in the block" {
