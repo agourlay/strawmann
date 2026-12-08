@@ -20,13 +20,16 @@ pairs for sift1m and h-and-m (T4).
 
 | # | Finding | Where | Open question | Moves with |
 |---|---------|-------|---------------|------------|
-| 74 | SQ8 lead lost at high `ef` | dbpedia, h-and-m | SQ8's DRAM per query against Qdrant's | engine work |
-| 75 | Per-query cost on wide rows | laion, h-and-m | what bounds IPC at equal DRAM | engine work |
+| 74 | SQ8 lead lost at high `ef` | dbpedia, h-and-m | twice Qdrant's DRAM per query, on 0.7 fewer cores | engine work |
+| 75 | Per-query cost on wide rows | laion, h-and-m | what bounds IPC, and the cores a batch loses | engine work |
 | 76 | W14-2bit carries no ratio | sift1m | none on this side | qdrant#11882, then a repin |
-| 7 | 1% selectivity has no recall trade | h-and-m | whether to offer one | a decision |
+| 7 | 1% selectivity has no recall trade | h-and-m | occupancy; whether to offer a trade | a decision |
 | 8 | Pending tail at d=1536 | dbpedia | the drainer's `ef_construct` search | engine work |
 | 11 | W11's rebuild takes over | dbpedia | a tail that outruns the drainer | engine work (item 8) |
-| 62 | Pass 1 runs 5 to 9% faster | dbpedia | why re-read pages are faster | a decision, then a probe |
+| 62 | Pass 1 runs faster | dbpedia | why re-read pages are faster | a decision, then a probe |
+
+Counters below are per query from each label's `rows.json`: demand DRAM is
+`perf_dram_fills` x 64 bytes, cores busy is `oncpu_s` over the row's duration.
 
 ## Findings
 
@@ -39,39 +42,67 @@ Ranked by what a wrong or missing number costs.
 - **Now.** dbpedia 1130: W6 0.98x, W6-ef256 0.91x, W6-ef512 0.88x. h-and-m
   1201 reads the same shape: W6-ef128 0.97x, ef256 0.91x, ef512 0.87x. Both
   still lead at ef 32 and 64 (1.23x and 1.07x, 1.26x and 1.08x).
-- **Known.** The lead went on 1110 (W6 0.94x from 1.13x on 1008, matched-recall
-  SQ8 0.80x to 0.90x from recall 0.967 up). Qdrant's W6 ran 13 to 19% faster on
-  that pin with a third fewer instructions per query (plausibly qdrant#10975's
-  VNNI kernels). strawmANN still runs fewer instructions (0.96M against 1.79M)
-  at equal cycles, but pulls 2.3x the demand DRAM per query (2,444 against
-  1,056 KiB) at IPC 0.53 against 0.99, on 7.1 cores busy against 7.9.
+- **Known, on the current pairs.** strawmANN runs fewer instructions at about
+  Qdrant's cycles, stalled on twice the demand DRAM, and holds fewer cores:
+
+  | Row | Instructions | Cycles | IPC | Demand DRAM (KiB) | Cores busy |
+  |-----|--------------|--------|-----|-------------------|------------|
+  | dbpedia W6 | 1.00M / 1.79M | 1.75M / 1.83M | 0.57 / 0.98 | 2,092 / 1,043 | 7.3 / 7.8 |
+  | dbpedia W6-ef256 | 1.76M / 2.90M | 3.15M / 3.15M | 0.56 / 0.92 | 3,857 / 1,883 | 7.2 / 8.0 |
+  | dbpedia W6-ef512 | 3.21M / 4.98M | 5.72M / 5.62M | 0.56 / 0.89 | 7,117 / 3,477 | 7.1 / 8.0 |
+  | h-and-m W6 | 0.86M / 1.35M | 1.36M / 1.43M | 0.63 / 0.94 | 1,853 / 1,109 | 7.4 / 7.8 |
+  | h-and-m W6-ef256 | 1.47M / 2.04M | 2.33M / 2.30M | 0.63 / 0.89 | 3,218 / 1,845 | 7.2 / 7.9 |
+  | h-and-m W6-ef512 | 2.65M / 3.33M | 4.06M / 3.93M | 0.65 / 0.85 | 5,517 / 3,215 | 7.1 / 8.0 |
+
+  (strawmANN / Qdrant.) At ef 256 the cycles per query are equal on both
+  corpora, so the published 0.91x is the cores-busy ratio alone. h-and-m is
+  the same finding as dbpedia, not a second one.
+- **Known, how it got here.** The lead went on 1110 (W6 0.94x from 1.13x on
+  1008): Qdrant's W6 ran 13 to 19% faster on that pin with a third fewer
+  instructions per query (plausibly qdrant#10975's VNNI kernels).
 - **Taken.** Prefetching Stage 2's rescore rows whole (ab-1112, now the
-  default): +1.7 to +2.1% and -16 to -18% demand DRAM.
+  default): +1.7 to +2.1% and -16 to -18% demand DRAM. dbpedia W6's demand
+  DRAM read 2,444 KiB on 1110 and reads 2,092 on 1130.
 - **Ruled out.** `--workers 8` (decisions.md, "The 1112 A/B chain's flags").
-- **Open.** SQ8's per-query DRAM against Qdrant's, the 6 to 14% left. Whether
-  h-and-m's loss is the same cause is not measured.
+- **Open.** Two levers, neither measured apart: SQ8's demand DRAM per query
+  (1.7x to 2.0x Qdrant's, at IPC 0.56 to 0.65) and the 0.5 to 0.9 cores
+  strawmANN leaves idle on these rows.
 
 **75. Per-query cost on wide rows.**
 
 - **Now.** laion 1130: W4 1.06x and W5 0.88x, where sift1m 1201 reads 1.93x and
-  1.60x. h-and-m 1201 reads W4 0.83x and W5 0.78x, not yet attributed.
-- **Known, on laion 1109.** Qdrant gains 18% from batching (W4 10,933 to W5
-  12,939) and strawmANN nothing (11,247 to 11,095). Both engines hold about 7
-  cores on W4 (0.97x), so 1.03x is the work ratio (1.06x). strawmANN runs 40%
-  fewer instructions per query (0.66M against 1.10M) at IPC 0.51 against 0.79,
-  on the same demand DRAM (1,766 against 1,708 KiB). On sift1m it pulls 64 KiB
-  against 1,089 at IPC 1.48: there `collection.Probe.prefetch` asks for the
-  whole 512-byte row (b3ca8d2, demand fills 12,400 to 3,000 a query), while
-  laion's 2 KiB rows get their first line, and about 880 rows a query arrive
-  as demand misses.
-- **Not a like for like.** The W10 ladder's lead at ef 128 (1.34x) runs `-p 8`,
-  where Qdrant holds 5.8 cores against 7.0.
+  1.60x. h-and-m 1201: W4 0.83x and W5 0.78x. dbpedia 1130: W4 and W5 parity.
+- **Known, on the current pairs** (strawmANN / Qdrant):
+
+  | Row | Instructions | Cycles | IPC | Demand DRAM (KiB) | Cores busy |
+  |-----|--------------|--------|-----|-------------------|------------|
+  | sift1m W4 | 0.80M / 1.11M | 0.56M / 1.06M | 1.43 / 1.04 | 74 / 1,043 | 7.6 / 7.8 |
+  | laion W4 | 0.65M / 1.10M | 1.26M / 1.39M | 0.51 / 0.79 | 1,663 / 1,646 | 7.4 / 7.8 |
+  | laion W5 | 0.60M / 0.96M | 1.24M / 1.22M | 0.48 / 0.79 | 1,728 / 1,389 | 7.0 / 7.9 |
+  | h-and-m W4 | 0.91M / 1.67M | 3.07M / 2.75M | 0.30 / 0.61 | 2,726 / 2,074 | 7.2 / 7.9 |
+  | h-and-m W5 | 0.86M / 1.54M | 3.05M / 2.66M | 0.28 / 0.58 | 2,724 / 1,988 | 7.1 / 8.0 |
+  | dbpedia W4 | 1.16M / 2.32M | 3.95M / 4.64M | 0.29 / 0.50 | 4,064 / 4,046 | 7.2 / 7.9 |
+
+  - Every wide corpus runs strawmANN at about half Qdrant's instructions and
+    about half its IPC. On laion and dbpedia the demand DRAM is equal; on
+    h-and-m strawmANN pulls 1.3x Qdrant's and spends 12% more cycles, which
+    with 0.7 fewer cores is the 0.83x.
+  - Batching: Qdrant's cycles per query fall 12% from W4 to W5 on laion
+    (10,792 to 12,860 q/s, +19%) at 7.9 cores; strawmANN's fall 2% and its
+    cores busy fall from 7.4 to 7.0 (11,491 to 11,330 q/s). W5's 0.88x is at
+    equal cycles per query: it is occupancy.
+  - On sift1m `collection.Probe.prefetch` asks for the whole 512-byte row
+    (b3ca8d2, demand fills 12,400 to 3,000 a query), while laion's 2 KiB rows
+    get their first line, and about 880 rows a query arrive as demand misses
+    (measured on 1109).
+- **Not a like for like.** The W10 ladder's lead at ef 128 (laion 1.34x) runs
+  `-p 8`, where Qdrant holds 5.8 cores against 7.0.
 - **Ruled out.** The fan-out of a batch over the workers (ab-1110: serial
-  11,160 against fan-out 11,156). Occupancy (equal cores on W4). A wider fp32
-  prefetch (ab-1112: -2.1% at 512 bytes, -10.6% at the whole row, with demand
-  DRAM down 56%), so the stall is not misses a wider hint buys back.
-- **Open.** What bounds laion's IPC at 0.52 against Qdrant's 0.80 at the same
-  DRAM per query, and whether h-and-m's W4 is the same stall.
+  11,160 against fan-out 11,156). A wider fp32 prefetch (ab-1112: -2.1% at
+  512 bytes, -10.6% at the whole row, with demand DRAM down 56%), so the
+  stall is not misses a wider hint buys back.
+- **Open.** What bounds the IPC at about half Qdrant's on equal DRAM per
+  query, why h-and-m pulls 1.3x the DRAM, and where a batch's 0.4 cores go.
 
 **76. sift1m's W14-2bit carries no ratio.**
 
@@ -103,8 +134,11 @@ Ranked by what a wrong or missing number costs.
   bounds were only fixed at this width on the 0927 pair (T4 `|Δscore|` p50
   9.7e-4, from 4.9e-1). Software prefetch in `searchSelected` (2026-09-24:
   0.75x to 0.80x).
-- **Open.** h-and-m's 0.93x at equal recall, and whether to offer a recall
-  trade at all. Splitting one query's scan across idle workers would cut the
+- **Known, h-and-m 1201.** The 0.93x is occupancy, not the scan's cost: equal
+  cycles per query (2.57M against 2.60M) on 7.2 cores busy against 7.9, with
+  0.64M instructions against 1.57M and 3,510 KiB of demand DRAM against 2,050.
+- **Open.** Whether to offer a recall trade at all, now that no page shows
+  one winning. Splitting one query's scan across idle workers would cut the
   latency but is an occupancy choice, not a cheaper scan (see Next).
 
 **8. The exhaustive pending tail costs 15x at d=1536.**
@@ -121,9 +155,11 @@ Ranked by what a wrong or missing number costs.
     crosses `rebuild_ratio` there and measures the incremental path
     (`workloads.W11_STEADY_RATIO`).
   - At d=1536 it links about 1,020 points/s against the search while the
-    writer sends 1,900. During the append search reads within 8 to 17% of
-    `--no-drain` (412 and 445 against 381 q/s); 22 s after it the tail is gone
-    and search runs 900 to 1,800 q/s, where `--no-drain` stays at 134.
+    writer sends 1,900 (1130 pass 1: `drain linked=82200 chunks=87 ms=79497
+    pending=106700`, 1,034 points/s over W11-steady and W11 together). During the append search reads within 8
+    to 17% of `--no-drain` (412 and 445 against 381 q/s); 22 s after it the
+    tail is gone and search runs 900 to 1,800 q/s, where `--no-drain` stays at
+    134.
   - In-process at d=1536 (2026-11-11) a drained point costs 1,564 us: 1,065
     in its `ef_construct` search and 477 in re-pruning full neighbour lists.
 - **Ruled out.** `--prune-memo`: cut the re-prune to 149 us with the same
@@ -136,23 +172,34 @@ Ranked by what a wrong or missing number costs.
 **11. W11's rebuild takes over where the writer outruns the drainer.**
 
 - **Now.** dbpedia 1130: W11 111 q/s over the append against Qdrant's 66 (no
-  ratio published on the row).
+  ratio published on the row). No other corpus rebuilds inside W11: on
+  sift1m, laion and h-and-m every drain ends at `pending=0`.
 - **Known.** W11's fifth of the corpus arrives at 3,300 points/s, faster than
   the drainer links (item 8), so the tail crosses `rebuild_ratio` and a
-  rebuild takes over. Since 2026-09-25 builds run at nice 10, as Qdrant's
-  HNSW builds do (decisions.md): at normal priority the build's eight threads
-  cost the search workers 1,568 s of run-queue wait over the row (0925). At
-  nice 10 the wait fell to 867 s (0927) but the build never published within
-  the row (`rebuild start points=1089100 pending=99100` and no `published`,
-  in every pass), so every query scanned the whole pending tail.
+  rebuild takes over. It still does not publish within the row: every 1130
+  pass ends on `rebuild start points=1176300 pending=106776` (1,177,820 and
+  1,178,900 in the other two), `extending from 1069524`, and no `published`,
+  so the queries scan a pending tail of about 107,000 vectors.
+- **Known, the build's priority.** Since 2026-09-25 builds run at nice 10, as
+  Qdrant's HNSW builds do (decisions.md). Run-queue wait over the row was
+  1,568 s at normal priority (0925), 867 s at nice 10 (0927), and reads 509 to
+  512 s on 1130 against Qdrant's 1,283 to 1,377 s.
 - **Open.** Search during a rebuild that does not publish within the row.
   Anything that lets the drainer keep up (item 8) removes the rebuild from
   the row.
 
-**62. strawmANN's first pass of a dbpedia night runs 5 to 9% faster.**
+**62. strawmANN's first pass of a dbpedia night runs faster.**
 
-- **Known.** The same work at fewer cycles. On 1110 pass 1 read W10-ef32
-  10,617 against 10,029 and 10,087 (cycles per query 1.26M against 1.38M,
+- **Now.** 1130 shows it at about 3%: pass 1 reads W10-ef32 10,306 against
+  10,050 and 10,016, W10-ef128 3,690 against 3,598 and 3,575, W4 3,676 against
+  3,605 and 3,591, at fewer cycles (W10-ef32 1.34M against 1.37M and 1.38M) and
+  flat instructions (0.467M, 0.465M, 0.465M). It is again the only pass whose
+  cgroup was reclaimed: 73,535 pages stolen by W10 against 0, 0.27 GB of
+  engine swap against 0, file RSS 26.7 against 28.4 GB. Less pressure than
+  1110 (19.0 GB), and a smaller effect. W11-steady reads 560 against 520 and
+  517.
+- **Known, on 1110 and 1008 (5 to 9%).** The same work at fewer cycles. On
+  1110 pass 1 read W10-ef32 10,617 against 10,029 and 10,087 (cycles per query 1.26M against 1.38M,
   instructions flat at 467k), W10-ef128 +7%, W4 +2.5%; 1008 reads the same.
   W11-steady reads 600 against 574 and 566 (the former item 3): the drainer
   and the tail start every pass in the same state and the engine's total
@@ -190,11 +237,14 @@ Ranked by what a wrong or missing number costs.
   (`hnsw/build/payload_blocks.rs` at b4ebd966f), so it stays inside the
   matching set. strawmANN scans up to about 1,500 to 5,000 matches and
   two-hops the rest (27 to 35% of the tests) through rejected points: about
-  20M cycles each at ef 32 against the model's 1.6M, most of auto's 8.4M a
-  query.
+  20M cycles each at ef 32 against the model's 1.6M (1117). On 1201 W16-ef32
+  costs 11.7M instructions and 6.5M cycles a query against Qdrant's 0.94M and
+  1.21M, and 6,241 KiB of demand DRAM against 921.
 - **W16's unfiltered half.** Recall@10 0.9655 against Qdrant's 0.9728 on
-  laion at ef 32, untouched by the filtered walk and now most of laion's W16
-  gap (1130: 0.73x to 0.96x).
+  laion at ef 32, measured in-process at 5ae0616; the night's recall files
+  carry no per-bucket split, so 1130 only confirms the whole row (0.9702
+  against 0.9730, 0.73x to 0.96x). It is untouched by the filtered walk and
+  most of laion's W16 gap.
 
 ### Waiting on a decision
 
