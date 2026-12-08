@@ -1083,8 +1083,7 @@ fn noteOverwrite(self: *Collection, offset: u32, vec: []const f32) void {
         store.encodeRow(offset, vec);
         // `publishQuantStore` swaps the store under the write lock this
         // thread holds, so the store just written is still the published one:
-        // it was not
-        // retired under this write, let alone freed.
+        // it was not retired under this write, let alone freed.
         std.debug.assert(self.quant.load(.acquire) == store);
     }
 }
