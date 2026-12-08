@@ -1411,7 +1411,12 @@ pub const Field = struct {
         if (!gop.found_existing) {
             // The map borrows its key: own it, and repoint the entry at the
             // copy before anything can look it up.
-            const owned = try alloc.dupe(u8, s);
+            // A failed copy must not leave the entry behind with a borrowed
+            // key and an undefined posting list.
+            const owned = alloc.dupe(u8, s) catch |e| {
+                self.index.keyword.removeByPtr(gop.key_ptr);
+                return e;
+            };
             gop.key_ptr.* = owned;
             gop.value_ptr.* = .{};
         }
@@ -3555,4 +3560,19 @@ test "a leap second's key ties with the second's last microsecond, and a range o
     try testing.expect(open.exact and open.range.contains(std.math.minInt(i64)) and open.range.contains(std.math.maxInt(i64)));
     try testing.expectEqual(@as(u32, 7), Kind.datetime.schemaType());
     try testing.expectEqual(Kind.datetime, Kind.fromFieldType(6).?);
+}
+
+test "a keyword whose key copy fails leaves no entry behind" {
+    var f = try Field.init(testing.allocator, "k", .{ .keyword = .{} }, 16);
+    defer f.deinit(testing.allocator);
+    // The first allocation is the map's table, the second the key's copy.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    var key = [_]u8{ 'a', 'b' };
+    try testing.expectError(error.OutOfMemory, f.addKeyword(failing.allocator(), 0, &key));
+    try testing.expectEqual(@as(u32, 0), f.index.keyword.count());
+    try testing.expectEqual(@as(usize, 0), f.points);
+    // The field is still usable, and owns the key it stores.
+    try f.addKeyword(testing.allocator, 1, &key);
+    key[0] = 'z';
+    try testing.expect(f.index.keyword.get("ab") != null);
 }
