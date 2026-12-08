@@ -661,6 +661,8 @@ pub fn agreement(
         let floor = want.last().map(|h| h.1 * (1.0 - tie_epsilon));
         let in_truth: HashSet<u32> = want.iter().map(|h| h.0).collect();
         let mut hits = 0usize;
+        // A point returned twice is one hit, as in `relevance::evaluate`.
+        let mut seen: HashSet<u32> = HashSet::with_capacity(got.ids.len());
         for (id, score, oracle) in index.rescore(&terms, got, truth.k1, truth.b) {
             let Some(oracle) = oracle else {
                 out.non_matching += 1;
@@ -668,7 +670,9 @@ pub fn agreement(
             };
             abs.push((score - oracle).abs());
             oracles.push(oracle);
-            if in_truth.contains(&id) || floor.is_some_and(|f| want.len() == limit && oracle >= f) {
+            let hit =
+                in_truth.contains(&id) || floor.is_some_and(|f| want.len() == limit && oracle >= f);
+            if hit && seen.insert(id) {
                 hits += 1;
             }
         }
@@ -677,10 +681,12 @@ pub fn agreement(
             counted += 1;
         }
     }
+    // Nothing to recall is no measurement, not a perfect one: NaN, as
+    // `relevance::evaluate` returns for a query with no available truth.
     out.recall = if counted > 0 {
         recall_sum / counted as f64
     } else {
-        1.0
+        f64::NAN
     };
     // Relative to the oracle's score, or absolute where that is not positive:
     // the rule `check_ranking` applies to the same deltas.
@@ -1085,6 +1091,15 @@ mod tests {
             agreement(&index, &truth, &qs, &[short], 2, 1e-6).short_lists,
             1
         );
+        // The truth's first point returned twice is one hit of two, not two.
+        let twice = Returned {
+            ids: vec![want[0].0, want[0].0],
+            scores: vec![want[0].1, want[0].1],
+        };
+        let a = agreement(&index, &truth, &qs, &[twice], 2, 1e-6);
+        assert!((a.recall - 0.5).abs() < 1e-12, "{}", a.recall);
+        // No query with a truth to recall is no measurement, not recall 1.
+        assert!(agreement(&index, &truth, &[], &[], 2, 1e-6).recall.is_nan());
     }
 
     #[test]

@@ -489,8 +489,14 @@ pub fn ndcg_at_k(qrels: &[Qrel], query: usize, returned: &[u32], k: usize) -> f6
             .unwrap_or(0.0)
     };
 
+    // A document returned twice is credited once, at its first rank, as in
+    // `evaluate`: counted again it could push nDCG above 1.
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(k);
     let mut dcg = 0.0f64;
     for (i, &doc) in returned.iter().take(k).enumerate() {
+        if !seen.insert(doc) {
+            continue;
+        }
         let g = grade_of(doc);
         if g > 0.0 {
             // Standard graded DCG: (2^g - 1) / log2(i + 2).
@@ -841,6 +847,17 @@ mod tests {
         assert!((best - 1.0).abs() < 1e-12);
         assert!(worse < best);
         assert!(worse > 0.0);
+    }
+
+    #[test]
+    fn ndcg_credits_a_repeated_document_once() {
+        let qrels = vec![Qrel {
+            query: 0,
+            doc: 5,
+            grade: 1,
+        }];
+        // Counted twice, the repeat would score 1 + 1/log2(3), above the ideal.
+        assert_eq!(ndcg_at_k(&qrels, 0, &[5, 5, 5], 10), 1.0);
     }
 
     #[test]
