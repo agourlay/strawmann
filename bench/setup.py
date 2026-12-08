@@ -469,9 +469,13 @@ _OUR_SCRIPTS = ("bench/harness/", "bench/setup.py", "scripts/check.py", "scripts
 
 #: ...and by basename, for a script run from its own directory (`./workloads.py`,
 #: `python3 setup.py check` from `bench/`), where no path prefix is visible.
-_OUR_SCRIPT_NAMES = ("workloads.py", "setup.py", "compare.py", "recall.py", "fullrun.py",
-                     "report.py", "regression.py", "isa_sweep.py", "qdrant_ab.py",
-                     "headline.py", "check.py", "doctor.py")
+#: Read from `bench/harness/` rather than kept by hand: the hand-kept list
+#: lacked most drivers (`nightrun.py`, `commit_ab.py`, `w9_ab.py`, ...), so
+#: one run from its directory counted as foreign load on its own rows.
+_OUR_SCRIPT_NAMES = tuple(sorted(
+    {p.name for p in (Path(__file__).resolve().parent / "harness").glob("*.py")
+     if not p.name.startswith("test_")}
+    | {"setup.py", "check.py", "doctor.py"}))
 
 
 def _is_ours(cmdline: str, scripts: tuple[str, ...] = _OUR_SCRIPTS) -> bool:

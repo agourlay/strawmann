@@ -742,6 +742,17 @@ class WorkloadTests(unittest.TestCase):
             self.assertTrue(f("/usr/bin/python3 ./workloads.py list"))
             self.assertFalse(f("./train.py"))
 
+    def test_every_harness_driver_is_ours_by_basename(self):
+        """The hand-kept list missed `nightrun.py`, `commit_ab.py` and
+        `w9_ab.py` among others; it is now the directory."""
+        setup = importlib.import_module("setup")
+        here = Path(__file__).resolve().parent
+        for py in here.glob("*.py"):
+            if not py.name.startswith("test_"):
+                self.assertIn(py.name, setup._OUR_SCRIPT_NAMES)
+        for name in ("nightrun.py", "commit_ab.py", "w9_ab.py", "setup.py", "check.py"):
+            self.assertTrue(setup._is_ours(f"python3 {name} x"), name)
+
     def _fake_bfb(self) -> Path:
         fake = Path(self.tmp.name) / "bfb"
         fake.write_text(FAKE_BFB)
