@@ -11,15 +11,7 @@ pub const TextIndex = index.TextIndex;
 pub const unicode_tables = @import("unicode_tables.zig");
 pub const stopwords_english = @import("stopwords_english.zig");
 
-/// `word` stemmed with the English Snowball stemmer, as Qdrant's
-/// `qdrant-rust-stemmers` 1.2.2 stems it, in `buf`, which must hold
-/// `word.len + snowball.capacity_slack` bytes. The input is expected
-/// lowercase, as Qdrant's text index lowercases before it stems.
-pub fn stemEnglish(buf: []u8, word: []const u8) []const u8 {
-    var env = snowball.Env.init(buf, word);
-    _ = stem_english.stem(&env);
-    return env.current();
-}
+const stemEnglish = tokenizer.stemEnglish;
 
 test "the English stemmer stems as Porter2 does" {
     var buf: [64]u8 = undefined;

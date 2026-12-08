@@ -187,15 +187,23 @@ pub const TokenIterator = struct {
             if (self.opts.english_stopwords and stopword_set.has(token)) continue;
             if (self.opts.english_stemmer) {
                 try self.stemmed.resize(self.gpa, token.len + snowball.capacity_slack);
-                var env = snowball.Env.init(self.stemmed.items, token);
-                _ = stem_english.stem(&env);
-                token = env.current();
+                token = stemEnglish(self.stemmed.items, token);
             }
             return token;
         }
         return null;
     }
 };
+
+/// `word` stemmed with the English Snowball stemmer, as Qdrant's
+/// `qdrant-rust-stemmers` 1.2.2 stems it, in `buf`, which must hold
+/// `word.len + snowball.capacity_slack` bytes. The input is expected
+/// lowercase, as Qdrant's text index lowercases before it stems.
+pub fn stemEnglish(buf: []u8, word: []const u8) []const u8 {
+    var env = snowball.Env.init(buf, word);
+    _ = stem_english.stem(&env);
+    return env.current();
+}
 
 const testing = std.testing;
 
