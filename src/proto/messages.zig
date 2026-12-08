@@ -1040,6 +1040,7 @@ pub const Query = union(enum) {
                     text = try TextQuery.decode(&sub);
                     nearest = null;
                 },
+                13 => return unimplemented("DBSF fusion queries"),
                 else => try r.skip(t.wire_type),
             }
         }
@@ -1837,6 +1838,7 @@ test "every rejected Query variant names itself" {
         .{ 9, "MMR queries" },
         .{ 10, "RRF fusion queries" },
         .{ 11, "relevance feedback queries" },
+        .{ 13, "DBSF fusion queries" },
     };
     var buf: [64]u8 = undefined;
     for (cases) |c| {
