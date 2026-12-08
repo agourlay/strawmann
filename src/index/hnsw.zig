@@ -125,24 +125,24 @@ pub const Graph = struct {
     max_level: u8 = 0,
     count: usize = 0,
 
+    /// Whether the build filling this graph has been asked to stop.
+    pub fn cancelled(self: *const Graph) bool {
+        return if (self.cancel) |c| c.load(.acquire) else false;
+    }
+
     /// Take `other`'s nodes, edges and entry point as this graph's starting
     /// state, so a build can insert only what `other` does not already have.
     ///
     /// Copies exactly the prefix `other` covers and nothing beyond it: the
     /// remaining slots keep the `empty_neighbour` fill from `init`, which is
-    /// what the extension writes into. `upper_offsets` carries one extra entry
-    /// — the CSR cursor at `other.count` — because that is where the new
+    /// what the extension writes into. `upper_offsets` carries one extra entry,
+    /// the CSR cursor at `other.count`, because that is where the new
     /// nodes' levels start being laid out.
     ///
     /// Both graphs must have been made with the same `params` and `capacity`;
     /// the caller checks, because at this level the arrays would simply be the
     /// wrong length and the copy would be a silent corruption rather than an
     /// error.
-    /// Whether the build filling this graph has been asked to stop.
-    pub fn cancelled(self: *const Graph) bool {
-        return if (self.cancel) |c| c.load(.acquire) else false;
-    }
-
     pub fn copyFrom(self: *Graph, other: *const Graph) void {
         std.debug.assert(self.capacity == other.capacity);
         std.debug.assert(self.params.m0 == other.params.m0);
