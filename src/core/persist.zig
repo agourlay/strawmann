@@ -476,6 +476,9 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, dir: []const u8, placeme
             var i: usize = 0;
             while (i < coll.config.capacity and i < dh.capacity) : (i += 1) {
                 if (tmp[i / 64] & (@as(u64, 1) << @intCast(i % 64)) != 0) {
+                    // A tombstone past the points there are counts a delete
+                    // of nothing, and `count()` would underflow on it.
+                    if (i >= n) return error.Mismatch;
                     coll.deleted.set(i);
                     coll.deleted_count += 1;
                 }
@@ -1033,6 +1036,28 @@ test "§6.4: a truncated deleted.bits is refused, not read as random tombstones"
     storage.closeFd(fd);
 
     try testing.expectError(error.ShortFile, load(testing.allocator, "test", dir, .pinned));
+}
+
+test "§6.4: a tombstone past the point count is refused, not counted" {
+    var c = try makeCollection(4, .dot, 256);
+    defer c.deinit();
+    var v = [_]f32{ 1, 0, 0, 0 };
+    for (0..10) |i| _ = try c.upsert(.{ .num = i }, &v);
+    _ = c.delete(.{ .num = 3 });
+
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "deleted-past-n");
+    try save(&c, dir);
+    var pbuf: [512]u8 = undefined;
+    const p = try Persistence.path(&pbuf, dir, "deleted.bits");
+    const fd = try storage.openSized(p, 0, false);
+    // Bit 100: inside the capacity, past the ten points. The header's CRC
+    // covers only the header, so nothing else notices.
+    const byte = [_]u8{1 << 4};
+    _ = std.os.linux.pwrite(fd, &byte, 1, storage.header_size + 100 / 8);
+    storage.closeFd(fd);
+
+    try testing.expectError(error.Mismatch, load(testing.allocator, "test", dir, .pinned));
 }
 
 test "a quantized collection is refused by save rather than reloaded as fp32" {
