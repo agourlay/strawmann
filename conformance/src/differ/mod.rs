@@ -625,9 +625,10 @@ pub fn compare_exact(
         verdict
     } else if value_ok && structural.is_empty() {
         format!(
-            "{verdict} | ACCEPTED: we are within ε of the fp64 oracle ({:.3e} <= ε {:.3e}); \
-Qdrant is the engine that drifted, and §8.3 does not require reproducing its error",
-            ours_vs_oracle, eps.value
+            "{verdict} | ACCEPTED: we are within ε of the fp64 oracle (max deviation {:.3e}, \
+at most {:.3} of what ε permits at that score); Qdrant is the engine that drifted, and \
+§8.3 does not require reproducing its error",
+            ours_vs_oracle, ours_oracle.max_overshoot
         )
     } else {
         verdict
@@ -2153,6 +2154,13 @@ mod t1_adjudication_tests {
         assert!(r.passed, "detail: {}", r.detail);
         assert!(r.detail.contains("ACCEPTED"), "{}", r.detail);
         assert!(r.detail.contains("QDRANT is further off"), "{}", r.detail);
+        // The figure the decision used, the overshoot against 1.0, not the
+        // deviation beside a relative ε it was never compared with.
+        assert!(
+            r.detail.contains("at most 0.000 of what ε permits"),
+            "{}",
+            r.detail
+        );
     }
 
     /// The tier must still catch a genuine defect: if we are the ones further
