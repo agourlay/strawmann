@@ -2040,7 +2040,8 @@ test "queryBatchFits is the worst-case bound: never says yes to what cannot be e
             });
         }
         try resp.endBatch(b);
-        try resp.finishTime(1.0);
+        // The `time` double server.zig's finishCompletion appends: 9 bytes.
+        try w.writeDoubleField(2, 1.0);
     }
     // 256 KiB, the production default: one page at the largest limit fits,
     // a second one in the same response does not.
