@@ -375,16 +375,6 @@ pub const Region = struct {
         _ = linux.munmap(self.bytes.ptr, self.bytes.len);
         self.bytes = &.{};
     }
-
-    /// Bytes of this region the kernel actually backs with huge pages, or
-    /// `null` if `/proc/self/smaps` could not be read. See `hugeBackedBytes`.
-    ///
-    /// `huge_requested` is what we asked for; this is what we got. §5.5's
-    /// argument for the resident placement is a TLB argument, and it only
-    /// holds for the bytes that ended up on 2 MiB folios.
-    pub fn hugeBackedBytes(self: *const Region) ?usize {
-        return hugeBackedBytesOf(self.bytes);
-    }
 };
 
 /// Sum of `AnonHugePages` over the VMAs of `/proc/self/smaps` that overlap
@@ -403,10 +393,6 @@ pub const Region = struct {
 /// with huge pages was merged in. `null` means "could not ask", so a caller can
 /// tell it from "none".
 pub fn hugeBackedBytes(bytes: []const u8) ?usize {
-    return hugeBackedBytesOf(bytes);
-}
-
-fn hugeBackedBytesOf(bytes: []const u8) ?usize {
     const lo = @intFromPtr(bytes.ptr);
     const hi = lo + bytes.len;
 
@@ -871,7 +857,7 @@ test "§5.5: the pinned placement is actually huge-backed when THP allows it" {
 
     var resident = try mapRegion(fd, header_size, rows * stride, .pinned);
     defer resident.deinit();
-    const huge = resident.hugeBackedBytes() orelse return error.SkipZigTest;
+    const huge = hugeBackedBytes(resident.bytes) orelse return error.SkipZigTest;
     try testing.expect(huge > 0);
     try testing.expect(huge <= resident.bytes.len);
     // And a huge-page count is a whole number of huge pages.
@@ -880,7 +866,7 @@ test "§5.5: the pinned placement is actually huge-backed when THP allows it" {
     // The mapped arm asked for the opposite and must not be huge-backed.
     var mapped = try mapRegion(fd, header_size, rows * stride, .cached);
     defer mapped.deinit();
-    if (mapped.hugeBackedBytes()) |m| try testing.expectEqual(@as(usize, 0), m);
+    if (hugeBackedBytes(mapped.bytes)) |m| try testing.expectEqual(@as(usize, 0), m);
 }
 
 test "smaps lines are parsed and clamped to the queried range" {
