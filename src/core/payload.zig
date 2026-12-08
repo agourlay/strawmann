@@ -951,6 +951,18 @@ pub fn framedLen(entry: []const u8) usize {
     return wire.varintSize(entry.len) + entry.len;
 }
 
+/// The framed size of the map entries in `entries`, refusing what
+/// `Store.set` refuses: malformed wire bytes, or a blob past `max_blob`. It
+/// touches nothing, so a caller can check a payload before it mutates
+/// anything else (`Collection.upsertWithPayload`).
+pub fn framedTotal(entries: []const u8, map_field: u32) !usize {
+    var total: usize = 0;
+    var it = WireEntries.init(entries, map_field);
+    while (try it.next()) |e| total += framedLen(e);
+    if (total > max_blob) return error.PayloadTooLarge;
+    return total;
+}
+
 /// Append `entry` in framed form.
 pub fn frameInto(out: *std.ArrayList(u8), alloc: std.mem.Allocator, entry: []const u8) !void {
     var lenbuf: [10]u8 = undefined;
@@ -1563,18 +1575,15 @@ pub const Store = struct {
     /// an upsert without one means.
     pub fn set(self: *Store, alloc: std.mem.Allocator, offset: u32, entries: []const u8, map_field: u32) !void {
         self.noteRewrite(offset);
-        var total: usize = 0;
-        var it = WireEntries.init(entries, map_field);
-        while (try it.next()) |e| total += framedLen(e);
+        const total = try framedTotal(entries, map_field);
         if (total == 0) {
             self.forgetPoint(offset);
             self.publish(offset, 0);
             return;
         }
-        if (total > max_blob) return error.PayloadTooLarge;
         const dst = try self.reserve(alloc, total);
         var pos: usize = 0;
-        it = WireEntries.init(entries, map_field);
+        var it = WireEntries.init(entries, map_field);
         while (try it.next()) |e| {
             pos += writeVarint(dst.bytes[pos..], e.len);
             @memcpy(dst.bytes[pos..][0..e.len], e);

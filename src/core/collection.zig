@@ -848,6 +848,10 @@ pub const Collection = struct {
     /// reader that can see the point can see its payload.
     pub fn upsertWithPayload(self: *Collection, id: ExternalId, vec: []f32, payload: []const u8, map_field: u32) Error!u32 {
         if (vec.len != self.config.dim) return Error.DimensionMismatch;
+        // Refuse a bad payload before anything is touched: an overwrite
+        // writes the row and re-encodes its codes before the payload, so a
+        // refusal found there left a half-applied write reported as an error.
+        _ = payload_mod.framedTotal(payload, map_field) catch return Error.PayloadRejected;
         std.debug.assert(self.id_space.count() <= self.config.capacity);
 
         self.write_lock.lock();
@@ -1245,6 +1249,7 @@ pub fn bruteForce(coll: *const Collection, query: []const f32, out: *heap.TopK) 
 // -------------------------------------------------------------------------
 
 const testing = std.testing;
+const wire = @import("../proto/wire.zig");
 
 pub fn makeCollection(dim: usize, metric: Metric, cap: usize) !Collection {
     return makeCollectionDt(dim, metric, .float32, cap);
@@ -1319,6 +1324,45 @@ test "upsert stores vectors retrievably and densely" {
     for (0..5) |i| {
         const r = c.space.rowConst(@intCast(i));
         try testing.expectEqual(@as(f32, @floatFromInt(i)), r[0]);
+    }
+}
+
+test "an overwrite with a payload the store refuses changes neither the row nor its payload" {
+    var c = try makeCollection(4, .dot, 16);
+    defer c.deinit();
+    // `{ "a": "x" }` as one wire map entry at field 3.
+    var ebuf: [64]u8 = undefined;
+    var w = wire.Writer.init(&ebuf);
+    const entry = try w.beginNested(3, 2);
+    try w.writeStringField(1, "a");
+    const val = try w.beginNested(2, 2);
+    try w.writeStringField(payload_mod.value_string, "x");
+    try w.endNested(val);
+    try w.endNested(entry);
+    var v = [_]f32{ 1, 2, 3, 4 };
+    const off = try c.upsertWithPayload(.{ .num = 7 }, &v, w.written(), 3);
+    const blob_before = try testing.allocator.dupe(u8, c.payload.get(off));
+    defer testing.allocator.free(blob_before);
+    const ver_before = c.row_versions[off].load(.monotonic);
+
+    // A field-3 entry that claims five bytes and has none.
+    const malformed = [_]u8{ 0x1a, 0x05 };
+    // One entry past `max_blob`.
+    const big = try testing.allocator.alloc(u8, payload_mod.max_blob + 8);
+    defer testing.allocator.free(big);
+    @memset(big, 0);
+    var hw = wire.Writer.init(big);
+    try hw.tag(3, .length_delimited);
+    try hw.varint(payload_mod.max_blob);
+    const oversized = big[0 .. hw.pos + payload_mod.max_blob];
+
+    for ([_][]const u8{ &malformed, oversized }) |bad| {
+        var nv = [_]f32{ 9, 9, 9, 9 };
+        try testing.expectError(Error.PayloadRejected, c.upsertWithPayload(.{ .num = 7 }, &nv, bad, 3));
+        try testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, c.space.rowConst(off)[0..4]);
+        try testing.expectEqualSlices(u8, blob_before, c.payload.get(off));
+        try testing.expectEqual(ver_before, c.row_versions[off].load(.monotonic));
+        try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
     }
 }
 
