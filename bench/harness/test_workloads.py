@@ -5417,3 +5417,36 @@ class DumpAsmEncodingTests(unittest.TestCase):
         ok = self.mod.Kernel("avx2-vnni", "sm_dot_u8i8", ["{vex} vpdpbusd ymm2,ymm4,ymm8"])
         evex = self.mod.Kernel("avx512-vnni", "sm_dot_u8i8", ["vpdpbusd zmm2,zmm4,zmm8"])
         self.assertEqual(self.mod.encoding_violations([ok, evex]), [])
+
+
+class RunIntoTimeoutTests(unittest.TestCase):
+    """`results_io.run_into` kills the whole process group on a timeout, so a
+    bfb grandchild cannot keep loading the next arm's engine."""
+
+    def test_a_timeout_kills_the_grandchild_too(self):
+        import results_io
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            pidfile = out / "grandchild.pid"
+            # The child starts a sleeping grandchild, records its pid, waits.
+            prog = ("import subprocess, sys, time\n"
+                    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    f"open({str(pidfile)!r}, 'w').write(str(g.pid))\n"
+                    "time.sleep(60)\n")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                results_io.run_into([sys.executable, "-c", prog], out, out, "t", 2, "no rows")
+            pid = int(pidfile.read_text())
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                # A killed grandchild is reparented and reaped by init; until
+                # then it is a zombie, which counts as gone.
+                stat = Path(f"/proc/{pid}/stat")
+                if stat.exists() and stat.read_text().split(")")[-1].split()[0] == "Z":
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f"grandchild {pid} outlived the timeout")

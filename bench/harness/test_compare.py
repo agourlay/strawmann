@@ -976,22 +976,21 @@ class CompareTests(unittest.TestCase):
         ab = importlib.import_module("qdrant_ab")
         seen = {}
 
-        def fake_run(argv, **kw):
-            seen.update(kw.get("env") or {})
-            class R:
-                returncode = 0
-            (kw["stdout"]).close()
-            return R()
+        class FakePopen:
+            returncode = 0
+            pid = -1
 
-        import subprocess as sp
-        real = sp.run
+            def __init__(self, argv, **kw):
+                seen.update(kw.get("env") or {})
+
+            def wait(self, timeout=None):
+                return 0
+
         out = self.fx.root / "ab"
-        try:
-            sp.run = fake_run
-            with self.assertRaises(SystemExit):   # no rows.json from the fake
-                ab.run_rows("arm", ["W3"], out, {"INDEXING_THRESHOLD_KB": "1000"})
-        finally:
-            sp.run = real
+        import results_io
+        with mock.patch.object(results_io.subprocess, "Popen", FakePopen), \
+                self.assertRaises(SystemExit):   # no rows.json from the fake
+            ab.run_rows("arm", ["W3"], out, {"INDEXING_THRESHOLD_KB": "1000"})
         self.assertEqual(seen.get("INDEXING_THRESHOLD_KB"), "1000")
         self.assertIn("RESULTS_DIR", seen)
 

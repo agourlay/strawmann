@@ -10,8 +10,10 @@ so `rows_of` says None and the caller decides whether that is an error.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import subprocess
 from pathlib import Path
 
@@ -43,8 +45,19 @@ def run_into(argv: list[str], out: Path, root: Path, what: str, timeout: int,
     steps later.
     """
     env = dict(os.environ, RESULTS_DIR=str(out), STRAWMANN_ROOT=str(root), **(extra_env or {}))
-    r = subprocess.run(argv, env=env, stdout=(out / "run.log").open("w"),
-                       stderr=subprocess.STDOUT, timeout=timeout)
+    # A session of its own, so a timeout (or an interrupt) kills the whole
+    # group: `subprocess.run` killed `workloads.py` alone and its bfb lived on,
+    # still loading the engine the next arm was about to measure.
+    with (out / "run.log").open("w") as log:
+        r = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    try:
+        r.wait(timeout=timeout)
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(r.pid, signal.SIGKILL)
+        r.wait()
+        raise
     if r.returncode != 0:
         tail = (out / "run.log").read_text().strip().splitlines()[-6:]
         raise SystemExit(f"{what} failed (exit {r.returncode}):\n  " + "\n  ".join(tail))
