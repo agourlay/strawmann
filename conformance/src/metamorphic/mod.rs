@@ -27,6 +27,7 @@
 //! matter of calling them twice.
 
 use crate::differ::tolerance::Epsilon;
+use crate::oracle::{Metric, preprocess};
 use crate::relevance::Returned;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -149,6 +150,20 @@ pub fn self_retrieval(
             detail: format!("{hits}/{n} = {rate:.4}"),
         }
     }
+}
+
+/// Whether exact self-retrieval is a property of `m` at all. Under
+/// unnormalised Dot it is not: for any `y` with `y.x > x.x` (a longer row in
+/// roughly the same direction), a correct engine returns `y` above `x` itself.
+pub fn self_retrieval_applies(m: Metric) -> bool {
+    m != Metric::Dot
+}
+
+/// Whether rows `a` and `b` are the same *stored* vector under `m`, the
+/// `same_vector` of `self_retrieval`. Cosine normalises at ingest, so two
+/// parallel rows can become one stored vector and either is a correct top-1.
+pub fn same_stored_vector(m: Metric, a: &[f32], b: &[f32]) -> bool {
+    a == b || (m.normalises_at_ingest() && preprocess(m, a) == preprocess(m, b))
 }
 
 /// §8.6: "**Permutation invariance:** insertion order must not change
@@ -406,6 +421,20 @@ mod tests {
     fn r(ids: &[u32]) -> Returned {
         let scores: Vec<f64> = ids.iter().map(|&i| f64::from(i)).collect();
         crate::fixtures::ret(ids, &scores)
+    }
+
+    #[test]
+    fn self_retrieval_is_not_asserted_under_dot_and_cosine_compares_stored_rows() {
+        // Under Dot, [2, 0] scores 2 against [1, 0] and [1, 0] scores only 1.
+        assert!(!self_retrieval_applies(Metric::Dot));
+        assert!(self_retrieval_applies(Metric::Cosine));
+        assert!(self_retrieval_applies(Metric::Euclid));
+        // Parallel rows are one stored vector under Cosine, two elsewhere.
+        let (a, b) = ([1.0f32, 2.0], [2.0f32, 4.0]);
+        assert!(same_stored_vector(Metric::Cosine, &a, &b));
+        assert!(!same_stored_vector(Metric::Euclid, &a, &b));
+        assert!(!same_stored_vector(Metric::Cosine, &a, &[2.0, 1.0]));
+        assert!(same_stored_vector(Metric::Euclid, &a, &a));
     }
 
     #[test]

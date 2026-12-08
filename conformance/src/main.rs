@@ -3360,25 +3360,31 @@ async fn run_metamorphic(
         // §8.6: "`score(x, x)` is maximal, and exact top-1 for an indexed
         // vector as query is that vector itself." Queried with the *base*
         // vectors, whose row index is their id (§4.3), so the expected answer
-        // is known without consulting either engine.
-        let nb = base.n.min(64);
-        let self_q = e
-            .query(collection, &base.data, nb, base.dim, 1, SearchOpts::exact())
-            .await?;
-        let expected: Vec<u32> = (0..nb as u32).collect();
-        // A duplicate row is at distance zero from the query too, and §8.7's
-        // tie-break returns the lower id: that is a hit, not a miss.
-        let row = |id: u32| -> Option<&[f32]> {
-            let (id, d) = (id as usize, base.dim);
-            base.data.get(id * d..(id + 1) * d)
-        };
-        let same_vector = |a: u32, b: u32| row(a).is_some() && row(a) == row(b);
-        props.push(metamorphic::self_retrieval(
-            &self_q,
-            &expected,
-            true,
-            &same_vector,
-        ));
+        // is known without consulting either engine. Not under Dot, where a
+        // longer row in the same direction legitimately outscores `x.x`.
+        if metamorphic::self_retrieval_applies(m) {
+            let nb = base.n.min(64);
+            let self_q = e
+                .query(collection, &base.data, nb, base.dim, 1, SearchOpts::exact())
+                .await?;
+            let expected: Vec<u32> = (0..nb as u32).collect();
+            // A duplicate stored vector is at the query's own distance too,
+            // and §8.7's tie-break returns the lower id: that is a hit.
+            let row = |id: u32| -> Option<&[f32]> {
+                let (id, d) = (id as usize, base.dim);
+                base.data.get(id * d..(id + 1) * d)
+            };
+            let same_vector = |a: u32, b: u32| match (row(a), row(b)) {
+                (Some(x), Some(y)) => metamorphic::same_stored_vector(m, x, y),
+                _ => false,
+            };
+            props.push(metamorphic::self_retrieval(
+                &self_q,
+                &expected,
+                true,
+                &same_vector,
+            ));
+        }
 
         // §8.6's permutation invariance proper.
         // Sized for the whole base (`base.n`), though they hold `n_perm`
