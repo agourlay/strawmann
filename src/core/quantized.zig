@@ -154,33 +154,6 @@ pub const Store = union(enum) {
         }
         self.* = .none;
     }
-
-    /// What this store holds. Deliberately not a `Mode`: a `Mode` is what was
-    /// *requested*, and `buildProduct` reduces `m` until the subvectors divide
-    /// evenly, so the ratio it achieved need not be one of the five a request
-    /// can name. This used to return `.{ .product = round(compressionRatio()) }`,
-    /// which manufactured a request that nothing would have accepted.
-    pub fn encoding(self: *const Store) quant.Encoding {
-        return switch (self.*) {
-            .none => .none,
-            .scalar => .scalar,
-            .binary => .binary,
-            .product => .product,
-            .turbo => .turbo,
-        };
-    }
-
-    /// Bytes per vector, for the §5.4 working-set table and for §5.7's
-    /// "bytes touched (derived) and % of modelled roofline".
-    pub fn bytesPerVector(self: *const Store) usize {
-        return switch (self.*) {
-            .none => 0,
-            .scalar => |s| s.dim,
-            .binary => |b| b.codes.words * @sizeOf(u64),
-            .product => |p| p.codebook.m,
-            .turbo => |t| t.row_bytes + @sizeOf(quant.turbo.Scalars),
-        };
-    }
 };
 
 /// Vector accessor the builder needs, kept abstract so this file does not
@@ -220,11 +193,6 @@ pub const BuildOptions = struct {
     /// on (Qdrant keeps Cosine apart from Dot there).
     metric: dist.Metric = .dot,
 };
-
-/// Build the quantized store for a collection, with the default options.
-pub fn build(alloc: std.mem.Allocator, mode: Mode, src: Source, capacity: usize) Error!Store {
-    return buildWith(alloc, mode, src, capacity, .{});
-}
 
 pub fn buildWith(alloc: std.mem.Allocator, mode: Mode, src: Source, capacity: usize, opts: BuildOptions) Error!Store {
     return switch (mode) {
@@ -766,30 +734,13 @@ fn makeSource(alloc: std.mem.Allocator, n: usize, dim: usize, seed: u64) !TestSo
     return .{ .data = data, .dim = dim, .n = n };
 }
 
-test "§5.4 bytes per vector matches the working-set table" {
-    const dim = 768;
-    var src = try makeSource(testing.allocator, 100, dim, 1);
-    defer testing.allocator.free(src.data);
-
-    for ([_]struct { Mode, usize }{
-        .{ .scalar, 768 },
-        // Stored, not logical: padded to a whole vector register.
-        .{ .{ .binary = .one }, 128 },
-        .{ .{ .product = .x16 }, 192 },
-    }) |case| {
-        var store = try build(testing.allocator, case[0], src.source(), 100);
-        defer store.deinit(testing.allocator);
-        try testing.expectEqual(case[1], store.bytesPerVector());
-    }
-}
-
 test "scalar store round-trips and scores close to fp32" {
     const dim = 128;
     const n = 200;
     var src = try makeSource(testing.allocator, n, dim, 2);
     defer testing.allocator.free(src.data);
 
-    var store = try build(testing.allocator, .scalar, src.source(), n);
+    var store = try buildWith(testing.allocator, .scalar, src.source(), n, .{});
     defer store.deinit(testing.allocator);
 
     var scratch = try QueryScratch.init(testing.allocator, dim, 64);
@@ -826,7 +777,7 @@ test "SQ8 rows are prefetched whole up to eight lines, and by their first past i
         const n = 40;
         var src = try makeSource(testing.allocator, n, dim, 3);
         defer testing.allocator.free(src.data);
-        var store = try build(testing.allocator, .scalar, src.source(), n);
+        var store = try buildWith(testing.allocator, .scalar, src.source(), n, .{});
         defer store.deinit(testing.allocator);
         var scratch = try QueryScratch.init(testing.allocator, dim, 64);
         defer scratch.deinit(testing.allocator);
@@ -841,7 +792,7 @@ test "binary store scores are consistent with the sign dot product" {
     var src = try makeSource(testing.allocator, n, dim, 3);
     defer testing.allocator.free(src.data);
 
-    var store = try build(testing.allocator, .{ .binary = .one }, src.source(), n);
+    var store = try buildWith(testing.allocator, .{ .binary = .one }, src.source(), n, .{});
     defer store.deinit(testing.allocator);
     var scratch = try QueryScratch.init(testing.allocator, dim, 64);
     defer scratch.deinit(testing.allocator);
@@ -869,7 +820,7 @@ test "product store builds and scores, falling back to a divisible m" {
     var src = try makeSource(testing.allocator, n, dim, 4);
     defer testing.allocator.free(src.data);
 
-    var store = try build(testing.allocator, .{ .product = .x64 }, src.source(), n);
+    var store = try buildWith(testing.allocator, .{ .product = .x64 }, src.source(), n, .{});
     defer store.deinit(testing.allocator);
 
     const m = store.product.codebook.m;
@@ -921,7 +872,7 @@ test "encodeRow rewrites exactly one row's codes" {
     defer testing.allocator.free(src.data);
 
     for ([_]Mode{ .scalar, .{ .binary = .one }, .{ .product = .x4 } }) |m| {
-        var store = try build(testing.allocator, m, src.source(), n);
+        var store = try buildWith(testing.allocator, m, src.source(), n, .{});
         defer store.deinit(testing.allocator);
 
         var scratch = try QueryScratch.init(testing.allocator, dim, 16);
@@ -944,16 +895,15 @@ test "encodeRow rewrites exactly one row's codes" {
 test "none mode produces an empty store" {
     var src = try makeSource(testing.allocator, 10, 8, 5);
     defer testing.allocator.free(src.data);
-    var store = try build(testing.allocator, .none, src.source(), 10);
+    var store = try buildWith(testing.allocator, .none, src.source(), 10, .{});
     defer store.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 0), store.bytesPerVector());
-    try testing.expectEqual(quant.Encoding.none, store.encoding());
+    try testing.expect(store == .none);
 }
 
 test "building over an empty collection does not fault" {
     var src = TestSource{ .data = &.{}, .dim = 16, .n = 0 };
     for ([_]Mode{ .scalar, .{ .binary = .one }, .{ .product = .x16 } }) |m| {
-        var store = try build(testing.allocator, m, src.source(), 4);
+        var store = try buildWith(testing.allocator, m, src.source(), 4, .{});
         defer store.deinit(testing.allocator);
     }
 }
