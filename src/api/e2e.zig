@@ -4072,6 +4072,33 @@ test "e2e: filter constructs outside the keyword/integer match are refused by na
     try testing.expectEqual(grpc.Status.unimplemented, geo.status);
     try testing.expect(std.mem.indexOf(u8, geo.message, "keyword, integer, float, datetime and text") != null);
 
+    // `field_type` as Qdrant's `convert_field_type` reads it: absent is not
+    // keyword, an unknown value is refused, and params must match the type.
+    {
+        const FieldTypeCase = struct { field_type: ?u64, variant: ?u32, status: grpc.Status, says: []const u8 };
+        for ([_]FieldTypeCase{
+            .{ .field_type = null, .variant = null, .status = .invalid_argument, .says = "cannot convert field_type" },
+            .{ .field_type = 99, .variant = 3, .status = .invalid_argument, .says = "field type is missing" },
+            .{ .field_type = 99, .variant = null, .status = .unimplemented, .says = "field index type inference (an unknown field_type without params)" },
+            .{ .field_type = 0, .variant = 2, .status = .invalid_argument, .says = "field_type and field_index_params do not match" },
+        }) |ft| {
+            var wf = wire.Writer.init(&req_buf);
+            try wf.writeStringField(1, "rf");
+            try wf.writeBoolField(2, true);
+            try wf.writeStringField(3, "a");
+            if (ft.field_type) |v| try wf.writeVarintFieldAlways(4, v);
+            if (ft.variant) |v| {
+                const pip = try wf.beginNested(5, 2);
+                const vp = try wf.beginNested(v, 2);
+                try wf.endNested(vp);
+                try wf.endNested(pip);
+            }
+            const fr = try c.call("/qdrant.Points/CreateFieldIndex", wf.written(), &out);
+            try testing.expectEqual(ft.status, fr.status);
+            try testing.expectEqualStrings(ft.says, fr.message);
+        }
+    }
+
     // `UpsertPoints.update_mode = 8` (`update_only`): used to be skipped and
     // answered with an unconditional upsert, which inserts the points the
     // client asked not to insert.

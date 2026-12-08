@@ -925,7 +925,21 @@ fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const u8,
         },
         error.PathTooLong => err(req, .unimplemented, "a field index path of more than 32 steps"),
     };
-    const kind = core.payload.Kind.fromFieldType(cf.field_type) orelse
+    // Qdrant's `convert_field_type` (update_common.rs at e58b886f3): an
+    // absent type is INVALID_ARGUMENT; an unknown one with params is
+    // INVALID_ARGUMENT, and without params asks Qdrant to infer the type
+    // from the stored payloads, which is not done here; params of another
+    // type than `field_type` are INVALID_ARGUMENT.
+    const field_type = cf.field_type orelse
+        return err(req, .invalid_argument, "cannot convert field_type");
+    const variants = msg.CreateFieldIndexCollection.params_variant_of_type;
+    if (field_type >= variants.len) {
+        if (cf.params_variant != null) return err(req, .invalid_argument, "field type is missing");
+        return err(req, .unimplemented, "field index type inference (an unknown field_type without params)");
+    }
+    if (cf.params_variant) |v| if (v != variants[@intCast(field_type)])
+        return err(req, .invalid_argument, "field_type and field_index_params do not match");
+    const kind = core.payload.Kind.fromFieldType(field_type) orelse
         return err(req, .unimplemented, "field index types other than keyword, integer, float, datetime and text");
     const built = if (kind == .text) blk: {
         const opts = switch (textIndexOptions(cf.text_params)) {

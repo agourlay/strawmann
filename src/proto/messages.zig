@@ -1236,8 +1236,13 @@ pub const CreateFieldIndexCollection = struct {
     collection_name: []const u8 = &.{},
     wait: bool = false,
     field_name: []const u8 = &.{},
-    /// `FieldType`: absent means keyword, which is what bfb sends for `-k`.
-    field_type: u64 = 0,
+    /// `optional FieldType field_type`: null when absent, which is not
+    /// keyword (Keyword is 0 sent explicitly, as bfb does for `-k`).
+    field_type: ?u64 = null,
+    /// The `PayloadIndexParams` oneof variant sent, by field number
+    /// (text 1, integer 2, keyword 3, ...), so the handler can check it
+    /// against `field_type` as Qdrant does.
+    params_variant: ?u32 = null,
     /// `PayloadIndexParams.text_index_params` (field 1 of its oneof), when sent.
     text_params: ?TextIndexParams = null,
 
@@ -1267,10 +1272,13 @@ pub const CreateFieldIndexCollection = struct {
                             1 => {
                                 var tp = try sub.nested();
                                 out.text_params = try TextIndexParams.decode(&tp);
+                                out.params_variant = 1;
                             },
                             2...8 => {
                                 var vp = try sub.nested();
                                 try refuseNestedIndex(&vp, nested_field[pt.field]);
+                                out.text_params = null;
+                                out.params_variant = pt.field;
                             },
                             else => try sub.skip(pt.wire_type),
                         }
@@ -1290,6 +1298,10 @@ pub const CreateFieldIndexCollection = struct {
     /// (VERIFIED, collections.proto at Qdrant e58b886f3). Text's is 13, read
     /// by `TextIndexParams`.
     const nested_field = [_]u32{ 0, 13, 7, 6, 5, 4, 4, 5, 5 };
+
+    /// The `PayloadIndexParams` variant that goes with each `FieldType`
+    /// (Keyword 0 .. Uuid 7), as Qdrant's `convert_field_type` pairs them.
+    pub const params_variant_of_type = [_]u32{ 3, 2, 4, 5, 1, 6, 7, 8 };
 
     /// An array-element (`nested`) index is not built here; refuse it by
     /// name rather than build a flat index over the same path.
