@@ -2549,6 +2549,35 @@ norms, the shape #11759 fixed at 1 and 1.5 bits ("nearest neighbors became
 the vectors of the smallest norm" on off-center data of varying norm), which
 fits sift1m alone moving while the cosine corpora held.
 
+Both pins move again on 2026-12-09, at the user's request, to a `release`
+build of `dev` dee95af44 (sha256 82b9d1f6, `qdrant-ab/bin/qdrant-dev-dee95af44`,
+reporting 1.20.4-dev; the user's clean `~/Workspace/qdrant` build, at
+`origin/dev`), 103 commits past e58b886f3. e58b886f3's binary stays beside
+it. The protos only add: `HnswConfigDiff.indexing_algorithm` and
+`indexing_effort` (#11554), `QueryBatchPoints.on_error` with a per-query
+`BatchResult.error` (#11762), and a field of the indexing service, none in a
+request bfb sends, so bfb 1498125 stays. The default config comments out
+`ef_construct: 100`, which is now derived from `indexing_effort` (100 at the
+default `medium`; a fresh collection on this binary still reports 100), and
+gains commented-out sections. `indexing_algorithm` defaults to `auto`, which
+builds with PiPNN only under the `pipnn_graph_building` feature flag, still
+off by default as at e58b886f3, so graphs are built by HNSW insertion as
+before. The span touches measured paths: blocked scoring kernels in HNSW
+search (#11793) and in the filtered full scan (#11980), which score several
+candidates per call through new batched dot kernels, so T1 is the first
+thing to read on each corpus; match-any dedup (#11967), batched cardinality
+estimates for map indexes (#11933) and a branchless batched check (#11886);
+sparse score blocks skipped under the threshold (#11969) and one BM25
+embedder per config in a request (#11971); branchless binary quantization
+encoding (#11832); source segments read in storage order during a segment
+build (#11821, #11919) and a merge optimizer that no longer pads small
+batches with a much larger segment (#11587). The cosine normalisation is
+untouched. The span does not carry a fix for the TurboQuant 2-bit recall
+drop above (draft #11882 is not merged). No corpus is checked against this
+binary yet. Each pair's own §8 phase is the evidence, as on the 1130 night,
+and a corpus publishes on this pin only once its differ passes; until all
+eight have, the published pages carry both pins.
+
 Changed 2026-10-08, at the user's request: the synthetic Zipf corpora
 (`bm25-zipf-200k`, `bm25-zipf-1m`) are removed, with their generator
 (`datasets.py synthesize-text`) and the descriptor's `generated` status. They

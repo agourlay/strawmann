@@ -67,7 +67,7 @@
 //! Every path then takes a real `sqrt`. The SSE and scalar paths **divide**
 //! every component by it (`vector.into_iter().map(|x| x / length)`). The AVX
 //! path **multiplies** by `1.0 / length.sqrt()`: Qdrant PR #8650 (36f6f69fe,
-//! 2026-08-12) changed it, and the pinned `dev` commit (e58b886f3, docs/reports/README.md)
+//! 2026-08-12) changed it, and the pinned `dev` commit (dee95af44, docs/decisions.md)
 //! contains that change. 1.19.0 divided on all three; `scaleFor` is where a
 //! pin on the other side of #8650 would be told apart.
 //!

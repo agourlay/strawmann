@@ -16,7 +16,9 @@ Every finding reads the same way: **Now** is what the current page publishes,
 
 The current pages are all on Qdrant `dev` e58b886f3 in release mode: the 1130
 pairs for BM25 x4 (T2), dbpedia-openai-1m and laion-small-clip, and the 1201
-pairs for sift1m and h-and-m (T4).
+pairs for sift1m and h-and-m (T4). The pin moved to `dev` dee95af44 on
+2026-12-09 (decisions.md): no corpus is licensed on it yet, and the next
+pair of each corpus is STALE against these by design.
 
 | # | Finding | Where | Open question | Moves with |
 |---|---------|-------|---------------|------------|
@@ -114,7 +116,8 @@ Ranked by what a wrong or missing number costs.
   e58b886f3, bisected to qdrant#11625 (decisions.md). A fix is open as draft
   qdrant#11882 (W14-2bit 0.980 on the branch, perf profile).
 - **Open.** On the branch: index build time, and the AVX-512 VNNI and NEON
-  kernels. The row reads again once a fix lands and the pin moves.
+  kernels. The row reads again once a fix lands and the pin moves: the
+  2026-12-09 pin (dee95af44) does not carry one.
 
 ### P2. What the licensed numbers are made of, and what the run costs
 
@@ -258,7 +261,9 @@ Ranked by what a wrong or missing number costs.
 
 ### Next nights
 
-Nothing scheduled.
+Nothing scheduled. The next pairs run on Qdrant `dev` dee95af44
+(`QDRANT_BINARY=~/.cache/strawmann/qdrant-ab/bin/qdrant-dev-dee95af44`,
+bfb 1498125 unchanged), and each corpus's §8 phase licenses the pin for it.
 
 ### Before any night
 
