@@ -83,6 +83,7 @@ from bfb_output import (  # noqa: F401  re-exported
     percentiles_us,
     phases_of,
     precision_of,
+    time_to_green_floored,
     wall_qps_of,
 )
 from host_load import (  # noqa: F401  re-exported
@@ -1409,6 +1410,107 @@ def max_segment_size_kb() -> int | None:
     return max(1, corpus_kb * 4)
 
 
+#: Qdrant's REST port, beside the gRPC one every row addresses.
+QDRANT_REST_PORT = 6333
+
+#: How long `finish_qdrant_index` waits for the one build, and how often it asks.
+INDEX_FINISH_TIMEOUT_S = float(os.environ.get("INDEX_FINISH_TIMEOUT_S", 6 * 3600))
+INDEX_FINISH_POLL_S = 0.5
+
+
+def upload_indexing_threshold_kb(final_kb: int | None = None) -> int:
+    """The `indexing_threshold` a creating row uploads under.
+
+    Under `equal-work` it is above the whole corpus, and `finish_qdrant_index`
+    lowers it to `final_kb` once bfb returns. Since qdrant#11587 (dev
+    dee95af44) a merge is refused when one input is more than 70% of the
+    batch, so a collection indexed while it loads settles at two indexed
+    segments about one build in three (1209: 12 of 36 on sift1m, 18,200 +
+    81,800 on laion), and `--segments 1` with a ceiling above the corpus no
+    longer reaches one graph. Below the threshold nothing is indexed and every
+    point stays in the one appendable segment, so lowering it builds one graph
+    over all of them (1,000,000 x 128: one `plain` segment, then one `indexed`).
+
+    Twice `max_segment_size_kb`, eight times the raw vectors. `as-deployed`
+    uploads under the final value, as Qdrant's own configuration would.
+    """
+    final = INDEXING_THRESHOLD_KB if final_kb is None else final_kb
+    ceiling = max_segment_size_kb()
+    if SEGMENT_POLICY is not SegmentPolicy.equal_work or ceiling is None:
+        return final
+    return max(final, 2 * ceiling)
+
+
+def two_phase_upload() -> bool:
+    """Whether creating rows upload above their final `indexing_threshold`."""
+    return upload_indexing_threshold_kb() != INDEXING_THRESHOLD_KB
+
+
+def _qdrant_rest(uri: str, path: str, body: dict | None = None) -> dict:
+    """One REST call to the Qdrant behind `uri` (its gRPC address)."""
+    import urllib.parse
+    import urllib.request
+    host = urllib.parse.urlparse(uri).hostname
+    req = urllib.request.Request(
+        f"http://{host}:{QDRANT_REST_PORT}{path}", method="PATCH" if body is not None else "GET",
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read())
+
+
+def finish_qdrant_index(uri: str, collection: str, final_kb: int, rest=_qdrant_rest,
+                        timeout_s: float | None = None, sleep=time.sleep,
+                        clock=time.monotonic) -> float:
+    """The second half of a two-phase upload: lower `indexing_threshold` to
+    `final_kb` and wait for the build. Returns the seconds it took.
+
+    Done when the collection is green with every point indexed. Green alone
+    would do for bfb, but a collection whose optimizer has not yet picked the
+    new threshold up is green with nothing indexed. Raises on a timeout: a
+    search row over an unindexed collection would measure a full scan under
+    the name of a graph.
+    """
+    limit = INDEX_FINISH_TIMEOUT_S if timeout_s is None else timeout_s
+    t0 = clock()
+    rest(uri, f"/collections/{collection}",
+         {"optimizers_config": {"indexing_threshold": final_kb}})
+    while True:
+        info = rest(uri, f"/collections/{collection}").get("result") or {}
+        points, indexed = info.get("points_count") or 0, info.get("indexed_vectors_count") or 0
+        if info.get("status") == "green" and indexed >= points:
+            return clock() - t0
+        if clock() - t0 > limit:
+            raise TimeoutError(
+                f"{collection}: not indexed {limit:.0f} s after indexing_threshold was "
+                f"lowered to {final_kb} KB (status {info.get('status')}, "
+                f"{indexed:,} of {points:,} indexed)")
+        sleep(INDEX_FINISH_POLL_S)
+
+
+def with_index_finish(phases: dict, finish_s: float | None) -> dict:
+    """bfb's phase timings with the second half of a two-phase upload added to
+    the index wait: bfb's own wait saw a green, unindexed collection."""
+    if finish_s is None:
+        return phases
+    wait = round((phases.get("index_wait_s") or 0.0) + finish_s, 3)
+    return {**phases, "index_wait_s": wait,
+            "time_to_green_floored": time_to_green_floored(wait)}
+
+
+def final_indexing_threshold_kb(w: Workload) -> int | None:
+    """The threshold `finish_qdrant_index` lowers `w`'s collection to, or None
+    when the row has no second half: it is not an upload, it does not wait for
+    the index (W1 measures ingest alone, and nothing reads its collection), or
+    the policy uploads under the final value already."""
+    if not w.upload_only or "--skip-wait-index" in [str(a) for a in w.args]:
+        return None
+    final = w15_indexing_threshold_kb() if w.text is not None else INDEXING_THRESHOLD_KB
+    if final is None or upload_indexing_threshold_kb(final) == final:
+        return None
+    return final
+
+
 def policy_means() -> str:
     """What the policy did to the collection, in one clause.
 
@@ -1435,7 +1537,7 @@ def collection_flags(full_scan_threshold_kb: int | None = None) -> list[str]:
     ceiling = max_segment_size_kb()
     return flags(*(("--segments", seg) if seg is not None else ()),
                  *(("--max-segment-size", ceiling) if ceiling is not None else ()),
-                 "--indexing-threshold", INDEXING_THRESHOLD_KB,
+                 "--indexing-threshold", upload_indexing_threshold_kb(),
                  "--full-scan-threshold", full_scan_threshold_kb or FULL_SCAN_THRESHOLD_KB,
                  "--on-disk-payload", ON_DISK_PAYLOAD)
 
@@ -1456,6 +1558,10 @@ def collection_settings() -> dict:
         "segments": segments() if segments() is not None else "engine default",
         "max_segment_size_kb": max_segment_size_kb() or "engine default",
         "indexing_threshold_kb": INDEXING_THRESHOLD_KB,
+        # Only where it differs, so no `as-deployed` stamp moves: the threshold
+        # the upload ran under, lowered to the one above before any search.
+        **({"upload_indexing_threshold_kb": upload_indexing_threshold_kb()}
+           if two_phase_upload() else {}),
         "full_scan_threshold_kb": FULL_SCAN_THRESHOLD_KB,
         # Hashed with the rest: both change what W12 measures.
         "w12_full_scan_threshold_kb": W12_FULL_SCAN_THRESHOLD_KB,
@@ -1727,7 +1833,7 @@ def text_upload_config(collection: str, memory: str | None = None) -> str:
     )
     opt = ([f"    default_segment_number: {seg}"] if seg is not None else []) + (
         [f"    max_segment_size: {ceiling}"] if ceiling is not None else []) + (
-        [f"    indexing_threshold: {kb}"]
+        [f"    indexing_threshold: {upload_indexing_threshold_kb(kb)}"]
         if (kb := w15_indexing_threshold_kb()) is not None else [])
     if opt:
         out += "  optimizers:\n" + "".join(f"{x}\n" for x in opt)
@@ -1868,7 +1974,7 @@ def tests_upload_config(collection: str, memory: str | None = None) -> str:
     seg, ceiling = segments(), max_segment_size_kb()
     opt = ([f"    default_segment_number: {seg}"] if seg is not None else []) + (
         [f"    max_segment_size: {ceiling}"] if ceiling is not None else []) + [
-        f"    indexing_threshold: {INDEXING_THRESHOLD_KB}"]
+        f"    indexing_threshold: {upload_indexing_threshold_kb()}"]
     return (
         "collection:\n"
         f"  name: {collection}\n"
@@ -2616,6 +2722,16 @@ def collection_of(w: Workload) -> str | None:
     return v if v is not None else w.query_collection
 
 
+def created_collection_of(w: Workload) -> str | None:
+    """The collection an upload row creates. The text and filtered-tests rows
+    name theirs in a config file, where `collection_of` does not look."""
+    if w.text is not None:
+        return W15_COLLECTION
+    if w.dataset_tests is not None:
+        return W16_COLLECTION
+    return collection_of(w)
+
+
 def batch_size_of(w: Workload) -> int:
     v = _flag_int(w.args, "--search-batch-size")
     return v if v is not None else 1
@@ -3198,6 +3314,16 @@ def run_one(w: Workload, uri: str, results: Path, common: list[str],
         proc = run_search_until(cmd, lambda: w11_stop_at(t0, bg_t0, bg_done.get("t1")))
     else:
         proc = subprocess.run(cmd, capture_output=True, text=True)
+    # The second half of a two-phase upload, inside the bracket: the build is
+    # the row's work, as strawmANN's is inside bfb's own wait.
+    finish_s, finish_err = None, ""
+    final_kb = final_indexing_threshold_kb(w)
+    if (final_kb is not None and proc.returncode == 0 and io0 is not None
+            and io0.comm.startswith("qdrant")):
+        try:
+            finish_s = finish_qdrant_index(uri, created_collection_of(w) or "", final_kb)
+        except (OSError, ValueError, TimeoutError) as e:
+            finish_err = f"two-phase upload, lowering indexing_threshold: {e}"
     t1 = time.monotonic()
     wall = t1 - t0
     secs = int(wall)
@@ -3243,7 +3369,9 @@ def run_one(w: Workload, uri: str, results: Path, common: list[str],
                {"engine_settle_s": None, "engine_settle_cores": None})
 
     text = proc.stdout + proc.stderr
-    if proc.returncode == 0 and bg_rc == 0:
+    if finish_err:
+        status, detail = Status.failed, finish_err
+    elif proc.returncode == 0 and bg_rc == 0:
         status, detail = Status.ok, ""
     elif _UNIMPL in text:
         status = Status.not_applicable
@@ -3341,7 +3469,7 @@ def run_one(w: Workload, uri: str, results: Path, common: list[str],
         ef=ef_of(w),
         exact=exact_of(w),
         wall_s=round(wall, 3),
-        **phases_of(results, w.id),
+        **with_index_finish(phases_of(results, w.id), finish_s),
         io_source=io.get("io_source", ""),
         rss_peak_bytes=io.get("rss_peak_bytes"),
         storage_bytes=io.get("storage_bytes"),

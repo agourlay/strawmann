@@ -90,7 +90,7 @@ QDRANT_STORAGE = paths.QDRANT_STORAGE
 
 STRAWMANN_PORT = 6334
 QDRANT_GRPC = 6334
-QDRANT_REST = 6333
+QDRANT_REST = workloads.QDRANT_REST_PORT
 #: The conformance differ needs both engines at once, so strawmANN moves aside.
 STRAWMANN_CONF_PORT = 6344
 

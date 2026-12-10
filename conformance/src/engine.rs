@@ -63,10 +63,43 @@ pub fn max_segment_size_kb(points: u64, dim: u64) -> u64 {
 /// Both are needed. `default_segment_number` alone is a target the optimizer
 /// cannot reach while a merged segment would exceed `max_segment_size`, which
 /// is precisely the state the differ was in.
+///
+/// And, since qdrant#11587 (dev dee95af44), an `indexing_threshold` above the
+/// corpus while it loads: see `upload_indexing_threshold_kb`.
 fn one_graph_optimizers(points: u64, dim: u64) -> OptimizersConfigDiffBuilder {
     OptimizersConfigDiffBuilder::default()
         .default_segment_number(1)
         .max_segment_size(max_segment_size_kb(points, dim))
+        .indexing_threshold(upload_indexing_threshold_kb(points, dim))
+}
+
+/// Qdrant's own default `indexing_threshold` (KB, `config/config.yaml`), which
+/// the differ's collections ran under while `recreate` sent none.
+pub const QDRANT_INDEXING_THRESHOLD_KB: u64 = 10_000;
+
+/// The `indexing_threshold` (in KB) a collection loads under; `finish_index`
+/// lowers it to `QDRANT_INDEXING_THRESHOLD_KB` afterwards.
+///
+/// qdrant#11587 refuses a merge whose largest input is more than 70% of the
+/// batch, so a collection indexed while it loads settles at two indexed
+/// segments about one build in three (the 1209 pairs), whatever
+/// `default_segment_number` and `max_segment_size` say. Under the threshold
+/// nothing is indexed and every point stays in the one appendable segment, so
+/// lowering it builds one graph. `workloads.upload_indexing_threshold_kb`
+/// computes the same for the measured collections: twice the ceiling.
+pub fn upload_indexing_threshold_kb(points: u64, dim: u64) -> u64 {
+    max_segment_size_kb(points, dim)
+        .saturating_mul(2)
+        .max(QDRANT_INDEXING_THRESHOLD_KB)
+}
+
+/// Whether a gRPC `url` is Qdrant's: the differ starts strawmANN on another
+/// port, and strawmANN has no optimizer to configure.
+pub fn is_qdrant_url(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    rest.trim_end_matches('/')
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port == QDRANT_GRPC.to_string())
 }
 
 pub struct Engine {
@@ -369,6 +402,7 @@ impl Engine {
         }
         let upsert = t.elapsed();
         let t = std::time::Instant::now();
+        self.finish_index(name).await?;
         self.wait_green(name, timeout_secs).await?;
         Ok(LoadTimes {
             upsert,
@@ -663,6 +697,24 @@ impl Engine {
                 .await?;
             start = end;
         }
+        Ok(())
+    }
+
+    /// The second half of a load on Qdrant: lower `indexing_threshold` from
+    /// `upload_indexing_threshold_kb` to Qdrant's default, which starts the
+    /// one build. A caller waits for green after it. Nothing on strawmANN.
+    pub async fn finish_index(&self, name: &str) -> anyhow::Result<()> {
+        if !is_qdrant_url(&self.url) {
+            return Ok(());
+        }
+        self.client
+            .update_collection(
+                qdrant_client::qdrant::UpdateCollectionBuilder::new(name).optimizers_config(
+                    OptimizersConfigDiffBuilder::default()
+                        .indexing_threshold(QDRANT_INDEXING_THRESHOLD_KB),
+                ),
+            )
+            .await?;
         Ok(())
     }
 
@@ -1113,6 +1165,34 @@ mod tests {
                 "ceiling must exceed the {points}x{dim} corpus of {corpus_kb} KB"
             );
         }
+    }
+
+    #[test]
+    fn a_collection_loads_under_a_threshold_above_its_corpus() {
+        // qdrant#11587: indexed while it loads, a collection settles at two
+        // graphs about one build in three. Under the threshold it stays one
+        // unindexed segment, and `finish_index` builds one graph from it.
+        for &(points, dim) in &[(1_000_000u64, 128u64), (990_000, 1536)] {
+            let corpus_kb = points * dim * 4 / 1024;
+            let kb = upload_indexing_threshold_kb(points, dim);
+            assert!(kb > corpus_kb, "{points}x{dim}: {kb} KB under the corpus");
+            assert_eq!(kb, 2 * max_segment_size_kb(points, dim));
+            let sent = one_graph_optimizers(points, dim).build();
+            assert_eq!(sent.indexing_threshold, Some(kb));
+        }
+        // Never under the value `finish_index` lowers it to.
+        assert_eq!(
+            upload_indexing_threshold_kb(1, 1),
+            QDRANT_INDEXING_THRESHOLD_KB
+        );
+    }
+
+    #[test]
+    fn only_qdrant_has_a_threshold_to_lower() {
+        assert!(is_qdrant_url("http://localhost:6334"));
+        assert!(is_qdrant_url("http://localhost:6334/"));
+        assert!(!is_qdrant_url("http://localhost:6344"));
+        assert!(!is_qdrant_url("localhost"));
     }
 
     #[test]

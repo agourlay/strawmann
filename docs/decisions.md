@@ -2728,3 +2728,39 @@ its `bench/results/` directory and its `analysis.md`.
   1110's (31fe897) to 1130's (9518534) all read W11 153 to 155 q/s and
   W11-steady 516 to 521 at equal instructions
   (`bench/results/ab-1202-w11-dbpedia`); 1110's 574 was the outlier.
+
+## `equal-work` uploads in two phases, decided 2026-12-10
+
+Qdrant `dev` dee95af44 carries qdrant#11587: a merge is refused when one
+input is more than 70% of the batch. A collection indexed while it loads
+therefore settles at two indexed segments about one build in three, whatever
+`--segments 1` and a `max_segment_size` above the corpus say. On the 1209
+pairs that was 12 of 36 builds on sift1m (0 of 36 on e58b886f3) and, on laion,
+three collections on every pass (18,200 + 81,800 points). A two-segment pass
+ran about 1.7x the instructions per query and read 25% to 42% lower, at higher
+recall for the same `ef`. The behaviour is Qdrant's own from here on, by the
+user's word, so it is not bisected or reported; the control moves instead.
+
+- **The recipe.** Under `equal-work` a creating row uploads with
+  `indexing_threshold` above the whole corpus
+  (`workloads.upload_indexing_threshold_kb`, twice the segment ceiling).
+  Nothing is indexed and every point stays in the one appendable segment.
+  When bfb returns, the harness lowers the threshold to the harness's own
+  (`finish_qdrant_index`, over REST) and waits until the collection is green
+  with every point indexed: one build over one segment. Measured on dee95af44:
+  1,000,000 x 128 loads in 10 s and builds in 117 s to one `indexed` segment;
+  laion's W2 and W16 uploads and scifact's W15 upload each read back one.
+- **What it changes.** The second half runs inside the row's bracket and is
+  added to `index_wait_s`, so Qdrant's upload rows now time a load followed by
+  one build instead of builds and merges during the load. W1 does not wait
+  for its index and keeps no second half, so it times ingest with no indexing
+  beside it. `upload_indexing_threshold_kb` is stamped into the collection
+  settings: every next pair is STALE against its predecessor by design.
+- **The differ.** `conformance` creates its collections under the same
+  threshold (`engine::upload_indexing_threshold_kb`) and lowers it to Qdrant's
+  default of 10,000 KB before it waits for green, which is what those
+  collections ran under while the tool sent none.
+- **`as-deployed`** uploads under the final threshold, as before.
+- **Not done here.** The report still reads back one collection of pass 1.
+  Reading every pass and every collection, and refusing a ratio whose
+  collection held two graphs, is the next change.

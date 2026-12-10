@@ -287,6 +287,7 @@ async fn load_text_collection(
     eng.recreate_text_collection(collection, field, params, docs.len() as u64)
         .await?;
     eng.upsert_text(collection, field, docs).await?;
+    eng.finish_index(collection).await?;
     eng.wait_green(collection, timeout_secs).await
 }
 

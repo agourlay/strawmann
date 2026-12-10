@@ -2942,6 +2942,89 @@ class SegmentPolicyTests(unittest.TestCase):
         self.assertGreater(int(flags[flags.index("--max-segment-size") + 1]), 0)
         self.assertEqual(w.collection_settings()["segment_policy"], "equal-work")
 
+    def test_equal_work_uploads_above_the_corpus_and_lowers_the_threshold_after(self):
+        """qdrant#11587 refuses a merge whose largest input is over 70% of the
+        batch, so a collection indexed while it loads settled at two graphs in
+        12 of 36 builds on 1209. Under the threshold nothing is indexed and
+        one segment holds every point; lowering it builds one graph."""
+        w = self.w
+        w.use_segment_policy("equal-work")
+        flags = w.collection_flags()
+        sent = int(flags[flags.index("--indexing-threshold") + 1])
+        self.assertEqual(sent, w.upload_indexing_threshold_kb())
+        self.assertGreater(sent, w.required_capacity() * w.DIM * 4 // 1024)
+        self.assertEqual(w.collection_settings()["upload_indexing_threshold_kb"], sent)
+        self.assertEqual(w.collection_settings()["indexing_threshold_kb"],
+                         w.INDEXING_THRESHOLD_KB)
+        rows = w.by_id()
+        # W2 waits for its index, so it gets the second half. W1 does not wait
+        # and nothing reads its collection; a search row creates nothing.
+        self.assertEqual(w.final_indexing_threshold_kb(rows["W2"]), w.INDEXING_THRESHOLD_KB)
+        self.assertIsNone(w.final_indexing_threshold_kb(rows["W1"]))
+        self.assertIsNone(w.final_indexing_threshold_kb(rows["W3"]))
+
+    def test_as_deployed_uploads_under_the_final_threshold(self):
+        w = self.w
+        w.use_segment_policy("as-deployed")
+        flags = w.collection_flags()
+        self.assertEqual(int(flags[flags.index("--indexing-threshold") + 1]),
+                         w.INDEXING_THRESHOLD_KB)
+        self.assertNotIn("upload_indexing_threshold_kb", w.collection_settings())
+        self.assertIsNone(w.final_indexing_threshold_kb(w.by_id()["W2"]))
+
+    def _rest(self, replies):
+        calls = []
+
+        def rest(uri, path, body=None):
+            calls.append((path, body))
+            return {"status": "ok"} if body is not None else {"result": replies.pop(0)}
+        return rest, calls
+
+    def test_finishing_the_index_lowers_the_threshold_then_waits_for_every_point(self):
+        """Green alone is not done: before the optimizer picks the new
+        threshold up the collection is green with nothing indexed."""
+        w = self.w
+        rest, calls = self._rest([
+            {"status": "green", "points_count": 100, "indexed_vectors_count": 0},
+            {"status": "yellow", "points_count": 100, "indexed_vectors_count": 0},
+            {"status": "green", "points_count": 100, "indexed_vectors_count": 100}])
+        ticks = iter(range(100))
+        took = w.finish_qdrant_index("http://h:6334", "bench2", 1, rest=rest,
+                                     sleep=lambda _s: None, clock=lambda: next(ticks))
+        self.assertEqual(calls[0], ("/collections/bench2",
+                                    {"optimizers_config": {"indexing_threshold": 1}}))
+        self.assertEqual(len(calls), 4)
+        self.assertGreater(took, 0)
+
+    def test_finishing_the_index_refuses_a_collection_that_never_indexes(self):
+        w = self.w
+        rest, _ = self._rest([{"status": "green", "points_count": 100,
+                               "indexed_vectors_count": 0}] * 5)
+        ticks = iter(range(0, 1000, 10))
+        with self.assertRaisesRegex(TimeoutError, "bench2: not indexed .* 0 of 100 indexed"):
+            w.finish_qdrant_index("http://h:6334", "bench2", 1, rest=rest, timeout_s=15,
+                                  sleep=lambda _s: None, clock=lambda: next(ticks))
+
+    def test_the_second_half_is_added_to_the_index_wait(self):
+        """bfb's own wait saw a green, unindexed collection, so its figure is
+        the polling floor and the build is what the harness timed."""
+        w = self.w
+        got = w.with_index_finish({"upload_s": 10.0, "index_wait_s": 3.01,
+                                   "time_to_green_floored": True}, 116.6)
+        self.assertEqual(got["index_wait_s"], 119.61)
+        self.assertFalse(got["time_to_green_floored"])
+        self.assertEqual(got["upload_s"], 10.0)
+        same = {"index_wait_s": 3.01}
+        self.assertIs(w.with_index_finish(same, None), same)
+
+    def test_text_and_filtered_uploads_name_the_collection_they_create(self):
+        w = self.w
+        self.assertEqual(w.created_collection_of(w.by_id()["W2"]), "bench2")
+        text = w.Workload("W15-upload", "", [], upload_only=True, text=w.TextSpec("upload"))
+        self.assertEqual(w.created_collection_of(text), w.W15_COLLECTION)
+        tests = w.Workload("W16-upload", "", [], upload_only=True, dataset_tests="upload")
+        self.assertEqual(w.created_collection_of(tests), w.W16_COLLECTION)
+
     def test_as_deployed_asks_for_nothing_rather_than_naming_the_default(self):
         """"Qdrant's own default" means the one Qdrant picks.
 
@@ -4665,15 +4748,19 @@ class TextTableTests(unittest.TestCase):
         corpora from its write path."""
         cfg = self.w.text_upload_config("bench15")
         self.assertIn("  optimizers:\n", cfg)
-        self.assertIn(f"    indexing_threshold: {self.w.INDEXING_THRESHOLD_KB}\n", cfg)
+        # Under equal-work the upload runs above the corpus and the row's
+        # second half lowers it to the harness's (two-phase upload).
+        self.assertIn(f"    indexing_threshold: {self.w.upload_indexing_threshold_kb()}\n", cfg)
         self.assertEqual(self.w.collection_settings()["w15_indexing_threshold_kb"],
                          self.w.INDEXING_THRESHOLD_KB)
         with mock.patch.object(self.w, "SEGMENT_POLICY", self.w.SegmentPolicy.as_deployed):
-            self.assertIn("indexing_threshold:", self.w.text_upload_config("bench15"))
+            self.assertIn(f"    indexing_threshold: {self.w.INDEXING_THRESHOLD_KB}\n",
+                          self.w.text_upload_config("bench15"))
         with mock.patch.dict(os.environ, {"W15_INDEXING_THRESHOLD_KB": "default"}):
             self.assertNotIn("indexing_threshold", self.w.text_upload_config("bench15"))
             self.assertIsNone(self.w.collection_settings()["w15_indexing_threshold_kb"])
-        with mock.patch.dict(os.environ, {"W15_INDEXING_THRESHOLD_KB": "500"}):
+        with mock.patch.dict(os.environ, {"W15_INDEXING_THRESHOLD_KB": "500"}), \
+                mock.patch.object(self.w, "SEGMENT_POLICY", self.w.SegmentPolicy.as_deployed):
             self.assertIn("    indexing_threshold: 500\n", self.w.text_upload_config("bench15"))
         self.w.use_dataset("sift1m")
         self.assertNotIn("w15_indexing_threshold_kb", self.w.collection_settings())
@@ -4943,7 +5030,7 @@ class DatasetTestsTableTests(unittest.TestCase):
         self.assertIn("  fields:\n    - { name: similarity, type: float }\n", cfg)
         self.assertIn("    - size: 512\n      distance: cosine\n      memory: cached\n", cfg)
         self.assertIn(f"    full_scan_threshold: {self.w.W12_FULL_SCAN_THRESHOLD_KB}\n", cfg)
-        self.assertIn(f"    indexing_threshold: {self.w.INDEXING_THRESHOLD_KB}\n", cfg)
+        self.assertIn(f"    indexing_threshold: {self.w.upload_indexing_threshold_kb()}\n", cfg)
         self.assertIn("    default_segment_number: 1\n", cfg)
         self.assertIn(f"  on_disk_payload: {self.w.ON_DISK_PAYLOAD}\n", cfg)
         # Qdrant's own segment count under as-deployed, as `collection_flags`.
