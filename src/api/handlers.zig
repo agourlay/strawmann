@@ -408,6 +408,8 @@ pub const Workspace = struct {
     sparse_scratch: ?core.sparse.Space.Scratch = null,
     /// `ensureFusion`'s buffer.
     fusion: []index.Candidate = &.{},
+    /// A decoded multivector (upsert or query), `max_multi_floats` long.
+    multi: []f32 = &.{},
     /// `ensureGather`'s buffers, and what they are currently sized for.
     gather_queries: []f32 = &.{},
     gather_results: []index.Candidate = &.{},
@@ -498,6 +500,15 @@ pub const Workspace = struct {
     /// The most dimensions one sparse vector may hold here.
     pub const max_sparse_nnz = 1 << 16;
 
+    /// The most floats one multivector may hold here: 1 MiB, 2,048
+    /// sub-vectors at d=128.
+    pub const max_multi_floats = 1 << 18;
+
+    pub fn ensureMulti(self: *Workspace, alloc: std.mem.Allocator) ![]f32 {
+        if (self.multi.len == 0) self.multi = try alloc.alloc(f32, max_multi_floats);
+        return self.multi;
+    }
+
     pub fn ensureSparseBuffers(self: *Workspace, alloc: std.mem.Allocator) !void {
         if (self.sparse_indices.len != 0) return;
         const idx = try alloc.alloc(u32, max_sparse_nnz);
@@ -558,6 +569,7 @@ pub const Workspace = struct {
         alloc.free(self.sparse_values);
         if (self.sparse_scratch) |*s| s.deinit(alloc);
         alloc.free(self.fusion);
+        alloc.free(self.multi);
     }
 };
 
@@ -884,10 +896,12 @@ fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *ser
         // The dense vector, unnamed or under the dense space's name, and the
         // sparse one under the sparse space's (`core/sparse.zig`).
         var dense_opt: ?msg.DenseVector = null;
+        var multi_opt: ?msg.MultiDenseVector = null;
         var sparse_opt: ?msg.SparseVector = null;
         switch (pt.vectors) {
             .single => |v| switch (v) {
                 .dense => |d| dense_opt = d,
+                .multi => |m| multi_opt = m,
                 .sparse => return err(req, .invalid_argument, "a sparse vector must be sent under its name"),
             },
             .named => |bytes| {
@@ -901,11 +915,24 @@ fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *ser
                     if (!std.mem.eql(u8, e.name, coll.config.dense_name)) {
                         return err(req, .invalid_argument, "Wrong input: Not existing vector name");
                     }
-                    if (e.vector != .dense) return err(req, .invalid_argument, "a sparse vector under the dense vector's name");
-                    dense_opt = e.vector.dense;
+                    switch (e.vector) {
+                        .dense => |d| dense_opt = d,
+                        .multi => |m| multi_opt = m,
+                        .sparse => return err(req, .invalid_argument, "a sparse vector under the dense vector's name"),
+                    }
                 }
             },
             .none => return err(req, .invalid_argument, "point has no vector"),
+        }
+        // A multivector, for a multivector collection (`core/multivector.zig`).
+        var multi_n: usize = 0;
+        if (multi_opt) |mv| {
+            if (coll.multi == null) return err(req, .invalid_argument, "Wrong input: a multivector sent to a vector that is not one");
+            const buf = ctx.workspace.ensureMulti(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
+            multi_n = mv.copyInto(buf, coll.config.dim) catch |e| return decodeErr(req, e);
+            if (!allFinite(buf[0..multi_n])) return err(req, .invalid_argument, "vector contains a NaN or infinite component");
+            // The arena row is the first sub-vector; `dense` below stands for it.
+            dense_opt = .{ .raw = std.mem.sliceAsBytes(buf[0..coll.config.dim]) };
         }
         // A point holding only some of its named vectors is legal in Qdrant;
         // every point here has a row in the dense arena.
@@ -932,7 +959,12 @@ fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *ser
         // The payload goes in with the vector (§3: a blob per point), as the
         // wire bytes of its map entries; an upsert without one clears what
         // the point had, which is what Qdrant's does.
-        const off = coll.upsertWithPayload(external, scratch, pt.payload_raw orelse &.{}, msg.PointStruct.payload_field) catch |e| return switch (e) {
+        const payload_bytes = pt.payload_raw orelse &.{};
+        const upserted = if (multi_opt != null)
+            coll.upsertMultiWithPayload(external, ctx.workspace.multi[0..multi_n], payload_bytes, msg.PointStruct.payload_field)
+        else
+            coll.upsertWithPayload(external, scratch, payload_bytes, msg.PointStruct.payload_field);
+        const off = upserted catch |e| return switch (e) {
             core.collection.Error.CapacityExceeded => err(req, .resource_exhausted, "collection at preallocated capacity (§3)"),
             core.collection.Error.DimensionMismatch => err(req, .invalid_argument, "vector dimension does not match collection"),
             core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
@@ -1414,7 +1446,7 @@ fn runGatheredExact(
         const dense = switch (query) {
             .nearest => |near| switch (near) {
                 .dense => |d| d,
-                .none, .id, .sparse => return null,
+                .none, .id, .sparse, .multi => return null,
             },
             .text, .fusion => return null,
         };
@@ -1518,15 +1550,27 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
             return refuse(.invalid_argument, "Wrong input: Not existing vector name");
         }
     }
-    const dense = switch (nearest) {
-        .dense => |d| d,
+    const raw: []f32 = switch (nearest) {
+        .dense => |dense| blk: {
+            if (dense.dim() != coll.config.dim) {
+                return refuse(.invalid_argument, "query dimension does not match collection");
+            }
+            const raw = ctx.workspace.query[0..coll.config.dim];
+            _ = dense.copyInto(raw) catch return refuse(.invalid_argument, "query vector too large");
+            break :blk raw;
+        },
+        // A dense query against a multivector collection is a set of one,
+        // as in Qdrant; a multivector against a dense one is refused.
+        .multi => |mv| blk: {
+            if (coll.multi == null) return refuse(.invalid_argument, "Wrong input: a multivector query against a vector that is not one");
+            const buf = ctx.workspace.ensureMulti(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+            const n = mv.copyInto(buf, coll.config.dim) catch return refuse(.invalid_argument, "malformed multivector query");
+            break :blk buf[0..n];
+        },
         .sparse => unreachable,
         .id => return refuse(.unimplemented, "query by point id (phase 2)"),
         .none => return refuse(.invalid_argument, "query.nearest.dense is required"),
     };
-    if (dense.dim() != coll.config.dim) {
-        return refuse(.invalid_argument, "query dimension does not match collection");
-    }
 
     // Decode into workspace, then preprocess exactly as ingest did.
     //
@@ -1538,14 +1582,14 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
     // u8, every component but the largest became 0, and every score was 0
     // (or NaN-guarded to 0). `Collection.prepareQuery` is the same funnel
     // for the in-process callers.
-    const raw = ctx.workspace.query[0..coll.config.dim];
-    _ = dense.copyInto(raw) catch return refuse(.invalid_argument, "query vector too large");
     // A NaN score compares false both ways in the heaps (`heap.zig`
     // `better`), so one non-finite component poisons the whole result
     // set. Qdrant refuses these too.
     if (!allFinite(raw)) return refuse(.invalid_argument, "query vector contains a NaN or infinite component");
     if (coll.config.datatype.normalisesAtIngest(coll.config.metric)) {
-        _ = dist.norm.preprocessInPlace(coll.config.metric, raw);
+        // Each sub-vector of a multivector, as ingest did.
+        var i: usize = 0;
+        while (i < raw.len) : (i += coll.config.dim) _ = dist.norm.preprocessInPlace(coll.config.metric, raw[i .. i + coll.config.dim]);
     }
 
     // A query is as good a reason to start the build as a poll is. Builds

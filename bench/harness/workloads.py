@@ -2113,13 +2113,20 @@ class FeatureSpec:
     #: The dense vector's name, None for the unnamed default. A prefetch
     #: stage names the vector it searches, so a fused collection names it.
     dense_name: str | None = None
+    #: Sub-vectors per point when the dense vector is a multivector (random,
+    #: `MULTI_DIM` each, cosine), or None.
+    multivector: int | None = None
 
 
 def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
     """bfb's upload config for a feature collection: §4's collection settings,
     the placeholder dense vector (random, `memory` its placement), then the
     feature's own lines."""
-    if spec.corpus_vectors:
+    multi = ""
+    if spec.multivector:
+        size, distance, source = MULTI_DIM, "cosine", "random"
+        multi = f"      multivector: {{ count: {spec.multivector} }}\n"
+    elif spec.corpus_vectors:
         size, distance = DIM, METRIC.lower()
         source = f"{{ type: file, path: {corpus()}, strategy: from-start }}"
     else:
@@ -2131,6 +2138,7 @@ def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
             + first
             + f"      distance: {distance}\n"
             + (f"      memory: {memory}\n" if memory else "")
+            + multi
             + f"      source: {source}\n"
             + spec.body)
 
@@ -2310,11 +2318,49 @@ def hybrid_table() -> list[Workload]:
     ]
 
 
+#: W20: multivectors scored by MaxSim (decisions.md, 2026-12-11), the shape
+#: of a late-interaction (ColBERT) index cut down to what a 100,000-point
+#: build affords: `MULTI_DOC` sub-vectors a point and `MULTI_QUERY` a query,
+#: `MULTI_DIM` each. Random on both sides, since bfb reads a multivector from
+#: no dense file; no ground truth describes them, so the rows carry no ratio.
+W20_COLLECTION = "bench20"
+MULTI_DIM = 128
+MULTI_DOC = 8
+MULTI_QUERY = 4
+MULTI_RATIO_POLICY = "MaxSim over random multivectors; no ground truth, no recall join"
+
+
+def multivector_table() -> list[Workload]:
+    """W20: a multivector collection searched by MaxSim, at one client and
+    saturating."""
+    coll = W20_COLLECTION
+    upload = FeatureSpec("multivector", "upload", coll, "", multivector=MULTI_DOC)
+    search = FeatureSpec("multivector", "search", coll, (
+        "  - kind: dense\n"
+        f"    size: {MULTI_DIM}\n"
+        "    source: random\n"
+        f"    multivector: {{ count: {MULTI_QUERY} }}\n"))
+    what = f"{MULTI_QUERY} query sub-vectors against {MULTI_DOC} a point"
+    return [
+        Workload("W20-upload", f"multivector: {feature_n():,} points of {MULTI_DOC} random "
+                               f"{MULTI_DIM}-d sub-vectors, cosine, a graph built by MaxSim",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        Workload("W20", f"multivector: MaxSim, {what}, single client",
+                 flags("-n", QUERIES, "--search-limit", 10, "-p", 1),
+                 query_collection=coll, ratio_policy=MULTI_RATIO_POLICY, feature=search),
+        Workload("W20-sat", f"multivector: MaxSim, {what}, saturating",
+                 flags("-n", QUERIES, "--search-limit", 10, *SATURATING_CLIENT),
+                 query_collection=coll, ratio_policy=MULTI_RATIO_POLICY, feature=search),
+    ]
+
+
 #: Each feature's rows, by its `FEATURES` name.
 FEATURE_TABLES = {
     "sparse": sparse_table,
     "tenants": tenants_table,
     "hybrid": hybrid_table,
+    "multivector": multivector_table,
 }
 
 

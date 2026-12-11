@@ -278,6 +278,20 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         return err(req, .unimplemented, "quantization_config.turbo with Manhattan distance is not implemented");
     }
 
+    // Qdrant's `multivector_config`, comparator MaxSim (0, its only value),
+    // on what `core/multivector.zig` implements: fp32 sub-vectors, in RAM,
+    // under cosine or dot. Qdrant's MaxSim on Euclid and Manhattan skips the
+    // metric's postprocessing (`score_max_similarity`), a score this engine
+    // does not reproduce, so those are refused rather than approximated.
+    const multivector = p.multivector_comparator != null;
+    if (p.multivector_comparator) |c| {
+        if (c != 0) return err(req, .invalid_argument, "unknown multivector comparator; expected MaxSim");
+        if (metric == .euclid or metric == .manhattan) return err(req, .unimplemented, "multivectors with Euclid or Manhattan distance");
+        if (datatype != .float32) return err(req, .unimplemented, "multivectors stored as float16 or uint8");
+        if (qspec.mode != .none) return err(req, .unimplemented, "quantization of multivectors");
+        if (placement != .pinned) return err(req, .unimplemented, "multivector placement: the sub-vectors are always in RAM");
+    }
+
     // §6.5 builds the graph with `M` neighbours per upper level and `2M` on
     // level 0, and sizes the CSR arena from an expected-level distribution that
     // assumes M is comfortably above 1. At M=1 the level multiplier is
@@ -319,6 +333,7 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         .dense_name = dense_name,
         .sparse_name = sparse_name,
         .sparse_modifier = sparse_modifier,
+        .multivector = multivector,
         // Absent means Qdrant's default; a u64 on the wire, saturated rather
         // than trapped on a 32-bit host.
         .hnsw_full_scan_threshold_kb = if (p.hnsw_full_scan_threshold) |t|

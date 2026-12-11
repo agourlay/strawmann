@@ -256,14 +256,62 @@ fn packedBytes(r: *Reader, wt: wire.WireType, what: []const u8) DecodeError![]co
     return r.bytes();
 }
 
+/// `MultiDenseVector { repeated DenseVector vectors = 1; }`: a multivector's
+/// sub-vectors, borrowed from the frame and walked on demand.
+pub const MultiDenseVector = struct {
+    raw: []const u8,
+
+    /// The sub-vectors, checked: at least one, and every one `dim` floats.
+    pub fn decode(r: *Reader) DecodeError!MultiDenseVector {
+        const raw = r.buf[r.pos..];
+        var it = Reader.init(raw);
+        var n: usize = 0;
+        while (!it.atEnd()) {
+            const t = try it.tag();
+            if (t.field != 1) {
+                try it.skip(t.wire_type);
+                continue;
+            }
+            var sub = try it.nested();
+            _ = try DenseVector.decode(&sub);
+            n += 1;
+        }
+        r.pos = r.buf.len;
+        if (n == 0) return invalidArgument("a multivector needs at least one sub-vector");
+        return .{ .raw = raw };
+    }
+
+    /// Copy every sub-vector into `dst`, consecutively; each must be `dim`
+    /// floats. Returns the floats written.
+    pub fn copyInto(self: MultiDenseVector, dst: []f32, dim: usize) DecodeError!usize {
+        var it = Reader.init(self.raw);
+        var at: usize = 0;
+        while (!it.atEnd()) {
+            const t = try it.tag();
+            if (t.field != 1) {
+                try it.skip(t.wire_type);
+                continue;
+            }
+            var sub = try it.nested();
+            const d = try DenseVector.decode(&sub);
+            if (d.dim() != dim) return invalidArgument("multivector sub-vector dimension does not match collection");
+            if (at + dim > dst.len) return invalidArgument("multivector too large");
+            _ = try d.copyInto(dst[at .. at + dim]);
+            at += dim;
+        }
+        return at;
+    }
+};
+
 /// `Vector { oneof { DenseVector dense = 101; SparseVector sparse = 102;
 ///                   MultiDenseVector multi_dense = 103; Document/Image/... } }`
 ///
-/// Dense or sparse (a named sparse space, `core/sparse.zig`); the rest are
-/// refused by name.
+/// Dense, sparse (a named sparse space, `core/sparse.zig`) or a multivector
+/// (`core/multivector.zig`); the rest are refused by name.
 pub const Vector = union(enum) {
     dense: DenseVector,
     sparse: SparseVector,
+    multi: MultiDenseVector,
 
     // Field numbers transcribed from qdrant 1.19's `Vector` message and
     // VERIFIED against the generated `qdrant-client` code, not guessed.
@@ -324,8 +372,11 @@ pub const Vector = union(enum) {
                     var sub = try r.nested();
                     out = .{ .sparse = try SparseVector.decode(&sub) };
                 },
-                // §1 non-goals: multivectors, ColBERT, inference variants.
-                f_multi_dense => return unimplemented("multi-dense (ColBERT) vectors"),
+                f_multi_dense => {
+                    var sub = try r.nested();
+                    out = .{ .multi = try MultiDenseVector.decode(&sub) };
+                },
+                // §1 non-goals: inference variants.
                 f_document => return unimplemented("Document inference vectors"),
                 f_image => return unimplemented("Image inference vectors"),
                 f_object => return unimplemented("Object inference vectors"),
@@ -1033,6 +1084,8 @@ pub const VectorInput = union(enum) {
     dense: DenseVector,
     /// A sparse query, for the sparse space `using` names.
     sparse: SparseVector,
+    /// A multivector query, scored by MaxSim.
+    multi: MultiDenseVector,
     /// Query-by-existing-point-id. bfb's `--uuid-query` path pre-fetches IDs
     /// via Scroll and then queries by vector, so this is not on the critical
     /// path, but recognising it lets us reject it by name.
@@ -1056,7 +1109,10 @@ pub const VectorInput = union(enum) {
                     var sub = try r.nested();
                     out = .{ .sparse = try SparseVector.decode(&sub) };
                 },
-                4 => return unimplemented("multi-dense query vectors"),
+                4 => {
+                    var sub = try r.nested();
+                    out = .{ .multi = try MultiDenseVector.decode(&sub) };
+                },
                 5 => return unimplemented("Document inference queries"),
                 6 => return unimplemented("Image inference queries"),
                 7 => return unimplemented("Object inference queries"),
@@ -1910,6 +1966,9 @@ pub const VectorParams = struct {
     hnsw_payload_m: ?u64 = null,
     hnsw_placement_requested: bool = false,
     quantization_raw: ?[]const u8 = null,
+    /// `MultiVectorConfig { MultiVectorComparator comparator = 1; }`, the
+    /// comparator as received (MaxSim is 0), when the field was sent.
+    multivector_comparator: ?i32 = null,
 
     pub fn decode(r: *Reader) DecodeError!VectorParams {
         var out: VectorParams = .{};
@@ -1930,7 +1989,15 @@ pub const VectorParams = struct {
                 4 => out.quantization_raw = try r.bytes(),
                 5 => out.on_disk = try r.boolean(),
                 6 => out.datatype = @bitCast(try r.varint32()),
-                7 => return unimplemented("multivector config"),
+                7 => {
+                    var sub = try r.nested();
+                    var comparator: i32 = 0;
+                    while (!sub.atEnd()) {
+                        const st = try sub.tag();
+                        if (st.field == 1) comparator = @bitCast(try sub.varint32()) else try sub.skip(st.wire_type);
+                    }
+                    out.multivector_comparator = comparator;
+                },
                 8 => out.memory = @bitCast(try r.varint32()),
                 else => try r.skip(t.wire_type),
             }

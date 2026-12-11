@@ -37,6 +37,7 @@ const quant_mod = @import("../quant/quant.zig");
 const lock = @import("../lock.zig");
 const payload_mod = @import("payload.zig");
 const sparse_mod = @import("sparse.zig");
+const multi_mod = @import("multivector.zig");
 const text_mod = @import("../text/text.zig");
 const tu = @import("../testing_util.zig");
 
@@ -117,6 +118,10 @@ pub const Config = struct {
     /// modifier. Borrowed until `init` copies it into the space.
     sparse_name: ?[]const u8 = null,
     sparse_modifier: sparse_mod.Modifier = .none,
+    /// Qdrant's `multivector_config` (comparator MaxSim): the dense space
+    /// holds sets of `dim`-float sub-vectors (`core/multivector.zig`), scored
+    /// by MaxSim. The arena row holds a point's first sub-vector.
+    multivector: bool = false,
     /// Qdrant's `HnswConfigDiff.payload_m`: M of the payload-block links
     /// (`buildPayloadLinks`). Null means `hnsw_m`, 0 builds none.
     hnsw_payload_m: ?usize = null,
@@ -471,6 +476,8 @@ pub const Collection = struct {
     payload: payload_mod.Store,
     /// The named sparse space, when the collection declared one.
     sparse: ?sparse_mod.Space = null,
+    /// The sub-vectors, when `config.multivector`.
+    multi: ?multi_mod.Store = null,
 
     /// Points covered by the HNSW graph. Below `count()` while a build is
     /// pending, which is exactly what `indexed_vectors_count` must report.
@@ -763,6 +770,11 @@ pub const Collection = struct {
         else
             null;
         errdefer if (sparse) |*sp| sp.deinit();
+        var multi: ?multi_mod.Store = if (config.multivector)
+            try multi_mod.Store.init(alloc, config.dim, config.capacity)
+        else
+            null;
+        errdefer if (multi) |*m| m.deinit();
         var stored = config;
         stored.dense_name = dense_name;
         stored.sparse_name = null;
@@ -772,6 +784,7 @@ pub const Collection = struct {
             .name = owned,
             .config = stored,
             .sparse = sparse,
+            .multi = multi,
             .space = space,
             .id_space = id_space,
             .deleted = deleted,
@@ -819,6 +832,7 @@ pub const Collection = struct {
         self.overwrite_log.deinit(self.alloc);
         self.payload.deinit(self.alloc);
         if (self.sparse) |*sp| sp.deinit();
+        if (self.multi) |*m| m.deinit();
         self.alloc.free(self.config.dense_name);
     }
 
@@ -879,6 +893,26 @@ pub const Collection = struct {
     /// what it had. The blob is written before the row is published, so a
     /// reader that can see the point can see its payload.
     pub fn upsertWithPayload(self: *Collection, id: ExternalId, vec: []f32, payload: []const u8, map_field: u32) Error!u32 {
+        return self.upsertInner(id, vec, null, payload, map_field);
+    }
+
+    /// `upsertWithPayload` for a multivector collection: `flat` is the
+    /// point's sub-vectors, `count · dim` floats, preprocessed here (cosine
+    /// normalises each). The arena row is the first sub-vector. A plain
+    /// `upsertWithPayload` into such a collection stores its vector as a set
+    /// of one, as Qdrant does with a dense vector sent to a multivector.
+    pub fn upsertMultiWithPayload(self: *Collection, id: ExternalId, flat: []f32, payload: []const u8, map_field: u32) Error!u32 {
+        const dim = self.config.dim;
+        if (self.multi == null or flat.len == 0 or flat.len % dim != 0) return Error.DimensionMismatch;
+        // The first sub-vector is preprocessed with the arena row it shares.
+        if (self.config.datatype.normalisesAtIngest(self.config.metric)) {
+            var i: usize = dim;
+            while (i < flat.len) : (i += dim) _ = dist.norm.preprocessInPlace(self.config.metric, flat[i .. i + dim]);
+        }
+        return self.upsertInner(id, flat[0..dim], flat, payload, map_field);
+    }
+
+    fn upsertInner(self: *Collection, id: ExternalId, vec: []f32, multi_in: ?[]const f32, payload: []const u8, map_field: u32) Error!u32 {
         if (vec.len != self.config.dim) return Error.DimensionMismatch;
         // Refuse a bad payload before anything is touched: an overwrite
         // writes the row and re-encodes its codes before the payload, so a
@@ -909,11 +943,16 @@ pub const Collection = struct {
             }
         }
 
+        // After the preprocessing, which `vec` shares with the first
+        // sub-vector of `multi_in`.
+        const multi_flat: []const f32 = multi_in orelse vec;
+
         if (r.is_new) {
             // Write first, publish second. A reader's bound is `count()`, so
             // until `publish` returns nothing can see this row and the write
             // needs no guard.
             self.space.write(r.offset, vec);
+            if (self.multi) |*m| m.set(r.offset, multi_flat) catch |e| return multiError(e);
             self.payload.set(self.alloc, r.offset, payload, map_field) catch |e| return switch (e) {
                 error.OutOfMemory => Error.OutOfMemory,
                 else => Error.PayloadRejected,
@@ -936,6 +975,10 @@ pub const Collection = struct {
             const v = ver.load(.monotonic);
             ver.store(v + 1, .release);
             self.space.write(r.offset, vec);
+            if (self.multi) |*m| m.set(r.offset, multi_flat) catch |e| {
+                ver.store(v + 2, .release);
+                return multiError(e);
+            };
             ver.store(v + 2, .release);
             noteOverwrite(self, r.offset, vec);
             // The slot swap is atomic on its own; a reader sees the old blob
@@ -958,6 +1001,14 @@ pub const Collection = struct {
         // the count this write has already advanced (`buildIndex`).
 
         return r.offset;
+    }
+
+    fn multiError(e: multi_mod.Error) Error {
+        return switch (e) {
+            error.OutOfMemory => Error.OutOfMemory,
+            error.Empty, error.Ragged => Error.DimensionMismatch,
+            error.TooMany, error.StoreFull => Error.CapacityExceeded,
+        };
     }
 
     /// `SetPayload` on one point: merge `payload`'s entries over what it has.
@@ -1070,7 +1121,16 @@ pub const Collection = struct {
     /// converted the unit query to u8 and every component but the largest
     /// truncated to 0, so every score was 0. Same funnel, same answer.
     pub fn prepareQuery(self: *const Collection, scratch: []f32, q: []const f32) Error![]const f32 {
-        if (q.len != self.config.dim) return Error.DimensionMismatch;
+        const dim = self.config.dim;
+        // A multivector query is any number of sub-vectors, each preprocessed.
+        if (self.multi != null) {
+            if (q.len == 0 or q.len % dim != 0 or q.len > scratch.len) return Error.DimensionMismatch;
+            if (!self.config.datatype.normalisesAtIngest(self.config.metric)) return q;
+            var i: usize = 0;
+            while (i < q.len) : (i += dim) _ = dist.norm.normalizeInto(scratch[i .. i + dim], q[i .. i + dim]);
+            return scratch[0..q.len];
+        }
+        if (q.len != dim) return Error.DimensionMismatch;
         if (!self.config.datatype.normalisesAtIngest(self.config.metric)) return q;
         _ = dist.norm.normalizeInto(scratch[0..q.len], q);
         return scratch[0..q.len];
@@ -1154,7 +1214,8 @@ pub fn bruteForceRangeFiltered(
 ) void {
     std.debug.assert(from <= to);
     std.debug.assert(to <= coll.id_space.count());
-    std.debug.assert(query.len == coll.config.dim);
+    // The query's shape is `Probe.init`'s to check: `dim`, or a multiple of
+    // it for a multivector collection.
     // Converted once for the whole range. A per-row conversion would be a
     // correctness-preserving way to make the narrow datatypes slower than the
     // wide one, which is the opposite of why they exist.
@@ -1743,6 +1804,9 @@ pub const Probe = struct {
         f32: []const f32,
         f16: []const f16,
         u8: []const u8,
+        /// A multivector query's sub-vectors, scored by MaxSim against the
+        /// collection's (`core/multivector.zig`).
+        multi: []const f32,
     },
 
     /// The stack buffer every search entry point declares.
@@ -1759,9 +1823,13 @@ pub const Probe = struct {
     pub const buffer_align = 64;
 
     pub fn init(coll: *const Collection, query: []const f32, buf: []u8) Probe {
-        std.debug.assert(query.len == coll.config.dim);
         std.debug.assert(@intFromPtr(buf.ptr) % @alignOf(f16) == 0);
         const kernel = coll.config.metric.kernel();
+        if (coll.multi != null) {
+            std.debug.assert(query.len > 0 and query.len % coll.config.dim == 0);
+            return .{ .coll = coll, .kernel = kernel, .stored = .{ .multi = query } };
+        }
+        std.debug.assert(query.len == coll.config.dim);
         return switch (coll.config.datatype) {
             .float32 => .{ .coll = coll, .kernel = kernel, .stored = .{ .f32 = query } },
             .float16 => blk: {
@@ -1822,6 +1890,7 @@ pub const Probe = struct {
                 .manhattan => dist.dot_f16.manhattan_native.call(q, space.rowF16(node)),
             },
             .u8 => |q| self.scoreU8(q, space.rowU8(node)),
+            .multi => |q| self.coll.multi.?.maxSim(self.kernel, q, node),
         };
     }
 
@@ -1926,6 +1995,7 @@ pub fn scoreStored(coll: *const Collection, a: u32, b: u32) f32 {
 fn scoreStoredRaw(coll: *const Collection, a: u32, b: u32) f32 {
     const space = &coll.space;
     const kernel = coll.config.metric.kernel();
+    if (coll.multi) |*m| return m.maxSimStored(kernel, a, b);
     return switch (coll.config.datatype) {
         .float32 => dist.similarity(kernel, space.rowConst(a), space.rowConst(b)),
         .float16 => switch (kernel) {
@@ -3131,6 +3201,8 @@ pub const ExactGather = struct {
 
     /// Whether an exact scan of `coll` gathers at all.
     pub fn applies(self: *const ExactGather, coll: *const Collection) bool {
+        // Its probes hold one query of `dim` each; a multivector's is longer.
+        if (coll.multi != null) return false;
         return @as(usize, coll.id_space.count()) * coll.space.stride >= self.threshold_bytes;
     }
 
@@ -3699,6 +3771,56 @@ test "m 0 builds no main graph, links each tenant as its own, and a tenant's wal
         }
     }
     try testing.expect(hits * 100 >= queries * 10 * 95);
+}
+
+test "a multivector collection builds and searches its graph by MaxSim" {
+    const dim = 8;
+    const n = 1500;
+    const per_point = 4;
+    const per_query = 3;
+    var prng = std.Random.DefaultPrng.init(0x3a51);
+    const rnd = prng.random();
+    var c = try Collection.init(testing.allocator, "test", .{ .dim = dim, .metric = .cosine, .capacity = n, .multivector = true });
+    defer c.deinit();
+    var flat: [per_point * dim]f32 = undefined;
+    for (0..n) |i| {
+        for (&flat) |*x| x.* = rnd.floatNorm(f32);
+        _ = try c.upsertMultiWithPayload(.{ .num = i }, &flat, &.{}, 0);
+    }
+    // Each sub-vector was normalised, the arena row is the first of them.
+    const stored = c.multi.?.get(7);
+    try testing.expectEqual(@as(usize, per_point * dim), stored.len);
+    try testing.expectApproxEqAbs(@as(f32, 1), dist.similarity(.dot, stored[dim .. 2 * dim], stored[dim .. 2 * dim]), 1e-5);
+    try testing.expectEqualSlices(f32, stored[0..dim], c.space.rowConst(7));
+    // A ragged set is refused, a dense vector is a set of one.
+    try testing.expectError(Error.DimensionMismatch, c.upsertMultiWithPayload(.{ .num = n }, flat[0 .. dim + 1], &.{}, 0));
+    try buildIndex(&c, .parallel, 2);
+    try testing.expect(publishedGraph(&c) != null);
+
+    var scratch = try hnsw.Index.Scratch.init(testing.allocator, n, 64);
+    defer scratch.deinit(testing.allocator);
+    var hits: usize = 0;
+    const queries = 20;
+    var qraw: [per_query * dim]f32 = undefined;
+    var qbuf: [per_query * dim]f32 = undefined;
+    for (0..queries) |_| {
+        for (&qraw) |*x| x.* = rnd.floatNorm(f32);
+        const q = try c.prepareQuery(&qbuf, &qraw);
+        var got_store: [10]Candidate = undefined;
+        var got = heap.TopK.init(&got_store, 10);
+        searchFiltered(&c, q, 64, .approximate, &scratch, null, &got);
+        var truth_store: [10]Candidate = undefined;
+        var truth = heap.TopK.init(&truth_store, 10);
+        searchFiltered(&c, q, 64, .exact, null, null, &truth);
+        const found = got.finish();
+        const want = truth.finish();
+        // The exact scan's best is the MaxSim of the query against its set.
+        try testing.expectApproxEqAbs(multi_mod.maxSimFlat(.dot, dim, q, c.multi.?.get(want[0].id)), want[0].score, 1e-5);
+        for (want) |w| for (found) |f| {
+            if (f.id == w.id) hits += 1;
+        };
+    }
+    try testing.expect(hits * 100 >= queries * 10 * 90);
 }
 
 test "a quantized build searches on codes, SQ8 choosing its edges on fp32, and the SQ8 code score is sound" {

@@ -5680,6 +5680,23 @@ class FeatureTableTests(unittest.TestCase):
             self.assertIn("      - name: tenant\n        type: keyword\n"
                           "        source: { type: random, cardinality: 100 }\n", cfg)
 
+    def test_multivector_rows_upload_and_query_random_multivectors(self):
+        out = Path(self.tmp.name)
+        with self.features("multivector"):
+            t = self.w.by_id()
+            self.assertEqual(self.w.feature_groups(),
+                             [(["W20-upload", "W20", "W20-sat"], "bench20")])
+            self.assertEqual(t["W20-sat"].ratio_policy, self.w.MULTI_RATIO_POLICY)
+            cmd = [str(a) for a in self.w.command_for(t["W20-upload"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn("  vectors:\n    - size: 128\n      distance: cosine\n"
+                          "      multivector: { count: 8 }\n      source: random\n", cfg)
+            cmd = [str(a) for a in self.w.command_for(t["W20-sat"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertEqual(cfg, "collection:\n  name: bench20\nrequests:\n  - kind: dense\n"
+                                  "    size: 128\n    source: random\n"
+                                  "    multivector: { count: 4 }\n")
+
     def test_hybrid_rows_fuse_a_named_dense_stage_and_a_sparse_one(self):
         out = Path(self.tmp.name)
         with self.features("hybrid"):

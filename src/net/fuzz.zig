@@ -141,6 +141,10 @@ pub fn fuzzProtoMessages(input: []const u8) void {
                             var val: [64]f32 = undefined;
                             _ = sv.read(&idx, &val) catch null;
                         },
+                        .multi => |mv| {
+                            var dst: [64]f32 = undefined;
+                            _ = mv.copyInto(&dst, 4) catch null;
+                        },
                     },
                     .named => |bytes| {
                         var nit = msg.NamedVectorIterator.init(bytes);

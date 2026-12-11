@@ -244,6 +244,11 @@ Ranked by what a wrong or missing number costs.
   vectors are served"), unmeasured: `FEATURES=sparse` on any vector corpus.
   strawmANN scores term at a time with no pruning; Qdrant's posting-list
   iteration is the comparison.
+- **Run W20 (multivector) on a night.** Built 2026-12-11 (decisions.md,
+  "Multivectors scored by MaxSim are served"), unmeasured:
+  `FEATURES=multivector` on any corpus. strawmANN scores MaxSim with one dot
+  product per pair and no batching across a point's sub-vectors; Qdrant's
+  per-pair scorer is the comparison, and its multivector build cost too.
 - **Give W18 (tenants) a recall join.** Its rows carry no ratio: bfb's
   tenants are random and no ground truth is restricted to one. W12's graded
   ground truth (`recall.py`, restricted per keyword) is the route, if bfb's

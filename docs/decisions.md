@@ -2905,3 +2905,38 @@ The fourth of the ten features put in scope on 2026-12-11.
   `-p 1` and saturating, and by DBSF saturating. bfb generates a dense
   stage's query at random, so the rows carry a `ratio_policy`.
 
+## Multivectors scored by MaxSim are served, decided 2026-12-11
+
+The fifth of the ten features put in scope on 2026-12-11.
+
+- **What Qdrant does** (`query_scorer/mod.rs` `score_max_similarity`,
+  `multi_metric_query_scorer.rs` at dev 8b2667ab8). A vector with
+  `multivector_config` (comparator MaxSim, its only one) holds any number of
+  sub-vectors of its size per point. A query, itself a set of sub-vectors,
+  scores a point by `Σ over query sub-vectors of max over the point's of
+  sim(q, d)`, with no postprocessing; cosine normalises every sub-vector on
+  both sides. The HNSW graph is built with the same score, a point's
+  sub-vectors standing as the query. A dense query against a multivector is a
+  set of one.
+- **What strawmANN does.** The same score, over sub-vectors kept beside the
+  dense arena (`core/multivector.zig`): appended to 4 MiB chunks as they
+  arrive, each point's run named by one atomically swapped slot, so ragged
+  counts cost nothing and an overwrite is seen whole or not at all. The arena
+  row holds the point's first sub-vector, so payloads, ids, deletes, filters
+  and the graph code are the dense path's. `Probe` gains a MaxSim arm and
+  `scoreStored` a MaxSim branch; the kernel stays out of `Probe.scoreRow`
+  (`noinline`), whose shape the dense rows are measured at.
+- **Not replicated.** Euclid and Manhattan multivectors (Qdrant sums
+  un-postprocessed similarities there, a score this engine would have to
+  reproduce exactly), float16 and uint8 sub-vectors, quantization, a cached or
+  cold placement, and reclaiming an overwritten point's old run: each but the
+  last refused by name.
+- **The harness.** `FEATURES=multivector` adds W20: `FEATURE_N` points of 8
+  random 128-d sub-vectors, cosine, queried with 4 random sub-vectors at
+  `-p 1` and saturating. bfb reads no multivector from a dense file (a file
+  source repeats one row `count` times), so both sides are random and the
+  rows carry a `ratio_policy`. Smoke-tested 2026-12-11 at 20,000 points
+  (graph in 11 to 12 s) and on Qdrant dee95af44 at 5,000. A saturating run
+  needs `--connections 64` on the engine, as `fullrun` starts it: at the
+  default 16 bfb's client was refused a connection and reported only
+  "transport error".

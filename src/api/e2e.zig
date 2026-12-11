@@ -6125,3 +6125,120 @@ test "e2e: prefetch stages fused by RRF and DBSF, as Qdrant scores them" {
         for (ids[0..got]) |id| try testing.expectEqual(@as(u64, 1), id % 2);
     }
 }
+
+/// `MultiDenseVector { repeated DenseVector vectors = 1; }` as the field
+/// `field` of the message being written.
+fn writeMulti(w: *wire.Writer, field: u32, subs: []const []const f32) !void {
+    const mv = try w.beginNested(field, 3);
+    for (subs) |sub| {
+        const dv = try w.beginNested(1, 3);
+        try w.writePackedFloats(1, sub);
+        try w.endNested(dv);
+    }
+    try w.endNested(mv);
+}
+
+/// One point whose unnamed vector is a multivector (`Vector.multi_dense = 103`).
+fn buildUpsertMulti(buf: []u8, name: []const u8, id: u64, subs: []const []const f32) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    try w.writeBoolField(2, true);
+    const pt = try w.beginNested(3, 3);
+    try writePointId(&w, id);
+    const vs = try w.beginNested(4, 3);
+    const v = try w.beginNested(1, 3);
+    try writeMulti(&w, 103, subs);
+    try w.endNested(v);
+    try w.endNested(vs);
+    try w.endNested(pt);
+    return w.written();
+}
+
+fn buildMultiQuery(buf: []u8, name: []const u8, subs: []const []const f32) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    const qp = try w.beginNested(2, 3);
+    try w.writeStringField(1, name);
+    const query = try w.beginNested(3, 3);
+    const nearest = try w.beginNested(1, 3);
+    try writeMulti(&w, 4, subs); // VectorInput.multi_dense = 4
+    try w.endNested(nearest);
+    try w.endNested(query);
+    try w.writeVarintFieldAlways(8, 10);
+    try w.endNested(qp);
+    return w.written();
+}
+
+fn buildCreateMulti(buf: []u8, name: []const u8, dim: u64, distance: u64) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    const vc = try w.beginNested(10, 2);
+    const vp = try w.beginNested(1, 2);
+    try w.writeVarintField(1, dim);
+    try w.writeVarintField(2, distance);
+    const mc = try w.beginNested(7, 2); // multivector_config, comparator MaxSim = 0
+    try w.endNested(mc);
+    try w.endNested(vp);
+    try w.endNested(vc);
+    return w.written();
+}
+
+test "e2e: multivectors scored by MaxSim, a dense query as a set of one, with Qdrant's refusals" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+    {
+        const resp = try c.call("/qdrant.Collections/Create", try buildCreateMulti(&req_buf, "mv", 2, 3), &out); // dot
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    const pts = [_]struct { u64, []const []const f32 }{
+        .{ 1, &.{ &.{ 1, 0 }, &.{ 0, 1 } } },
+        .{ 2, &.{ &.{ 2, 0 }, &.{ 0, 0.5 } } },
+        .{ 3, &.{ &.{ 0, 3 }, &.{ 0.5, 0.5 }, &.{ 0, 0 } } },
+    };
+    for (pts) |p| {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertMulti(&req_buf, "mv", p[0], p[1]), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    var ids: [8]u64 = undefined;
+    var scores: [8]f32 = undefined;
+    {
+        // 3: max(0, .5, 0) + max(3, .5, 0) = 3.5; 2: 2 + .5; 1: 1 + 1.
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildMultiQuery(&req_buf, "mv", &.{ &.{ 1, 0 }, &.{ 0, 1 } }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(@as(usize, 3), try readFirstBatch(resp.body, &ids, &scores));
+        try testing.expectEqualSlices(u64, &.{ 3, 2, 1 }, ids[0..3]);
+        try testing.expectEqualSlices(f32, &.{ 3.5, 2.5, 2 }, scores[0..3]);
+    }
+    {
+        // A dense query is one sub-vector: 2: 2; 1: 1; 3: .5.
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildQuery(&req_buf, "mv", &.{ 1, 0 }, .{}), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(@as(usize, 3), try readFirstBatch(resp.body, &ids, &scores));
+        try testing.expectEqualSlices(u64, &.{ 2, 1, 3 }, ids[0..3]);
+        try testing.expectEqualSlices(f32, &.{ 2, 1, 0.5 }, scores[0..3]);
+    }
+    // A sub-vector of the wrong size, on upsert or query.
+    {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertMulti(&req_buf, "mv", 4, &.{ &.{ 1, 0 }, &.{ 1, 0, 0 } }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        const q = try c.call("/qdrant.Points/QueryBatch", try buildMultiQuery(&req_buf, "mv", &.{&.{ 1, 0, 0 }}), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, q.status);
+    }
+    // A multivector against a dense collection, and the configurations not served.
+    {
+        const resp = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "dense", 2, 2), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const up = try c.call("/qdrant.Points/Upsert", try buildUpsertMulti(&req_buf, "dense", 1, &.{&.{ 1, 0 }}), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, up.status);
+        const q = try c.call("/qdrant.Points/QueryBatch", try buildMultiQuery(&req_buf, "dense", &.{&.{ 1, 0 }}), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, q.status);
+    }
+    for ([_]u64{ 2, 4 }) |distance| { // euclid, manhattan
+        const resp = try c.call("/qdrant.Collections/Create", try buildCreateMulti(&req_buf, "mv_far", 2, distance), &out);
+        try testing.expectEqual(grpc.Status.unimplemented, resp.status);
+    }
+}
