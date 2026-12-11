@@ -5697,6 +5697,31 @@ class FeatureTableTests(unittest.TestCase):
                                   "    size: 128\n    source: random\n"
                                   "    multivector: { count: 4 }\n")
 
+    def test_range_rows_filter_the_corpus_by_integer_and_float_ranges(self):
+        out = Path(self.tmp.name)
+        with self.features("range"):
+            t = self.w.by_id()
+            self.assertEqual(self.w.feature_groups(),
+                             [(["W21-upload", "W21", "W21-sat", "W21-float-sat"], "bench21")])
+            for wid in ("W21", "W21-sat", "W21-float-sat"):
+                self.assertEqual(t[wid].ratio_policy, self.w.RANGE_RATIO_POLICY)
+                self.assertTrue(t[wid].needs_payload_index)
+            cmd = [str(a) for a in self.w.command_for(t["W21-upload"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn(f"source: {{ type: file, path: {self.w.corpus()}, strategy: from-start }}\n", cfg)
+            self.assertIn("    - name: num\n      type: integer\n"
+                          "      source: { type: random, min: 0, max: 1000 }\n", cfg)
+            self.assertIn("    - name: score\n      type: float\n"
+                          "      source: { type: random, min: -1, max: 1 }\n", cfg)
+            cmd = [str(a) for a in self.w.command_for(t["W21-sat"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn(f"path: {self.w.corpus_queries()}, strategy: from-start", cfg)
+            self.assertIn("      - name: num\n        type: integer\n"
+                          "        source: { type: random, min: 0, max: 1000 }\n", cfg)
+            cmd = [str(a) for a in self.w.command_for(t["W21-float-sat"], "http://h:6334", out, [])]
+            self.assertIn("      - name: score\n        type: float\n",
+                          Path(cmd[cmd.index("--file") + 1]).read_text())
+
     def test_hybrid_rows_fuse_a_named_dense_stage_and_a_sparse_one(self):
         out = Path(self.tmp.name)
         with self.features("hybrid"):

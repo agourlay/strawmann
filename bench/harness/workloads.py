@@ -2355,12 +2355,71 @@ def multivector_table() -> list[Workload]:
     ]
 
 
+#: W21: range filters over numeric indexes (decisions.md, 2026-12-11). The
+#: corpus's vectors and queries, each point an integer in `[0, RANGE_MAX)` and
+#: a float in `[-1, 1)`. bfb's integer filter is `gte` a value drawn from the
+#: same range, so each query keeps a uniform random share of the points (the
+#: planner sees every selectivity); its float filter is always `gte 0`, half.
+#: No ground truth is restricted to bfb's values, so the rows carry no ratio.
+W21_COLLECTION = "bench21"
+RANGE_INT_FIELD = "num"
+RANGE_FLOAT_FIELD = "score"
+RANGE_MAX = 1000
+RANGE_RATIO_POLICY = "range filter over bfb's random values; no filtered ground truth, no recall join"
+
+
+def range_table() -> list[Workload]:
+    """W21: an integer range at one client and saturating, a float range
+    saturating."""
+    coll = W21_COLLECTION
+    int_source = f"{{ type: random, min: 0, max: {RANGE_MAX} }}"
+    float_source = "{ type: random, min: -1, max: 1 }"
+    upload = FeatureSpec("range", "upload", coll, (
+        "  fields:\n"
+        f"    - name: {RANGE_INT_FIELD}\n"
+        "      type: integer\n"
+        f"      source: {int_source}\n"
+        f"    - name: {RANGE_FLOAT_FIELD}\n"
+        "      type: float\n"
+        f"      source: {float_source}\n"), corpus_vectors=True)
+
+    def search(field: str, kind: str, source: str) -> FeatureSpec:
+        return FeatureSpec("range", "search", coll, (
+            "  - kind: dense\n"
+            f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
+            "    filters:\n"
+            f"      - name: {field}\n"
+            f"        type: {kind}\n"
+            f"        source: {source}\n"))
+
+    int_search = search(RANGE_INT_FIELD, "integer", int_source)
+
+    def row(wid: str, what: str, spec: FeatureSpec, client: tuple) -> Workload:
+        return Workload(wid, f"range: {what}", flags("-n", QUERIES, "--search-limit", 10, *client),
+                        query_collection=coll, ratio_policy=RANGE_RATIO_POLICY,
+                        needs_payload_index=True, feature=spec)
+
+    return [
+        Workload("W21-upload", f"range: {feature_n():,} corpus vectors with a random integer "
+                               f"in [0, {RANGE_MAX}) and float in [-1, 1), both indexed",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        row("W21", "integer gte a random value (uniform selectivity), single client",
+            int_search, ("-p", 1)),
+        row("W21-sat", "integer gte a random value (uniform selectivity), saturating",
+            int_search, SATURATING_CLIENT),
+        row("W21-float-sat", "float gte 0 (half the points), saturating",
+            search(RANGE_FLOAT_FIELD, "float", float_source), SATURATING_CLIENT),
+    ]
+
+
 #: Each feature's rows, by its `FEATURES` name.
 FEATURE_TABLES = {
     "sparse": sparse_table,
     "tenants": tenants_table,
     "hybrid": hybrid_table,
     "multivector": multivector_table,
+    "range": range_table,
 }
 
 

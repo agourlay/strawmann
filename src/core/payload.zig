@@ -1219,6 +1219,15 @@ pub const Field = struct {
     points: usize = 0,
     /// The store's capacity, which a dense posting's bitset spans.
     capacity: usize = 0,
+    /// An integer field's range index: its values as `f64`, sorted, Qdrant's
+    /// integer index with `range: true` (`NumericIndex<IntPayloadType>`). A
+    /// range compares an integer as `f64` (`valueMatchesAt`), so the entries
+    /// are exactly what a range admits from the field's integers.
+    int_sorted: FloatIndex = .{},
+    /// A `double_value` was written on this integer field. The index holds
+    /// no doubles and a range admits them, so from then on a range on the
+    /// field is read from the blobs, the index never missing a point.
+    int_has_double: bool = false,
 
     /// The one index a field holds, by its kind.
     pub const Index = union(Kind) {
@@ -1269,6 +1278,7 @@ pub const Field = struct {
                 var ii = m.iterator();
                 while (ii.next()) |e| e.value_ptr.deinit(alloc);
                 m.deinit(alloc);
+                self.int_sorted.deinit(alloc);
             },
             .float => |*fi| fi.deinit(alloc),
             .datetime => |*di| di.sorted.deinit(alloc),
@@ -1441,6 +1451,7 @@ pub const Field = struct {
         if (wt != .fixed64) return r.skip(wt);
         const v = try r.double();
         if (self.index == .float) try self.addFloat(alloc, offset, v);
+        if (self.index == .integer and !std.math.isNan(v)) self.int_has_double = true;
     }
 
     fn addFloat(self: *Field, alloc: std.mem.Allocator, offset: u32, v: f64) IndexError!void {
@@ -1453,6 +1464,7 @@ pub const Field = struct {
         const gop = try self.index.integer.getOrPut(alloc, v);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         try gop.value_ptr.append(alloc, offset, self.capacity);
+        try self.int_sorted.add(alloc, @floatFromInt(v), offset);
         self.points += 1;
     }
 };
@@ -2000,13 +2012,15 @@ pub const Store = struct {
                 }
                 return n;
             },
-            // Only a float field answers a range. An integer field's
-            // postings hold no `double_value`, which a range admits, so
-            // reading a range from them could miss points (the module doc:
-            // the index may over-approximate, never miss); the blobs decide.
-            .range => |r| {
-                if (f.index != .float) return null;
-                return f.index.float.count(r);
+            // A float field answers a range, and an integer field from its
+            // sorted copy until a `double_value` reaches it: that index holds
+            // no doubles, which a range admits, so reading a range from it
+            // then could miss points (the module doc: the index may
+            // over-approximate, never miss); the blobs decide.
+            .range => |r| switch (f.index) {
+                .float => |*fi| return fi.count(r),
+                .integer => return if (f.int_has_double) null else f.int_sorted.count(r),
+                else => return null,
             },
             .datetime => |r| {
                 if (f.index != .datetime) return null;
@@ -2051,6 +2065,7 @@ pub const Store = struct {
         @memset(bits[0..words], 0);
         switch (pick.f.index) {
             .float => |*fi| fi.admitRange(pick.c.match.range, self, filter, bits, bound, trusted),
+            .integer => if (pick.c.match == .range) pick.f.int_sorted.admitRange(pick.c.match.range, self, filter, bits, bound, trusted),
             .datetime => |*di| {
                 // Keys stand for instants exactly only without a leap second
                 // (`DatetimeIndex`); otherwise every entry is verified.
@@ -3094,7 +3109,7 @@ test "a datetime range matches parsed strings and any list element, never a numb
     try testing.expect(store.select(&se, &bits, 8) == null);
 }
 
-test "a range on an integer field is not read from its postings, and a float field answers it" {
+test "a range on an integer field holding a double is read from the blobs, and a float field answers it" {
     var store = try Store.init(testing.allocator, 4);
     defer store.deinit(testing.allocator);
     try store.createIndex(testing.allocator, "n", .integer, 0);
@@ -3126,6 +3141,46 @@ test "a range on an integer field is not read from its postings, and a float fie
     try testing.expectEqual(Kind.float, store.field("f").?.kind());
     try testing.expectEqual(@as(u32, 3), Kind.float.schemaType());
     try testing.expectEqual(Kind.float, Kind.fromFieldType(2).?);
+}
+
+test "an integer field answers a range from its sorted values, as the blobs do" {
+    const n = 3000;
+    var store = try Store.init(testing.allocator, n);
+    defer store.deinit(testing.allocator);
+    var prng = std.Random.DefaultPrng.init(0x1a7e);
+    const rnd = prng.random();
+    var e: [64]u8 = undefined;
+    var m: [128]u8 = undefined;
+    // Half the points before the index (the backfill), half after; some
+    // overwritten, so stale entries exist and are verified away.
+    for (0..n) |i| {
+        if (i == n / 2) try store.createIndex(testing.allocator, "n", .integer, i);
+        const v: i64 = rnd.intRangeLessThan(i64, -50, 150);
+        try store.set(testing.allocator, @intCast(i), mapBytes(&m, &.{entryBytes(&e, "n", value_integer, v)}), 3);
+    }
+    for (0..200) |_| {
+        const i = rnd.uintLessThan(u32, n);
+        const v: i64 = rnd.intRangeLessThan(i64, -50, 150);
+        try store.set(testing.allocator, i, mapBytes(&m, &.{entryBytes(&e, "n", value_integer, v)}), 3);
+    }
+    var bits: [(n + 63) / 64]u64 = undefined;
+    for (0..50) |_| {
+        const lo: f64 = @floatFromInt(rnd.intRangeLessThan(i64, -60, 160));
+        const r = if (rnd.boolean())
+            Range.fromBounds(null, null, lo, null)
+        else
+            Range.fromBounds(lo + 20.5, lo, null, null);
+        const f = rangeFilter("n", r);
+        const sel = store.select(&f, &bits, n).?;
+        var want: usize = 0;
+        for (0..n) |i| {
+            const in = store.matches(@intCast(i), &f);
+            if (in) want += 1;
+            try testing.expectEqual(in, bits[i / 64] & (@as(u64, 1) << @intCast(i % 64)) != 0);
+        }
+        try testing.expectEqual(want, sel.count);
+    }
+    try testing.expect(!store.field("n").?.int_has_double);
 }
 
 /// The float index against two references: a scan of the blobs (what an

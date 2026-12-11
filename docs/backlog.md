@@ -249,6 +249,10 @@ Ranked by what a wrong or missing number costs.
   `FEATURES=multivector` on any corpus. strawmANN scores MaxSim with one dot
   product per pair and no batching across a point's sub-vectors; Qdrant's
   per-pair scorer is the comparison, and its multivector build cost too.
+- **Run W21 (range) on a night.** Built 2026-12-11 (decisions.md, "An
+  integer index answers range filters"), unmeasured: `FEATURES=range` on any
+  vector corpus. The integer row spans every selectivity, so it is the
+  planner's comparison as much as the index's.
 - **Give W18 (tenants) a recall join.** Its rows carry no ratio: bfb's
   tenants are random and no ground truth is restricted to one. W12's graded
   ground truth (`recall.py`, restricted per keyword) is the route, if bfb's

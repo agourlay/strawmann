@@ -2940,3 +2940,33 @@ The fifth of the ten features put in scope on 2026-12-11.
   needs `--connections 64` on the engine, as `fullrun` starts it: at the
   default 16 bfb's client was refused a connection and reported only
   "transport error".
+
+## An integer index answers range filters, decided 2026-12-11
+
+The sixth of the ten features put in scope on 2026-12-11.
+
+- **What Qdrant does.** An integer field index is a value map (`lookup`)
+  and a sorted numeric index (`range`), both on by default
+  (`IntegerIndexParams`); a range condition on the field is answered from the
+  numeric index, as a float field's is. Integers are compared to a range's
+  bounds as `f64`.
+- **What strawmANN did.** A range was read from an index only on a float
+  field. An integer field's postings are per value, so a range on it read
+  every point's payload, a plain scan of the blobs whatever the selectivity.
+- **What strawmANN does.** An integer field keeps a sorted copy of its
+  values as `f64` beside its postings (`Field.int_sorted`, the float index's
+  `SortedIndex`), and a range on it is answered from that copy, verified as
+  a float field's is. A `double_value` on an integer field, which the copy
+  does not hold and a range admits, sends that field's ranges back to the
+  blobs for good (`int_has_double`), so the index never misses a point.
+  `IntegerIndexParams` stay accepted and ignored: `range: false` still
+  builds the copy, `lookup: false` the postings.
+- **The harness.** `FEATURES=range` adds W21: the corpus's vectors and
+  queries, each point a random integer in `[0, 1000)` and float in `[-1, 1)`,
+  both indexed. bfb's integer filter is `gte` a value drawn from the same
+  range, so each query keeps a uniform random share of the points and the
+  planner meets every selectivity; its float filter is always `gte 0`, half
+  the points. Rows: integer at `-p 1` and saturating, float saturating. No
+  ground truth is restricted to bfb's values, so they carry a
+  `ratio_policy`. Smoke-tested 2026-12-11 at 20,000 sift1m points on both
+  engines.
