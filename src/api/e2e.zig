@@ -10,6 +10,7 @@ const api = @import("handlers.zig");
 const dist = @import("../dist/dist.zig");
 const core = @import("../core/core.zig");
 const build_options = @import("build_options");
+const sysinfo = @import("../sysinfo.zig");
 const h2 = strawmann_net.h2;
 const grpc = strawmann_net.grpc;
 const server = strawmann_net.server;
@@ -2227,10 +2228,14 @@ fn getInfo(c: *Client, name: []const u8, rb: []u8, ob: []u8) !Info {
 
 /// Poll `Collections/Get` the way bfb's `wait_index` does, until Green three
 /// times in a row. Returns the number of polls it took.
+/// Polls until three infos in a row report green, for up to two minutes.
+/// Bounded by time rather than by a count of back-to-back polls: a debug
+/// build on a busy CI runner outlasted 3,000 polls (4213459's first run).
 fn waitGreen(c: *Client, name: []const u8, rb: []u8, ob: []u8) !usize {
+    const deadline = sysinfo.monotonicNs() + 120 * std.time.ns_per_s;
     var greens: usize = 0;
     var polls: usize = 0;
-    while (greens < 3 and polls < 3000) : (polls += 1) {
+    while (greens < 3 and sysinfo.monotonicNs() < deadline) : (polls += 1) {
         const info = try getInfo(c, name, rb, ob);
         if (info.status == 1) greens += 1 else greens = 0;
     }
