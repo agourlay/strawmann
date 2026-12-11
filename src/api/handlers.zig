@@ -2235,13 +2235,9 @@ fn plainFilteredSearch(selected: usize, bound: usize, ef: usize, m0: usize) bool
     return lhs < rhs;
 }
 
-/// `hnsw_config.full_scan_threshold` in points, Qdrant's integer arithmetic.
+/// `hnsw_config.full_scan_threshold` in points (`collection.fullScanThresholdPoints`).
 fn fullScanThresholdPoints(coll: *const core.Collection) usize {
-    const avg_vector_size = coll.config.dim * coll.config.datatype.elemSize();
-    // `saturating_mul`, as Qdrant's is: the value is client-supplied.
-    const kb = coll.config.hnsw_full_scan_threshold_kb;
-    const bytes: usize = if (kb > std.math.maxInt(usize) / 1024) std.math.maxInt(usize) else kb * 1024;
-    return if (avg_vector_size == 0) 1 else bytes / avg_vector_size;
+    return core.collection.fullScanThresholdPoints(coll);
 }
 
 /// The traversal width for one query: Qdrant's rule, clamped to the scratch.

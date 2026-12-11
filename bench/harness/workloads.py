@@ -1379,6 +1379,20 @@ W12_SEARCH_FLAGS = ("--acorn",) if W12_ACORN else ()
 #: for weeks against a spec that said the opposite, and the stamp carried it.
 ON_DISK_PAYLOAD = os.environ.get("ON_DISK_PAYLOAD", "false")
 
+#: Qdrant's `hnsw_config.payload_m`, the M of the links each engine adds per
+#: indexed payload value held by enough points (Qdrant's payload blocks,
+#: strawmANN's `index/payload_links.zig`). None sends nothing, and both
+#: engines take `m`, which is how Qdrant ships; 0 builds no block on either,
+#: which is the arm that says what the blocks are worth. Stamped only when
+#: set, so no run that leaves it alone moves.
+PAYLOAD_M = int(v) if (v := os.environ.get("PAYLOAD_M")) else None
+
+
+def payload_m_config() -> str:
+    """The `hnsw:` line a config-path upload sends for `PAYLOAD_M`, or ''."""
+    return f"    payload_m: {PAYLOAD_M}\n" if PAYLOAD_M is not None else ""
+
+
 #: The ceiling above which Qdrant's optimizer splits a segment, in kilobytes.
 #:
 #: `--segments 1` alone does not produce one segment. Measured on v1.19.0,
@@ -1539,6 +1553,7 @@ def collection_flags(full_scan_threshold_kb: int | None = None) -> list[str]:
                  *(("--max-segment-size", ceiling) if ceiling is not None else ()),
                  "--indexing-threshold", upload_indexing_threshold_kb(),
                  "--full-scan-threshold", full_scan_threshold_kb or FULL_SCAN_THRESHOLD_KB,
+                 *(("--hnsw-payload-m", PAYLOAD_M) if PAYLOAD_M is not None else ()),
                  "--on-disk-payload", ON_DISK_PAYLOAD)
 
 
@@ -1574,6 +1589,7 @@ def collection_settings() -> dict:
         "memory_placement": "per engine: see run.json memory_vectors_requested "
                             "and collections.json placement",
         "hnsw_m": "engine default", "hnsw_ef_construct": "engine default",
+        **({"hnsw_payload_m": PAYLOAD_M} if PAYLOAD_M is not None else {}),
         "datatype": "float32 (bfb default)",
         "hnsw_inline_storage": False,
         # Only for a text corpus, so no vector pair's stamp moves.
@@ -1830,6 +1846,7 @@ def text_upload_config(collection: str, memory: str | None = None) -> str:
         f"  on_disk_payload: {ON_DISK_PAYLOAD}\n"
         "  hnsw:\n"
         f"    full_scan_threshold: {FULL_SCAN_THRESHOLD_KB}\n"
+        + payload_m_config()
     )
     opt = ([f"    default_segment_number: {seg}"] if seg is not None else []) + (
         [f"    max_segment_size: {ceiling}"] if ceiling is not None else []) + (
@@ -1981,6 +1998,7 @@ def tests_upload_config(collection: str, memory: str | None = None) -> str:
         f"  on_disk_payload: {ON_DISK_PAYLOAD}\n"
         "  hnsw:\n"
         f"    full_scan_threshold: {W12_FULL_SCAN_THRESHOLD_KB}\n"
+        + payload_m_config() +
         "  optimizers:\n" + "".join(f"{x}\n" for x in opt) +
         "  vectors:\n"
         f"    - size: {DIM}\n"

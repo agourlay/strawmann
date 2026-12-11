@@ -98,7 +98,7 @@ Deliberately minimal.
 - **Collection**: name → one dense vector space. Named vectors: support the empty-name default plus N named spaces (bfb's `--vectors-per-point` > 1 needs this), but optimise the single-space case.
 - **Point**: external ID (u64 or u128 UUID) → internal `u32` offset, assigned densely and monotonically. Internal offsets are the currency of the entire engine; nothing below the API layer sees external IDs.
 - **Vector storage**: one contiguous, aligned array per space.
-- **Payload**: opaque, append-only blob per point, phase 2. *As built:* the map entries as they arrived on the wire, framed, in a chunk arena that never moves; a `u64` slot per point; overwrites append and repoint, so "no compaction" applies to payloads too. The keyword/integer index is a posting list per value whose entries are hints re-checked against the blob, never truth (`core/payload.zig`).
+- **Payload**: opaque, append-only blob per point, phase 2. *As built:* the map entries as they arrived on the wire, framed, in a chunk arena that never moves; a `u64` slot per point; overwrites append and repoint, so "no compaction" applies to payloads too. The keyword/integer index is a posting list per value whose entries are hints re-checked against the blob, never truth (`core/payload.zig`). Values held by at least `full_scan_threshold` points also get Qdrant's payload-block links (`index/payload_links.zig`, `payload_m`, decisions.md 2026-12-11).
 - **Deletes**: tombstone bitmap only, no compaction.
 
 Capacity is preallocated: the collection is created with a max point count derived from the first upsert rate or a config knob, `fallocate`d, and never grown mid-run. Growth policy is a benchmark artefact we choose not to pay for.

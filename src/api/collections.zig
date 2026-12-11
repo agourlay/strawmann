@@ -137,6 +137,7 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         if (p.hnsw_m == null) p.hnsw_m = h.m;
         if (p.hnsw_ef_construct == null) p.hnsw_ef_construct = h.ef_construct;
         if (p.hnsw_full_scan_threshold == null) p.hnsw_full_scan_threshold = h.full_scan_threshold;
+        if (p.hnsw_payload_m == null) p.hnsw_payload_m = h.payload_m;
         // The top-level graph placement. bfb *always* sends
         // `hnsw_config.on_disk = <--on-disk-index or false>` here
         // (`from_args.rs`: `.on_disk(args.on_disk_index.unwrap_or_default())`),
@@ -249,6 +250,13 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
             return err(req, .invalid_argument, "hnsw_config.m must be between 4 and 512");
         }
     }
+    // `payload_m` 0 builds no block (Qdrant's rule); otherwise the bounds
+    // of `m`, for the same arena reason.
+    if (p.hnsw_payload_m) |m| {
+        if (m != 0 and (m < 4 or m > 512)) {
+            return err(req, .invalid_argument, "hnsw_config.payload_m must be 0 or between 4 and 512");
+        }
+    }
     if (p.hnsw_ef_construct) |e| {
         if (e == 0 or e > 65536) {
             return err(req, .invalid_argument, "hnsw_config.ef_construct must be between 1 and 65536");
@@ -265,6 +273,7 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         .dir = ctx.engine.data_dir,
         .hnsw_m = if (p.hnsw_m) |m| @intCast(m) else 16,
         .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| @intCast(e) else 100,
+        .hnsw_payload_m = if (p.hnsw_payload_m) |m| @intCast(m) else null,
         // Absent means Qdrant's default; a u64 on the wire, saturated rather
         // than trapped on a 32-bit host.
         .hnsw_full_scan_threshold_kb = if (p.hnsw_full_scan_threshold) |t|

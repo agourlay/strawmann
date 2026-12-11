@@ -233,18 +233,13 @@ Ranked by what a wrong or missing number costs.
 
 ### To build
 
-- **Per-value links for indexed keyword fields (Qdrant's payload blocks).**
-  Answers h-and-m's W16 (1201: 0.18x to 0.38x). Its filters match a median
-  1,712 of 105,100 points (p25 200, p90 15,659) and do not follow the query:
-  in 47% of the tests matching 1,250 to 10,000 points, none of the 100 nearest
-  pass. Qdrant scans under its threshold (1,250 points at d=2048) and
-  otherwise walks a graph with extra links per keyword value
-  (`hnsw/build/payload_blocks.rs` at b4ebd966f), so it stays inside the
-  matching set. strawmANN scans up to about 1,500 to 5,000 matches and
-  two-hops the rest (27 to 35% of the tests) through rejected points: about
-  20M cycles each at ef 32 against the model's 1.6M (1117). On 1201 W16-ef32
-  costs 11.7M instructions and 6.5M cycles a query against Qdrant's 0.94M and
-  1.21M, and 6,241 KiB of demand DRAM against 921.
+- **Measure the payload blocks on W16 and W12.** Built 2026-12-11
+  (decisions.md, "Qdrant's payload blocks are built"), unmeasured. h-and-m's
+  W16 read 0.18x to 0.38x on 1201: its filters match a median 1,712 of
+  105,100 points and do not follow the query, and the two-hop walk cost 11.7M
+  instructions a query at ef 32 against Qdrant's 0.94M. The planner
+  (`handlers.filteredPlan`) was fitted without the blocks, so a `planner_ab`
+  ladder on h-and-m W16, with `PAYLOAD_M=0` as the control arm, comes first.
 - **W16's unfiltered half.** Recall@10 0.9655 against Qdrant's 0.9728 on
   laion at ef 32, measured in-process at 5ae0616; the night's recall files
   carry no per-bucket split, so 1130 only confirms the whole row (0.9702

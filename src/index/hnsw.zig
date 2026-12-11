@@ -125,6 +125,20 @@ pub const Graph = struct {
     max_level: u8 = 0,
     count: usize = 0,
 
+    /// Qdrant's payload-block links (`payload_m`), as a level-0 CSR beside
+    /// the flat array: node `n`'s are `payload_links[payload_offsets[n] ..
+    /// payload_offsets[n + 1]]`, for `n < payload_offsets.len - 1`, and none
+    /// past that. Built after the main graph by `payload_links.build`, owned
+    /// by the graph, empty when no block was built.
+    ///
+    /// Qdrant appends them to each node's own list (`merge_point_links`),
+    /// so every walk reads them. Here only a filtered walk does
+    /// (`Walk.expandPayloadLinks`): they link the points of one payload value
+    /// to each other, which is what a filter on that value needs and what an
+    /// unfiltered query does not, so its stride stays `m0`.
+    payload_offsets: []u32 = &.{},
+    payload_links: []u32 = &.{},
+
     /// Whether the build filling this graph has been asked to stop.
     pub fn cancelled(self: *const Graph) bool {
         return if (self.cancel) |c| c.load(.acquire) else false;
@@ -193,6 +207,14 @@ pub const Graph = struct {
         self.alloc.free(self.upper_neighbours);
         self.alloc.free(self.upper_offsets);
         self.alloc.free(self.node_levels);
+        self.alloc.free(self.payload_offsets);
+        self.alloc.free(self.payload_links);
+    }
+
+    /// `node`'s payload-block links (`payload_offsets`), empty when it has none.
+    pub fn payloadLinks(self: *const Graph, node: u32) []const u32 {
+        if (@as(usize, node) + 1 >= self.payload_offsets.len) return &.{};
+        return self.payload_links[self.payload_offsets[node]..self.payload_offsets[node + 1]];
     }
 
     /// §6.5: "Point *n* lives at `base + n × stride`, computed, never looked up."
@@ -469,12 +491,19 @@ pub fn Walk(comptime S: type, comptime Visited: type) type {
                     w.prefetchNextRow(&frontier, level);
                     if (w.s.prefetch) |pf| w.prefetchRows(ns, pf);
                 }
+                // A filtered walk's payload-block links: none on the upper
+                // levels, none for an unfiltered walk (`Graph.payload_offsets`).
+                const extra: []const u32 = if (comptime S.filtered)
+                    (if (filter != null and level == 0) w.graph.payloadLinks(current.id) else &.{})
+                else
+                    &.{};
                 if (comptime S.filtered) {
                     if (hop) {
-                        if (w.noneAdmitted(ns, filter.?)) {
+                        if (w.noneAdmitted(ns, filter.?) and w.noneAdmitted(extra, filter.?)) {
                             w.bridge(ns, &frontier, out, filter.?);
                         } else {
                             w.expandTwoHop(ns, level, &frontier, out, filter.?);
+                            w.expandPayloadLinks(extra, &frontier, out, filter.?);
                         }
                         continue;
                     }
@@ -490,6 +519,30 @@ pub fn Walk(comptime S: type, comptime Visited: type) type {
                         if (admits(filter, n)) out.push(c);
                     }
                 }
+                if (comptime S.filtered) {
+                    if (filter) |f| w.expandPayloadLinks(extra, &frontier, out, f);
+                }
+            }
+        }
+
+        /// A node's payload-block links, admitted ones only, as Qdrant's
+        /// filtered search takes every link (`FilteredScorer` checks the
+        /// filter before it scores). A block links the points of one payload
+        /// value to each other, so under a filter on that value the walk
+        /// stays inside the matching set instead of crossing rejected points
+        /// to reach it.
+        fn expandPayloadLinks(
+            w: Self,
+            extra: []const u32,
+            frontier: *heap.Frontier,
+            out: *heap.TopK,
+            filter: Index.Filter,
+        ) void {
+            for (extra) |n| {
+                if (w.outOfBound(n)) continue;
+                if (!filter.admits(n)) continue;
+                if (!w.vis.testAndSet(n)) continue;
+                w.consider(n, frontier, out);
             }
         }
 
@@ -1378,6 +1431,43 @@ test "a two-hop walk crosses rejected points to an admitted one more than two ho
     out = heap.TopK.init(&buf, 1);
     idx.searchFiltered(1, &scratch, &out, .{ .pred = Ctx.admits, .ctx = @ptrCast(&ctx) });
     try testing.expectEqual(@as(u32, 6), out.finish()[0].id);
+}
+
+test "a filtered walk follows payload-block links, an unfiltered one does not" {
+    // 0 (entry) - 1 - 2 on the main graph, and 3, alone on it, linked to 2
+    // only by a payload block. Higher is better; the filter admits 2 and 3.
+    const Ctx = struct {
+        pub fn score(_: *const anyopaque, node: u32) f32 {
+            return @floatFromInt(node);
+        }
+        pub fn admits(_: *const anyopaque, node: u32) bool {
+            return node == 2 or node == 3;
+        }
+    };
+    var g = try Graph.init(testing.allocator, Params.fromM(4, 8, 1), 4);
+    defer g.deinit();
+    g.count = 4;
+    g.entry_point = 0;
+    g.level0Slice(0)[0] = 1;
+    g.level0Slice(1)[0] = 0;
+    g.level0Slice(1)[1] = 2;
+    g.level0Slice(2)[0] = 1;
+    g.payload_offsets = try testing.allocator.dupe(u32, &.{ 0, 0, 0, 1, 2 });
+    g.payload_links = try testing.allocator.dupe(u32, &.{ 3, 2 });
+
+    const ctx: u8 = 0;
+    const idx = Index{ .graph = &g, .scorer = .{ .ctx = @ptrCast(&ctx), .call = Ctx.score } };
+    var scratch = try Index.Scratch.init(testing.allocator, 4, 8);
+    defer scratch.deinit(testing.allocator);
+    var buf: [1]Candidate = undefined;
+    for ([_]bool{ false, true }) |two_hop| {
+        var out = heap.TopK.init(&buf, 1);
+        idx.searchFiltered(4, &scratch, &out, .{ .pred = Ctx.admits, .ctx = @ptrCast(&ctx), .two_hop = two_hop });
+        try testing.expectEqual(@as(u32, 3), out.finish()[0].id);
+    }
+    var out = heap.TopK.init(&buf, 1);
+    idx.search(4, &scratch, &out);
+    try testing.expectEqual(@as(u32, 2), out.finish()[0].id);
 }
 
 test "searchFrom starts where it is told and ignores the entry point" {

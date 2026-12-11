@@ -5040,6 +5040,23 @@ class DatasetTestsTableTests(unittest.TestCase):
         self.assertNotIn("max_segment_size", cfg)
         self.assertNotIn("memory:", cfg)
 
+    def test_payload_m_reaches_both_upload_paths_and_the_stamp_only_when_set(self):
+        """Qdrant's payload blocks: unset, both engines take `m` and no row's
+        stamp moves; set, the flag path and the config path both send it."""
+        self.assertIsNone(self.w.PAYLOAD_M)
+        self.assertNotIn("--hnsw-payload-m", self.w.collection_flags())
+        self.assertNotIn("payload_m", self.w.tests_upload_config("bench16"))
+        self.assertNotIn("hnsw_payload_m", self.w.collection_settings())
+        before = self.w.stamp_hash(self.w.harness_stamp())
+        with mock.patch.object(self.w, "PAYLOAD_M", 0):
+            flags = self.w.collection_flags()
+            self.assertEqual(flags[flags.index("--hnsw-payload-m") + 1], "0")
+            cfg = self.w.tests_upload_config("bench16")
+            self.assertIn("  hnsw:\n    full_scan_threshold: ", cfg)
+            self.assertIn("    payload_m: 0\n  optimizers:\n", cfg)
+            self.assertEqual(self.w.collection_settings()["hnsw_payload_m"], 0)
+            self.assertNotEqual(self.w.stamp_hash(self.w.harness_stamp()), before)
+
     def test_the_search_config_reads_the_tests_and_nothing_else(self):
         cfg = self.w.tests_search_config("bench16")
         tar = self.w.paths.tests_dir("laion-small-clip")

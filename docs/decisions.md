@@ -2764,3 +2764,40 @@ user's word, so it is not bisected or reported; the control moves instead.
 - **Not done here.** The report still reads back one collection of pass 1.
   Reading every pass and every collection, and refusing a ratio whose
   collection held two graphs, is the next change.
+
+## Qdrant's payload blocks are built, decided 2026-12-11
+
+The first of ten Qdrant features the user put in scope on 2026-12-11, each
+replicated so both engines can be measured on it through bfb. Answers the
+"per-value links" item of the backlog (h-and-m W16 at 0.18x to 0.38x on 1201).
+
+- **What Qdrant does** (`hnsw/build/payload_blocks.rs`, `block.rs`,
+  `graph_layers_builder.rs` `merge_from_other` at dev 4f4580b8c). For each
+  indexed field with HNSW enabled, in name order, every keyword or integer
+  value whose postings reach `full_scan_threshold` (in points) is a block, and
+  a numeric field is cut into overlapping histogram ranges of the same size.
+  Each block is linked as its own HNSW with `payload_m` (default `m`), and its
+  links are appended to each point's own, skipping duplicates. A block larger
+  than `n / K * 4` (`K` the average level-0 links) is skipped, since the main
+  graph keeps it connected; one left with a quarter of the threshold or less
+  after deletes is dropped.
+- **What strawmANN does.** The same blocks (`payload.Store.forEachPayloadBlock`),
+  each linked by the bulk builder over its own id space
+  (`index/payload_links.zig`), level 0 only, merged into a CSR beside the flat
+  level-0 array (`hnsw.Graph.payload_offsets`). Only a filtered walk reads them
+  (`Walk.expandPayloadLinks`, admitted points only, as Qdrant's filtered
+  scorer); an unfiltered query keeps its `m0` stride. `payload_m` is decoded
+  (`HnswConfigDiff` field 6, 0 builds none) where it used to be accepted and
+  ignored.
+- **Not replicated.** Datetime and geo blocks; Qdrant's skip of a later
+  field's block the graph already connects (`BlockSkip::IfConnected`, a
+  sampled connectivity test), so strawmANN may link more blocks than Qdrant
+  does; block links on the upper levels; links for points the drainer adds
+  after the build. The planner (`handlers.filteredPlan`) is unchanged and was
+  fitted without them, so its crossover is the next thing a W16 or W12 night
+  measures.
+- **The harness.** `PAYLOAD_M` sends `--hnsw-payload-m` on the flag path and
+  `hnsw.payload_m` on the config path to both engines, and is stamped only
+  when set: unset, both engines build blocks with `m`, as Qdrant ships, and no
+  stamp moves. `PAYLOAD_M=0` is the arm that says what the blocks are worth on
+  either engine. strawmANN's build logs `index: payload blocks=...`.

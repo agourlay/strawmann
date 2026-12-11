@@ -1698,6 +1698,7 @@ pub const VectorParams = struct {
     hnsw_m: ?u64 = null,
     hnsw_ef_construct: ?u64 = null,
     hnsw_full_scan_threshold: ?u64 = null,
+    hnsw_payload_m: ?u64 = null,
     hnsw_placement_requested: bool = false,
     quantization_raw: ?[]const u8 = null,
 
@@ -1714,6 +1715,7 @@ pub const VectorParams = struct {
                     out.hnsw_m = h.m;
                     out.hnsw_ef_construct = h.ef_construct;
                     out.hnsw_full_scan_threshold = h.full_scan_threshold;
+                    out.hnsw_payload_m = h.payload_m;
                     out.hnsw_placement_requested = h.placementRequested();
                 },
                 4 => out.quantization_raw = try r.bytes(),
@@ -1732,6 +1734,9 @@ pub const HnswConfigDiff = struct {
     m: ?u64 = null, // 1
     ef_construct: ?u64 = null, // 2
     full_scan_threshold: ?u64 = null, // 3
+    /// `optional uint64 payload_m = 6`: M of the payload-block links
+    /// (`index/payload_links.zig`); absent means `m`, as in Qdrant.
+    payload_m: ?u64 = null, // 6
     /// `bool on_disk = 5 [deprecated]` and `Memory memory = 8`: where the graph
     /// itself lives. Decoded so a request that asks for it can be refused by
     /// name; strawmANN's graph is always pinned. §1's rule is that a construct
@@ -1758,6 +1763,7 @@ pub const HnswConfigDiff = struct {
                 2 => out.ef_construct = try r.varint(),
                 3 => out.full_scan_threshold = try r.varint(),
                 5 => out.on_disk = try r.boolean(),
+                6 => out.payload_m = try r.varint(),
                 8 => out.memory = @bitCast(try r.varint32()),
                 // Accepted and inert, each for a stated reason rather than by
                 // default (§1's rule is that a knob we do not honour must not
@@ -1766,9 +1772,6 @@ pub const HnswConfigDiff = struct {
                 //     which is `--build-threads` here (a server flag, not a
                 //     per-collection one) and does not change what a query
                 //     returns;
-                //   6 `payload_m`: M for the extra links Qdrant builds per
-                //     indexed payload value; filtered search here plans over
-                //     the one graph and builds no such links;
                 //   7 `inline_storage`: whether vectors are stored inline
                 //     with the links, a graph layout knob, and §6.5 fixes the
                 //     layout.

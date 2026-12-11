@@ -29,6 +29,7 @@ const storage = @import("storage.zig");
 const heap = @import("../index/heap.zig");
 const hnsw = @import("../index/hnsw.zig");
 const build_hnsw = @import("../index/build.zig");
+const payload_links = @import("../index/payload_links.zig");
 const build_options = @import("build_options");
 const scroll_mod = @import("scroll.zig");
 const quantized = @import("quantized.zig");
@@ -108,6 +109,9 @@ pub const Config = struct {
     /// §6.5 / §12: `hnsw_config { m, ef_construct, full_scan_threshold }`.
     hnsw_m: usize = 16,
     hnsw_ef_construct: usize = 100,
+    /// Qdrant's `HnswConfigDiff.payload_m`: M of the payload-block links
+    /// (`buildPayloadLinks`). Null means `hnsw_m`, 0 builds none.
+    hnsw_payload_m: ?usize = null,
     /// Qdrant's `HnswConfigDiff.full_scan_threshold`, in kilobytes of vector
     /// storage: below it Qdrant 1.19 answers unfiltered queries with a plain
     /// scan instead of the graph. Applied at the API layer
@@ -2184,6 +2188,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
             );
         },
     }
+    try buildPayloadLinks(coll, g, scorer, n, threads);
     // Free any previous graph only after the new one is ready, so a concurrent
     // search never observes a freed pointer.
     const old = coll.graph;
@@ -2285,6 +2290,75 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // rebuild retries, so this is best-effort by design and never blocks the
     // build on a reader.
     _ = reclaimRetired(coll);
+}
+
+/// `hnsw_config.full_scan_threshold` in points, Qdrant's integer arithmetic
+/// (`HnswGraphConfig`: kilobytes over the vector's bytes).
+pub fn fullScanThresholdPoints(coll: *const Collection) usize {
+    const avg_vector_size = coll.config.dim * coll.config.datatype.elemSize();
+    // `saturating_mul`, as Qdrant's is: the value is client-supplied.
+    const kb = coll.config.hnsw_full_scan_threshold_kb;
+    const bytes: usize = if (kb > std.math.maxInt(usize) / 1024) std.math.maxInt(usize) else kb * 1024;
+    return if (avg_vector_size == 0) 1 else bytes / avg_vector_size;
+}
+
+/// The largest payload block worth linking in a graph of `n` points with
+/// `g`'s level-0 links: Qdrant's `max_block_size`, `n / K * 4` for `K` the
+/// average links per point, since a block larger than the graph's
+/// percolation point stays connected through the main graph.
+fn maxPayloadBlock(g: *const hnsw.Graph, n: usize) usize {
+    var links: usize = 0;
+    for (g.level0[0 .. n * g.params.m0]) |l| {
+        if (l != hnsw.empty_neighbour) links += 1;
+    }
+    const k = @max(links / @max(n, 1), 1);
+    return n / k * 4;
+}
+
+/// Qdrant's payload blocks over `g`'s first `n` points
+/// (`index/payload_links.zig`), from the indexed payload fields as they stand
+/// (`payload.Store.forEachPayloadBlock`), with `payload_m` (default `m`;
+/// 0 builds none). Tombstoned points are left out of every block.
+fn buildPayloadLinks(coll: *Collection, g: *hnsw.Graph, scorer: build_hnsw.Scorer, n: usize, threads: usize) !void {
+    const pm = coll.config.hnsw_payload_m orelse coll.config.hnsw_m;
+    if (pm == 0 or coll.payload.fields.items.len == 0) return;
+    const started_ns = monotonicNs();
+    const Sink = struct {
+        coll: *Collection,
+        scorer: build_hnsw.Scorer,
+        params: hnsw.Params,
+        threads: usize,
+        n: usize,
+        live: std.ArrayList(u32) = .empty,
+        collector: payload_links.Collector = .{},
+
+        pub fn block(self: *@This(), points: []const u32) !void {
+            self.live.clearRetainingCapacity();
+            for (points) |p| {
+                if (p < self.n and !self.coll.deleted.isSet(p)) try self.live.append(self.coll.alloc, p);
+            }
+            try self.collector.linkBlock(self.coll.alloc, self.scorer, self.live.items, self.params, self.threads, &self.coll.drop_requested);
+        }
+    };
+    var sink = Sink{
+        .coll = coll,
+        .scorer = scorer,
+        .params = hnsw.Params.fromM(pm, coll.config.hnsw_ef_construct, coll.config.seed),
+        .threads = threads,
+        .n = n,
+    };
+    defer sink.live.deinit(coll.alloc);
+    defer sink.collector.deinit(coll.alloc);
+    {
+        coll.payload.lockFields();
+        defer coll.payload.unlockFields();
+        try coll.payload.forEachPayloadBlock(coll.alloc, fullScanThresholdPoints(coll), maxPayloadBlock(g, n), &sink);
+    }
+    const kept = try sink.collector.finish(g, n);
+    if (log_rebuilds) index_log.print(
+        "index: payload blocks={d} points={d} links={d} payload_m={d} ms={d}\n",
+        .{ sink.collector.blocks, sink.collector.points, kept, pm, (monotonicNs() -| started_ns) / std.time.ns_per_ms },
+    );
 }
 
 /// What `buildQuantStore` hands the builder: the collection, plus one row of
@@ -3448,6 +3522,54 @@ test "a query that cannot join the open group falls through instead of waiting" 
     try testing.expectEqual(@as(u32, 1), st.done.load(.acquire));
     try testing.expectEqual(@as(u32, 0), st.mismatches.load(.acquire));
     try testing.expectEqual(@as(u32, 2), st.largest.load(.acquire));
+}
+
+test "a build links payload blocks for an indexed value past the threshold, unless payload_m is 0" {
+    const dim = 8;
+    const n = 2000;
+    var prng = std.Random.DefaultPrng.init(0xb10c);
+    const rnd = prng.random();
+    for ([_]?usize{ null, 0 }) |pm| {
+        var c = try makeCollection(dim, .euclid, n + 16);
+        defer c.deinit();
+        c.config.hnsw_payload_m = pm;
+        // 32 bytes a vector: 1 KB is 32 points. Forty values of 50 points
+        // each are blocks, under the percolation cap (`maxPayloadBlock`,
+        // about 400 points here); "rare" (8 points) is not.
+        c.config.hnsw_full_scan_threshold_kb = 1;
+        var ebuf: [64]u8 = undefined;
+        var nbuf: [8]u8 = undefined;
+        var v: [dim]f32 = undefined;
+        for (0..n + 8) |i| {
+            for (&v) |*x| x.* = rnd.floatNorm(f32);
+            var w = wire.Writer.init(&ebuf);
+            const entry = try w.beginNested(3, 2);
+            try w.writeStringField(1, "k");
+            const val = try w.beginNested(2, 2);
+            const kw = if (i >= n) "rare" else try std.mem.print(&nbuf, "v{d}", .{i % 40});
+            try w.writeStringField(payload_mod.value_string, kw);
+            try w.endNested(val);
+            try w.endNested(entry);
+            _ = try c.upsertWithPayload(.{ .num = i }, &v, w.written(), 3);
+        }
+        try c.createPayloadIndex("k", .keyword);
+        try buildIndex(&c, .serial, 1);
+        const g = publishedGraph(&c).?;
+        if (pm == null) {
+            var links: usize = 0;
+            for (0..n) |i| {
+                for (g.payloadLinks(@intCast(i))) |l| {
+                    // A block's links stay inside its value.
+                    try testing.expect(l < n and l % 40 == i % 40);
+                    links += 1;
+                }
+            }
+            try testing.expect(links > 0);
+            for (n..n + 8) |i| try testing.expectEqual(@as(usize, 0), g.payloadLinks(@intCast(i)).len);
+        } else {
+            try testing.expectEqual(@as(usize, 0), g.payload_links.len);
+        }
+    }
 }
 
 test "a quantized build searches on codes, SQ8 choosing its edges on fp32, and the SQ8 code score is sound" {
