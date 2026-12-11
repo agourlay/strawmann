@@ -5644,3 +5644,38 @@ class FeatureTableTests(unittest.TestCase):
             if self.w.two_phase_upload():
                 self.assertEqual(self.w.final_indexing_threshold_kb(row),
                                  self.w.INDEXING_THRESHOLD_KB)
+
+    def test_tenant_rows_two_collections_and_no_ratio(self):
+        with self.features("tenants"):
+            t = self.w.by_id()
+            groups = self.w.feature_groups()
+            self.assertEqual([c for _, c in groups], ["bench18", "bench18g"])
+            self.assertEqual(groups[0][0], ["W18-upload", "W18", "W18-sat"])
+            for wid in ("W18", "W18-sat", "W18-global", "W18-global-sat"):
+                self.assertEqual(t[wid].ratio_policy, self.w.TENANT_RATIO_POLICY)
+                self.assertTrue(t[wid].needs_payload_index)
+
+    def test_tenant_upload_is_qdrants_multitenant_setting_over_the_corpus(self):
+        out = Path(self.tmp.name)
+        with self.features("tenants"):
+            t = self.w.by_id()
+            cmd = [str(a) for a in self.w.command_for(t["W18-upload"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn(f"    full_scan_threshold: {self.w.FULL_SCAN_THRESHOLD_KB}\n"
+                          "    m: 0\n    payload_m: 16\n", cfg)
+            self.assertIn(f"    - size: {self.w.DIM}\n      distance: {self.w.METRIC.lower()}\n"
+                          f"      source: {{ type: file, path: {self.w.corpus()}, "
+                          "strategy: from-start }\n", cfg)
+            self.assertIn("      is_tenant: true\n", cfg)
+            cmd = [str(a) for a in self.w.command_for(t["W18-global-upload"], "http://h:6334", out, [])]
+            self.assertIn("    m: 16\n", Path(cmd[cmd.index("--file") + 1]).read_text())
+            # PAYLOAD_M does not override the feature's own graph settings.
+            with mock.patch.object(self.w, "PAYLOAD_M", 0):
+                cmd = [str(a) for a in self.w.command_for(t["W18-upload"], "http://h:6334", out, [])]
+                cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+                self.assertEqual(cfg.count("payload_m"), 1)
+            cmd = [str(a) for a in self.w.command_for(t["W18"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn(f"path: {self.w.corpus_queries()}, strategy: from-start", cfg)
+            self.assertIn("      - name: tenant\n        type: keyword\n"
+                          "        source: { type: random, cardinality: 100 }\n", cfg)

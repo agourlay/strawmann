@@ -285,9 +285,11 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     // arena; at M=2 the expected upper-level usage exceeds what is allocated.
     // Both are reachable from a client-supplied `hnsw_config`, and the only
     // guard downstream is an assert that vanishes in ReleaseFast.
+    // 0 builds no main graph, Qdrant's multitenant setting: the payload
+    // blocks (`payload_m`) are the only links.
     if (p.hnsw_m) |m| {
-        if (m < 4 or m > 512) {
-            return err(req, .invalid_argument, "hnsw_config.m must be between 4 and 512");
+        if (m != 0 and (m < 4 or m > 512)) {
+            return err(req, .invalid_argument, "hnsw_config.m must be 0 or between 4 and 512");
         }
     }
     // `payload_m` 0 builds no block (Qdrant's rule); otherwise the bounds

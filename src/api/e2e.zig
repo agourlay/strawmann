@@ -5849,3 +5849,92 @@ test "e2e: a named sparse vector beside the dense one, searched exactly, with Qd
         try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
     }
 }
+
+test "e2e: m 0 with payload_m, Qdrant's multitenant setting: unfiltered scans, a tenant walks its own block" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 16]u8 = undefined;
+    var out: [1 << 16]u8 = undefined;
+    const dim = 4;
+    {
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, "mt");
+        const hc = try w.beginNested(4, 2); // hnsw_config
+        try w.writeVarintFieldAlways(1, 0); // m
+        try w.writeVarintField(3, 10); // full_scan_threshold, KB: 640 points at d=4
+        try w.writeVarintField(6, 16); // payload_m
+        try w.endNested(hc);
+        const vc = try w.beginNested(10, 2);
+        const vp = try w.beginNested(1, 2);
+        try w.writeVarintField(1, dim);
+        try w.writeVarintField(2, 3); // euclid
+        try w.endNested(vp);
+        try w.endNested(vc);
+        const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    // Two tenants of 1,000, past the threshold; `a` is the tenant.
+    var prng = std.Random.DefaultPrng.init(0x7e4b);
+    const rnd = prng.random();
+    const n = 2000;
+    var stored: [n][dim]f32 = undefined;
+    var i: usize = 0;
+    while (i < n) : (i += 100) {
+        var ids: [100]u64 = undefined;
+        var vecs: [100][]const f32 = undefined;
+        var kws: [100][]const u8 = undefined;
+        var ints: [100]i64 = undefined;
+        for (0..100) |j| {
+            ids[j] = i + j;
+            for (&stored[i + j]) |*x| x.* = rnd.floatNorm(f32);
+            vecs[j] = &stored[i + j];
+            kws[j] = if ((i + j) % 2 == 0) "even" else "odd";
+            ints[j] = 0;
+        }
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertWithPayload(&req_buf, "mt", &ids, &vecs, &kws, &ints), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    {
+        const resp = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "mt", "a", 0), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    // Two serially linked blocks of 1,000 outlast `waitGreen`'s polls in a
+    // debug build: poll in rounds, 50 ms apart, for up to a minute.
+    var rounds: usize = 0;
+    while (true) : (rounds += 1) {
+        if (waitGreen(&c, "mt", &req_buf, &out)) |_| break else |e| if (rounds == 1200) return e;
+        var ts = linux.timespec{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+
+    var ids: [10]u64 = undefined;
+    var scores: [10]f32 = undefined;
+    var exact_ids: [10]u64 = undefined;
+    var exact_scores: [10]f32 = undefined;
+    var hits: usize = 0;
+    for (0..10) |qi| {
+        var q: [dim]f32 = undefined;
+        for (&q) |*x| x.* = rnd.floatNorm(f32);
+        // Unfiltered: nothing to walk, so the answer is the exact one.
+        {
+            const a = try c.call("/qdrant.Points/QueryBatch", try buildFilteredQuery(&req_buf, "mt", &q, .{}), &out);
+            try testing.expectEqual(@as(usize, 10), try readFirstBatch(a.body, &ids, &scores));
+            const b = try c.call("/qdrant.Points/QueryBatch", try buildFilteredQuery(&req_buf, "mt", &q, .{ .exact = true }), &out);
+            _ = try readFirstBatch(b.body, &exact_ids, &exact_scores);
+            try testing.expectEqualSlices(u64, &exact_ids, &ids);
+        }
+        // A tenant: its own points, found by the block walk.
+        const kw: []const u8 = if (qi % 2 == 0) "even" else "odd";
+        const a = try c.call("/qdrant.Points/QueryBatch", try buildFilteredQuery(&req_buf, "mt", &q, .{ .hnsw_ef = 64, .filter = .{ .keyword = kw } }), &out);
+        try testing.expectEqual(@as(usize, 10), try readFirstBatch(a.body, &ids, &scores));
+        const b = try c.call("/qdrant.Points/QueryBatch", try buildFilteredQuery(&req_buf, "mt", &q, .{ .exact = true, .filter = .{ .keyword = kw } }), &out);
+        _ = try readFirstBatch(b.body, &exact_ids, &exact_scores);
+        for (ids) |id| try testing.expectEqual(qi % 2, id % 2);
+        for (exact_ids) |want| {
+            if (std.mem.indexOfScalar(u64, &ids, want) != null) hits += 1;
+        }
+    }
+    try testing.expect(hits >= 95);
+}

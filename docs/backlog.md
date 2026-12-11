@@ -244,6 +244,10 @@ Ranked by what a wrong or missing number costs.
   vectors are served"), unmeasured: `FEATURES=sparse` on any vector corpus.
   strawmANN scores term at a time with no pruning; Qdrant's posting-list
   iteration is the comparison.
+- **Give W18 (tenants) a recall join.** Its rows carry no ratio: bfb's
+  tenants are random and no ground truth is restricted to one. W12's graded
+  ground truth (`recall.py`, restricted per keyword) is the route, if bfb's
+  keyword draw per point can be reproduced offline.
 - **W16's unfiltered half.** Recall@10 0.9655 against Qdrant's 0.9728 on
   laion at ef 32, measured in-process at 5ae0616; the night's recall files
   carry no per-bucket split, so 1130 only confirms the whole row (0.9702

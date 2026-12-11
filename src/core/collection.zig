@@ -2196,7 +2196,13 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // SAFETY: read only through the scorer `bind` returns, which it initialises first.
     var code_scorer: CodeScorer = undefined;
     const scorer = (if (pending) |*st| code_scorer.bind(coll, st) else null) orelse scorerFor(coll);
-    switch (mode) {
+    // `m: 0` builds no main graph (Qdrant's multitenant setting): every
+    // point is a node with no links, and the payload blocks below are the
+    // only edges.
+    if (coll.config.hnsw_m == 0) {
+        g.count = n;
+        g.entry_point = 0;
+    } else switch (mode) {
         .serial => {
             var b = try build_hnsw.Builder.init(coll.alloc, g, scorer);
             defer b.deinit(coll.alloc);
@@ -2336,6 +2342,9 @@ pub fn fullScanThresholdPoints(coll: *const Collection) usize {
 /// average links per point, since a block larger than the graph's
 /// percolation point stays connected through the main graph.
 fn maxPayloadBlock(g: *const hnsw.Graph, n: usize) usize {
+    // Without a main graph nothing else connects a block: Qdrant builds
+    // every one (`max_block_size`, `has_main_graph`).
+    if (g.params.m0 == 0) return std.math.maxInt(usize);
     var links: usize = 0;
     for (g.level0[0 .. n * g.params.m0]) |l| {
         if (l != hnsw.empty_neighbour) links += 1;
@@ -2493,6 +2502,9 @@ fn publishQuantStore(coll: *Collection, store_in: quantized.Store) !void {
 /// narration. A failure to allocate is not a failure to build: it prints
 /// nothing and returns.
 fn logGraphQuality(alloc: std.mem.Allocator, graph: *const hnsw.Graph) void {
+    // No main graph (`m: 0`) has nothing to reach: its only links are the
+    // payload blocks', and `reachability` reads level 0, which it lacks.
+    if (graph.params.m0 == 0) return;
     const r = build_hnsw.reachability(alloc, graph) catch return;
     // `seed` is on this line because nothing else in a run records it. §8.7
     // asks for it in `meta.json`; this is what lets a *run* carry it too. It
@@ -2805,6 +2817,10 @@ pub fn drainTail(coll: *Collection, threads: usize) void {
 
 /// One chunk of `drainTail`; false when there is nothing to do or it must stop.
 fn drainChunk(coll: *Collection, threads: usize) bool {
+    // No main graph to link into (`m: 0`): appended points stay in the
+    // scanned tail until a rebuild links their payload blocks, as Qdrant's
+    // stay in its unindexed appendable segment.
+    if (coll.config.hnsw_m == 0) return false;
     coll.index_writer.lock();
     defer coll.index_writer.unlock();
     if (coll.drop_requested.load(.acquire)) return false;
@@ -3599,6 +3615,90 @@ test "a build links payload blocks for an indexed value past the threshold, unle
             try testing.expectEqual(@as(usize, 0), g.payload_links.len);
         }
     }
+}
+
+test "m 0 builds no main graph, links each tenant as its own, and a tenant's walk finds its neighbours" {
+    const dim = 8;
+    const n = 2000;
+    const tenants = 4;
+    var prng = std.Random.DefaultPrng.init(0x7e4a);
+    const rnd = prng.random();
+    var c = try makeCollection(dim, .euclid, n);
+    defer c.deinit();
+    c.config.hnsw_m = 0;
+    c.config.hnsw_payload_m = 16;
+    c.config.hnsw_full_scan_threshold_kb = 1; // 32 points: every tenant is a block
+    var ebuf: [64]u8 = undefined;
+    var nbuf: [8]u8 = undefined;
+    var v: [dim]f32 = undefined;
+    for (0..n) |i| {
+        for (&v) |*x| x.* = rnd.floatNorm(f32);
+        var w = wire.Writer.init(&ebuf);
+        const entry = try w.beginNested(3, 2);
+        try w.writeStringField(1, "tenant");
+        const val = try w.beginNested(2, 2);
+        try w.writeStringField(payload_mod.value_string, try std.mem.print(&nbuf, "t{d}", .{i % tenants}));
+        try w.endNested(val);
+        try w.endNested(entry);
+        _ = try c.upsertWithPayload(.{ .num = i }, &v, w.written(), 3);
+    }
+    try c.createPayloadIndex("tenant", .keyword);
+    try buildIndex(&c, .parallel, 2);
+    const g = publishedGraph(&c).?;
+    try testing.expectEqual(@as(usize, 0), g.level0.len);
+    try testing.expectEqual(@as(usize, n), g.count);
+    // A tenant of 500 is past the percolation cap a main graph would set
+    // (`maxPayloadBlock`), and is linked all the same.
+    for (0..n) |i| {
+        const links = g.payloadLinks(@intCast(i));
+        try testing.expect(links.len > 0);
+        for (links) |l| try testing.expectEqual(i % tenants, l % tenants);
+    }
+    // The drainer links nothing into a graph with no stride, and the build's
+    // quality line, which reads level 0, is skipped (it crashed the server).
+    try testing.expect(!drainChunk(&c, 1));
+    logGraphQuality(testing.allocator, g);
+
+    const Tenant = struct {
+        t: u32,
+        fn pred(ctx: *const anyopaque, node: u32) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return node % tenants == self.t;
+        }
+    };
+    var scratch = try hnsw.Index.Scratch.init(testing.allocator, n, 64);
+    defer scratch.deinit(testing.allocator);
+    var hits: usize = 0;
+    const queries = 20;
+    for (0..queries) |qi| {
+        var q: [dim]f32 = undefined;
+        for (&q) |*x| x.* = rnd.floatNorm(f32);
+        const t = Tenant{ .t = @intCast(qi % tenants) };
+        var buf: [Probe.max_buffer]u8 align(Probe.buffer_align) = undefined;
+        const probe = Probe.init(&c, &q, &buf);
+        const idx = hnsw.Index{ .graph = g, .scorer = .of(&probe) };
+        var got_store: [10]Candidate = undefined;
+        var got = heap.TopK.init(&got_store, 10);
+        idx.searchFiltered(64, &scratch, &got, .{ .ctx = @ptrCast(&t), .pred = Tenant.pred });
+        // An unfiltered walk has nothing to follow: the caller scans.
+        var none_store: [10]Candidate = undefined;
+        var none = heap.TopK.init(&none_store, 10);
+        idx.searchFiltered(64, &scratch, &none, null);
+        try testing.expectEqual(@as(usize, 0), none.len);
+
+        var truth_store: [10]Candidate = undefined;
+        var truth = heap.TopK.init(&truth_store, 10);
+        var node: u32 = t.t;
+        while (node < n) : (node += tenants) truth.push(.{ .id = node, .score = idx.scorer.call(idx.scorer.ctx, node) });
+        const found = got.finish();
+        for (found) |f| try testing.expectEqual(@as(u32, t.t), f.id % tenants);
+        for (truth.finish()) |want| {
+            for (found) |f| {
+                if (f.id == want.id) hits += 1;
+            }
+        }
+    }
+    try testing.expect(hits * 100 >= queries * 10 * 95);
 }
 
 test "a quantized build searches on codes, SQ8 choosing its edges on fp32, and the SQ8 code score is sound" {

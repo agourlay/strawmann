@@ -2834,3 +2834,41 @@ The second of the ten features put in scope on 2026-12-11.
   of 100 terms over a 30,000-term vocabulary beside a 4-d placeholder dense
   vector, queried with 10 terms at `-p 1`, saturating, and filtered to one
   keyword in ten. Exact on both engines, so its ratio needs no recall join.
+
+## Qdrant's multitenant setting is served, decided 2026-12-11
+
+The third of the ten features put in scope on 2026-12-11.
+
+- **What Qdrant does** (`hnsw/build.rs`, `build/block_filter.rs`,
+  `build/block_budget.rs` at dev 4f4580b8c). `m: 0` builds no main graph
+  (`build_main` links nothing); `payload_m` then links each payload block, at
+  any size, since nothing else connects it (`max_block_size` without a main
+  graph). A tenant field's blocks are never skipped (`BlockSkip::Never`), and
+  `is_tenant` also orders a segment's storage by tenant. A query filtered to a
+  tenant walks that tenant's graph from a filtered entry point; one too small
+  for a block is scanned.
+- **What strawmANN does.** `m: 0` is accepted (it was refused as under 4). The
+  build publishes a graph whose nodes have no main links (`m0` 0) and links
+  the payload blocks over it, uncapped (`maxPayloadBlock`). A filtered walk
+  starts from admitted points (`hnsw.Index.searchBlocks`, the first admitted
+  at four spaced offsets) and follows only block links. The dispatcher scans
+  an unfiltered query, a filter no index counts, and a set under
+  `full_scan_threshold`. The drainer links nothing; appended points stay in
+  the scanned tail until a rebuild.
+- **Not replicated.** Upper levels inside a block (strawmANN's walks a
+  block's level 0 from its seeds, where Qdrant descends the block's own
+  hierarchy); Qdrant's fallback to a main graph when a field's blocks exceed
+  their budget (`over_budget_without_main_graph`, never reached by a field of
+  one value per point, as a tenant's is); the tenant-ordered storage of
+  `is_tenant` and `is_principal`, which strawmANN accepts and ignores.
+- **The harness.** `FEATURES=tenants` adds W18: `FEATURE_N` corpus vectors
+  over 100 bfb tenants (`is_tenant: true`), every query the dataset's under
+  one tenant, at `-p 1` and saturating, in `bench18` (`m: 0`, `payload_m:
+  16`) and in the control `bench18g` (`m: 16`, the same blocks beside a
+  global graph). bfb's random tenants have no filtered ground truth, so the
+  rows carry a `ratio_policy` and no ratio: each engine's two collections
+  compare with each other, not across engines.
+- **Found on the way.** The build's graph-quality log line read level 0
+  unconditionally and crashed the server on the first `m: 0` build; it is
+  skipped for a graph without one.
+

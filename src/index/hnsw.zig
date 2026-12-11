@@ -873,6 +873,41 @@ pub const Index = struct {
         self.searchFiltered(ef, scratch, out, null);
     }
 
+    /// How many admitted points a walk over a graph with no main links
+    /// starts from (`searchBlocks`).
+    pub const block_seeds = 4;
+
+    /// A search of a graph with no main links (`m: 0`, Qdrant's multitenant
+    /// setting), whose only edges are the payload blocks'. Unfiltered there is
+    /// nothing to walk, and the caller scans instead. Filtered, the walk starts
+    /// on admitted points, as Qdrant's starts on a filtered entry point
+    /// (`get_entry_point`): the first admitted at `block_seeds` evenly spaced
+    /// offsets, which costs about `1 / s` predicate tests each at selectivity
+    /// `s`. Each block is linked as an HNSW of its own, so its level 0 is a
+    /// navigable graph from any of its points.
+    fn searchBlocks(self: *const Index, ef: usize, scratch: *Scratch, out: *heap.TopK, filter: ?Filter) void {
+        const f = filter orelse return;
+        const g = self.graph;
+        var seeds: [block_seeds]Candidate = undefined;
+        var k: usize = 0;
+        var next: usize = 0;
+        for (0..block_seeds) |i| {
+            var node = @max(next, i * g.count / block_seeds);
+            while (node < g.count and !f.admits(@intCast(node))) node += 1;
+            if (node >= g.count) break;
+            seeds[k] = .{ .id = @intCast(node), .score = self.scorer.call(self.scorer.ctx, @intCast(node)) };
+            k += 1;
+            next = node + 1;
+        }
+        if (k == 0) return;
+        scratch.vis.beginQuery();
+        var results = heap.TopK.init(scratch.results, ef);
+        var plain = f;
+        plain.two_hop = false;
+        self.searchLayer(seeds[0..k], 0, ef, scratch, &results, plain);
+        for (results.items[0..results.len]) |c| out.push(c);
+    }
+
     /// The level-0 search alone, from `entry`, with no descent.
     ///
     /// An instrument, and nothing in the engine calls it. findings 34's seed
@@ -909,6 +944,7 @@ pub const Index = struct {
         // follows this with the pending-tail scan), and this path used to be
         // the one exit that cleared the heap instead.
         if (g.count == 0 or g.entry_point == empty_neighbour) return;
+        if (g.params.m0 == 0) return self.searchBlocks(ef, scratch, out, filter);
 
         scratch.vis.beginQuery();
 

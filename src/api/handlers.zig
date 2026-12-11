@@ -1557,7 +1557,11 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
     // smaller than `hnsw_config.full_scan_threshold` (`fullScanPreferred`
     // below), and a comparison of Qdrant-exact against strawmann-
     // approximate on a small collection is not a comparison of engines.
-    const exact = q.params.exact or fullScanPreferred(coll);
+    // `m: 0` has no main graph, so an unfiltered query scans
+    // (`hnsw.Index.searchBlocks`), and so does a filter the block walk below
+    // cannot start on.
+    const no_main_graph = coll.config.hnsw_m == 0;
+    var exact = q.params.exact or fullScanPreferred(coll) or (no_main_graph and filter_opt == null);
     // The build trigger keys on the *computed* `exact`, not the flag: a
     // collection under the full-scan threshold would never use the graph
     // either, and spawning a build for it is the same confound.
@@ -1590,9 +1594,18 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
     if (filter_opt) |*f| {
         const prepared = preparePredicate(ctx, coll, f, &pred_state);
         pred = prepared.filter;
+        if (no_main_graph and prepared.selected == null) exact = true;
         if (prepared.selected) |n| {
             const m0 = coll.config.hnsw_m * 2;
-            const plan: FilteredPlan = if (exact) .scan else ctx.engine.filtered_plan orelse filteredPlan(n, prepared.bound, ef, m0, coll.config.dim);
+            // Without a main graph, only a payload block links the matching
+            // set, and a value is a block from `full_scan_threshold` points
+            // up: below that Qdrant's own planner scans too.
+            const plan: FilteredPlan = if (exact)
+                .scan
+            else if (no_main_graph)
+                (if (n < fullScanThresholdPoints(coll)) .scan else .walk)
+            else
+                ctx.engine.filtered_plan orelse filteredPlan(n, prepared.bound, ef, m0, coll.config.dim);
             switch (plan) {
                 .scan => {
                     core.collection.searchSelected(coll, raw, ctx.workspace.filter_bits, @intCast(prepared.bound), &top);

@@ -1827,12 +1827,15 @@ def text_variants() -> list[TextVariant]:
     return list(seen.values())
 
 
-def config_collection_header(collection: str, indexing_kb: int | None) -> str:
+def config_collection_header(collection: str, indexing_kb: int | None,
+                             hnsw: str | None = None) -> str:
     """The `collection:` lines of a config-path upload, through its
     `optimizers:` block: the settings `collection_settings()` claims for every
     row. Without them bench15 took bfb's on_disk_payload true and Qdrant's
     10,000 KB full-scan threshold under a stamp saying false and 10.
-    `indexing_kb` is the final threshold, None to leave bfb's default."""
+    `indexing_kb` is the final threshold, None to leave bfb's default.
+    `hnsw` replaces `payload_m_config()` under `hnsw:` for a collection that
+    sets its own graph (the tenant feature's `m: 0`)."""
     seg, ceiling = segments(), max_segment_size_kb()
     out = (
         "collection:\n"
@@ -1840,7 +1843,7 @@ def config_collection_header(collection: str, indexing_kb: int | None) -> str:
         f"  on_disk_payload: {ON_DISK_PAYLOAD}\n"
         "  hnsw:\n"
         f"    full_scan_threshold: {FULL_SCAN_THRESHOLD_KB}\n"
-        + payload_m_config()
+        + (payload_m_config() if hnsw is None else hnsw)
     )
     opt = ([f"    default_segment_number: {seg}"] if seg is not None else []) + (
         [f"    max_segment_size: {ceiling}"] if ceiling is not None else []) + (
@@ -2098,22 +2101,32 @@ class FeatureSpec:
     #: `upload` (creates and fills `collection`) or `search`.
     kind: str
     collection: str
-    #: The upload config's lines after the placeholder dense vector, indented
-    #: under `collection:` (sparse vectors, fields), or a search's one request,
+    #: The upload config's lines after the dense vector, indented under
+    #: `collection:` (sparse vectors, fields), or a search's one request,
     #: indented under `requests:`.
     body: str
+    #: Lines under `hnsw:` in place of `payload_m_config()`, or None.
+    hnsw: str | None = None
+    #: Whether the dense vector is the corpus's own (from its fbin, so the
+    #: queries are the dataset's) rather than the 4-d placeholder.
+    corpus_vectors: bool = False
 
 
 def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
     """bfb's upload config for a feature collection: §4's collection settings,
     the placeholder dense vector (random, `memory` its placement), then the
     feature's own lines."""
-    return (config_collection_header(spec.collection, INDEXING_THRESHOLD_KB)
+    if spec.corpus_vectors:
+        size, distance = DIM, METRIC.lower()
+        source = f"{{ type: file, path: {corpus()}, strategy: from-start }}"
+    else:
+        size, distance, source = FEATURE_PLACEHOLDER_DIM, "dot", "random"
+    return (config_collection_header(spec.collection, INDEXING_THRESHOLD_KB, spec.hnsw)
             + "  vectors:\n"
-            f"    - size: {FEATURE_PLACEHOLDER_DIM}\n"
-            "      distance: dot\n"
+            f"    - size: {size}\n"
+            f"      distance: {distance}\n"
             + (f"      memory: {memory}\n" if memory else "")
-            + "      source: random\n"
+            + f"      source: {source}\n"
             + spec.body)
 
 
@@ -2176,9 +2189,66 @@ def sparse_table() -> list[Workload]:
     ]
 
 
+#: W18: Qdrant's multitenant setting (decisions.md, 2026-12-11). The corpus's
+#: vectors, each point one of `TENANTS` tenants (bfb's random keyword), and
+#: every query the dataset's, filtered to one tenant. `bench18` is built as
+#: Qdrant documents it, `m: 0` (no global graph) with `payload_m: 16` and the
+#: tenant field `is_tenant`, so each tenant is linked as a graph of its own;
+#: `bench18g` keeps the global graph (`m: 16`) as the control. No ground truth
+#: describes bfb's tenants, so the rows carry no ratio.
+W18_COLLECTION = "bench18"
+W18_CONTROL_COLLECTION = "bench18g"
+TENANT_FIELD = "tenant"
+TENANTS = 100
+TENANT_PAYLOAD_M = 16
+TENANT_RATIO_POLICY = "per-tenant filter over bfb's tenants; no filtered ground truth, no recall join"
+
+
+def tenants_table() -> list[Workload]:
+    """W18: one tenant's search, with and without a global graph."""
+    field = (
+        "  fields:\n"
+        f"    - name: {TENANT_FIELD}\n"
+        "      type: keyword\n"
+        "      is_tenant: true\n"
+        f"      source: {{ type: random, cardinality: {TENANTS} }}\n")
+    request = (
+        "  - kind: dense\n"
+        f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
+        "    filters:\n"
+        f"      - name: {TENANT_FIELD}\n"
+        "        type: keyword\n"
+        f"        source: {{ type: random, cardinality: {TENANTS} }}\n")
+    rows = []
+    for coll, suffix, hnsw, what in (
+            (W18_COLLECTION, "", f"    m: 0\n    payload_m: {TENANT_PAYLOAD_M}\n",
+             "per-tenant graphs only (m 0)"),
+            (W18_CONTROL_COLLECTION, "-global", f"    m: 16\n    payload_m: {TENANT_PAYLOAD_M}\n",
+             "a global graph beside the per-tenant ones (m 16)")):
+        rows += [
+            Workload(f"W18{suffix}-upload", f"tenants: {feature_n():,} corpus vectors over "
+                                            f"{TENANTS} tenants, {what}",
+                     flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8), upload_only=True,
+                     feature=FeatureSpec("tenants", "upload", coll, field, hnsw=hnsw,
+                                         corpus_vectors=True)),
+            Workload(f"W18{suffix}", f"tenants: one tenant's search, {what}, single client",
+                     flags("-n", QUERIES, "--search-limit", 10, "-p", 1),
+                     query_collection=coll, ratio_policy=TENANT_RATIO_POLICY,
+                     needs_payload_index=True,
+                     feature=FeatureSpec("tenants", "search", coll, request)),
+            Workload(f"W18{suffix}-sat", f"tenants: one tenant's search, {what}, saturating",
+                     flags("-n", QUERIES, "--search-limit", 10, *SATURATING_CLIENT),
+                     query_collection=coll, ratio_policy=TENANT_RATIO_POLICY,
+                     needs_payload_index=True,
+                     feature=FeatureSpec("tenants", "search", coll, request)),
+        ]
+    return rows
+
+
 #: Each feature's rows, by its `FEATURES` name.
 FEATURE_TABLES = {
     "sparse": sparse_table,
+    "tenants": tenants_table,
 }
 
 
