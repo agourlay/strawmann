@@ -401,6 +401,11 @@ pub const Workspace = struct {
     /// by `payload.Store.select` from the index (§6.3: preallocated, sized
     /// with the HNSW scratch to the largest collection this worker served).
     filter_bits: []u64 = &.{},
+    /// A decoded sparse vector (upsert or query), `max_sparse_nnz` long, and
+    /// the sparse search's per-point scores.
+    sparse_indices: []u32 = &.{},
+    sparse_values: []f32 = &.{},
+    sparse_scratch: ?core.sparse.Space.Scratch = null,
     /// `ensureGather`'s buffers, and what they are currently sized for.
     gather_queries: []f32 = &.{},
     gather_results: []index.Candidate = &.{},
@@ -482,6 +487,28 @@ pub const Workspace = struct {
 
     /// The text query's scratch. Its buffers grow on first use and with
     /// larger collections, so the steady state allocates nothing (§6.3).
+    /// The most dimensions one sparse vector may hold here.
+    pub const max_sparse_nnz = 1 << 16;
+
+    pub fn ensureSparseBuffers(self: *Workspace, alloc: std.mem.Allocator) !void {
+        if (self.sparse_indices.len != 0) return;
+        const idx = try alloc.alloc(u32, max_sparse_nnz);
+        errdefer alloc.free(idx);
+        self.sparse_values = try alloc.alloc(f32, max_sparse_nnz);
+        self.sparse_indices = idx;
+    }
+
+    /// A score per point of a collection of `capacity`, grown as needed.
+    pub fn ensureSparseScratch(self: *Workspace, alloc: std.mem.Allocator, capacity: usize) !*core.sparse.Space.Scratch {
+        if (self.sparse_scratch) |*sc| {
+            if (sc.scores.len >= capacity) return sc;
+            sc.deinit(alloc);
+            self.sparse_scratch = null;
+        }
+        self.sparse_scratch = try core.sparse.Space.Scratch.init(alloc, capacity);
+        return &self.sparse_scratch.?;
+    }
+
     pub fn ensureText(self: *Workspace, alloc: std.mem.Allocator) !*text_mod.index.SearchScratch {
         if (self.text_scratch == null) self.text_scratch = text_mod.index.SearchScratch.init(alloc);
         return &self.text_scratch.?;
@@ -519,6 +546,9 @@ pub const Workspace = struct {
         if (self.gather_results.len > 0) alloc.free(self.gather_results);
         if (self.gather_probe.len > 0) alloc.free(self.gather_probe);
         if (self.text_scratch) |*s| s.deinit();
+        alloc.free(self.sparse_indices);
+        alloc.free(self.sparse_values);
+        if (self.sparse_scratch) |*s| s.deinit(alloc);
     }
 };
 
@@ -842,11 +872,40 @@ fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *ser
     };
 
     while (it.next() catch |e| return decodeErr(req, e)) |pt| {
-        const dense = switch (pt.vectors) {
-            .single => |v| v.dense,
-            .named => return err(req, .unimplemented, "named vector spaces (phase 2)"),
+        // The dense vector, unnamed or under the dense space's name, and the
+        // sparse one under the sparse space's (`core/sparse.zig`).
+        var dense_opt: ?msg.DenseVector = null;
+        var sparse_opt: ?msg.SparseVector = null;
+        switch (pt.vectors) {
+            .single => |v| switch (v) {
+                .dense => |d| dense_opt = d,
+                .sparse => return err(req, .invalid_argument, "a sparse vector must be sent under its name"),
+            },
+            .named => |bytes| {
+                var nit = msg.NamedVectorIterator.init(bytes);
+                while (nit.next() catch |e| return decodeErr(req, e)) |e| {
+                    if (coll.sparse) |*sp| if (std.mem.eql(u8, e.name, sp.name)) {
+                        if (e.vector != .sparse) return err(req, .invalid_argument, "a dense vector under the sparse vector's name");
+                        sparse_opt = e.vector.sparse;
+                        continue;
+                    };
+                    if (!std.mem.eql(u8, e.name, coll.config.dense_name)) {
+                        return err(req, .invalid_argument, "Wrong input: Not existing vector name");
+                    }
+                    if (e.vector != .dense) return err(req, .invalid_argument, "a sparse vector under the dense vector's name");
+                    dense_opt = e.vector.dense;
+                }
+            },
             .none => return err(req, .invalid_argument, "point has no vector"),
-        };
+        }
+        // A point holding only some of its named vectors is legal in Qdrant;
+        // every point here has a row in the dense arena.
+        const dense = dense_opt orelse return err(req, .unimplemented, "a point without the collection's dense vector");
+        var sparse_n: usize = 0;
+        if (sparse_opt) |sv| {
+            ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
+            sparse_n = sv.read(ctx.workspace.sparse_indices, ctx.workspace.sparse_values) catch |e| return decodeErr(req, e);
+        }
         if (dense.dim() != coll.config.dim) {
             return err(req, .invalid_argument, "vector dimension does not match collection");
         }
@@ -864,12 +923,24 @@ fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *ser
         // The payload goes in with the vector (§3: a blob per point), as the
         // wire bytes of its map entries; an upsert without one clears what
         // the point had, which is what Qdrant's does.
-        _ = coll.upsertWithPayload(external, scratch, pt.payload_raw orelse &.{}, msg.PointStruct.payload_field) catch |e| return switch (e) {
+        const off = coll.upsertWithPayload(external, scratch, pt.payload_raw orelse &.{}, msg.PointStruct.payload_field) catch |e| return switch (e) {
             core.collection.Error.CapacityExceeded => err(req, .resource_exhausted, "collection at preallocated capacity (§3)"),
             core.collection.Error.DimensionMismatch => err(req, .invalid_argument, "vector dimension does not match collection"),
             core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
             else => err(req, .internal, "upsert failed"),
         };
+        // An upsert replaces the whole point: one sent without its sparse
+        // vector no longer has one.
+        if (coll.sparse) |*sp| {
+            if (sparse_opt != null) {
+                sp.set(off, ctx.workspace.sparse_indices[0..sparse_n], ctx.workspace.sparse_values[0..sparse_n]) catch |e| return switch (e) {
+                    error.DuplicateIndex => err(req, .invalid_argument, "sparse vector has a duplicate index"),
+                    error.LengthMismatch => err(req, .invalid_argument, "sparse vector indices and values differ in length"),
+                    error.NonFinite => err(req, .invalid_argument, "sparse vector contains a NaN or infinite value"),
+                    error.OutOfMemory => err(req, .resource_exhausted, "out of memory indexing a sparse vector"),
+                };
+            } else sp.clear(off);
+        } else if (sparse_opt != null) return err(req, .invalid_argument, "Wrong input: Not existing vector name");
         written += 1;
     }
 
@@ -1333,7 +1404,7 @@ fn runGatheredExact(
         const dense = switch (query) {
             .nearest => |near| switch (near) {
                 .dense => |d| d,
-                .none, .id => return null,
+                .none, .id, .sparse => return null,
             },
             .text => return null,
         };
@@ -1428,11 +1499,16 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
         .nearest => |near| near,
         .text => |tq| return textSearchOne(ctx, coll, q, tq, filter_opt, want),
     };
+    if (nearest == .sparse) return sparseSearchOne(ctx, coll, q, nearest.sparse, filter_opt, want);
+    // The dense space by its name, or unnamed; Qdrant's message otherwise.
     if (q.using) |name| {
-        if (name.len > 0) return refuse(.unimplemented, "named vector spaces (phase 2)");
+        if (name.len > 0 and !std.mem.eql(u8, name, coll.config.dense_name)) {
+            return refuse(.invalid_argument, "Wrong input: Not existing vector name");
+        }
     }
     const dense = switch (nearest) {
         .dense => |d| d,
+        .sparse => unreachable,
         .id => return refuse(.unimplemented, "query by point id (phase 2)"),
         .none => return refuse(.invalid_argument, "query.nearest.dense is required"),
     };
@@ -1606,6 +1682,45 @@ fn textSearchOne(
     return .{ .hits = top.finish() };
 }
 
+/// A sparse query over the sparse space `using` names (`core/sparse.zig`):
+/// exact, as Qdrant's inverted index is, over the points `filter_opt` admits.
+fn sparseSearchOne(
+    ctx: *Context,
+    coll: *core.Collection,
+    q: msg.QueryPoints,
+    sv: msg.SparseVector,
+    filter_opt: ?core.payload.Filter,
+    want: usize,
+) Searched {
+    const sp = if (coll.sparse) |*s| s else return refuse(.invalid_argument, "Wrong input: the collection has no sparse vector");
+    if (!std.mem.eql(u8, q.using orelse "", sp.name)) {
+        return refuse(.invalid_argument, "Wrong input: a sparse query needs `using` to name the sparse vector");
+    }
+    // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
+    var pred_state: PredicateState = undefined;
+    var pred: ?index.hnsw.Index.Filter = null;
+    if (filter_opt) |*f| pred = preparePredicate(ctx, coll, f, &pred_state).filter;
+
+    ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    const scratch = ctx.workspace.ensureSparseScratch(ctx.engine.alloc, coll.config.capacity) catch
+        return refuse(.internal, "workspace allocation failed");
+    const n = sv.read(ctx.workspace.sparse_indices, ctx.workspace.sparse_values) catch
+        return refuse(.invalid_argument, "malformed sparse query vector");
+    var top = index.TopK.init(ctx.workspace.results, want);
+    sp.search(
+        ctx.engine.alloc,
+        ctx.workspace.sparse_indices[0..n],
+        ctx.workspace.sparse_values[0..n],
+        if (pred) |p| .{ .pred = p.pred, .ctx = p.ctx } else null,
+        scratch,
+        &top,
+    ) catch |e| return switch (e) {
+        error.OutOfMemory => refuse(.resource_exhausted, "out of memory scoring a sparse query"),
+        else => refuse(.invalid_argument, "malformed sparse query vector"),
+    };
+    return .{ .hits = top.finish() };
+}
+
 /// Where a query's predicate keeps its context: the two shapes outlive the
 /// call that builds them, so the caller owns the storage.
 const PredicateState = struct {
@@ -1648,10 +1763,16 @@ fn isTextQuery(q: msg.QueryPoints) bool {
     return if (q.query) |query| query == .text else false;
 }
 
+/// A sparse dot product is reported as computed, as BM25 is.
+fn isSparseQuery(q: msg.QueryPoints) bool {
+    const query = q.query orelse return false;
+    return query == .nearest and query.nearest == .sparse;
+}
+
 /// The score a client sees: a BM25 sum as computed, larger better, or the
 /// vector metric's postprocessed similarity.
 fn reportedScore(coll: *const core.Collection, q: msg.QueryPoints, internal: f32) f32 {
-    return if (isTextQuery(q)) internal else coll.config.metric.postprocess(internal);
+    return if (isTextQuery(q) or isSparseQuery(q)) internal else coll.config.metric.postprocess(internal);
 }
 
 pub fn refuse(status: Status, message: []const u8) Searched {

@@ -34,6 +34,12 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     var name: []const u8 = &.{};
     var params: ?msg.VectorParams = null;
     var saw_named_vectors = false;
+    // One dense space may be named (`params_map` with one entry), and one
+    // sparse space may sit beside it (`core/sparse.zig`). Both borrow the
+    // request frame; `Collection.init` copies them.
+    var dense_name: []const u8 = "";
+    var sparse_name: ?[]const u8 = null;
+    var sparse_modifier: core.sparse.Modifier = .none;
     // The collection-level `hnsw_config` (field 4) and `quantization_config`
     // (field 14). bfb puts *both* here (`from_args.rs`: `.hnsw_config(...)`,
     // `.quantization_config(...)` on the `CreateCollectionBuilder`), and so
@@ -84,11 +90,31 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
                             params = msg.VectorParams.decode(&p) catch |e| return decodeErr(req, e);
                         },
                         2 => {
-                            // §3 supports named spaces, but the single-space
-                            // case is the optimised one and the only one M1
-                            // implements. Failing loudly here is §1's rule.
-                            saw_named_vectors = true;
-                            sub.skip(vt.wire_type) catch |e| return decodeErr(req, e);
+                            // `VectorParamsMap { map<string, VectorParams> map = 1; }`.
+                            // One named dense space is the single space under
+                            // a name (bfb's prefetch stages need one); two or
+                            // more are refused, as is a second space of any kind.
+                            var pm = sub.nested() catch |e| return decodeErr(req, e);
+                            while (!pm.atEnd()) {
+                                const et = pm.tag() catch |e| return decodeErr(req, e);
+                                if (et.field != 1) {
+                                    pm.skip(et.wire_type) catch |e| return decodeErr(req, e);
+                                    continue;
+                                }
+                                if (params != null) saw_named_vectors = true;
+                                var entry = pm.nested() catch |e| return decodeErr(req, e);
+                                while (!entry.atEnd()) {
+                                    const ft = entry.tag() catch |e| return decodeErr(req, e);
+                                    switch (ft.field) {
+                                        1 => dense_name = entry.bytes() catch |e| return decodeErr(req, e),
+                                        2 => {
+                                            var vp = entry.nested() catch |e| return decodeErr(req, e);
+                                            params = msg.VectorParams.decode(&vp) catch |e| return decodeErr(req, e);
+                                        },
+                                        else => entry.skip(ft.wire_type) catch |e| return decodeErr(req, e),
+                                    }
+                                }
+                            }
                         },
                         else => sub.skip(vt.wire_type) catch |e| return decodeErr(req, e),
                     }
@@ -105,23 +131,37 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
             // (VERIFIED, collections.proto).
             14 => top_quant_raw = r.bytes() catch |e| return decodeErr(req, e),
             // `optional SparseVectorConfig sparse_vectors_config = 16`
-            // (VERIFIED, qdrant-client 1.19.0 `qdrant.rs`), whose only field
-            // is `map<string, SparseVectorParams> map = 1`. Skipped as
-            // unknown, the create succeeded and only the first sparse upsert
-            // or query failed. An empty one declares nothing and passes.
+            // (VERIFIED, collections.proto at Qdrant dev 4f4580b8c), whose only
+            // field is `map<string, SparseVectorParams> map = 1`. One sparse
+            // space (`core/sparse.zig`); a second is refused by name.
             16 => {
                 var sub = r.nested() catch |e| return decodeErr(req, e);
                 while (!sub.atEnd()) {
                     const st = sub.tag() catch |e| return decodeErr(req, e);
-                    if (st.field == 1) return err(req, .unimplemented, "sparse vectors (§1 non-goal)");
-                    sub.skip(st.wire_type) catch |e| return decodeErr(req, e);
+                    if (st.field != 1) {
+                        sub.skip(st.wire_type) catch |e| return decodeErr(req, e);
+                        continue;
+                    }
+                    if (sparse_name != null) return err(req, .unimplemented, "more than one sparse vector space");
+                    var entry = sub.nested() catch |e| return decodeErr(req, e);
+                    const sp = msg.SparseVectorEntry.decode(&entry) catch |e| return decodeErr(req, e);
+                    if (sp.name.len == 0) return err(req, .invalid_argument, "a sparse vector needs a name");
+                    if (sp.placement_requested) return err(req, .unimplemented, "sparse index on_disk / memory: the inverted index is always in RAM");
+                    if (sp.datatype > 1) return err(req, .unimplemented, "a sparse index datatype other than float32");
+                    sparse_modifier = switch (sp.modifier) {
+                        0 => .none,
+                        1 => .idf,
+                        else => return err(req, .invalid_argument, "unknown sparse modifier"),
+                    };
+                    sparse_name = sp.name;
                 }
             },
             else => r.skip(t.wire_type) catch |e| return decodeErr(req, e),
         }
     }
 
-    if (saw_named_vectors) return err(req, .unimplemented, "named vector spaces (phase 2)");
+    if (saw_named_vectors) return err(req, .unimplemented, "more than one dense vector space");
+    if (sparse_name) |sn| if (std.mem.eql(u8, sn, dense_name)) return err(req, .invalid_argument, "a sparse and a dense vector share a name");
     // Qdrant refuses it (`collection_name` is `#[validate(length(min = 1))]`);
     // here it would create a collection no request can address by name.
     if (name.len == 0) return err(req, .invalid_argument, "collection_name must not be empty");
@@ -274,6 +314,9 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         .hnsw_m = if (p.hnsw_m) |m| @intCast(m) else 16,
         .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| @intCast(e) else 100,
         .hnsw_payload_m = if (p.hnsw_payload_m) |m| @intCast(m) else null,
+        .dense_name = dense_name,
+        .sparse_name = sparse_name,
+        .sparse_modifier = sparse_modifier,
         // Absent means Qdrant's default; a u64 on the wire, saturated rather
         // than trapped on a 32-bit host.
         .hnsw_full_scan_threshold_kb = if (p.hnsw_full_scan_threshold) |t|

@@ -1,0 +1,286 @@
+//! A named sparse vector space: Qdrant's `sparse_vectors_config`, searched by
+//! `Query.nearest` with a `SparseVector` and `using` naming it.
+//!
+//! Qdrant answers a sparse query exactly from an inverted index (one posting
+//! list per dimension, scored term at a time, `lib/sparse`), so recall is 1.0
+//! on both engines by construction and a ratio needs no recall join. So does
+//! this one: a posting list per dimension, `(point, generation, value)`, and a
+//! query accumulates `q[d] * v` per point over its dimensions' lists.
+//!
+//! - **Overwrites.** A point's generation moves on every write, and a posting
+//!   counts only while its generation is the point's current one, so an
+//!   overwritten vector's postings go dead without a compaction (§3's rule
+//!   for every store here).
+//! - **The IDF modifier** (`Modifier::Idf`): each query weight is multiplied by
+//!   `ln((N - df + 0.5) / (df + 0.5) + 1)`, clamped at zero, with `N` the points
+//!   holding a sparse vector and `df` those whose current vector holds the
+//!   dimension (`fancy_idf`, segment/src/data_types/query_context.rs at dev
+//!   4f4580b8c).
+//! - **Results** are the points whose vector shares a dimension with the
+//!   query, as Qdrant's inverted index returns them, best score first, ties by
+//!   the lower offset (`heap.Candidate`).
+
+const std = @import("std");
+const heap = @import("../index/heap.zig");
+const payload = @import("payload.zig");
+
+pub const Modifier = enum(u8) { none = 0, idf = 1 };
+
+/// One dimension of a sparse vector.
+pub const Pair = struct { dim: u32, value: f32 };
+
+const Posting = struct { point: u32, gen: u32, value: f32 };
+
+pub const Error = error{ OutOfMemory, DuplicateIndex, LengthMismatch, NonFinite };
+
+pub const Space = struct {
+    alloc: std.mem.Allocator,
+    name: []u8,
+    modifier: Modifier,
+    postings: std.AutoHashMapUnmanaged(u32, std.ArrayList(Posting)) = .empty,
+    /// Points whose current vector holds each dimension, for the IDF.
+    df: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Each point's current vector, owned, empty when it has none.
+    vectors: [][]Pair,
+    /// Each point's generation; a posting counts only at its point's current one.
+    gens: []u32,
+    /// Points holding a non-empty vector: the IDF's `N`.
+    holders: usize = 0,
+    lock: payload.RwLock = .{},
+
+    pub fn init(alloc: std.mem.Allocator, name: []const u8, modifier: Modifier, capacity: usize) !Space {
+        const owned = try alloc.dupe(u8, name);
+        errdefer alloc.free(owned);
+        const vectors = try alloc.alloc([]Pair, capacity);
+        errdefer alloc.free(vectors);
+        @memset(vectors, &.{});
+        const gens = try alloc.alloc(u32, capacity);
+        @memset(gens, 0);
+        return .{ .alloc = alloc, .name = owned, .modifier = modifier, .vectors = vectors, .gens = gens };
+    }
+
+    pub fn deinit(self: *Space) void {
+        var it = self.postings.valueIterator();
+        while (it.next()) |l| l.deinit(self.alloc);
+        self.postings.deinit(self.alloc);
+        self.df.deinit(self.alloc);
+        for (self.vectors) |v| self.alloc.free(v);
+        self.alloc.free(self.vectors);
+        self.alloc.free(self.gens);
+        self.alloc.free(self.name);
+    }
+
+    /// Replace `point`'s vector with `indices`/`values`. Qdrant's validation:
+    /// the two the same length, no index twice; and finite values, as every
+    /// dense vector here must be.
+    pub fn set(self: *Space, point: u32, indices: []const u32, values: []const f32) Error!void {
+        if (indices.len != values.len) return error.LengthMismatch;
+        for (values) |v| if (!std.math.isFinite(v)) return error.NonFinite;
+        const pairs = try self.alloc.alloc(Pair, indices.len);
+        errdefer self.alloc.free(pairs);
+        for (pairs, indices, values) |*p, d, v| p.* = .{ .dim = d, .value = v };
+        std.mem.sort(Pair, pairs, {}, struct {
+            fn lt(_: void, a: Pair, b: Pair) bool {
+                return a.dim < b.dim;
+            }
+        }.lt);
+        for (1..pairs.len) |i| if (pairs[i].dim == pairs[i - 1].dim) return error.DuplicateIndex;
+
+        self.lock.lock();
+        defer self.lock.unlock();
+        // Room for every posting first, so a failure leaves the old vector.
+        for (pairs) |p| {
+            const gop = try self.postings.getOrPut(self.alloc, p.dim);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.ensureUnusedCapacity(self.alloc, 1);
+            try self.df.ensureUnusedCapacity(self.alloc, 1);
+        }
+        const old = self.vectors[point];
+        for (old) |p| {
+            const c = self.df.getPtr(p.dim).?;
+            c.* -= 1;
+        }
+        if (old.len > 0) self.holders -= 1;
+        self.alloc.free(old);
+        const gen = self.gens[point] +% 1;
+        self.gens[point] = gen;
+        for (pairs) |p| {
+            self.postings.getPtr(p.dim).?.appendAssumeCapacity(.{ .point = point, .gen = gen, .value = p.value });
+            const gop = self.df.getOrPutAssumeCapacity(p.dim);
+            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+        }
+        self.vectors[point] = pairs;
+        if (pairs.len > 0) self.holders += 1;
+    }
+
+    /// Drop `point`'s vector, as a delete does.
+    pub fn clear(self: *Space, point: u32) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const old = self.vectors[point];
+        for (old) |p| self.df.getPtr(p.dim).?.* -= 1;
+        if (old.len > 0) self.holders -= 1;
+        self.alloc.free(old);
+        self.vectors[point] = &.{};
+        self.gens[point] +%= 1;
+    }
+
+    /// `ln((N - df + 0.5) / (df + 0.5) + 1)`, clamped at zero.
+    pub fn idf(n: usize, df: usize) f32 {
+        const nf: f64 = @floatFromInt(n);
+        const d: f64 = @floatFromInt(df);
+        return @floatCast(@max(@log((nf - d + 0.5) / (d + 0.5) + 1.0), 0.0));
+    }
+
+    /// Per-worker scratch: a score per point and the points touched.
+    pub const Scratch = struct {
+        scores: []f32,
+        touched: std.ArrayList(u32) = .empty,
+        seen: std.DynamicBitSetUnmanaged,
+
+        pub fn init(alloc: std.mem.Allocator, capacity: usize) !Scratch {
+            const scores = try alloc.alloc(f32, capacity);
+            errdefer alloc.free(scores);
+            @memset(scores, 0);
+            return .{ .scores = scores, .seen = try .initEmpty(alloc, capacity) };
+        }
+
+        pub fn deinit(self: *Scratch, alloc: std.mem.Allocator) void {
+            alloc.free(self.scores);
+            self.touched.deinit(alloc);
+            self.seen.deinit(alloc);
+        }
+    };
+
+    /// The best points for the query into `out`, those `admit` accepts.
+    /// `admit` null admits every point.
+    pub fn search(
+        self: *Space,
+        alloc: std.mem.Allocator,
+        indices: []const u32,
+        values: []const f32,
+        admit: ?struct { pred: *const fn (ctx: *const anyopaque, node: u32) bool, ctx: *const anyopaque },
+        scratch: *Scratch,
+        out: *heap.TopK,
+    ) Error!void {
+        if (indices.len != values.len) return error.LengthMismatch;
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        std.debug.assert(scratch.scores.len >= self.gens.len);
+        scratch.touched.clearRetainingCapacity();
+        defer {
+            for (scratch.touched.items) |p| {
+                scratch.scores[p] = 0;
+                scratch.seen.unset(p);
+            }
+        }
+        for (indices, values) |d, qv| {
+            const list = self.postings.getPtr(d) orelse continue;
+            const w = switch (self.modifier) {
+                .none => qv,
+                .idf => qv * idf(self.holders, self.df.get(d) orelse 0),
+            };
+            for (list.items) |e| {
+                if (self.gens[e.point] != e.gen) continue;
+                if (!scratch.seen.isSet(e.point)) {
+                    scratch.seen.set(e.point);
+                    try scratch.touched.append(alloc, e.point);
+                }
+                scratch.scores[e.point] += w * e.value;
+            }
+        }
+        for (scratch.touched.items) |p| {
+            if (admit) |a| if (!a.pred(a.ctx, p)) continue;
+            out.push(.{ .id = p, .score = scratch.scores[p] });
+        }
+    }
+};
+
+const testing = std.testing;
+
+test "a sparse query scores the dot product over shared dimensions, exactly" {
+    var s = try Space.init(testing.allocator, "sp", .none, 8);
+    defer s.deinit();
+    try s.set(0, &.{ 1, 5 }, &.{ 1.0, 2.0 });
+    try s.set(1, &.{ 5, 9 }, &.{ 3.0, 1.0 });
+    try s.set(2, &.{7}, &.{4.0});
+    var sc = try Space.Scratch.init(testing.allocator, 8);
+    defer sc.deinit(testing.allocator);
+    var buf: [8]heap.Candidate = undefined;
+    var out = heap.TopK.init(&buf, 8);
+    try s.search(testing.allocator, &.{ 5, 1 }, &.{ 1.0, 10.0 }, null, &sc, &out);
+    const got = out.finish();
+    // 0: 10*1 + 1*2 = 12; 1: 1*3 = 3; 2 shares nothing and is not returned.
+    try testing.expectEqual(@as(usize, 2), got.len);
+    try testing.expectEqual(@as(u32, 0), got[0].id);
+    try testing.expectEqual(@as(f32, 12), got[0].score);
+    try testing.expectEqual(@as(u32, 1), got[1].id);
+    try testing.expectEqual(@as(f32, 3), got[1].score);
+    // The scratch is clean for the next query.
+    for (sc.scores) |x| try testing.expectEqual(@as(f32, 0), x);
+}
+
+test "an overwrite retires the old postings, a clear drops the point" {
+    var s = try Space.init(testing.allocator, "sp", .none, 4);
+    defer s.deinit();
+    try s.set(0, &.{1}, &.{1.0});
+    try s.set(0, &.{2}, &.{1.0});
+    var sc = try Space.Scratch.init(testing.allocator, 4);
+    defer sc.deinit(testing.allocator);
+    var buf: [4]heap.Candidate = undefined;
+    var out = heap.TopK.init(&buf, 4);
+    try s.search(testing.allocator, &.{1}, &.{1.0}, null, &sc, &out);
+    try testing.expectEqual(@as(usize, 0), out.finish().len);
+    out = heap.TopK.init(&buf, 4);
+    try s.search(testing.allocator, &.{2}, &.{1.0}, null, &sc, &out);
+    try testing.expectEqual(@as(usize, 1), out.finish().len);
+    s.clear(0);
+    out = heap.TopK.init(&buf, 4);
+    try s.search(testing.allocator, &.{2}, &.{1.0}, null, &sc, &out);
+    try testing.expectEqual(@as(usize, 0), out.finish().len);
+    try testing.expectEqual(@as(usize, 0), s.holders);
+    try testing.expectEqual(@as(u32, 0), s.df.get(2).?);
+}
+
+test "the IDF modifier weighs a rare dimension over a common one, as Qdrant's fancy_idf" {
+    try testing.expectApproxEqAbs(@as(f32, @floatCast(@log(@as(f64, (4.0 - 1.0 + 0.5) / 1.5 + 1.0)))), Space.idf(4, 1), 1e-6);
+    // A dimension every point holds still weighs more than zero.
+    try testing.expect(Space.idf(4, 4) > 0);
+    var s = try Space.init(testing.allocator, "sp", .idf, 4);
+    defer s.deinit();
+    // Dimension 1 on every point, dimension 2 on point 3 only.
+    for (0..4) |i| try s.set(@intCast(i), &.{1}, &.{1.0});
+    try s.set(3, &.{ 1, 2 }, &.{ 1.0, 1.0 });
+    var sc = try Space.Scratch.init(testing.allocator, 4);
+    defer sc.deinit(testing.allocator);
+    var buf: [4]heap.Candidate = undefined;
+    var out = heap.TopK.init(&buf, 4);
+    try s.search(testing.allocator, &.{ 1, 2 }, &.{ 1.0, 1.0 }, null, &sc, &out);
+    const got = out.finish();
+    try testing.expectEqual(@as(u32, 3), got[0].id);
+    try testing.expectApproxEqAbs(Space.idf(4, 4) + Space.idf(4, 1), got[0].score, 1e-6);
+}
+
+test "a filter admits, a duplicate index and unequal lengths are refused" {
+    var s = try Space.init(testing.allocator, "sp", .none, 4);
+    defer s.deinit();
+    try testing.expectError(error.DuplicateIndex, s.set(0, &.{ 3, 3 }, &.{ 1.0, 2.0 }));
+    try testing.expectError(error.LengthMismatch, s.set(0, &.{3}, &.{ 1.0, 2.0 }));
+    try testing.expectError(error.NonFinite, s.set(0, &.{3}, &.{std.math.nan(f32)}));
+    try s.set(0, &.{3}, &.{1.0});
+    try s.set(1, &.{3}, &.{2.0});
+    const Odd = struct {
+        fn pred(_: *const anyopaque, n: u32) bool {
+            return n % 2 == 0;
+        }
+    };
+    var sc = try Space.Scratch.init(testing.allocator, 4);
+    defer sc.deinit(testing.allocator);
+    var buf: [4]heap.Candidate = undefined;
+    var out = heap.TopK.init(&buf, 4);
+    const ctx: u8 = 0;
+    try s.search(testing.allocator, &.{3}, &.{1.0}, .{ .pred = Odd.pred, .ctx = @ptrCast(&ctx) }, &sc, &out);
+    const got = out.finish();
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqual(@as(u32, 0), got[0].id);
+}

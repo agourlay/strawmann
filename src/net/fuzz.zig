@@ -131,11 +131,26 @@ pub fn fuzzProtoMessages(input: []const u8) void {
                 n += 1;
                 if (n > 4096) break; // a self-referential frame must not loop forever
                 switch (pt.vectors) {
-                    .single => |v| {
-                        var dst: [64]f32 = undefined;
-                        _ = v.dense.copyInto(&dst) catch null; // decode errors are the expected outcome
+                    .single => |v| switch (v) {
+                        .dense => |d| {
+                            var dst: [64]f32 = undefined;
+                            _ = d.copyInto(&dst) catch null; // decode errors are the expected outcome
+                        },
+                        .sparse => |sv| {
+                            var idx: [64]u32 = undefined;
+                            var val: [64]f32 = undefined;
+                            _ = sv.read(&idx, &val) catch null;
+                        },
                     },
-                    .none, .named => {},
+                    .named => |bytes| {
+                        var nit = msg.NamedVectorIterator.init(bytes);
+                        var k: usize = 0;
+                        while (nit.next() catch null) |_| {
+                            k += 1;
+                            if (k > 4096) break;
+                        }
+                    },
+                    .none => {},
                 }
             }
         } else |_| {}

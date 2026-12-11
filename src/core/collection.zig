@@ -36,6 +36,7 @@ const quantized = @import("quantized.zig");
 const quant_mod = @import("../quant/quant.zig");
 const lock = @import("../lock.zig");
 const payload_mod = @import("payload.zig");
+const sparse_mod = @import("sparse.zig");
 const text_mod = @import("../text/text.zig");
 const tu = @import("../testing_util.zig");
 
@@ -109,6 +110,13 @@ pub const Config = struct {
     /// §6.5 / §12: `hnsw_config { m, ef_construct, full_scan_threshold }`.
     hnsw_m: usize = 16,
     hnsw_ef_construct: usize = 100,
+    /// The dense space's name: empty for the unnamed default, or the one
+    /// name of a single-entry `params_map`. Borrowed until `init` copies it.
+    dense_name: []const u8 = "",
+    /// A named sparse space beside the dense one (`core/sparse.zig`), and its
+    /// modifier. Borrowed until `init` copies it into the space.
+    sparse_name: ?[]const u8 = null,
+    sparse_modifier: sparse_mod.Modifier = .none,
     /// Qdrant's `HnswConfigDiff.payload_m`: M of the payload-block links
     /// (`buildPayloadLinks`). Null means `hnsw_m`, 0 builds none.
     hnsw_payload_m: ?usize = null,
@@ -461,6 +469,8 @@ pub const Collection = struct {
     /// keyword index. Written under `write_lock` like the arena; read
     /// lock-free like the arena (`payload.zig`).
     payload: payload_mod.Store,
+    /// The named sparse space, when the collection declared one.
+    sparse: ?sparse_mod.Space = null,
 
     /// Points covered by the HNSW graph. Below `count()` while a build is
     /// pending, which is exactly what `indexed_vectors_count` must report.
@@ -740,12 +750,28 @@ pub const Collection = struct {
         var overwrite_log = try std.bit_set.Dynamic.initEmpty(alloc, config.capacity);
         errdefer overwrite_log.deinit(alloc);
 
-        const payload = try payload_mod.Store.init(alloc, config.capacity);
+        var payload = try payload_mod.Store.init(alloc, config.capacity);
+        errdefer payload.deinit(alloc);
+
+        // The names outlive the request that sent them: copied here, and the
+        // stored config points at the copy (dense) or at nothing (sparse,
+        // whose space owns its name).
+        const dense_name = try alloc.dupe(u8, config.dense_name);
+        errdefer alloc.free(dense_name);
+        var sparse: ?sparse_mod.Space = if (config.sparse_name) |n|
+            try sparse_mod.Space.init(alloc, n, config.sparse_modifier, config.capacity)
+        else
+            null;
+        errdefer if (sparse) |*sp| sp.deinit();
+        var stored = config;
+        stored.dense_name = dense_name;
+        stored.sparse_name = null;
 
         return .{
             .alloc = alloc,
             .name = owned,
-            .config = config,
+            .config = stored,
+            .sparse = sparse,
             .space = space,
             .id_space = id_space,
             .deleted = deleted,
@@ -792,6 +818,8 @@ pub const Collection = struct {
         self.deleted.deinit(self.alloc);
         self.overwrite_log.deinit(self.alloc);
         self.payload.deinit(self.alloc);
+        if (self.sparse) |*sp| sp.deinit();
+        self.alloc.free(self.config.dense_name);
     }
 
     pub fn count(self: *const Collection) usize {
@@ -978,6 +1006,7 @@ pub const Collection = struct {
         // BM25's statistics are exact: a deleted point leaves N and df now,
         // not at a rebuild (decisions.md, the deletions gap).
         self.payload.forgetPoint(off);
+        if (self.sparse) |*sp| sp.clear(off);
         return true;
     }
 

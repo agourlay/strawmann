@@ -200,12 +200,70 @@ pub const DenseVector = struct {
     }
 };
 
-/// `Vector { oneof { DenseVector dense = 1; SparseVector sparse = 2;
-///                   MultiDenseVector multi_dense = 3; Document/Image/... } }`
+/// `SparseVector { repeated float values = 1; repeated uint32 indices = 2; }`,
+/// both packed, borrowed from the frame (VERIFIED, points.proto at Qdrant dev
+/// 4f4580b8c). Also the legacy `Vector { data = 1; SparseIndices indices = 2 }`
+/// form, whose `SparseIndices { repeated uint32 data = 1; }` holds the indices.
+pub const SparseVector = struct {
+    /// Packed little-endian `f32`s.
+    values: []const u8 = &.{},
+    /// Packed varints.
+    indices: []const u8 = &.{},
+
+    pub fn decode(r: *Reader) DecodeError!SparseVector {
+        var out: SparseVector = .{};
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => out.values = try packedBytes(r, t.wire_type, "SparseVector.values"),
+                2 => out.indices = try packedBytes(r, t.wire_type, "SparseVector.indices"),
+                else => try r.skip(t.wire_type),
+            }
+        }
+        if (out.values.len % 4 != 0) return wire.Error.InvalidPackedLength;
+        return out;
+    }
+
+    /// The number of values.
+    pub fn len(self: SparseVector) usize {
+        return self.values.len / 4;
+    }
+
+    /// Decode into `indices` and `values`, returning the count. Qdrant's
+    /// validation: as many indices as values (INVALID_ARGUMENT otherwise).
+    pub fn read(self: SparseVector, indices: []u32, values: []f32) DecodeError!usize {
+        const n = self.len();
+        if (n > values.len) return DecodeError.InvalidArgument;
+        @memcpy(std.mem.sliceAsBytes(values[0..n]), self.values);
+        var ir = Reader.init(self.indices);
+        var k: usize = 0;
+        while (!ir.atEnd()) : (k += 1) {
+            if (k >= n) return invalidArgument("sparse vector has more indices than values");
+            const v = try ir.varint();
+            if (v > std.math.maxInt(u32)) return invalidArgument("sparse index exceeds u32");
+            indices[k] = @intCast(v);
+        }
+        if (k != n) return invalidArgument("sparse vector has fewer indices than values");
+        return n;
+    }
+};
+
+/// A packed repeated scalar field's bytes. Unpacked (one tag per element) is
+/// refused: no current client sends it, and collecting it needs scratch the
+/// decoder does not own.
+fn packedBytes(r: *Reader, wt: wire.WireType, what: []const u8) DecodeError![]const u8 {
+    if (wt != .length_delimited) return unimplemented(what);
+    return r.bytes();
+}
+
+/// `Vector { oneof { DenseVector dense = 101; SparseVector sparse = 102;
+///                   MultiDenseVector multi_dense = 103; Document/Image/... } }`
 ///
-/// Everything except `dense` is a §1 non-goal.
-pub const Vector = struct {
+/// Dense or sparse (a named sparse space, `core/sparse.zig`); the rest are
+/// refused by name.
+pub const Vector = union(enum) {
     dense: DenseVector,
+    sparse: SparseVector,
 
     // Field numbers transcribed from qdrant 1.19's `Vector` message and
     // VERIFIED against the generated `qdrant-client` code, not guessed.
@@ -228,37 +286,45 @@ pub const Vector = struct {
     const f_object = 106;
 
     pub fn decode(r: *Reader) DecodeError!Vector {
-        var dense: ?DenseVector = null;
+        var out: ?Vector = null;
+        // The legacy form: `data` is a dense vector unless `indices` came
+        // with it, which makes the pair a sparse one.
+        var legacy_data: ?[]const u8 = null;
+        var legacy_indices: ?[]const u8 = null;
         while (!r.atEnd()) {
             const t = try r.tag();
             switch (t.field) {
-                // The legacy form: `repeated float data = 1`. prost packs
-                // proto3 repeated scalars, so a client that still sends it
-                // sends the length-delimited form; proto3 requires readers
-                // accept both, so both wire types are handled.
+                // `repeated float data = 1`. prost packs proto3 repeated
+                // scalars, so a client that still sends it sends the
+                // length-delimited form; the unpacked form is refused.
                 f_legacy_data => switch (t.wire_type) {
                     .length_delimited => {
                         const raw = try r.bytes();
                         if (raw.len % 4 != 0) return wire.Error.InvalidPackedLength;
-                        dense = .{ .raw = raw };
+                        legacy_data = raw;
                     },
-                    .fixed32 => {
-                        // Unpacked: one tag per element. Collecting these would
-                        // need a scratch buffer the decoder does not own, and
-                        // no current client emits them for this field, so it is
-                        // refused rather than half-supported.
-                        return unimplemented("unpacked repeated float in Vector.data");
-                    },
+                    .fixed32 => return unimplemented("unpacked repeated float in Vector.data"),
                     else => return DecodeError.InvalidArgument,
                 },
-                f_legacy_indices, f_legacy_vectors_count => try r.skip(t.wire_type),
+                f_legacy_indices => {
+                    var sub = try r.nested();
+                    var idx: []const u8 = &.{};
+                    while (!sub.atEnd()) {
+                        const st = try sub.tag();
+                        if (st.field == 1) idx = try packedBytes(&sub, st.wire_type, "SparseIndices.data") else try sub.skip(st.wire_type);
+                    }
+                    legacy_indices = idx;
+                },
+                f_legacy_vectors_count => try r.skip(t.wire_type),
                 f_dense => {
                     var sub = try r.nested();
-                    dense = try DenseVector.decode(&sub);
+                    out = .{ .dense = try DenseVector.decode(&sub) };
                 },
-                // §1 non-goals: "sparse vectors (phase 2 at best), multivectors,
-                // ColBERT, inference/`Document`/`Image` query variants".
-                f_sparse => return unimplemented("sparse vectors"),
+                f_sparse => {
+                    var sub = try r.nested();
+                    out = .{ .sparse = try SparseVector.decode(&sub) };
+                },
+                // §1 non-goals: multivectors, ColBERT, inference variants.
                 f_multi_dense => return unimplemented("multi-dense (ColBERT) vectors"),
                 f_document => return unimplemented("Document inference vectors"),
                 f_image => return unimplemented("Image inference vectors"),
@@ -266,7 +332,48 @@ pub const Vector = struct {
                 else => try r.skip(t.wire_type),
             }
         }
-        return .{ .dense = dense orelse return DecodeError.InvalidArgument };
+        if (out) |v| return v;
+        if (legacy_indices) |idx| return .{ .sparse = .{ .values = legacy_data orelse &.{}, .indices = idx } };
+        if (legacy_data) |raw| return .{ .dense = .{ .raw = raw } };
+        return DecodeError.InvalidArgument;
+    }
+};
+
+/// `NamedVectors { map<string, Vector> vectors = 1; }`, walked entry by entry
+/// over the borrowed bytes `Vectors.named` holds.
+pub const NamedVectorIterator = struct {
+    r: Reader,
+
+    pub fn init(named: []const u8) NamedVectorIterator {
+        return .{ .r = Reader.init(named) };
+    }
+
+    pub const Entry = struct { name: []const u8, vector: Vector };
+
+    pub fn next(self: *NamedVectorIterator) DecodeError!?Entry {
+        while (!self.r.atEnd()) {
+            const t = try self.r.tag();
+            if (t.field != 1) {
+                try self.r.skip(t.wire_type);
+                continue;
+            }
+            var e = try self.r.nested();
+            var name: []const u8 = &.{};
+            var vector: ?Vector = null;
+            while (!e.atEnd()) {
+                const et = try e.tag();
+                switch (et.field) {
+                    1 => name = try e.bytes(),
+                    2 => {
+                        var sub = try e.nested();
+                        vector = try Vector.decode(&sub);
+                    },
+                    else => try e.skip(et.wire_type),
+                }
+            }
+            return .{ .name = name, .vector = vector orelse return invalidArgument("named vector has no value") };
+        }
+        return null;
     }
 };
 
@@ -924,6 +1031,8 @@ pub const VectorInput = union(enum) {
     /// Neither field was sent.
     none,
     dense: DenseVector,
+    /// A sparse query, for the sparse space `using` names.
+    sparse: SparseVector,
     /// Query-by-existing-point-id. bfb's `--uuid-query` path pre-fetches IDs
     /// via Scroll and then queries by vector, so this is not on the critical
     /// path, but recognising it lets us reject it by name.
@@ -943,7 +1052,10 @@ pub const VectorInput = union(enum) {
                     var sub = try r.nested();
                     out = .{ .dense = try DenseVector.decode(&sub) };
                 },
-                3 => return unimplemented("sparse query vectors"),
+                3 => {
+                    var sub = try r.nested();
+                    out = .{ .sparse = try SparseVector.decode(&sub) };
+                },
                 4 => return unimplemented("multi-dense query vectors"),
                 5 => return unimplemented("Document inference queries"),
                 6 => return unimplemented("Image inference queries"),
@@ -1730,6 +1842,56 @@ pub const VectorParams = struct {
     }
 };
 
+/// One `SparseVectorConfig.map` entry: `{ string key = 1; SparseVectorParams
+/// value = 2; }`, with `SparseVectorParams { optional SparseIndexConfig index
+/// = 1; optional Modifier modifier = 2; }` and `SparseIndexConfig {
+/// full_scan_threshold = 1; on_disk = 2; datatype = 3; memory = 4; }`
+/// (VERIFIED, collections.proto at Qdrant dev 4f4580b8c).
+pub const SparseVectorEntry = struct {
+    name: []const u8 = &.{},
+    modifier: u64 = 0,
+    datatype: u64 = 0,
+    /// `on_disk: true` or any `memory`: a placement the index does not have.
+    placement_requested: bool = false,
+
+    pub fn decode(r: *Reader) DecodeError!SparseVectorEntry {
+        var out: SparseVectorEntry = .{};
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => out.name = try r.bytes(),
+                2 => {
+                    var p = try r.nested();
+                    while (!p.atEnd()) {
+                        const pt = try p.tag();
+                        switch (pt.field) {
+                            1 => {
+                                var ix = try p.nested();
+                                while (!ix.atEnd()) {
+                                    const it = try ix.tag();
+                                    switch (it.field) {
+                                        // `full_scan_threshold`: when Qdrant scans
+                                        // instead of using postings, which here
+                                        // are always exact and always used.
+                                        2 => out.placement_requested = out.placement_requested or try ix.boolean(),
+                                        3 => out.datatype = try ix.varint(),
+                                        4 => out.placement_requested = out.placement_requested or (try ix.varint()) != 0,
+                                        else => try ix.skip(it.wire_type),
+                                    }
+                                }
+                            },
+                            2 => out.modifier = try p.varint(),
+                            else => try p.skip(pt.wire_type),
+                        }
+                    }
+                },
+                else => try r.skip(t.wire_type),
+            }
+        }
+        return out;
+    }
+};
+
 pub const HnswConfigDiff = struct {
     m: ?u64 = null, // 1
     ef_construct: ?u64 = null, // 2
@@ -1829,17 +1991,63 @@ test "DenseVector decodes via one memcpy and reports its dimension" {
 }
 
 test "§1 non-goals produce Unimplemented naming the construct, not silence" {
-    // A Vector carrying a sparse variant. VERIFIED: sparse is field 102 in the
-    // `Vector` oneof, not 2, the low tags belong to the legacy flat encoding.
+    // A Vector carrying a Document, an inference variant. VERIFIED: it is
+    // field 104 in the `Vector` oneof; the low tags belong to the legacy flat
+    // encoding.
     var buf: [64]u8 = undefined;
     var w = Writer.init(&buf);
-    const n = try w.beginNested(102, 2);
+    const n = try w.beginNested(104, 2);
     try w.writeVarintField(1, 7);
     try w.endNested(n);
 
     var r = Reader.init(w.written());
     try testing.expectError(DecodeError.Unimplemented, Vector.decode(&r));
-    try testing.expectEqualStrings("sparse vectors", unimplemented_detail);
+    try testing.expectEqualStrings("Document inference vectors", unimplemented_detail);
+}
+
+test "a sparse vector decodes in the oneof and the legacy layouts, and its lengths must agree" {
+    var buf: [128]u8 = undefined;
+    var idx: [4]u32 = undefined;
+    var val: [4]f32 = undefined;
+    // Oneof: `Vector.sparse = 102 { values = 1 (packed f32); indices = 2 (packed varint) }`.
+    {
+        var w = Writer.init(&buf);
+        const n = try w.beginNested(102, 2);
+        try w.tag(1, .length_delimited);
+        try w.varint(8);
+        try w.raw(std.mem.sliceAsBytes(&[_]f32{ 0.5, 2.0 }));
+        try w.tag(2, .length_delimited);
+        try w.varint(3);
+        try w.varint(7);
+        try w.varint(300);
+        try w.endNested(n);
+        var r = Reader.init(w.written());
+        const v = try Vector.decode(&r);
+        try testing.expectEqual(@as(usize, 2), try v.sparse.read(&idx, &val));
+        try testing.expectEqualSlices(u32, &.{ 7, 300 }, idx[0..2]);
+        try testing.expectEqualSlices(f32, &.{ 0.5, 2.0 }, val[0..2]);
+    }
+    // Legacy: `data = 1` with `indices = 2 { data = 1 }`.
+    {
+        var w = Writer.init(&buf);
+        try w.tag(1, .length_delimited);
+        try w.varint(4);
+        try w.raw(std.mem.sliceAsBytes(&[_]f32{1.5}));
+        const si = try w.beginNested(2, 2);
+        try w.tag(1, .length_delimited);
+        try w.varint(1);
+        try w.varint(9);
+        try w.endNested(si);
+        var r = Reader.init(w.written());
+        const v = try Vector.decode(&r);
+        try testing.expectEqual(@as(usize, 1), try v.sparse.read(&idx, &val));
+        try testing.expectEqual(@as(u32, 9), idx[0]);
+    }
+    // Two values, one index.
+    {
+        const sv = SparseVector{ .values = std.mem.sliceAsBytes(&[_]f32{ 1, 2 }), .indices = &.{1} };
+        try testing.expectError(DecodeError.InvalidArgument, sv.read(&idx, &val));
+    }
 }
 
 test "a nested (array element) field index is refused by name, in every variant" {

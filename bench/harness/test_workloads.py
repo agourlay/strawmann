@@ -5554,3 +5554,88 @@ class RunIntoTimeoutTests(unittest.TestCase):
                 time.sleep(0.05)
             else:
                 self.fail(f"grandchild {pid} outlived the timeout")
+
+
+class FeatureTableTests(unittest.TestCase):
+    """Feature rows (decisions.md, 2026-12-11): Qdrant features beyond §4's
+    table, each in its own collection on bfb's config path, and on no table
+    or stamp until `FEATURES` names them."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        saved = os.environ.get("STRAWMANN_DATASET")
+        self.addCleanup(lambda: os.environ.__setitem__("STRAWMANN_DATASET", saved)
+                        if saved is not None else os.environ.pop("STRAWMANN_DATASET", None))
+        self.m = _reload(Path(self.tmp.name))
+        self.w = self.m["workloads"]
+        self.w.use_dataset("sift1m")
+
+    def features(self, *names: str):
+        return mock.patch.object(self.w, "FEATURES", names)
+
+    def test_unset_no_row_and_no_stamp_moves(self):
+        self.assertEqual(self.w.FEATURES, ())
+        self.assertFalse([r.id for r in self.w.table() if r.feature is not None])
+        self.assertEqual(self.w.feature_groups(), [])
+        before = self.w.stamp_hash(self.w.harness_stamp())
+        with self.features():
+            self.assertEqual(self.w.stamp_hash(self.w.harness_stamp()), before)
+
+    def test_an_unknown_feature_is_refused_not_run_as_nothing(self):
+        with self.features("sparse", "nope"), self.assertRaisesRegex(ValueError, "nope"):
+            self.w.table()
+
+    def test_sparse_rows_form_one_group_after_w11(self):
+        with self.features("sparse"):
+            ids = [r.id for r in self.w.table()]
+            self.assertEqual(ids[-4:], ["W17-upload", "W17", "W17-sat", "W17-filtered"])
+            self.assertEqual(self.w.feature_groups(), [(ids[-4:], "bench17")])
+            t = self.w.by_id()
+            self.assertEqual(self.w.created_collection_of(t["W17-upload"]), "bench17")
+            self.assertEqual(self.w.load_mode_of(t["W17-upload"]), self.w.LoadMode.upload)
+            self.assertEqual(self.w.load_mode_of(t["W17-sat"]), self.w.LoadMode.closed_loop)
+            self.assertNotIn("bench17", self.m["recall"].default_collections())
+            # Exact on both engines: a ratio with no recall join.
+            self.assertFalse(self.m["compare"].recall_required_of()["W17-sat"])
+
+    def test_sparse_upload_and_search_configs(self):
+        out = Path(self.tmp.name)
+        with self.features("sparse"):
+            t = self.w.by_id()
+            cmd = [str(a) for a in self.w.command_for(t["W17-upload"], "http://h:6334", out, [])]
+            self.assertEqual(cmd[cmd.index("upload") + 1], "--file")
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            # §4's collection settings, the placeholder dense vector, the sparse one.
+            self.assertTrue(cfg.startswith(self.w.config_collection_header(
+                "bench17", self.w.INDEXING_THRESHOLD_KB)))
+            self.assertIn("  vectors:\n    - size: 4\n      distance: dot\n      source: random\n", cfg)
+            self.assertIn("  sparse_vectors:\n    - name: sparse\n      source: { type: random, "
+                          "vocab_size: 30000, length: 100, distribution: zipf }\n", cfg)
+            self.assertIn("    - name: k\n      type: keyword\n", cfg)
+            self.assertEqual(cmd[cmd.index("-n") + 1], str(self.w.feature_n()))
+
+            cmd = [str(a) for a in self.w.command_for(t["W17"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertEqual(cfg, "collection:\n  name: bench17\nrequests:\n  - kind: sparse\n"
+                                  "    using: sparse\n    source: { type: random, vocab_size: "
+                                  "30000, length: 10, distribution: zipf }\n")
+            self.assertNotIn("--collection-name", cmd)
+            cmd = [str(a) for a in self.w.command_for(t["W17-filtered"], "http://h:6334", out, [])]
+            self.assertIn("    filters:\n      - name: k\n",
+                          Path(cmd[cmd.index("--file") + 1]).read_text())
+
+    def test_a_placement_reaches_the_placeholder_vector(self):
+        with self.features("sparse"):
+            row = self.w.with_placement(self.w.by_id()["W17-upload"], "cached")
+            cmd = [str(a) for a in self.w.command_for(row, "http://h:6334", Path(self.tmp.name), [])]
+            self.assertNotIn("--memory-vectors", cmd)
+            self.assertIn("      memory: cached\n", Path(cmd[cmd.index("--file") + 1]).read_text())
+
+    def test_the_upload_gets_the_second_half_of_a_two_phase_upload(self):
+        with self.features("sparse"), \
+                mock.patch.object(self.w, "SEGMENT_POLICY", self.w.SegmentPolicy.equal_work):
+            row = self.w.by_id()["W17-upload"]
+            if self.w.two_phase_upload():
+                self.assertEqual(self.w.final_indexing_threshold_kb(row),
+                                 self.w.INDEXING_THRESHOLD_KB)

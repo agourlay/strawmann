@@ -383,12 +383,12 @@ test "e2e: §1 non-goals return UNIMPLEMENTED naming the construct" {
         try testing.expect(std.mem.indexOf(u8, resp.message, "scoring text index") != null);
     }
 
-    // A collection declaring a sparse vector is refused at create; it was
-    // created, and only the first sparse upsert or query failed. An empty
+    // One sparse space is served (`core/sparse.zig`); a second is refused at
+    // create rather than at the first upsert that names it. An empty
     // `sparse_vectors_config` declares nothing and is accepted.
-    for ([_]bool{ true, false }) |declares| {
+    for ([_]usize{ 2, 0 }) |declared| {
         var w = wire.Writer.init(&req_buf);
-        try w.writeStringField(1, if (declares) "sparse" else "sparse_empty");
+        try w.writeStringField(1, if (declared > 0) "sparse" else "sparse_empty");
         const vc = try w.beginNested(10, 2);
         const vp = try w.beginNested(1, 2);
         try w.writeVarintField(1, 4);
@@ -396,17 +396,17 @@ test "e2e: §1 non-goals return UNIMPLEMENTED naming the construct" {
         try w.endNested(vp);
         try w.endNested(vc);
         const svc = try w.beginNested(16, 2); // sparse_vectors_config
-        if (declares) {
+        for (0..declared) |i| {
             const entry = try w.beginNested(1, 2); // map entry
-            try w.writeStringField(1, "bm25");
+            try w.writeStringField(1, if (i == 0) "bm25" else "splade");
             try w.endNested(entry);
         }
         try w.endNested(svc);
 
         const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
-        if (declares) {
+        if (declared > 1) {
             try testing.expectEqual(grpc.Status.unimplemented, resp.status);
-            try testing.expect(std.mem.indexOf(u8, resp.message, "sparse vectors") != null);
+            try testing.expect(std.mem.indexOf(u8, resp.message, "more than one sparse vector space") != null);
         } else {
             try testing.expectEqual(grpc.Status.ok, resp.status);
         }
@@ -5707,5 +5707,145 @@ test "e2e: BM25 over a text index, Qdrant's text query with its scores and refus
         const resp = try c.call("/qdrant.Points/QueryBatch", try buildTextQuery(&req_buf, "bm25", "title", "alpha", null), &out);
         try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
         try testing.expect(std.mem.indexOf(u8, resp.message, "scoring text index") != null);
+    }
+}
+
+/// `SparseVector { values = 1; indices = 2 }`, both packed, as the field
+/// `field` of the message being written.
+fn writeSparse(w: *wire.Writer, field: u32, indices: []const u32, values: []const f32) !void {
+    const sv = try w.beginNested(field, 2);
+    try w.writePackedFloats(1, values);
+    try w.tag(2, .length_delimited);
+    var len: usize = 0;
+    for (indices) |i| len += wire.varintSize(i);
+    try w.varint(len);
+    for (indices) |i| try w.varint(i);
+    try w.endNested(sv);
+}
+
+/// One point with a dense vector under `dense_name` and a sparse one under
+/// "s", as bfb sends them: `Vectors.vectors = 2`, a `NamedVectors` map.
+fn buildUpsertNamedSparse(buf: []u8, name: []const u8, id: u64, kw: []const u8, dense: []const f32, indices: []const u32, values: []const f32) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    try w.writeBoolField(2, true);
+    const pt = try w.beginNested(3, 3);
+    try writePointId(&w, id);
+    try writePayloadEntry(&w, "k", kw);
+    const vs = try w.beginNested(4, 3);
+    const named = try w.beginNested(2, 3);
+    {
+        const e = try w.beginNested(1, 3);
+        try w.writeStringField(1, "");
+        const v = try w.beginNested(2, 3);
+        const dv = try w.beginNested(101, 3);
+        try w.writePackedFloats(1, dense);
+        try w.endNested(dv);
+        try w.endNested(v);
+        try w.endNested(e);
+    }
+    if (indices.len > 0) {
+        const e = try w.beginNested(1, 3);
+        try w.writeStringField(1, "s");
+        const v = try w.beginNested(2, 3);
+        try writeSparse(&w, 102, indices, values);
+        try w.endNested(v);
+        try w.endNested(e);
+    }
+    try w.endNested(named);
+    try w.endNested(vs);
+    try w.endNested(pt);
+    return w.written();
+}
+
+fn buildSparseQuery(buf: []u8, name: []const u8, using: []const u8, indices: []const u32, values: []const f32, keyword: ?[]const u8) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    const qp = try w.beginNested(2, 3);
+    try w.writeStringField(1, name);
+    const query = try w.beginNested(3, 3);
+    const nearest = try w.beginNested(1, 3);
+    try writeSparse(&w, 3, indices, values); // VectorInput.sparse = 3
+    try w.endNested(nearest);
+    try w.endNested(query);
+    try w.writeStringField(4, using);
+    if (keyword) |kw| {
+        const f = try w.beginNested(5, 2);
+        try writeKeywordCondition(&w, 2, "k", kw); // must
+        try w.endNested(f);
+    }
+    try w.writeVarintFieldAlways(8, 10);
+    try w.endNested(qp);
+    return w.written();
+}
+
+test "e2e: a named sparse vector beside the dense one, searched exactly, with Qdrant's refusals" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+    {
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, "sp");
+        const vc = try w.beginNested(10, 2);
+        const vp = try w.beginNested(1, 2);
+        try w.writeVarintField(1, 4);
+        try w.writeVarintField(2, 3);
+        try w.endNested(vp);
+        try w.endNested(vc);
+        const svc = try w.beginNested(16, 2);
+        const entry = try w.beginNested(1, 2);
+        try w.writeStringField(1, "s");
+        try w.endNested(entry);
+        try w.endNested(svc);
+        const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    {
+        const resp = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "sp", "k", 0), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    const d = [_]f32{ 0, 0, 0, 0 };
+    const pts = [_]struct { u64, []const u8, []const u32, []const f32 }{
+        .{ 1, "a", &.{ 3, 70 }, &.{ 1.0, 2.0 } },
+        .{ 2, "b", &.{ 70, 900 }, &.{ 3.0, 1.0 } },
+        .{ 3, "a", &.{5}, &.{4.0} },
+    };
+    for (pts) |p| {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertNamedSparse(&req_buf, "sp", p[0], p[1], &d, p[2], p[3]), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    var ids: [8]u64 = undefined;
+    var scores: [8]f32 = undefined;
+    {
+        // 1: 10*1 + 1*2 = 12; 2: 1*3 = 3; 3 shares nothing.
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildSparseQuery(&req_buf, "sp", "s", &.{ 70, 3 }, &.{ 1.0, 10.0 }, null), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const n = try readFirstBatch(resp.body, &ids, &scores);
+        try testing.expectEqual(@as(usize, 2), n);
+        try testing.expectEqual(@as(u64, 1), ids[0]);
+        try testing.expectEqual(@as(f32, 12), scores[0]);
+        try testing.expectEqual(@as(u64, 2), ids[1]);
+        try testing.expectEqual(@as(f32, 3), scores[1]);
+    }
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildSparseQuery(&req_buf, "sp", "s", &.{ 70, 3 }, &.{ 1.0, 10.0 }, "b"), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(@as(usize, 1), try readFirstBatch(resp.body, &ids, &scores));
+        try testing.expectEqual(@as(u64, 2), ids[0]);
+    }
+    // An overwrite without the sparse vector leaves the point without one.
+    {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertNamedSparse(&req_buf, "sp", 1, "a", &d, &.{}, &.{}), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const q = try c.call("/qdrant.Points/QueryBatch", try buildSparseQuery(&req_buf, "sp", "s", &.{3}, &.{1.0}, null), &out);
+        try testing.expectEqual(@as(usize, 0), try readFirstBatch(q.body, &ids, &scores));
+    }
+    // A sparse query naming no space, or the dense one, is Qdrant's INVALID_ARGUMENT.
+    for ([_][]const u8{ "", "nope" }) |using| {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildSparseQuery(&req_buf, "sp", using, &.{3}, &.{1.0}, null), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
     }
 }

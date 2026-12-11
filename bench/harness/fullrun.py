@@ -1914,9 +1914,10 @@ def invocations_per_arm() -> int:
     the mutating rows."""
     rows = [w.id for w in workloads.table()]
     mutators = mutating_rows()
-    isolated = {r for group, _ in workloads.isolated_groups() for r in group}
+    groups = workloads.isolated_groups() + workloads.feature_groups()
+    isolated = {r for group, _ in groups for r in group}
     _, rest, _ = split_after_dead_writers([r for r in rows if r not in mutators and r not in isolated])
-    return (1 + bool(rest) + len(workloads.isolated_groups())
+    return (1 + bool(rest) + len(groups)
             + any(r in mutators for r in rows))
 
 
@@ -1980,7 +1981,8 @@ def measure(uri: str, label: str, client_cpus: str, storage: str | None,
     rows = [w.id for w in workloads.table()]
     mutators = mutating_rows()
     groups = workloads.isolated_groups()
-    isolated = {r for group, _ in groups for r in group}
+    features = workloads.feature_groups()
+    isolated = {r for group, _ in groups + features for r in group}
     stable = [r for r in rows if r not in mutators and r not in isolated]
     mutating = [r for r in rows if r in mutators]
 
@@ -2026,10 +2028,19 @@ def measure(uri: str, label: str, client_cpus: str, storage: str | None,
         capture_collections(uri, label, client_cpus, names=[coll])
         drop_collections(uri, client_cpus, [coll])
 
+    # The feature rows the same way, without a sweep: bfb generates their
+    # points, so no ground truth describes them (`workloads.feature_groups`).
+    for group, coll in features:
+        say(f"{label}: {', '.join(group)} in {coll}, then it goes")
+        rc |= run_workloads(uri, label, client_cpus, storage, only=group, placement=placement)
+        capture_collections(uri, label, client_cpus, names=[coll])
+        drop_collections(uri, client_cpus, [coll])
+
     # Only the survivors: the rest were read back before they were dropped,
     # and the merge above keeps all of it in one file.
     survivors = [c for c in workloads.upload_collections()
-                 if c not in set(early) | set(dead) | set(swept) | workloads.isolated_collections()]
+                 if c not in set(early) | set(dead) | set(swept) | workloads.isolated_collections()
+                 and c not in {coll for _, coll in features}]
 
     # Before the mutating rows, not only after them. The survivor read-back
     # used to happen once, at the end of the arm, and the mutating rows append

@@ -240,6 +240,10 @@ Ranked by what a wrong or missing number costs.
   instructions a query at ef 32 against Qdrant's 0.94M. The planner
   (`handlers.filteredPlan`) was fitted without the blocks, so a `planner_ab`
   ladder on h-and-m W16, with `PAYLOAD_M=0` as the control arm, comes first.
+- **Run W17 (sparse) on a night.** Built 2026-12-11 (decisions.md, "Sparse
+  vectors are served"), unmeasured: `FEATURES=sparse` on any vector corpus.
+  strawmANN scores term at a time with no pruning; Qdrant's posting-list
+  iteration is the comparison.
 - **W16's unfiltered half.** Recall@10 0.9655 against Qdrant's 0.9728 on
   laion at ef 32, measured in-process at 5ae0616; the night's recall files
   carry no per-bucket split, so 1130 only confirms the whole row (0.9702

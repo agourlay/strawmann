@@ -1479,26 +1479,26 @@ pub const max_chunks = 4096;
 /// plus a reader count: a reader takes the mutex for one increment, a writer
 /// holds it and waits for the count to drain. Readers are one `select` long
 /// and writers one posting append, so neither side waits for much.
-const RwLock = struct {
+pub const RwLock = struct {
     mutex: futex_lock.Mutex = .{},
     readers: std.atomic.Value(u32) = .init(0),
 
-    fn lockShared(self: *RwLock) void {
+    pub fn lockShared(self: *RwLock) void {
         self.mutex.lock();
         _ = self.readers.fetchAdd(1, .acquire);
         self.mutex.unlock();
     }
 
-    fn unlockShared(self: *RwLock) void {
+    pub fn unlockShared(self: *RwLock) void {
         _ = self.readers.fetchSub(1, .release);
     }
 
-    fn lock(self: *RwLock) void {
+    pub fn lock(self: *RwLock) void {
         self.mutex.lock();
         while (self.readers.load(.acquire) != 0) std.atomic.spinLoopHint();
     }
 
-    fn unlock(self: *RwLock) void {
+    pub fn unlock(self: *RwLock) void {
         self.mutex.unlock();
     }
 };

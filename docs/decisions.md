@@ -2801,3 +2801,36 @@ replicated so both engines can be measured on it through bfb. Answers the
   when set: unset, both engines build blocks with `m`, as Qdrant ships, and no
   stamp moves. `PAYLOAD_M=0` is the arm that says what the blocks are worth on
   either engine. strawmANN's build logs `index: payload blocks=...`.
+
+## Sparse vectors are served, decided 2026-12-11
+
+The second of the ten features put in scope on 2026-12-11.
+
+- **What Qdrant does.** A sparse vector lives in a named space of its own
+  (`sparse_vectors_config`, CreateCollection field 16) beside any dense ones,
+  and is searched over an inverted index: every posting of every query
+  dimension scored, so the result is exact. The `idf` modifier weighs each
+  query dimension by `ln((N - df + 0.5) / (df + 0.5) + 1)` over the points
+  holding a vector (`fancy_idf`).
+- **What strawmANN does.** One sparse space beside the one dense space
+  (`core/sparse.zig`): postings per dimension, tagged with the point's
+  generation so an overwrite or delete makes its old postings stale rather
+  than moving them, and term-at-a-time scoring into a per-worker score array.
+  The dense space may now be named too (`params_map` with one entry), since a
+  collection with a sparse vector is addressed by names. An upsert that omits
+  the sparse vector leaves the point without one, as Qdrant's replace does.
+  The filter is the dense path's admission predicate.
+- **Not replicated.** More than one sparse or dense space; a point without a
+  dense vector (strawmANN keeps a dense row per point); float16 and uint8
+  sparse datatypes; an on-disk or cached sparse index; `idf_corpus`. Each is
+  refused by name.
+- **The harness.** Feature rows are a new kind of row (`Workload.feature`,
+  `workloads.feature_table`): each feature names its own collection, uploaded
+  and searched on bfb's config path, and runs only when `FEATURES` names it,
+  so no corpus's table or stamp moves otherwise. `fullrun` runs each
+  feature's rows as an isolated group with no recall sweep, since bfb
+  generates the points and no ground truth describes them. `FEATURES=sparse`
+  adds W17: `FEATURE_N` (100,000, capped at the upload) zipf sparse vectors
+  of 100 terms over a 30,000-term vocabulary beside a 4-d placeholder dense
+  vector, queried with 10 terms at `-p 1`, saturating, and filtered to one
+  keyword in ten. Exact on both engines, so its ratio needs no recall join.

@@ -10,6 +10,7 @@ pub const persist = @import("persist.zig");
 pub const quantized = @import("quantized.zig");
 pub const storage = @import("storage.zig");
 pub const payload = @import("payload.zig");
+pub const sparse = @import("sparse.zig");
 
 pub const ExternalId = ids.ExternalId;
 pub const IdSpace = ids.IdSpace;
@@ -26,4 +27,5 @@ test {
     _ = quantized;
     _ = storage;
     _ = payload;
+    _ = sparse;
 }
