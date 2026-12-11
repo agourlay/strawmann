@@ -248,6 +248,12 @@ Ranked by what a wrong or missing number costs.
   tenants are random and no ground truth is restricted to one. W12's graded
   ground truth (`recall.py`, restricted per keyword) is the route, if bfb's
   keyword draw per point can be reproduced offline.
+- **Check Qdrant's DBSF on a distance metric.** `score_fusion` normalises
+  the postprocessed scores larger-better, and a euclid stage's postprocessed
+  score is a distance: read from the code at dev 4f4580b8c, DBSF would rank a
+  euclid stage's farthest points first (decisions.md, "Prefetch fused by RRF
+  and DBSF"). One request against a live Qdrant settles it; if it holds, it is
+  a Qdrant issue and fix.
 - **W16's unfiltered half.** Recall@10 0.9655 against Qdrant's 0.9728 on
   laion at ef 32, measured in-process at 5ae0616; the night's recall files
   carry no per-bucket split, so 1130 only confirms the whole row (0.9702

@@ -5679,3 +5679,19 @@ class FeatureTableTests(unittest.TestCase):
             self.assertIn(f"path: {self.w.corpus_queries()}, strategy: from-start", cfg)
             self.assertIn("      - name: tenant\n        type: keyword\n"
                           "        source: { type: random, cardinality: 100 }\n", cfg)
+
+    def test_hybrid_rows_fuse_a_named_dense_stage_and_a_sparse_one(self):
+        out = Path(self.tmp.name)
+        with self.features("hybrid"):
+            t = self.w.by_id()
+            self.assertEqual(self.w.feature_groups(),
+                             [(["W19-upload", "W19-rrf", "W19-rrf-sat", "W19-dbsf-sat"], "bench19")])
+            self.assertEqual(t["W19-rrf-sat"].ratio_policy, self.w.HYBRID_RATIO_POLICY)
+            cmd = [str(a) for a in self.w.command_for(t["W19-upload"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn(f"  vectors:\n    - name: dense\n      size: {self.w.DIM}\n", cfg)
+            self.assertIn(self.w.sparse_vectors_config(), cfg)
+            cmd = [str(a) for a in self.w.command_for(t["W19-dbsf-sat"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn("    fusion: dbsf\n    prefetch:\n      - using: dense\n", cfg)
+            self.assertIn("      - using: sparse\n        kind: sparse\n        limit: 100\n", cfg)

@@ -406,6 +406,8 @@ pub const Workspace = struct {
     sparse_indices: []u32 = &.{},
     sparse_values: []f32 = &.{},
     sparse_scratch: ?core.sparse.Space.Scratch = null,
+    /// `ensureFusion`'s buffer.
+    fusion: []index.Candidate = &.{},
     /// `ensureGather`'s buffers, and what they are currently sized for.
     gather_queries: []f32 = &.{},
     gather_results: []index.Candidate = &.{},
@@ -487,6 +489,12 @@ pub const Workspace = struct {
 
     /// The text query's scratch. Its buffers grow on first use and with
     /// larger collections, so the steady state allocates nothing (§6.3).
+    /// Every prefetch stage's ranking of a fusion query, side by side.
+    pub fn ensureFusion(self: *Workspace, alloc: std.mem.Allocator) ![]index.Candidate {
+        if (self.fusion.len == 0) self.fusion = try alloc.alloc(index.Candidate, msg.max_prefetch * max_limit);
+        return self.fusion;
+    }
+
     /// The most dimensions one sparse vector may hold here.
     pub const max_sparse_nnz = 1 << 16;
 
@@ -549,6 +557,7 @@ pub const Workspace = struct {
         alloc.free(self.sparse_indices);
         alloc.free(self.sparse_values);
         if (self.sparse_scratch) |*s| s.deinit(alloc);
+        alloc.free(self.fusion);
     }
 };
 
@@ -1398,6 +1407,7 @@ fn runGatheredExact(
         if (q.filter() catch return null) |_| return null;
         if (q.params.indexed_only or q.with_vectors) return null;
         if (q.using) |name| if (name.len > 0) return null;
+        if (q.prefetch_len > 0) return null;
         const want = pageWant(q.limit, q.offset) orelse return null;
         if (want == 0 or want > Workspace.max_limit) return null;
         const query = q.query orelse return null;
@@ -1406,7 +1416,7 @@ fn runGatheredExact(
                 .dense => |d| d,
                 .none, .id, .sparse => return null,
             },
-            .text => return null,
+            .text, .fusion => return null,
         };
         if (dense.dim() != coll.config.dim) return null;
         n += 1;
@@ -1494,10 +1504,12 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
     if (q.params.indexed_only) return refuse(.unimplemented, "params.indexed_only");
     if (q.with_vectors) return refuse(.unimplemented, "vector retrieval in results (phase 2)");
 
+    if (q.prefetch_len > 0) return fusedSearchOne(ctx, coll, q, want);
     const query = q.query orelse return refuse(.invalid_argument, "query is required");
     const nearest = switch (query) {
         .nearest => |near| near,
         .text => |tq| return textSearchOne(ctx, coll, q, tq, filter_opt, want),
+        .fusion => return refuse(.invalid_argument, "a fusion query needs prefetch stages to fuse"),
     };
     if (nearest == .sparse) return sparseSearchOne(ctx, coll, q, nearest.sparse, filter_opt, want);
     // The dense space by its name, or unnamed; Qdrant's message otherwise.
@@ -1695,6 +1707,114 @@ fn textSearchOne(
     return .{ .hits = top.finish() };
 }
 
+/// Qdrant's `DEFAULT_RRF_K` (`reciprocal_rank_fusion.rs` at dev 4f4580b8c):
+/// 2, not the literature's 60.
+const default_rrf_k = 2;
+
+/// RRF's score for rank `pos` (from 0) of a stage weighted `weight`:
+/// Qdrant's `position_score`, in f32 as Qdrant computes it.
+fn rrfPositionScore(pos: usize, k: u32, weight: f32) f32 {
+    if (weight <= 0) return 0;
+    return 1.0 / (@as(f32, @floatFromInt(pos + 1)) / weight + @as(f32, @floatFromInt(k)) - 1.0);
+}
+
+/// DBSF's normalisation of one stage's scores, in place: Qdrant's
+/// `distr_norm` (`score_fusion.rs`). The sample mean and variance by
+/// Welford's method, then `(s - min) / (max - min)` over mean ± 3σ; one
+/// point, or no spread, scores 0.5.
+fn dbsfNormalise(c: []index.Candidate) void {
+    if (c.len == 0) return;
+    if (c.len == 1) {
+        c[0].score = 0.5;
+        return;
+    }
+    var mean: f32 = 0;
+    var aggregate: f32 = 0;
+    for (c, 1..) |x, k| {
+        const old_delta = x.score - mean;
+        mean += old_delta / @as(f32, @floatFromInt(k));
+        aggregate += old_delta * (x.score - mean);
+    }
+    const sd = @sqrt(aggregate / @as(f32, @floatFromInt(c.len - 1)));
+    const lo = mean - 3.0 * sd;
+    const hi = mean + 3.0 * sd;
+    for (c) |*x| x.score = if (lo == hi) 0.5 else (x.score - lo) / (hi - lo);
+}
+
+pub const dbsfNormaliseForTest = dbsfNormalise;
+
+/// Each prefetch stage searched as a query of its own (`searchOne`), its
+/// ranking kept with the scores its client would see, then fused as Qdrant's
+/// `fusion_rescore`: RRF by rank, DBSF by normalised score, summed per point.
+/// One level of prefetch; the query's filter applies to every stage, as
+/// Qdrant merges it into them.
+fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) Searched {
+    const query = q.query orelse return refuse(.unimplemented, "prefetch stages without a query (ordering by id)");
+    const fusion = switch (query) {
+        .fusion => |f| f,
+        else => return refuse(.unimplemented, "rescoring prefetched candidates with a vector or text query"),
+    };
+    const n = q.prefetch_len;
+    const k: u32 = fusion.k orelse default_rrf_k;
+    if (fusion.kind == .rrf) {
+        if (k == 0) return refuse(.invalid_argument, "RRF `k` must be at least 1");
+        if (fusion.weightsSlice()) |w| if (w.len != n) {
+            return refuse(.invalid_argument, "Number of weights in RRF should match number of pre-fetches");
+        };
+    }
+    const buf = ctx.workspace.ensureFusion(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    var total: usize = 0;
+    for (0..n) |i| {
+        var stage = q.prefetchStage(i) catch |e| return switch (e) {
+            msg.DecodeError.Unimplemented => refuse(.unimplemented, msg.unimplemented_detail),
+            else => refuse(.invalid_argument, "malformed prefetch stage"),
+        };
+        if (stage.score_threshold != null) return refuse(.unimplemented, "a prefetch stage's score_threshold");
+        if (stage.filter_raw != null and q.filter_raw != null) return refuse(.unimplemented, "a filter on both a prefetch stage and its query");
+        if (stage.filter_raw == null) stage.filter_raw = q.filter_raw;
+        const stage_want = std.math.cast(usize, stage.limit) orelse Workspace.max_limit + 1;
+        if (stage_want > Workspace.max_limit) return refuse(.invalid_argument, "prefetch limit past the page bound");
+        const hits = switch (searchOne(ctx, coll, stage, stage_want)) {
+            .hits => |h| h,
+            .refused => |r| return .{ .refused = r },
+        };
+        const from = total;
+        for (hits) |c| {
+            buf[total] = .{ .id = c.id, .score = reportedScore(coll, stage, c.score) };
+            total += 1;
+        }
+        const ranked = buf[from..total];
+        switch (fusion.kind) {
+            .rrf => {
+                const weight: f32 = if (fusion.weightsSlice()) |w| w[i] else 1.0;
+                for (ranked, 0..) |*c, pos| c.score = rrfPositionScore(pos, k, weight);
+            },
+            .dbsf => {
+                dbsfNormalise(ranked);
+                const weight: f32 = if (i < fusion.weights_len) fusion.weights[i] else 1.0;
+                for (ranked) |*c| c.score *= weight;
+            },
+        }
+    }
+    // Summed per point: sorted by id, each run one point.
+    const all = buf[0..total];
+    std.mem.sort(index.Candidate, all, {}, struct {
+        fn lt(_: void, a: index.Candidate, b: index.Candidate) bool {
+            return a.id < b.id;
+        }
+    }.lt);
+    var top = index.TopK.init(ctx.workspace.results, want);
+    var i: usize = 0;
+    while (i < all.len) {
+        var sum = all[i];
+        var j = i + 1;
+        while (j < all.len and all[j].id == sum.id) : (j += 1) sum.score += all[j].score;
+        top.push(sum);
+        i = j;
+    }
+    return .{ .hits = top.finish() };
+}
+
 /// A sparse query over the sparse space `using` names (`core/sparse.zig`):
 /// exact, as Qdrant's inverted index is, over the points `filter_opt` admits.
 fn sparseSearchOne(
@@ -1776,6 +1896,10 @@ fn isTextQuery(q: msg.QueryPoints) bool {
     return if (q.query) |query| query == .text else false;
 }
 
+fn isFusionQuery(q: msg.QueryPoints) bool {
+    return if (q.query) |query| query == .fusion else false;
+}
+
 /// A sparse dot product is reported as computed, as BM25 is.
 fn isSparseQuery(q: msg.QueryPoints) bool {
     const query = q.query orelse return false;
@@ -1785,7 +1909,7 @@ fn isSparseQuery(q: msg.QueryPoints) bool {
 /// The score a client sees: a BM25 sum as computed, larger better, or the
 /// vector metric's postprocessed similarity.
 fn reportedScore(coll: *const core.Collection, q: msg.QueryPoints, internal: f32) f32 {
-    return if (isTextQuery(q) or isSparseQuery(q)) internal else coll.config.metric.postprocess(internal);
+    return if (isTextQuery(q) or isSparseQuery(q) or isFusionQuery(q)) internal else coll.config.metric.postprocess(internal);
 }
 
 pub fn refuse(status: Status, message: []const u8) Searched {

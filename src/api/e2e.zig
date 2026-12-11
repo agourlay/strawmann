@@ -344,7 +344,7 @@ test "e2e: §1 non-goals return UNIMPLEMENTED naming the construct" {
         try testing.expect(std.mem.indexOf(u8, resp.message, "§1") != null);
     }
 
-    // A supported RPC carrying an unsupported construct: a fusion query.
+    // A fusion query with nothing to fuse: Qdrant's INVALID_ARGUMENT.
     {
         _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "u", 4, 3), &out);
 
@@ -358,8 +358,8 @@ test "e2e: §1 non-goals return UNIMPLEMENTED naming the construct" {
         try w.endNested(qp);
 
         const resp = try c.call("/qdrant.Points/QueryBatch", w.written(), &out);
-        try testing.expectEqual(grpc.Status.unimplemented, resp.status);
-        try testing.expectEqualStrings("fusion (RRF) queries", resp.message);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        try testing.expect(std.mem.indexOf(u8, resp.message, "prefetch") != null);
     }
 
     // Qdrant dev's BM25 `text` query reaches the text path (it was skipped as
@@ -5725,7 +5725,7 @@ fn writeSparse(w: *wire.Writer, field: u32, indices: []const u32, values: []cons
 
 /// One point with a dense vector under `dense_name` and a sparse one under
 /// "s", as bfb sends them: `Vectors.vectors = 2`, a `NamedVectors` map.
-fn buildUpsertNamedSparse(buf: []u8, name: []const u8, id: u64, kw: []const u8, dense: []const f32, indices: []const u32, values: []const f32) ![]const u8 {
+fn buildUpsertNamedSparse(buf: []u8, name: []const u8, dense_name: []const u8, id: u64, kw: []const u8, dense: []const f32, indices: []const u32, values: []const f32) ![]const u8 {
     var w = wire.Writer.init(buf);
     try w.writeStringField(1, name);
     try w.writeBoolField(2, true);
@@ -5736,7 +5736,7 @@ fn buildUpsertNamedSparse(buf: []u8, name: []const u8, id: u64, kw: []const u8, 
     const named = try w.beginNested(2, 3);
     {
         const e = try w.beginNested(1, 3);
-        try w.writeStringField(1, "");
+        try w.writeStringField(1, dense_name);
         const v = try w.beginNested(2, 3);
         const dv = try w.beginNested(101, 3);
         try w.writePackedFloats(1, dense);
@@ -5814,7 +5814,7 @@ test "e2e: a named sparse vector beside the dense one, searched exactly, with Qd
         .{ 3, "a", &.{5}, &.{4.0} },
     };
     for (pts) |p| {
-        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertNamedSparse(&req_buf, "sp", p[0], p[1], &d, p[2], p[3]), &out);
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertNamedSparse(&req_buf, "sp", "", p[0], p[1], &d, p[2], p[3]), &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
     }
     var ids: [8]u64 = undefined;
@@ -5838,7 +5838,7 @@ test "e2e: a named sparse vector beside the dense one, searched exactly, with Qd
     }
     // An overwrite without the sparse vector leaves the point without one.
     {
-        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertNamedSparse(&req_buf, "sp", 1, "a", &d, &.{}, &.{}), &out);
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertNamedSparse(&req_buf, "sp", "", 1, "a", &d, &.{}, &.{}), &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
         const q = try c.call("/qdrant.Points/QueryBatch", try buildSparseQuery(&req_buf, "sp", "s", &.{3}, &.{1.0}, null), &out);
         try testing.expectEqual(@as(usize, 0), try readFirstBatch(q.body, &ids, &scores));
@@ -5937,4 +5937,191 @@ test "e2e: m 0 with payload_m, Qdrant's multitenant setting: unfiltered scans, a
         }
     }
     try testing.expect(hits >= 95);
+}
+
+/// A fusion query over a dense stage (`using` "d") and a sparse one ("s"),
+/// each `limit` deep: `Query.fusion = 6` (RRF 0, DBSF 1), or `Query.rrf = 10`
+/// with `k` and weights when `rrf_k` is set.
+fn buildFusionQuery(buf: []u8, name: []const u8, dense: []const f32, indices: []const u32, values: []const f32, opts: struct {
+    dbsf: bool = false,
+    rrf_k: ?u32 = null,
+    weights: []const f32 = &.{},
+    limit: u64 = 10,
+    stage_limit: u64 = 10,
+    keyword: ?[]const u8 = null,
+}) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    const qp = try w.beginNested(2, 3);
+    try w.writeStringField(1, name);
+    {
+        const pf = try w.beginNested(2, 3);
+        const q = try w.beginNested(2, 3);
+        const nearest = try w.beginNested(1, 3);
+        const dv = try w.beginNested(2, 3);
+        try w.writePackedFloats(1, dense);
+        try w.endNested(dv);
+        try w.endNested(nearest);
+        try w.endNested(q);
+        try w.writeStringField(3, "d");
+        try w.writeVarintField(7, opts.stage_limit);
+        try w.endNested(pf);
+    }
+    {
+        const pf = try w.beginNested(2, 3);
+        const q = try w.beginNested(2, 3);
+        const nearest = try w.beginNested(1, 3);
+        try writeSparse(&w, 3, indices, values);
+        try w.endNested(nearest);
+        try w.endNested(q);
+        try w.writeStringField(3, "s");
+        try w.writeVarintField(7, opts.stage_limit);
+        try w.endNested(pf);
+    }
+    {
+        const q = try w.beginNested(3, 3);
+        if (opts.rrf_k != null or opts.weights.len > 0) {
+            const rrf = try w.beginNested(10, 2);
+            if (opts.rrf_k) |k| try w.writeVarintField(1, k);
+            if (opts.weights.len > 0) try w.writePackedFloats(2, opts.weights);
+            try w.endNested(rrf);
+        } else try w.writeVarintFieldAlways(6, if (opts.dbsf) 1 else 0);
+        try w.endNested(q);
+    }
+    if (opts.keyword) |kw| {
+        const f = try w.beginNested(5, 2);
+        try writeKeywordCondition(&w, 2, "k", kw);
+        try w.endNested(f);
+    }
+    try w.writeVarintFieldAlways(8, opts.limit);
+    try w.endNested(qp);
+    return w.written();
+}
+
+/// A dense query of the space named "d", `limit` deep.
+fn buildNamedDenseQuery(buf: []u8, name: []const u8, q: []const f32, limit: u64) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    const qp = try w.beginNested(2, 3);
+    try w.writeStringField(1, name);
+    const query = try w.beginNested(3, 3);
+    const nearest = try w.beginNested(1, 3);
+    const dv = try w.beginNested(2, 3);
+    try w.writePackedFloats(1, q);
+    try w.endNested(dv);
+    try w.endNested(nearest);
+    try w.endNested(query);
+    try w.writeStringField(4, "d");
+    try w.writeVarintFieldAlways(8, limit);
+    try w.endNested(qp);
+    return w.written();
+}
+
+test "e2e: prefetch stages fused by RRF and DBSF, as Qdrant scores them" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 16]u8 = undefined;
+    const dim = 4;
+    {
+        // A named dense space "d" (`params_map`) beside the sparse "s".
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, "fu");
+        const vc = try w.beginNested(10, 2);
+        const pm = try w.beginNested(2, 2);
+        const entry = try w.beginNested(1, 2);
+        try w.writeStringField(1, "d");
+        const vp = try w.beginNested(2, 2);
+        try w.writeVarintField(1, dim);
+        try w.writeVarintField(2, 2); // dot
+        try w.endNested(vp);
+        try w.endNested(entry);
+        try w.endNested(pm);
+        try w.endNested(vc);
+        const svc = try w.beginNested(16, 2);
+        const se = try w.beginNested(1, 2);
+        try w.writeStringField(1, "s");
+        try w.endNested(se);
+        try w.endNested(svc);
+        const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    var prng = std.Random.DefaultPrng.init(0xf05e);
+    const rnd = prng.random();
+    const n = 60;
+    for (0..n) |i| {
+        var v: [dim]f32 = undefined;
+        for (&v) |*x| x.* = rnd.floatNorm(f32);
+        const idx = [_]u32{ @intCast(i % 7), @intCast(7 + i % 5) };
+        const val = [_]f32{ rnd.float(f32) + 0.1, rnd.float(f32) + 0.1 };
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertNamedSparse(&req_buf, "fu", "d", i, if (i % 2 == 0) "a" else "b", &v, &idx, &val), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    {
+        const resp = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "fu", "k", 0), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    const q = [_]f32{ 0.3, -0.2, 0.9, 0.1 };
+    const qi = [_]u32{ 2, 8 };
+    const qv = [_]f32{ 1.0, 0.5 };
+    // Each stage alone, as the client would see it (a collection this small
+    // is scanned, so both are exact).
+    var d_ids: [10]u64 = undefined;
+    var d_scores: [10]f32 = undefined;
+    var s_ids: [10]u64 = undefined;
+    var s_scores: [10]f32 = undefined;
+    const dn = try readFirstBatch((try c.call("/qdrant.Points/QueryBatch", try buildNamedDenseQuery(&req_buf, "fu", &q, 10), &out)).body, &d_ids, &d_scores);
+    const sn = try readFirstBatch((try c.call("/qdrant.Points/QueryBatch", try buildSparseQuery(&req_buf, "fu", "s", &qi, &qv, null), &out)).body, &s_ids, &s_scores);
+    try testing.expectEqual(@as(usize, 10), dn);
+    try testing.expect(sn > 0);
+
+    for ([_]bool{ false, true }) |dbsf| {
+        // The fusion, computed here from the stages and Qdrant's formulas.
+        var want: [n]f32 = @splat(0);
+        if (dbsf) {
+            const stages = [_]struct { []const u64, []const f32 }{ .{ d_ids[0..dn], d_scores[0..dn] }, .{ s_ids[0..sn], s_scores[0..sn] } };
+            for (stages) |st| {
+                var norm: [10]@import("../index/index.zig").Candidate = undefined;
+                for (st[0], st[1], 0..) |id, sc, j| norm[j] = .{ .id = @intCast(id), .score = sc };
+                api.dbsfNormaliseForTest(norm[0..st[0].len]);
+                for (norm[0..st[0].len]) |x| want[x.id] += x.score;
+            }
+        } else {
+            for (d_ids[0..dn], 0..) |id, pos| want[id] += 1.0 / (@as(f32, @floatFromInt(pos + 1)) + 2.0 - 1.0);
+            for (s_ids[0..sn], 0..) |id, pos| want[id] += 1.0 / (@as(f32, @floatFromInt(pos + 1)) + 2.0 - 1.0);
+        }
+        var ids: [10]u64 = undefined;
+        var scores: [10]f32 = undefined;
+        var fb: [1 << 12]u8 = undefined;
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildFusionQuery(&fb, "fu", &q, &qi, &qv, .{ .dbsf = dbsf }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const got = try readFirstBatch(resp.body, &ids, &scores);
+        try testing.expectEqual(@as(usize, 10), got);
+        for (ids[0..got], scores[0..got]) |id, sc| try testing.expectApproxEqAbs(want[id], sc, 1e-5);
+        // Ranked best first, and nothing left out ranks above the last kept.
+        for (1..got) |j| try testing.expect(scores[j - 1] >= scores[j]);
+        for (want, 0..) |wv, id| {
+            if (std.mem.indexOfScalar(u64, ids[0..got], id) == null) try testing.expect(wv <= scores[got - 1] + 1e-6);
+        }
+    }
+    // Weights that do not match the stages: Qdrant's INVALID_ARGUMENT.
+    {
+        var fb: [1 << 12]u8 = undefined;
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildFusionQuery(&fb, "fu", &q, &qi, &qv, .{ .weights = &.{1.0} }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        try testing.expect(std.mem.indexOf(u8, resp.message, "weights") != null);
+    }
+    // The query's filter reaches every stage.
+    {
+        var fb: [1 << 12]u8 = undefined;
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildFusionQuery(&fb, "fu", &q, &qi, &qv, .{ .keyword = "b", .rrf_k = 60, .weights = &.{ 2.0, 1.0 } }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        var ids: [10]u64 = undefined;
+        var scores: [10]f32 = undefined;
+        const got = try readFirstBatch(resp.body, &ids, &scores);
+        try testing.expect(got > 0);
+        for (ids[0..got]) |id| try testing.expectEqual(@as(u64, 1), id % 2);
+    }
 }

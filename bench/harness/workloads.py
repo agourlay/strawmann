@@ -2110,6 +2110,9 @@ class FeatureSpec:
     #: Whether the dense vector is the corpus's own (from its fbin, so the
     #: queries are the dataset's) rather than the 4-d placeholder.
     corpus_vectors: bool = False
+    #: The dense vector's name, None for the unnamed default. A prefetch
+    #: stage names the vector it searches, so a fused collection names it.
+    dense_name: str | None = None
 
 
 def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
@@ -2121,10 +2124,12 @@ def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
         source = f"{{ type: file, path: {corpus()}, strategy: from-start }}"
     else:
         size, distance, source = FEATURE_PLACEHOLDER_DIM, "dot", "random"
+    first = f"    - name: {spec.dense_name}\n      size: {size}\n" if spec.dense_name \
+        else f"    - size: {size}\n"
     return (config_collection_header(spec.collection, INDEXING_THRESHOLD_KB, spec.hnsw)
             + "  vectors:\n"
-            f"    - size: {size}\n"
-            f"      distance: {distance}\n"
+            + first
+            + f"      distance: {distance}\n"
             + (f"      memory: {memory}\n" if memory else "")
             + f"      source: {source}\n"
             + spec.body)
@@ -2146,14 +2151,24 @@ SPARSE_DOC_TERMS = 100
 SPARSE_QUERY_TERMS = 10
 
 
+def sparse_vectors_config() -> str:
+    """The upload's `sparse_vectors:` block, W17's and W19's."""
+    return ("  sparse_vectors:\n"
+            f"    - name: {SPARSE_NAME}\n"
+            f"      source: {{ type: random, vocab_size: {SPARSE_VOCAB}, "
+            f"length: {SPARSE_DOC_TERMS}, distribution: zipf }}\n")
+
+
+def sparse_query_source() -> str:
+    return (f"{{ type: random, vocab_size: {SPARSE_VOCAB}, length: {SPARSE_QUERY_TERMS}, "
+            "distribution: zipf }")
+
+
 def sparse_table() -> list[Workload]:
     """W17: sparse vectors (decisions.md, 2026-12-11)."""
     coll = W17_COLLECTION
     upload = FeatureSpec("sparse", "upload", coll, (
-        "  sparse_vectors:\n"
-        f"    - name: {SPARSE_NAME}\n"
-        f"      source: {{ type: random, vocab_size: {SPARSE_VOCAB}, "
-        f"length: {SPARSE_DOC_TERMS}, distribution: zipf }}\n"
+        sparse_vectors_config() +
         "  fields:\n"
         "    - name: k\n"
         "      type: keyword\n"
@@ -2163,8 +2178,7 @@ def sparse_table() -> list[Workload]:
         body = (
             "  - kind: sparse\n"
             f"    using: {SPARSE_NAME}\n"
-            f"    source: {{ type: random, vocab_size: {SPARSE_VOCAB}, "
-            f"length: {SPARSE_QUERY_TERMS}, distribution: zipf }}\n")
+            f"    source: {sparse_query_source()}\n")
         if filtered:
             body += ("    filters:\n"
                      "      - name: k\n"
@@ -2245,10 +2259,62 @@ def tenants_table() -> list[Workload]:
     return rows
 
 
+#: W19: hybrid search, a dense and a sparse prefetch stage fused by Qdrant's
+#: RRF or DBSF (decisions.md, 2026-12-11). The corpus's vectors as the named
+#: dense space beside W17's sparse vectors; bfb generates a stage's dense
+#: query at random, so no ground truth describes the dense stage and the rows
+#: carry no ratio.
+W19_COLLECTION = "bench19"
+HYBRID_DENSE_NAME = "dense"
+HYBRID_STAGE_LIMIT = 100
+HYBRID_RATIO_POLICY = "fused over random dense queries; no ground truth, no recall join"
+
+
+def hybrid_table() -> list[Workload]:
+    """W19: two prefetch stages fused, RRF at one client and saturating, DBSF
+    saturating."""
+    coll = W19_COLLECTION
+    upload = FeatureSpec("hybrid", "upload", coll, sparse_vectors_config(),
+                         corpus_vectors=True, dense_name=HYBRID_DENSE_NAME)
+
+    def search(fusion: str) -> FeatureSpec:
+        return FeatureSpec("hybrid", "search", coll, (
+            "  - kind: dense\n"
+            f"    size: {DIM}\n"
+            "    source: random\n"
+            f"    fusion: {fusion}\n"
+            "    prefetch:\n"
+            f"      - using: {HYBRID_DENSE_NAME}\n"
+            f"        size: {DIM}\n"
+            f"        limit: {HYBRID_STAGE_LIMIT}\n"
+            f"      - using: {SPARSE_NAME}\n"
+            "        kind: sparse\n"
+            f"        limit: {HYBRID_STAGE_LIMIT}\n"
+            f"        source: {sparse_query_source()}\n"))
+
+    def row(wid: str, what: str, fusion: str, client: tuple) -> Workload:
+        return Workload(wid, f"hybrid: dense and sparse stages of {HYBRID_STAGE_LIMIT} "
+                             f"fused by {fusion.upper()}, {what}",
+                        flags("-n", QUERIES, "--search-limit", 10, *client),
+                        query_collection=coll, ratio_policy=HYBRID_RATIO_POLICY,
+                        feature=search(fusion))
+
+    return [
+        Workload("W19-upload", f"hybrid: {feature_n():,} corpus vectors named "
+                               f"{HYBRID_DENSE_NAME} beside zipf sparse vectors",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        row("W19-rrf", "single client", "rrf", ("-p", 1)),
+        row("W19-rrf-sat", "saturating", "rrf", SATURATING_CLIENT),
+        row("W19-dbsf-sat", "saturating", "dbsf", SATURATING_CLIENT),
+    ]
+
+
 #: Each feature's rows, by its `FEATURES` name.
 FEATURE_TABLES = {
     "sparse": sparse_table,
     "tenants": tenants_table,
+    "hybrid": hybrid_table,
 }
 
 

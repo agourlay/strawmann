@@ -2872,3 +2872,34 @@ The third of the ten features put in scope on 2026-12-11.
   unconditionally and crashed the server on the first `m: 0` build; it is
   skipped for a graph without one.
 
+## Prefetch fused by RRF and DBSF is served, decided 2026-12-11
+
+The fourth of the ten features put in scope on 2026-12-11.
+
+- **What Qdrant does** (`reciprocal_rank_fusion.rs`, `score_fusion.rs`,
+  `local_shard/query.rs` `fusion_rescore` at dev 4f4580b8c). Each prefetch is
+  searched on its own; its scores are postprocessed as a client would see them
+  (`local_shard/search.rs`), then fused. RRF scores rank `pos` (from 0) as
+  `1 / ((pos + 1) / weight + k - 1)`, `k` 2 by default (not the literature's
+  60), weights required to match the stages. DBSF normalises each stage to
+  `(s - min) / (max - min)` over its sample mean ± 3σ (one point, or no
+  spread, 0.5), multiplies by its weight (missing ones 1) and sums, larger
+  better. The fused list is cut by `score_threshold` and `limit`.
+- **What strawmANN does.** The same: each stage runs as an ordinary query
+  (`handlers.searchOne`), its ranking is kept with the reported scores, and
+  `fusedSearchOne` applies the formulas in f32 and sums per point. The query's
+  filter is applied to every stage, as Qdrant merges it into them.
+- **Not replicated.** Nested prefetch, `lookup_from`, a prefetch rescored by
+  a vector or text query, a filter on both a stage and its query, a stage's
+  own `score_threshold`, more than eight stages: each refused by name.
+- **Observed in Qdrant, unconfirmed.** DBSF reads the postprocessed scores as
+  larger-better, and a euclid or manhattan stage's postprocessed score is a
+  distance, smaller-better: on those metrics DBSF would favour the farthest of
+  a stage's points. strawmANN does the same, so the comparison stays like for
+  like; the backlog carries checking it against a live Qdrant.
+- **The harness.** `FEATURES=hybrid` adds W19: the corpus's vectors as the
+  named dense space (`dense`) beside W17's sparse vectors, each query a
+  random dense stage and a zipf sparse stage of 100 each, fused by RRF at
+  `-p 1` and saturating, and by DBSF saturating. bfb generates a dense
+  stage's query at random, so the rows carry a `ratio_policy`.
+

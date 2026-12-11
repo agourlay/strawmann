@@ -1119,45 +1119,104 @@ pub const TextQuery = struct {
     }
 };
 
+/// The most prefetch stages one query may fuse here. Qdrant sets none; past
+/// this a query is refused by name rather than truncated.
+pub const max_prefetch = 8;
+
+/// `Query.fusion = 6` (`enum Fusion { RRF = 0; DBSF = 1; }`), `Query.rrf = 10`
+/// (`Rrf { optional uint32 k = 1; repeated float weights = 2; }`) and
+/// `Query.dbsf = 13` (`Dbsf { repeated float weights = 1; }`), VERIFIED in
+/// points.proto at Qdrant dev 4f4580b8c.
+pub const Fusion = struct {
+    kind: Kind,
+    /// RRF's `k`; null is Qdrant's `DEFAULT_RRF_K`.
+    k: ?u32 = null,
+    weights: [max_prefetch]f32 = @splat(0),
+    weights_len: usize = 0,
+
+    pub const Kind = enum { rrf, dbsf };
+
+    fn addWeights(self: *Fusion, r: *Reader, wt: wire.WireType) DecodeError!void {
+        if (wt == .fixed32) return self.addWeight(try r.float());
+        const raw = try packedBytes(r, wt, "unpacked fusion weights");
+        if (raw.len % 4 != 0) return invalidArgument("fusion weights are not whole floats");
+        var i: usize = 0;
+        while (i < raw.len) : (i += 4) try self.addWeight(@bitCast(std.mem.readInt(u32, raw[i..][0..4], .little)));
+    }
+
+    fn addWeight(self: *Fusion, w: f32) DecodeError!void {
+        if (self.weights_len == max_prefetch) return unimplemented("more than 8 prefetch stages");
+        self.weights[self.weights_len] = w;
+        self.weights_len += 1;
+    }
+
+    pub fn weightsSlice(self: *const Fusion) ?[]const f32 {
+        return if (self.weights_len == 0) null else self.weights[0..self.weights_len];
+    }
+};
+
 pub const Query = union(enum) {
     nearest: VectorInput,
     text: TextQuery,
+    fusion: Fusion,
 
     pub fn decode(r: *Reader) DecodeError!Query {
-        var nearest: ?VectorInput = null;
-        var text: ?TextQuery = null;
+        // A oneof: the last variant on the wire wins, as protobuf has it.
+        var out: ?Query = null;
         while (!r.atEnd()) {
             const t = try r.tag();
             switch (t.field) {
                 1 => {
                     var sub = try r.nested();
-                    nearest = try VectorInput.decode(&sub);
-                    text = null;
+                    out = .{ .nearest = try VectorInput.decode(&sub) };
                 },
                 2 => return unimplemented("recommend queries"),
                 3 => return unimplemented("discover queries"),
                 4 => return unimplemented("context queries"),
                 5 => return unimplemented("order_by queries"),
-                // §1 non-goals: "RRF/fusion/MMR/formula queries".
-                6 => return unimplemented("fusion (RRF) queries"),
+                6 => out = .{ .fusion = .{ .kind = switch (try r.varint()) {
+                    0 => .rrf,
+                    1 => .dbsf,
+                    else => return invalidArgument("unknown fusion"),
+                } } },
                 7 => return unimplemented("sample queries"),
                 8 => return unimplemented("formula queries"),
                 9 => return unimplemented("MMR queries"),
-                10 => return unimplemented("RRF fusion queries"),
+                10 => {
+                    var sub = try r.nested();
+                    var f = Fusion{ .kind = .rrf };
+                    while (!sub.atEnd()) {
+                        const ft = try sub.tag();
+                        switch (ft.field) {
+                            1 => f.k = std.math.cast(u32, try sub.varint()) orelse return DecodeError.InvalidVarint,
+                            2 => try f.addWeights(&sub, ft.wire_type),
+                            else => try sub.skip(ft.wire_type),
+                        }
+                    }
+                    out = .{ .fusion = f };
+                },
                 11 => return unimplemented("relevance feedback queries"),
                 // Qdrant 1.19.3-dev's `TextQuery`, BM25 over a text index.
                 12 => {
                     var sub = try r.nested();
-                    text = try TextQuery.decode(&sub);
-                    nearest = null;
+                    out = .{ .text = try TextQuery.decode(&sub) };
                 },
-                13 => return unimplemented("DBSF fusion queries"),
+                13 => {
+                    var sub = try r.nested();
+                    var f = Fusion{ .kind = .dbsf };
+                    while (!sub.atEnd()) {
+                        const ft = try sub.tag();
+                        switch (ft.field) {
+                            1 => try f.addWeights(&sub, ft.wire_type),
+                            else => try sub.skip(ft.wire_type),
+                        }
+                    }
+                    out = .{ .fusion = f };
+                },
                 else => try r.skip(t.wire_type),
             }
         }
-        // A oneof: the last variant on the wire wins, as protobuf has it.
-        if (text) |tq| return .{ .text = tq };
-        return .{ .nearest = nearest orelse return DecodeError.InvalidArgument };
+        return out orelse DecodeError.InvalidArgument;
     }
 };
 
@@ -1183,6 +1242,9 @@ pub const QueryPoints = struct {
     with_payload: bool = false,
     with_vectors: bool = false,
     score_threshold: ?f32 = null,
+    /// Each `PrefetchQuery`'s bytes, borrowed; `prefetchStage` decodes one.
+    prefetch: [max_prefetch][]const u8 = @splat(&.{}),
+    prefetch_len: usize = 0,
 
     // VERIFIED against the generated client. The numbers are not contiguous
     // and not in the order the message reads: `filter` is 5 (not 2),
@@ -1210,8 +1272,11 @@ pub const QueryPoints = struct {
             const t = try r.tag();
             switch (t.field) {
                 f_collection_name => out.collection_name = try r.bytes(),
-                // §1 non-goals: prefetch drives fusion/multi-stage queries.
-                f_prefetch => return unimplemented("prefetch (multi-stage) queries"),
+                f_prefetch => {
+                    if (out.prefetch_len == max_prefetch) return unimplemented("more than 8 prefetch stages");
+                    out.prefetch[out.prefetch_len] = try r.bytes();
+                    out.prefetch_len += 1;
+                },
                 f_query => {
                     var sub = try r.nested();
                     out.query = try Query.decode(&sub);
@@ -1246,6 +1311,38 @@ pub const QueryPoints = struct {
         // results.
         if (!saw_limit) out.limit = 10;
         if (out.limit == 0) return invalidArgument("limit must be at least 1 (Qdrant validates `range(min = 1)`)");
+        return out;
+    }
+
+    /// Prefetch stage `i` as a query of its own: `PrefetchQuery { repeated
+    /// PrefetchQuery prefetch = 1; Query query = 2; string using = 3; Filter
+    /// filter = 4; SearchParams params = 5; float score_threshold = 6; uint64
+    /// limit = 7; LookupLocation lookup_from = 8; }` (VERIFIED, points.proto
+    /// at Qdrant dev 4f4580b8c). One level only: a nested prefetch is refused.
+    pub fn prefetchStage(self: QueryPoints, i: usize) DecodeError!QueryPoints {
+        var r = Reader.init(self.prefetch[i]);
+        var out: QueryPoints = .{ .collection_name = self.collection_name };
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => return unimplemented("nested prefetch stages"),
+                2 => {
+                    var sub = try r.nested();
+                    out.query = try Query.decode(&sub);
+                },
+                3 => out.using = try r.bytes(),
+                4 => out.filter_raw = try r.bytes(),
+                5 => {
+                    var sub = try r.nested();
+                    out.params = try SearchParams.decode(&sub);
+                },
+                6 => out.score_threshold = try r.float(),
+                7 => out.limit = try r.varint(),
+                8 => return unimplemented("prefetch lookup_from"),
+                else => try r.skip(t.wire_type),
+            }
+        }
+        if (out.limit == 0) return invalidArgument("prefetch limit must be at least 1");
         return out;
     }
 
@@ -2073,13 +2170,10 @@ test "every rejected Query variant names itself" {
         .{ 3, "discover queries" },
         .{ 4, "context queries" },
         .{ 5, "order_by queries" },
-        .{ 6, "fusion (RRF) queries" },
         .{ 7, "sample queries" },
         .{ 8, "formula queries" },
         .{ 9, "MMR queries" },
-        .{ 10, "RRF fusion queries" },
         .{ 11, "relevance feedback queries" },
-        .{ 13, "DBSF fusion queries" },
     };
     var buf: [64]u8 = undefined;
     for (cases) |c| {
@@ -2478,14 +2572,18 @@ test "VERIFIED field numbers: the ones that were wrong before checking" {
         try testing.expect(q.filter_raw != null);
     }
 
-    // A prefetch field means a multi-stage query, which §1 excludes.
+    // `prefetch` is 2: kept as a stage, whose own `prefetch` (1) is a nested
+    // stage, refused by name.
     {
         var w = Writer.init(&buf);
         const pn = try w.beginNested(2, 2);
         try w.writeVarintField(1, 1);
         try w.endNested(pn);
         var r = Reader.init(w.written());
-        try testing.expectError(DecodeError.Unimplemented, QueryPoints.decode(&r));
+        const q = try QueryPoints.decode(&r);
+        try testing.expectEqual(@as(usize, 1), q.prefetch_len);
+        try testing.expectError(DecodeError.Unimplemented, q.prefetchStage(0));
+        try testing.expectEqualStrings("nested prefetch stages", unimplemented_detail);
     }
 }
 
@@ -2999,4 +3097,44 @@ test "FieldCondition.datetime_range decodes its Timestamp bounds, ORs with a mat
     try writeFieldCondition(&w3, 2, "d", .{ .datetime = &.{.{ 4, midnight, -7 }} });
     const g = try decodeFilter(w3.written());
     try testing.expectEqual(payload.Instant{ .secs = midnight, .micros = 0 }, g.must[0].match.datetime.hi);
+}
+
+test "fusion decodes as the enum, a parameterised RRF, or a weighted DBSF" {
+    var buf: [64]u8 = undefined;
+    {
+        var w = Writer.init(&buf);
+        try w.writeVarintFieldAlways(6, 1);
+        var r = Reader.init(w.written());
+        const q = try Query.decode(&r);
+        try testing.expectEqual(Fusion.Kind.dbsf, q.fusion.kind);
+        try testing.expectEqual(@as(?[]const f32, null), q.fusion.weightsSlice());
+    }
+    {
+        var w = Writer.init(&buf);
+        const n = try w.beginNested(10, 2);
+        try w.writeVarintField(1, 60);
+        try w.writePackedFloats(2, &.{ 2.0, 0.5 });
+        try w.endNested(n);
+        var r = Reader.init(w.written());
+        const q = try Query.decode(&r);
+        try testing.expectEqual(Fusion.Kind.rrf, q.fusion.kind);
+        try testing.expectEqual(@as(?u32, 60), q.fusion.k);
+        try testing.expectEqualSlices(f32, &.{ 2.0, 0.5 }, q.fusion.weightsSlice().?);
+    }
+    {
+        var w = Writer.init(&buf);
+        const n = try w.beginNested(13, 2);
+        try w.writePackedFloats(1, &.{3.0});
+        try w.endNested(n);
+        var r = Reader.init(w.written());
+        const q = try Query.decode(&r);
+        try testing.expectEqual(Fusion.Kind.dbsf, q.fusion.kind);
+        try testing.expectEqualSlices(f32, &.{3.0}, q.fusion.weightsSlice().?);
+    }
+    {
+        var w = Writer.init(&buf);
+        try w.writeVarintFieldAlways(6, 7);
+        var r = Reader.init(w.written());
+        try testing.expectError(DecodeError.InvalidArgument, Query.decode(&r));
+    }
 }
