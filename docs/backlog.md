@@ -248,12 +248,12 @@ Ranked by what a wrong or missing number costs.
   tenants are random and no ground truth is restricted to one. W12's graded
   ground truth (`recall.py`, restricted per keyword) is the route, if bfb's
   keyword draw per point can be reproduced offline.
-- **Report and fix Qdrant's DBSF on a distance metric.** Confirmed on dev
+- **Land Qdrant's DBSF fix on a distance metric.** Confirmed on dev
   dee95af44 (decisions.md, "Prefetch fused by RRF and DBSF"): `score_fusion`
   normalises postprocessed scores larger-better, so on euclid and manhattan
-  DBSF ranks the farthest points first. The fix is in Qdrant (normalise each
-  stage in its metric's order, or flip a smaller-better stage before
-  fusing); strawmANN follows once it lands.
+  DBSF ranks the farthest points first. Draft qdrant/qdrant#12086 negates a
+  smaller-better source before normalising it, at the collection level, the
+  local shard and edge. strawmANN follows once it lands.
 - **W16's unfiltered half.** Recall@10 0.9655 against Qdrant's 0.9728 on
   laion at ef 32, measured in-process at 5ae0616; the night's recall files
   carry no per-bucket split, so 1130 only confirms the whole row (0.9702
