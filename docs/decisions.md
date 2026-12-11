@@ -2892,11 +2892,13 @@ The fourth of the ten features put in scope on 2026-12-11.
 - **Not replicated.** Nested prefetch, `lookup_from`, a prefetch rescored by
   a vector or text query, a filter on both a stage and its query, a stage's
   own `score_threshold`, more than eight stages: each refused by name.
-- **Observed in Qdrant, unconfirmed.** DBSF reads the postprocessed scores as
+- **A Qdrant bug, confirmed.** DBSF reads the postprocessed scores as
   larger-better, and a euclid or manhattan stage's postprocessed score is a
-  distance, smaller-better: on those metrics DBSF would favour the farthest of
-  a stage's points. strawmANN does the same, so the comparison stays like for
-  like; the backlog carries checking it against a live Qdrant.
+  distance, smaller-better, so DBSF ranks a stage's farthest points first. On
+  dev dee95af44, a euclid collection of `[0,0]`, `[1,0]`, `[2,0]`, `[5,0]`
+  (ids 1, 2, 4, 3) and two prefetches near `[0,0]` fused by DBSF answers 3, 4,
+  2, 1, where RRF and the plain query answer 1, 2, 4, 3. strawmANN does the
+  same, so the comparison stays like for like.
 - **The harness.** `FEATURES=hybrid` adds W19: the corpus's vectors as the
   named dense space (`dense`) beside W17's sparse vectors, each query a
   random dense stage and a zipf sparse stage of 100 each, fused by RRF at
