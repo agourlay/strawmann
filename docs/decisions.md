@@ -565,9 +565,11 @@ specified behaviour rather than a defect:
 
 - sharding and replication (`--shard-key` on bfb `dev`)
 - sparse vectors, multivectors, and an on-disk *graph* (`hnsw_config.on_disk`
-  / `hnsw_config.memory` are refused; the vector arena's `on_disk: true` and
+  / `hnsw_config.memory` were refused; the vector arena's `on_disk: true` and
   `VectorParams.memory` are honoured as `Cold`/`Cached`/`Pinned` placements:
-  README, "Where the vectors live", which is not larger-than-RAM operation)
+  README, "Where the vectors live", which is not larger-than-RAM operation).
+  All three are served since 2026-12-11, the graph's placement under "The
+  graph and the quantized codes take Qdrant's placements".)
 - the Qdrant-proprietary `turbo*` quantization variants (§6.7 excludes them
   explicitly; benchmarking against one would compare against something we
   deliberately do not implement)
@@ -2970,3 +2972,40 @@ The sixth of the ten features put in scope on 2026-12-11.
   ground truth is restricted to bfb's values, so they carry a
   `ratio_policy`. Smoke-tested 2026-12-11 at 20,000 sift1m points on both
   engines.
+
+## The graph and the quantized codes take Qdrant's placements, decided 2026-12-11
+
+The seventh of the ten features put in scope on 2026-12-11.
+
+- **What Qdrant does.** The graph's links take `hnsw_config.memory` (the
+  deprecated `on_disk` behind it, `true` as `Cold` and `false` as `Cached`):
+  `Cold` maps the links file unpopulated with `MADV_RANDOM`, `Cached`
+  populates the mapping, `Pinned` reads it onto the heap
+  (`GraphLinksResidency`). Quantized codes take the quantization's `memory`,
+  else `always_ram: true` as `Pinned`, else follow the vectors: `Cold` beside a
+  cold vector storage, `Pinned` beside any other
+  (`QuantizedVectors::memory_placement`).
+- **What strawmANN did.** Both were always on the heap. A graph placement was
+  refused by name, and the codes' `always_ram` and `memory` were accepted and
+  ignored, so a cold-vector collection with quantization kept its codes in
+  RAM where Qdrant's were cold.
+- **What strawmANN does.** Both follow Qdrant's rules, and collection info
+  reads them back (`hnsw_config.memory`, the codes' `memory` and
+  `always_ram`). A mapped graph or code array lives in an unnamed file in
+  `--data-dir` (`O_TMPFILE`, gone with the process), mapped by the arena's own
+  `storage.mapRegion`, so the three placements mean for them what they mean
+  for the vectors. The per-node offsets and levels, codebooks and per-row
+  scalars stay on the heap. A mapped placement without `--data-dir` is refused
+  by name.
+- **Two choices.** bfb sends `hnsw_config.on_disk: false` on every run, and
+  Qdrant reads it as `Cached`; strawmANN keeps reading it as unstated, so the
+  graph stays pinned, its default, and no row on record changes meaning. The
+  codes' rule is Qdrant's exactly, which does change one thing: a cold-vector
+  collection with quantization now has cold codes, as Qdrant's.
+- **The harness.** `FEATURES=disk` adds W22: the corpus's vectors cold, the
+  graph cold and SQ8 codes left to follow, so every byte a query reads is in
+  an evictable mapping with readahead off. An upload leaves those pages in
+  the page cache on both engines, so W22 measures the mapped path warm, not
+  reads from disk. Smoke-tested 2026-12-11 at 20,000 sift1m points; both
+  engines read back cold vectors, a cold graph and SQ8 with `always_ram`
+  false.

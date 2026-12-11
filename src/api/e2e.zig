@@ -1765,6 +1765,51 @@ fn createWithPlacement(
     try w.endNested(vc);
 }
 
+test "e2e: quantized codes are placed by memory, always_ram, then the vectors, as Qdrant places them" {
+    var tmp = try TmpDir.make("codes");
+    defer tmp.deinit();
+    var h = try Harness.startWithDataDir(testing.allocator, tmp.slice());
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 16]u8 = undefined;
+    var out: [1 << 16]u8 = undefined;
+
+    const Case = struct { vectors: ?i32, always_ram: ?bool, memory: u64, want: grpc.Status, codes: core.storage.Placement };
+    for ([_]Case{
+        .{ .vectors = 1, .always_ram = null, .memory = 0, .want = .ok, .codes = .cold },
+        .{ .vectors = 1, .always_ram = false, .memory = 0, .want = .ok, .codes = .cold },
+        .{ .vectors = 1, .always_ram = true, .memory = 0, .want = .ok, .codes = .pinned },
+        .{ .vectors = 2, .always_ram = null, .memory = 0, .want = .ok, .codes = .pinned },
+        .{ .vectors = null, .always_ram = true, .memory = 2, .want = .ok, .codes = .cached },
+        .{ .vectors = null, .always_ram = null, .memory = 9, .want = .invalid_argument, .codes = .pinned },
+    }, 0..) |case, i| {
+        var name_buf: [8]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "q{d}", .{i});
+        var w = wire.Writer.init(&req_buf);
+        try createWithPlacement(&w, name, 8, case.vectors, null);
+        {
+            const qc = try w.beginNested(14, 2); // quantization_config
+            const sq = try w.beginNested(1, 2); // scalar
+            try w.writeVarintField(1, 1); // Int8
+            if (case.always_ram) |a| {
+                try w.tag(3, .varint);
+                try w.varint(@intFromBool(a));
+            }
+            try w.writeVarintField(4, case.memory);
+            try w.endNested(sq);
+            try w.endNested(qc);
+        }
+        const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
+        try testing.expectEqual(case.want, resp.status);
+        if (case.want != .ok) {
+            try testing.expect(std.mem.indexOf(u8, resp.message, "memory") != null);
+            continue;
+        }
+        try testing.expectEqual(case.codes, h.engine.find(name).?.config.codes_placement);
+    }
+}
+
 test "e2e: §5.5 a cached collection maps its arena from a file and still searches" {
     var tmp = try TmpDir.make("cached");
     defer tmp.deinit();
@@ -1946,7 +1991,7 @@ test "e2e: a mapped placement without --data-dir is refused, not downgraded" {
     try testing.expect(h.engine.find("nowhere") == null);
 }
 
-test "e2e: §1 a graph placement is refused by name rather than ignored" {
+test "e2e: a graph placement maps the links, read back as asked, and an unknown one is refused" {
     var tmp = try TmpDir.make("graph");
     defer tmp.deinit();
 
@@ -1958,25 +2003,42 @@ test "e2e: §1 a graph placement is refused by name rather than ignored" {
     var req_buf: [1 << 18]u8 = undefined;
     var out: [1 << 18]u8 = undefined;
 
-    // hnsw_config { memory: Cold } inside VectorParams.
-    var w = wire.Writer.init(&req_buf);
-    try w.writeStringField(1, "g");
-    {
-        const vc = try w.beginNested(10, 2);
-        const p = try w.beginNested(1, 2);
-        try w.writeVarintField(1, 8);
-        try w.writeVarintField(2, 3);
+    // hnsw_config { memory } inside VectorParams: Cold, Cached, Pinned, and
+    // a value past the enum.
+    for ([_]struct { memory: u64, want: grpc.Status, placement: core.storage.Placement }{
+        .{ .memory = 1, .want = .ok, .placement = .cold },
+        .{ .memory = 2, .want = .ok, .placement = .cached },
+        .{ .memory = 3, .want = .ok, .placement = .pinned },
+        .{ .memory = 9, .want = .invalid_argument, .placement = .pinned },
+    }, 0..) |case, i| {
+        var name_buf: [8]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "g{d}", .{i});
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, name);
         {
-            const hc = try w.beginNested(3, 2); // hnsw_config
-            try w.writeVarintField(8, 1); // memory = Cold
-            try w.endNested(hc);
+            const vc = try w.beginNested(10, 2);
+            const p = try w.beginNested(1, 2);
+            try w.writeVarintField(1, 8);
+            try w.writeVarintField(2, 3);
+            {
+                const hc = try w.beginNested(3, 2); // hnsw_config
+                try w.writeVarintField(8, case.memory);
+                try w.endNested(hc);
+            }
+            try w.endNested(p);
+            try w.endNested(vc);
         }
-        try w.endNested(p);
-        try w.endNested(vc);
+        const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
+        try testing.expectEqual(case.want, resp.status);
+        if (case.want != .ok) {
+            try testing.expect(std.mem.indexOf(u8, resp.message, "hnsw_config") != null);
+            continue;
+        }
+        const coll = h.engine.find(name).?;
+        try testing.expectEqual(case.placement, coll.config.graph_placement);
+        // The vectors keep their own placement: unstated is the server's.
+        try testing.expectEqual(core.storage.Placement.pinned, coll.config.placement);
     }
-    const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
-    try testing.expectEqual(grpc.Status.unimplemented, resp.status);
-    try testing.expect(std.mem.indexOf(u8, resp.message, "hnsw_config") != null);
 }
 
 test "e2e: an unrecognised memory value is refused, not defaulted" {
@@ -2314,41 +2376,63 @@ test "e2e: a nested VectorParams.hnsw_config overrides the top-level one" {
     try testing.expectEqual(@as(usize, 64), coll.config.hnsw_ef_construct);
 }
 
-test "e2e: a top-level hnsw_config asking for an on-disk graph is refused, on_disk=false is not" {
-    var h = try Harness.start(testing.allocator);
+fn writeTopLevelGraphCreate(w: *wire.Writer, name: []const u8, on_disk: bool, memory: u64) !void {
+    try w.writeStringField(1, name);
+    {
+        const hc = try w.beginNested(4, 2);
+        try w.writeVarintFieldAlways(5, @intFromBool(on_disk));
+        try w.writeVarintField(8, memory);
+        try w.endNested(hc);
+    }
+    const vc = try w.beginNested(10, 2);
+    const p = try w.beginNested(1, 2);
+    try w.writeVarintField(1, 8);
+    try w.writeVarintField(2, 3);
+    try w.endNested(p);
+    try w.endNested(vc);
+}
+
+test "e2e: a top-level hnsw_config places the graph, and on_disk=false leaves it pinned" {
+    var tmp = try TmpDir.make("tgraph");
+    defer tmp.deinit();
+    var h = try Harness.startWithDataDir(testing.allocator, tmp.slice());
     defer h.stop();
     var c = try Client.connect(h.port);
     defer c.close();
     var req_buf: [1 << 16]u8 = undefined;
     var out: [1 << 16]u8 = undefined;
 
-    for ([_]struct { on_disk: bool, memory: u64, want: grpc.Status }{
-        .{ .on_disk = false, .memory = 0, .want = .ok },
-        .{ .on_disk = true, .memory = 0, .want = .unimplemented },
-        .{ .on_disk = false, .memory = 1, .want = .unimplemented },
+    for ([_]struct { on_disk: bool, memory: u64, want: grpc.Status, placement: core.storage.Placement }{
+        .{ .on_disk = false, .memory = 0, .want = .ok, .placement = .pinned },
+        .{ .on_disk = true, .memory = 0, .want = .ok, .placement = .cold },
+        .{ .on_disk = false, .memory = 2, .want = .ok, .placement = .cached },
+        .{ .on_disk = true, .memory = 3, .want = .ok, .placement = .pinned },
     }, 0..) |case, i| {
         var name_buf: [8]u8 = undefined;
         const name = try std.mem.print(&name_buf, "od{d}", .{i});
         var w = wire.Writer.init(&req_buf);
-        try w.writeStringField(1, name);
-        {
-            const hc = try w.beginNested(4, 2);
-            try w.writeVarintFieldAlways(5, @intFromBool(case.on_disk));
-            try w.writeVarintField(8, case.memory);
-            try w.endNested(hc);
-        }
-        {
-            const vc = try w.beginNested(10, 2);
-            const p = try w.beginNested(1, 2);
-            try w.writeVarintField(1, 8);
-            try w.writeVarintField(2, 3);
-            try w.endNested(p);
-            try w.endNested(vc);
-        }
+        try writeTopLevelGraphCreate(&w, name, case.on_disk, case.memory);
         const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
         try testing.expectEqual(case.want, resp.status);
-        if (case.want != .ok) try testing.expect(std.mem.indexOf(u8, resp.message, "hnsw_config") != null);
+        try testing.expectEqual(case.placement, h.engine.find(name).?.config.graph_placement);
     }
+}
+
+test "e2e: a mapped graph needs a data dir, and is refused by name without one" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 16]u8 = undefined;
+    var out: [1 << 16]u8 = undefined;
+    var w = wire.Writer.init(&req_buf);
+    try writeTopLevelGraphCreate(&w, "cold", true, 0);
+    const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
+    try testing.expectEqual(grpc.Status.failed_precondition, resp.status);
+    try testing.expect(std.mem.indexOf(u8, resp.message, "hnsw_config") != null);
+    w = wire.Writer.init(&req_buf);
+    try writeTopLevelGraphCreate(&w, "pinned", false, 0);
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Collections/Create", w.written(), &out)).status);
 }
 
 test "e2e: the binary storage encodings are accepted, and scalar query encodings and a bad quantile refused by name" {

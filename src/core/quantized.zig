@@ -25,11 +25,12 @@ const dist = @import("../dist/dist.zig");
 const quant = @import("../quant/quant.zig");
 const heap = @import("../index/heap.zig");
 const parallel = @import("../parallel.zig");
+const storage = @import("storage.zig");
 
 pub const Mode = quant.Mode;
 pub const Candidate = heap.Candidate;
 
-pub const Error = error{ OutOfMemory, UnevenSplit, Unsupported };
+pub const Error = error{ OutOfMemory, UnevenSplit, Unsupported, CodesNotMapped };
 
 /// Quantized codes for one collection, alongside the fp32 arena.
 ///
@@ -58,6 +59,8 @@ pub const Store = union(enum) {
         /// with the store: an allocation per overwrite that could fail left
         /// the row's old codes in place with no error.
         write_scratch: []f64,
+        /// The mapping `codes` live in, under a mapped `codes_placement`.
+        map: ?*storage.Region = null,
 
         pub fn row(self: *const Turbo, offset: u32) []const u8 {
             return self.codes[@as(usize, offset) * self.row_bytes ..][0..self.row_bytes];
@@ -78,6 +81,7 @@ pub const Store = union(enum) {
         /// kernels, written by the same call that writes the row's codes.
         stats: []quant.scalar.RowStats,
         dim: usize,
+        map: ?*storage.Region = null,
 
         pub fn row(self: *const Scalar, offset: u32) []const u8 {
             return self.codes[@as(usize, offset) * self.dim ..][0..self.dim];
@@ -97,6 +101,7 @@ pub const Store = union(enum) {
         /// Per-dimension mean and deviation, for every encoding but `.one`:
         /// what an overwritten row and every query are encoded against.
         stats: ?quant.binary.Stats = null,
+        map: ?*storage.Region = null,
 
         fn setRow(self: *Binary, offset: u32, vec: []const f32) void {
             quant.binary.encodeWith(self.encoding, if (self.stats) |*st| st else null, self.codes.row(offset), vec);
@@ -107,6 +112,7 @@ pub const Store = union(enum) {
         codebook: quant.pq.Codebook,
         /// `capacity × m` codes.
         codes: []u8,
+        map: ?*storage.Region = null,
 
         pub fn row(self: *const Product, offset: u32) []const u8 {
             return self.codes[@as(usize, offset) * self.codebook.m ..][0..self.codebook.m];
@@ -134,20 +140,20 @@ pub const Store = union(enum) {
         switch (self.*) {
             .none => {},
             .scalar => |*s| {
-                alloc.free(s.codes);
+                freeCodes(alloc, u8, s.codes, s.map);
                 alloc.free(s.stats);
             },
             .binary => |*b| {
-                b.codes.deinit(alloc);
+                freeCodes(alloc, u64, b.codes.data, b.map);
                 if (b.stats) |*st| st.deinit(alloc);
             },
             .product => |*p| {
                 p.codebook.deinit(alloc);
-                alloc.free(p.codes);
+                freeCodes(alloc, u8, p.codes, p.map);
             },
             .turbo => |*t| {
                 t.model.deinit(alloc);
-                alloc.free(t.codes);
+                freeCodes(alloc, u8, t.codes, t.map);
                 alloc.free(t.scalars);
                 alloc.free(t.write_scratch);
             },
@@ -192,14 +198,57 @@ pub const BuildOptions = struct {
     /// The collection's metric, which TurboQuant's per-vector scalars depend
     /// on (Qdrant keeps Cosine apart from Dot there).
     metric: dist.Metric = .dot,
+    /// Where the codes live: Qdrant's quantized `memory` (`codesPlacement`).
+    /// A mapped placement maps an unnamed file in `dir`, as a mapped graph
+    /// does (`collection.mapGraph`); the per-row scalars, codebooks and
+    /// models stay on the heap, as Qdrant's do.
+    codes_placement: storage.Placement = .pinned,
+    dir: ?[]const u8 = null,
 };
+
+/// Where Qdrant puts quantized codes (`QuantizedVectors::memory_placement`):
+/// the config's `memory`, else `always_ram: true` as `Pinned`, else the
+/// vectors' own: `Cold` beside a cold arena and `Pinned` beside any other.
+/// `memory` is a valid `Memory` value or 0 (unset).
+pub fn codesPlacement(memory: i32, always_ram: ?bool, vectors: storage.Placement) storage.Placement {
+    if (storage.Placement.fromProto(memory)) |m| return m;
+    if (always_ram orelse false) return .pinned;
+    return if (vectors == .cold) .cold else .pinned;
+}
+
+/// `n` zeroed `T`s of codes under `opts.codes_placement`, with the mapping
+/// that holds them when it is a mapped one (freed by `freeCodes`).
+fn allocCodes(alloc: std.mem.Allocator, comptime T: type, n: usize, opts: BuildOptions) Error!struct { data: []T, map: ?*storage.Region } {
+    if (!opts.codes_placement.isMapped()) {
+        const data = alloc.alloc(T, n) catch return Error.OutOfMemory;
+        @memset(data, std.mem.zeroes(T));
+        return .{ .data = data, .map = null };
+    }
+    const dir = opts.dir orelse return Error.CodesNotMapped;
+    const bytes = @max(1, n * @sizeOf(T));
+    // A fresh file reads as zeros, so the mapping needs no clearing.
+    const fd = storage.openUnnamed(dir, bytes) catch return Error.CodesNotMapped;
+    defer storage.closeFd(fd);
+    const region = alloc.create(storage.Region) catch return Error.OutOfMemory;
+    errdefer alloc.destroy(region);
+    region.* = storage.mapRegion(fd, 0, bytes, opts.codes_placement) catch return Error.CodesNotMapped;
+    const ptr: [*]T = @ptrCast(@alignCast(region.bytes.ptr));
+    return .{ .data = ptr[0..n], .map = region };
+}
+
+fn freeCodes(alloc: std.mem.Allocator, comptime T: type, data: []T, map: ?*storage.Region) void {
+    if (map) |r| {
+        r.deinit();
+        alloc.destroy(r);
+    } else alloc.free(data);
+}
 
 pub fn buildWith(alloc: std.mem.Allocator, mode: Mode, src: Source, capacity: usize, opts: BuildOptions) Error!Store {
     return switch (mode) {
         .none => .none,
-        .scalar => try buildScalar(alloc, src, capacity, opts.quantile),
-        .binary => |enc| try buildBinary(alloc, src, capacity, enc),
-        .product => |cr| try buildProduct(alloc, src, capacity, cr, opts.threads),
+        .scalar => try buildScalar(alloc, src, capacity, opts),
+        .binary => |enc| try buildBinary(alloc, src, capacity, enc, opts),
+        .product => |cr| try buildProduct(alloc, src, capacity, cr, opts),
         .turbo => |bits| try buildTurbo(alloc, src, capacity, bits, opts),
     };
 }
@@ -231,15 +280,14 @@ fn buildTurbo(alloc: std.mem.Allocator, src: Source, capacity: usize, bits: quan
     const row_bytes = bits.codeBytes(src.dim);
     // 64 bytes of slack: the integer kernel reads whole 64-byte steps, and
     // the last row's must not run off the allocation (`turbo.dotInt`).
-    const codes = alloc.alloc(u8, capacity * row_bytes + 64) catch return Error.OutOfMemory;
-    errdefer alloc.free(codes);
-    @memset(codes, 0);
+    const codes = try allocCodes(alloc, u8, capacity * row_bytes + 64, opts);
+    errdefer freeCodes(alloc, u8, codes.data, codes.map);
     const scalars = alloc.alloc(quant.turbo.Scalars, capacity) catch return Error.OutOfMemory;
     errdefer alloc.free(scalars);
     @memset(scalars, .{ .sf = 0, .l2 = 0, .xm = 0 });
     const write_scratch = alloc.alloc(f64, model.scratchLen()) catch return Error.OutOfMemory;
     errdefer alloc.free(write_scratch);
-    var store = Store.Turbo{ .model = model, .codes = codes, .row_bytes = row_bytes, .scalars = scalars, .write_scratch = write_scratch };
+    var store = Store.Turbo{ .model = model, .codes = codes.data, .map = codes.map, .row_bytes = row_bytes, .scalars = scalars, .write_scratch = write_scratch };
     try encodeAllTurbo(alloc, &store, src, opts.threads);
     return .{ .turbo = store };
 }
@@ -289,7 +337,8 @@ fn sampleStride(count: usize) usize {
     return @max(1, count / train_sample);
 }
 
-fn buildScalar(alloc: std.mem.Allocator, src: Source, capacity: usize, quantile: f32) Error!Store {
+fn buildScalar(alloc: std.mem.Allocator, src: Source, capacity: usize, opts: BuildOptions) Error!Store {
+    const quantile = opts.quantile;
     // Gather a strided sample of components for the quantile bounds. Strided
     // rather than the first N points, because ingest order is often correlated
     // with content and the first N would train on one region of the space.
@@ -319,22 +368,22 @@ fn buildScalar(alloc: std.mem.Allocator, src: Source, capacity: usize, quantile:
     // for 0.9 or 1.0 got 0.99 and a store whose bounds it did not choose.
     const params = quant.scalar.train(sample[0..w], quantile, src.dim, scratch);
 
-    const codes = alloc.alloc(u8, capacity * src.dim) catch return Error.OutOfMemory;
-    errdefer alloc.free(codes);
-    @memset(codes, 0);
+    const codes = try allocCodes(alloc, u8, capacity * src.dim, opts);
+    errdefer freeCodes(alloc, u8, codes.data, codes.map);
     const stats = alloc.alloc(quant.scalar.RowStats, capacity) catch return Error.OutOfMemory;
     // Rows the build did not write score as all-zero codes, `Σ = Σ² = 0`,
     // which is what `RowStats.of` says of a zero row.
     @memset(stats, .{ .sum = 0, .sq = 0 });
-    var store = Store.Scalar{ .params = params, .codes = codes, .stats = stats, .dim = src.dim };
+    var store = Store.Scalar{ .params = params, .codes = codes.data, .map = codes.map, .stats = stats, .dim = src.dim };
     for (0..src.count) |n| store.setRow(@intCast(n), src.row(src.ctx, @intCast(n)));
     return .{ .scalar = store };
 }
 
-fn buildBinary(alloc: std.mem.Allocator, src: Source, capacity: usize, enc: quant.binary.Encoding) Error!Store {
-    var codes = quant.binary.Codes.init(alloc, enc.bits(src.dim), capacity) catch return Error.OutOfMemory;
-    errdefer codes.deinit(alloc);
-    var store = Store.Binary{ .codes = codes, .dim = src.dim, .encoding = enc };
+fn buildBinary(alloc: std.mem.Allocator, src: Source, capacity: usize, enc: quant.binary.Encoding, opts: BuildOptions) Error!Store {
+    const words = quant.binary.paddedWordsFor(enc.bits(src.dim));
+    const codes = try allocCodes(alloc, u64, words * capacity, opts);
+    errdefer freeCodes(alloc, u64, codes.data, codes.map);
+    var store = Store.Binary{ .codes = .{ .words = words, .data = codes.data }, .map = codes.map, .dim = src.dim, .encoding = enc };
     if (enc.needsStats()) store.stats = try binaryStats(alloc, src);
     for (0..src.count) |n| store.setRow(@intCast(n), src.row(src.ctx, @intCast(n)));
     return .{ .binary = store };
@@ -371,7 +420,8 @@ fn binaryStats(alloc: std.mem.Allocator, src: Source) Error!quant.binary.Stats {
     return .{ .mean = out_mean, .stddev = out_sd };
 }
 
-fn buildProduct(alloc: std.mem.Allocator, src: Source, capacity: usize, cr: quant.CompressionRatio, threads: usize) Error!Store {
+fn buildProduct(alloc: std.mem.Allocator, src: Source, capacity: usize, cr: quant.CompressionRatio, opts: BuildOptions) Error!Store {
+    const threads = opts.threads;
     // PQ needs equal subvectors. Rather than reject a dimension that does not
     // divide evenly, fall back to the largest m that does. The rule lives in
     // `pq.effectiveSubquantizerCount` so `Mode.bytesPerVector` reports the
@@ -401,11 +451,10 @@ fn buildProduct(alloc: std.mem.Allocator, src: Source, capacity: usize, cr: quan
     var cb = try quant.pq.train(alloc, sample[0 .. w * src.dim], .{ .dim = src.dim, .m = m, .centroids = quant.pq.centroids_8bit }, .{ .samples = w, .iterations = quant.pq.default_iterations, .threads = threads });
     errdefer cb.deinit(alloc);
 
-    const codes = alloc.alloc(u8, capacity * cb.m) catch return Error.OutOfMemory;
-    errdefer alloc.free(codes);
-    @memset(codes, 0);
-    try encodeAllProduct(alloc, &cb, codes, src, threads);
-    return .{ .product = .{ .codebook = cb, .codes = codes } };
+    const codes = try allocCodes(alloc, u8, capacity * cb.m, opts);
+    errdefer freeCodes(alloc, u8, codes.data, codes.map);
+    try encodeAllProduct(alloc, &cb, codes.data, src, threads);
+    return .{ .product = .{ .codebook = cb, .codes = codes.data, .map = codes.map } };
 }
 
 /// Encode every row of `src` into `codes`, over up to `threads` threads when
@@ -906,4 +955,55 @@ test "building over an empty collection does not fault" {
         var store = try buildWith(testing.allocator, m, src.source(), 4, .{});
         defer store.deinit(testing.allocator);
     }
+}
+
+test "codes follow Qdrant's placement rule: memory, then always_ram, then the vectors" {
+    // `memory` wins over everything.
+    try testing.expectEqual(storage.Placement.cached, codesPlacement(2, true, .pinned));
+    try testing.expectEqual(storage.Placement.cold, codesPlacement(1, null, .pinned));
+    // `always_ram: true` pins them, even beside cold vectors.
+    try testing.expectEqual(storage.Placement.pinned, codesPlacement(0, true, .cold));
+    // Unset, or `always_ram: false`, follows the vectors: cold beside cold,
+    // pinned beside cached or pinned.
+    try testing.expectEqual(storage.Placement.cold, codesPlacement(0, false, .cold));
+    try testing.expectEqual(storage.Placement.cold, codesPlacement(0, null, .cold));
+    try testing.expectEqual(storage.Placement.pinned, codesPlacement(0, null, .cached));
+    try testing.expectEqual(storage.Placement.pinned, codesPlacement(0, false, .pinned));
+}
+
+test "mapped codes are the heap codes, for every quantizer" {
+    const dim = 32;
+    const n = 300;
+    var prng = std.Random.DefaultPrng.init(0xc0de);
+    const data = try testing.allocator.alloc(f32, n * dim);
+    defer testing.allocator.free(data);
+    for (data) |*x| x.* = prng.random().floatNorm(f32);
+    const ts = TestSource{ .data = data, .dim = dim, .n = n };
+    for ([_]Mode{ .scalar, .{ .binary = .one }, .{ .binary = .two }, .{ .product = .x8 }, .{ .turbo = .b4 } }) |mode| {
+        var heap_store = try buildWith(testing.allocator, mode, ts.source(), n, .{ .metric = .cosine });
+        defer heap_store.deinit(testing.allocator);
+        var mapped = try buildWith(testing.allocator, mode, ts.source(), n, .{ .metric = .cosine, .codes_placement = .cold, .dir = "/tmp" });
+        defer mapped.deinit(testing.allocator);
+        switch (mapped) {
+            .scalar => |s| {
+                try testing.expect(s.map != null);
+                try testing.expectEqualSlices(u8, heap_store.scalar.codes, s.codes);
+            },
+            .binary => |b| {
+                try testing.expect(b.map != null);
+                try testing.expectEqualSlices(u64, heap_store.binary.codes.data, b.codes.data);
+            },
+            .product => |p| {
+                try testing.expect(p.map != null);
+                try testing.expectEqualSlices(u8, heap_store.product.codes, p.codes);
+            },
+            .turbo => |t| {
+                try testing.expect(t.map != null);
+                try testing.expectEqualSlices(u8, heap_store.turbo.codes, t.codes);
+            },
+            .none => unreachable,
+        }
+    }
+    // A mapped placement without a directory is an error, not a heap store.
+    try testing.expectError(Error.CodesNotMapped, buildWith(testing.allocator, .scalar, ts.source(), n, .{ .codes_placement = .cached }));
 }

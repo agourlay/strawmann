@@ -2116,12 +2116,16 @@ class FeatureSpec:
     #: Sub-vectors per point when the dense vector is a multivector (random,
     #: `MULTI_DIM` each, cosine), or None.
     multivector: int | None = None
+    #: The dense vector's placement, in place of the run's, or None for the
+    #: run's.
+    memory: str | None = None
 
 
 def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
     """bfb's upload config for a feature collection: §4's collection settings,
     the placeholder dense vector (random, `memory` its placement), then the
-    feature's own lines."""
+    feature's own lines. A feature that names its own placement keeps it."""
+    memory = spec.memory or memory
     multi = ""
     if spec.multivector:
         size, distance, source = MULTI_DIM, "cosine", "random"
@@ -2413,6 +2417,44 @@ def range_table() -> list[Workload]:
     ]
 
 
+#: W22: the whole index off the heap (decisions.md, 2026-12-11). The corpus's
+#: vectors cold, the graph cold (`hnsw.memory`) and SQ8 codes left to follow
+#: the vectors, which by Qdrant's rule puts them cold too: every byte a query
+#: reads is a 4 KiB page of an evictable mapping with readahead off. The pages
+#: an upload wrote are still in the page cache, on both engines alike, so this
+#: measures the mapped path warm, not a read from disk. A subset of the corpus
+#: has no ground truth, so the rows carry no ratio.
+W22_COLLECTION = "bench22"
+DISK_RATIO_POLICY = "a cold index over a corpus subset; no ground truth for the subset, no recall join"
+
+
+def disk_table() -> list[Workload]:
+    """W22: a cold collection (vectors, graph and SQ8 codes) searched at one
+    client and saturating."""
+    coll = W22_COLLECTION
+    upload = FeatureSpec("disk", "upload", coll, (
+        "  quantization:\n"
+        "    type: scalar\n"), hnsw="    memory: cold\n" + payload_m_config(),
+        corpus_vectors=True, memory=Placement.cold.value)
+    search = FeatureSpec("disk", "search", coll, (
+        "  - kind: dense\n"
+        f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"))
+    what = "cold vectors, graph and SQ8 codes"
+
+    def row(wid: str, client: tuple, who: str) -> Workload:
+        return Workload(wid, f"disk: {what}, {who}",
+                        flags("-n", QUERIES, "--search-limit", 10, *client),
+                        query_collection=coll, ratio_policy=DISK_RATIO_POLICY, feature=search)
+
+    return [
+        Workload("W22-upload", f"disk: {feature_n():,} corpus vectors, {what}",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        row("W22", ("-p", 1), "single client"),
+        row("W22-sat", SATURATING_CLIENT, "saturating"),
+    ]
+
+
 #: Each feature's rows, by its `FEATURES` name.
 FEATURE_TABLES = {
     "sparse": sparse_table,
@@ -2420,6 +2462,7 @@ FEATURE_TABLES = {
     "hybrid": hybrid_table,
     "multivector": multivector_table,
     "range": range_table,
+    "disk": disk_table,
 }
 
 

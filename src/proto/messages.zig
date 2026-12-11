@@ -1964,7 +1964,10 @@ pub const VectorParams = struct {
     hnsw_ef_construct: ?u64 = null,
     hnsw_full_scan_threshold: ?u64 = null,
     hnsw_payload_m: ?u64 = null,
-    hnsw_placement_requested: bool = false,
+    /// The nested `hnsw_config`'s graph placement, as sent
+    /// (`HnswConfigDiff.on_disk` and `.memory`).
+    hnsw_on_disk: ?bool = null,
+    hnsw_memory: i32 = 0,
     quantization_raw: ?[]const u8 = null,
     /// `MultiVectorConfig { MultiVectorComparator comparator = 1; }`, the
     /// comparator as received (MaxSim is 0), when the field was sent.
@@ -1984,7 +1987,8 @@ pub const VectorParams = struct {
                     out.hnsw_ef_construct = h.ef_construct;
                     out.hnsw_full_scan_threshold = h.full_scan_threshold;
                     out.hnsw_payload_m = h.payload_m;
-                    out.hnsw_placement_requested = h.placementRequested();
+                    out.hnsw_on_disk = h.on_disk;
+                    out.hnsw_memory = h.memory;
                 },
                 4 => out.quantization_raw = try r.bytes(),
                 5 => out.on_disk = try r.boolean(),
@@ -2064,21 +2068,10 @@ pub const HnswConfigDiff = struct {
     /// (`index/payload_links.zig`); absent means `m`, as in Qdrant.
     payload_m: ?u64 = null, // 6
     /// `bool on_disk = 5 [deprecated]` and `Memory memory = 8`: where the graph
-    /// itself lives. Decoded so a request that asks for it can be refused by
-    /// name; strawmANN's graph is always pinned. §1's rule is that a construct
-    /// we do not implement returns UNIMPLEMENTED rather than being ignored, and
-    /// ignoring this one would report an on-disk-graph number measured on an
-    /// in-memory graph.
+    /// itself lives (`core.collection.Config.graph_placement`). `memory == 0`
+    /// is `MemoryUnknown`, which the proto uses for "unset".
     on_disk: ?bool = null, // 5
     memory: i32 = 0, // 8
-
-    /// Whether the client asked for a graph placement at all. An explicit
-    /// `on_disk: false` counts: it asks for `Cached`, an evictable mmap, which
-    /// is not what the pinned graph does either. `memory == 0` is
-    /// `MemoryUnknown`, which the proto uses for "unset".
-    pub fn placementRequested(self: HnswConfigDiff) bool {
-        return self.on_disk != null or self.memory != 0;
-    }
 
     pub fn decode(r: *Reader) DecodeError!HnswConfigDiff {
         var out: HnswConfigDiff = .{};

@@ -145,6 +145,12 @@ pub const Config = struct {
     /// a request for `cold` that quietly ran `pinned` would publish a
     /// cold-cache number taken on a warm cache.
     placement: storage.Placement = .pinned,
+    /// Where the graph's links live (`mapGraph`): Qdrant's
+    /// `HnswConfig.memory`. A mapped placement maps an unnamed file in `dir`.
+    graph_placement: storage.Placement = .pinned,
+    /// Where quantized codes live (`quantized.codesPlacement`): Qdrant's
+    /// quantization `memory`. A mapped placement maps an unnamed file in `dir`.
+    codes_placement: storage.Placement = .pinned,
     /// Where a mapped arena's file goes, as `<dir>/<name>.vectors.bin`.
     /// Ignored when `placement` is `pinned`.
     ///
@@ -2125,6 +2131,48 @@ const CodeScorer = struct {
     }
 };
 
+/// A graph whose links live under `placement`, Qdrant's
+/// `GraphLinksResidency`: `pinned` on the heap (`hnsw.Graph.init`), `cached`
+/// and `cold` in a shared mapping of an unnamed file in `dir`
+/// (`storage.openUnnamed`), populated at map time or faulted in by the walks
+/// that read them, and evictable either way. The per-node offsets and levels
+/// stay on the heap: they are what Qdrant keeps in its links file's header and
+/// reads once per node, not per hop.
+///
+/// The build writes the links through the mapping, so a graph just built is in
+/// the page cache whatever its placement, as the arena is after an upload:
+/// a cold measurement drops the cache first (`storage.residentPages`'s test).
+pub fn mapGraph(alloc: std.mem.Allocator, params: hnsw.Params, capacity: usize, placement: storage.Placement, dir: ?[]const u8) !hnsw.Graph {
+    if (!placement.isMapped()) return hnsw.Graph.init(alloc, params, capacity);
+    const d = dir orelse return Error.PlacementNeedsDirectory;
+    const len = hnsw.Graph.linksLen(params, capacity);
+    const words = len.level0 + len.upper;
+    const fd = try storage.openUnnamed(d, words * @sizeOf(u32));
+    // The mapping keeps the file; the descriptor is not needed past it.
+    defer storage.closeFd(fd);
+    const region = try alloc.create(storage.Region);
+    errdefer alloc.destroy(region);
+    region.* = try storage.mapRegion(fd, 0, words * @sizeOf(u32), placement);
+    errdefer region.deinit();
+    const links: [*]u32 = @ptrCast(region.bytes.ptr);
+    const owner = try alloc.create(MappedLinks);
+    errdefer alloc.destroy(owner);
+    owner.* = .{ .alloc = alloc, .region = region };
+    return hnsw.Graph.initBorrowed(alloc, params, capacity, links[0..len.level0], links[len.level0..words], .{ .ctx = owner, .release = MappedLinks.release });
+}
+
+const MappedLinks = struct {
+    alloc: std.mem.Allocator,
+    region: *storage.Region,
+
+    fn release(ctx: *anyopaque) void {
+        const self: *MappedLinks = @ptrCast(@alignCast(ctx));
+        self.region.deinit();
+        self.alloc.destroy(self.region);
+        self.alloc.destroy(self);
+    }
+};
+
 pub const BuildMode = enum {
     /// §8.7 option (c): deterministic, single-threaded. What conformance uses.
     serial,
@@ -2179,11 +2227,11 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
 
     const g = try coll.alloc.create(hnsw.Graph);
     errdefer coll.alloc.destroy(g);
-    g.* = try hnsw.Graph.init(coll.alloc, hnsw.Params.fromM(
+    g.* = try mapGraph(coll.alloc, hnsw.Params.fromM(
         coll.config.hnsw_m,
         coll.config.hnsw_ef_construct,
         coll.config.seed,
-    ), coll.config.capacity);
+    ), coll.config.capacity, coll.config.graph_placement, coll.config.dir);
     errdefer g.deinit();
     g.cancel = &coll.drop_requested;
 
@@ -2511,6 +2559,8 @@ fn buildQuantStore(coll: *Collection, mode: quant_mod.Mode, threads: usize) !qua
         .quantile = coll.quant_quantile,
         .threads = threads,
         .metric = coll.config.metric,
+        .codes_placement = coll.config.codes_placement,
+        .dir = coll.config.dir,
     });
 }
 
@@ -5759,4 +5809,37 @@ test "an overwrite of a row being drained counts against the graph" {
     c.drain_to.store(20, .release);
     _ = try c.upsert(.{ .num = 19 }, &v);
     try testing.expectEqual(@as(usize, 1), c.overwritten_since_build.load(.acquire));
+}
+
+test "a graph built under each placement is the same graph, and a mapped one lives in its file" {
+    const dim = 8;
+    const n = 800;
+    var sums: [3]u64 = undefined;
+    var firsts: [3]u32 = undefined;
+    for ([_]storage.Placement{ .pinned, .cached, .cold }, 0..) |placement, pi| {
+        var prng = std.Random.DefaultPrng.init(0x9a7);
+        const rnd = prng.random();
+        var c = try Collection.init(testing.allocator, "test", .{ .dim = dim, .metric = .euclid, .capacity = n, .graph_placement = placement, .dir = "/tmp" });
+        defer c.deinit();
+        var v: [dim]f32 = undefined;
+        for (0..n) |i| {
+            for (&v) |*x| x.* = rnd.floatNorm(f32);
+            _ = try c.upsertWithPayload(.{ .num = i }, &v, &.{}, 0);
+        }
+        try buildIndex(&c, .serial, 1);
+        const g = publishedGraph(&c).?;
+        try testing.expectEqual(placement.isMapped(), g.links_owner != null);
+        sums[pi] = g.checksum();
+        for (&v) |*x| x.* = rnd.floatNorm(f32);
+        var scratch = try hnsw.Index.Scratch.init(testing.allocator, n, 32);
+        defer scratch.deinit(testing.allocator);
+        var store: [1]Candidate = undefined;
+        var top = heap.TopK.init(&store, 1);
+        searchFiltered(&c, &v, 32, .approximate, &scratch, null, &top);
+        firsts[pi] = top.finish()[0].id;
+    }
+    try testing.expectEqual(sums[0], sums[1]);
+    try testing.expectEqual(sums[0], sums[2]);
+    try testing.expectEqual(firsts[0], firsts[1]);
+    try testing.expectEqual(firsts[0], firsts[2]);
 }

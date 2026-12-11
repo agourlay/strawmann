@@ -253,6 +253,12 @@ Ranked by what a wrong or missing number costs.
   integer index answers range filters"), unmeasured: `FEATURES=range` on any
   vector corpus. The integer row spans every selectivity, so it is the
   planner's comparison as much as the index's.
+- **Run W22 (disk) on a night, then cold.** Built 2026-12-11 (decisions.md,
+  "The graph and the quantized codes take Qdrant's placements"): `FEATURES=disk`
+  measures the mapped path warm. A read from disk needs the page cache dropped
+  between upload and search on both engines, and `fadvise` from outside cannot
+  reach strawmANN's unnamed files: a cgroup memory limit or a server-side drop
+  is the likely way.
 - **Give W18 (tenants) a recall join.** Its rows carry no ratio: bfb's
   tenants are random and no ground truth is restricted to one. W12's graded
   ground truth (`recall.py`, restricted per keyword) is the route, if bfb's

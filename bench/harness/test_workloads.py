@@ -5722,6 +5722,28 @@ class FeatureTableTests(unittest.TestCase):
             self.assertIn("      - name: score\n        type: float\n",
                           Path(cmd[cmd.index("--file") + 1]).read_text())
 
+    def test_disk_rows_upload_a_cold_index_whatever_the_run_placement(self):
+        out = Path(self.tmp.name)
+        with self.features("disk"):
+            t = self.w.by_id()
+            self.assertEqual(self.w.feature_groups(), [(["W22-upload", "W22", "W22-sat"], "bench22")])
+            for wid in ("W22", "W22-sat"):
+                self.assertEqual(t[wid].ratio_policy, self.w.DISK_RATIO_POLICY)
+            # The run's placement (`--memory-vectors cached`) does not move
+            # the feature's own.
+            row = self.w.with_placement(t["W22-upload"], "cached")
+            cmd = [str(a) for a in self.w.command_for(row, "http://h:6334", out, [])]
+            self.assertNotIn("--memory-vectors", cmd)
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn("  hnsw:\n", cfg)
+            self.assertIn("    memory: cold\n", cfg.split("  vectors:")[0])
+            self.assertIn(f"      distance: {self.w.METRIC.lower()}\n      memory: cold\n", cfg)
+            # The codes are left to follow the vectors: no always_ram, no memory.
+            self.assertTrue(cfg.endswith("  quantization:\n    type: scalar\n"))
+            cmd = [str(a) for a in self.w.command_for(t["W22-sat"], "http://h:6334", out, [])]
+            self.assertIn(f"path: {self.w.corpus_queries()}, strategy: from-start",
+                          Path(cmd[cmd.index("--file") + 1]).read_text())
+
     def test_hybrid_rows_fuse_a_named_dense_stage_and_a_sparse_one(self):
         out = Path(self.tmp.name)
         with self.features("hybrid"):

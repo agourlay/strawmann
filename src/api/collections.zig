@@ -178,17 +178,16 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         if (p.hnsw_ef_construct == null) p.hnsw_ef_construct = h.ef_construct;
         if (p.hnsw_full_scan_threshold == null) p.hnsw_full_scan_threshold = h.full_scan_threshold;
         if (p.hnsw_payload_m == null) p.hnsw_payload_m = h.payload_m;
-        // The top-level graph placement. bfb *always* sends
-        // `hnsw_config.on_disk = <--on-disk-index or false>` here
-        // (`from_args.rs`: `.on_disk(args.on_disk_index.unwrap_or_default())`),
-        // so an explicit `false` is the default run and cannot be refused
-        // without refusing every run. Only a request that actually asks for
-        // something other than a pinned graph, `on_disk: true` or any
-        // `memory`, is refused by name; the nested `VectorParams.hnsw_config`
-        // keeps its stricter rule because nothing sends `false` there by
-        // default.
-        if ((h.on_disk orelse false) or h.memory != 0) {
-            return err(req, .unimplemented, "hnsw_config.on_disk / hnsw_config.memory: the HNSW graph is always pinned in RAM (§6.5); only vector storage honours a placement");
+        // The top-level graph placement, under the nested one as the other
+        // knobs are. bfb *always* sends `hnsw_config.on_disk = <--on-disk-index
+        // or false>` here (`from_args.rs`:
+        // `.on_disk(args.on_disk_index.unwrap_or_default())`), so an explicit
+        // `false` is every default run and is read as unstated: the graph
+        // stays pinned, strawmANN's default, rather than becoming Qdrant's
+        // `Cached` (`Memory::from_on_disk(false)`) under every run on record.
+        if (p.hnsw_on_disk == null and p.hnsw_memory == 0) {
+            p.hnsw_memory = h.memory;
+            if (h.on_disk orelse false) p.hnsw_on_disk = true;
         }
     }
     if (p.quantization_raw == null) p.quantization_raw = top_quant_raw;
@@ -221,13 +220,16 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         return err(req, .failed_precondition, "cached and cold placement need a file to map; start the server with --data-dir <path>");
     }
 
-    // §1's rule, applied to the one placement knob this engine does not
-    // implement: the graph is always pinned. Ignoring the field would publish
-    // an on-disk-graph measurement taken on an in-memory graph, which is the
-    // silent degradation §1 forbids in the same sentence that lists the
-    // non-goals.
-    if (p.hnsw_placement_requested) {
-        return err(req, .unimplemented, "hnsw_config.memory / hnsw_config.on_disk: the HNSW graph is always pinned in RAM (§6.5); only vector storage honours a placement");
+    // The graph's links, under the same three placements as the arena and
+    // Qdrant's `GraphLinksResidency`: `Cold` maps them unpopulated, `Cached`
+    // populated, `Pinned` on the heap (`collection.mapGraph`). Unstated is
+    // pinned, the engine's default, whatever the vectors' placement.
+    if (p.hnsw_memory != 0 and storage.Placement.fromProto(p.hnsw_memory) == null) {
+        return err(req, .invalid_argument, "unknown hnsw_config.memory value; expected Cold, Cached or Pinned");
+    }
+    const graph_placement = storage.Placement.resolve(p.hnsw_memory, p.hnsw_on_disk) orelse .pinned;
+    if (graph_placement.isMapped() and ctx.engine.data_dir == null) {
+        return err(req, .failed_precondition, "a cached or cold graph (hnsw_config.memory / on_disk) needs a file to map; start the server with --data-dir <path>");
     }
 
     const metric = dist.Metric.fromProto(p.distance) orelse
@@ -276,6 +278,15 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     // the collection would leave a build that fails on every attempt.
     if (qspec.mode == .turbo and metric == .manhattan) {
         return err(req, .unimplemented, "quantization_config.turbo with Manhattan distance is not implemented");
+    }
+    // Where the codes live, by Qdrant's rule (`quantized.codesPlacement`):
+    // beside a cold arena they are cold unless asked otherwise.
+    if (qspec.memory != 0 and storage.Placement.fromProto(qspec.memory) == null) {
+        return err(req, .invalid_argument, "unknown quantization_config memory value; expected Cold, Cached or Pinned");
+    }
+    const codes_placement = core.quantized.codesPlacement(qspec.memory, qspec.always_ram, placement);
+    if (qspec.mode != .none and codes_placement.isMapped() and ctx.engine.data_dir == null) {
+        return err(req, .failed_precondition, "cached or cold quantized codes (quantization_config memory) need a file to map; start the server with --data-dir <path>");
     }
 
     // Qdrant's `multivector_config`, comparator MaxSim (0, its only value),
@@ -326,6 +337,8 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         .capacity = ctx.engine.default_capacity,
         .huge_pages = ctx.engine.huge_pages,
         .placement = placement,
+        .graph_placement = graph_placement,
+        .codes_placement = codes_placement,
         .dir = ctx.engine.data_dir,
         .hnsw_m = if (p.hnsw_m) |m| @intCast(m) else 16,
         .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| @intCast(e) else 100,
@@ -559,6 +572,9 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
         // `optional uint64` (VERIFIED, collections.proto): explicit presence,
         // so a threshold of 0 is written rather than elided.
         try w.writeVarintFieldAlways(3, coll.config.hnsw_full_scan_threshold_kb);
+        // `Memory memory = 8`: where the links are, as the arena's is
+        // reported, so a run reads back the placement it asked for.
+        try w.writeVarintField(8, @intCast(coll.config.graph_placement.toProto()));
         try w.endNested(hc);
     }
     // The quantization the collection is *configured* for. `quant_mode`
@@ -572,7 +588,7 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
             const sq = try w.beginNested(1, 2);
             try w.writeVarintField(1, 1); // QuantizationType::Int8
             try w.writeFloatField(2, coll.quant_quantile);
-            try w.writeBoolField(3, true); // always_ram: §6.7, always
+            try writeCodesPlacement(w, coll, 3, 4);
             try w.endNested(sq);
             try w.endNested(qc);
         },
@@ -580,29 +596,38 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
             const qc = try w.beginNested(5, 2);
             const pq = try w.beginNested(2, 2);
             try w.writeVarintField(1, cr.toProto());
-            try w.writeBoolField(2, true);
+            try writeCodesPlacement(w, coll, 2, 3);
             try w.endNested(pq);
             try w.endNested(qc);
         },
         .binary => |enc| {
             const qc = try w.beginNested(5, 2);
             const bq = try w.beginNested(3, 2);
-            try w.writeBoolField(1, true);
+            try writeCodesPlacement(w, coll, 1, 4);
             try w.writeVarintField(2, enc.toProto());
             try w.endNested(bq);
             try w.endNested(qc);
         },
         .turbo => |bits| {
             const qc = try w.beginNested(5, 2);
-            // `TurboQuantization { always_ram = 1; bits = 2; }` at oneof field 4.
+            // `TurboQuantization { always_ram = 1; bits = 2; memory = 3; }`
+            // at oneof field 4.
             const tq = try w.beginNested(4, 2);
-            try w.writeBoolField(1, true);
+            try writeCodesPlacement(w, coll, 1, 3);
             try w.writeVarintFieldAlways(2, bits.toProto());
             try w.endNested(tq);
             try w.endNested(qc);
         },
     }
     try w.endNested(cfg);
+}
+
+/// Where the codes live, at the variant's `always_ram` and `memory` numbers:
+/// `always_ram` true exactly when they are pinned, and the placement itself.
+fn writeCodesPlacement(w: *wire.Writer, coll: *const core.Collection, always_ram_field: u32, memory_field: u32) wire.Writer.Error!void {
+    const pl = coll.config.codes_placement;
+    try w.writeBoolField(always_ram_field, pl == .pinned);
+    try w.writeVarintField(memory_field, @intCast(pl.toProto()));
 }
 
 /// What a `QuantizationConfig` asked for, in the terms the collection stores.
@@ -620,6 +645,24 @@ pub const QuantSpec = struct {
     /// a bare `ScalarQuantization { type: Int8 }` builds, and it should build
     /// what Qdrant builds.
     quantile: f32 = 1.0,
+    /// The codes' placement as sent: `Memory memory` (0 unset) and the
+    /// deprecated `always_ram`, resolved by `quantized.codesPlacement`.
+    memory: i32 = 0,
+    always_ram: ?bool = null,
+
+    /// Reads `always_ram` or `memory` when `field` is one of the two, at the
+    /// numbers this variant gives them. False for any other field.
+    fn readPlacement(self: *QuantSpec, r: *wire.Reader, field: u32, always_ram_field: u32, memory_field: u32) !bool {
+        if (field == always_ram_field) {
+            self.always_ram = try r.boolean();
+            return true;
+        }
+        if (field == memory_field) {
+            self.memory = @bitCast(try r.varint32());
+            return true;
+        }
+        return false;
+    }
 };
 
 pub const QuantParse = union(enum) {
@@ -637,11 +680,8 @@ pub const QuantParse = union(enum) {
 ///
 /// Every sub-message field is read rather than skipped, because each one that
 /// is skipped is a knob a client can turn without the engine noticing (§1's
-/// silent degradation). `always_ram` and `memory` are the two exceptions,
-/// accepted and inert by §6.7's own rule ("`always_ram` is always true for
-/// us"): the codes are always in RAM, so a request to keep them there is
-/// already honoured, and a request to page them is refused nowhere because
-/// nothing sends it.
+/// silent degradation). `always_ram` and `memory` place the codes
+/// (`quantized.codesPlacement`).
 fn parseQuantizationConfig(raw: []const u8) QuantParse {
     var r = wire.Reader.init(raw);
     while (!r.atEnd()) {
@@ -656,6 +696,7 @@ fn parseQuantizationConfig(raw: []const u8) QuantParse {
                 var spec = QuantSpec{ .mode = .scalar };
                 while (!sub.atEnd()) {
                     const st = sub.tag() catch return malformedQuant("malformed scalar quantization");
+                    if (spec.readPlacement(&sub, st.field, 3, 4) catch return malformedQuant("malformed scalar quantization placement")) continue;
                     switch (st.field) {
                         // `QuantizationType { UnknownQuantization = 0; Int8 = 1; }`:
                         // Int8 is the only member, so nothing to branch on.
@@ -671,7 +712,6 @@ fn parseQuantizationConfig(raw: []const u8) QuantParse {
                             }
                             spec.quantile = q;
                         },
-                        // 3 always_ram, 4 memory: accepted, see above.
                         else => sub.skip(st.wire_type) catch return malformedQuant("malformed scalar quantization"),
                     }
                 }
@@ -684,15 +724,18 @@ fn parseQuantizationConfig(raw: []const u8) QuantParse {
                 var sub = r.nested() catch return malformedQuant("malformed product quantization");
                 // qdrant's default when the field is absent.
                 var ratio: quant.CompressionRatio = .x16;
+                var spec = QuantSpec{};
                 while (!sub.atEnd()) {
                     const st = sub.tag() catch return malformedQuant("malformed product quantization");
+                    if (spec.readPlacement(&sub, st.field, 2, 3) catch return malformedQuant("malformed product quantization placement")) continue;
                     if (st.field == 1) {
                         const v = sub.varint() catch return malformedQuant("malformed compression ratio");
                         ratio = quant.CompressionRatio.fromProto(v) orelse
                             return .{ .rejected = .{ .status = .invalid_argument, .why = "unknown product quantization compression ratio" } };
                     } else sub.skip(st.wire_type) catch return malformedQuant("malformed product quantization");
                 }
-                return .{ .spec = .{ .mode = .{ .product = ratio } } };
+                spec.mode = .{ .product = ratio };
+                return .{ .spec = spec };
             },
             3 => {
                 // BinaryQuantization { optional bool always_ram = 1;
@@ -709,8 +752,10 @@ fn parseQuantizationConfig(raw: []const u8) QuantParse {
                 // comparison against a path that was never built.
                 var sub = r.nested() catch return malformedQuant("malformed binary quantization");
                 var encoding: quant.binary.Encoding = .one;
+                var spec = QuantSpec{};
                 while (!sub.atEnd()) {
                     const st = sub.tag() catch return malformedQuant("malformed binary quantization");
+                    if (spec.readPlacement(&sub, st.field, 1, 4) catch return malformedQuant("malformed binary quantization placement")) continue;
                     switch (st.field) {
                         2 => {
                             const v = sub.varint() catch return malformedQuant("malformed binary quantization encoding");
@@ -733,11 +778,11 @@ fn parseQuantizationConfig(raw: []const u8) QuantParse {
                                 } else qe.skip(qt.wire_type) catch return malformedQuant("malformed binary quantization query_encoding");
                             }
                         },
-                        // 1 always_ram, 4 memory: accepted, see above.
                         else => sub.skip(st.wire_type) catch return malformedQuant("malformed binary quantization"),
                     }
                 }
-                return .{ .spec = .{ .mode = .{ .binary = encoding } } };
+                spec.mode = .{ .binary = encoding };
+                return .{ .spec = spec };
             },
             4 => {
                 // TurboQuantization { optional bool always_ram = 1;
@@ -747,15 +792,18 @@ fn parseQuantizationConfig(raw: []const u8) QuantParse {
                 // when absent, as Qdrant's `bits.unwrap_or_default()`.
                 var sub = r.nested() catch return malformedQuant("malformed turbo quantization");
                 var bits: quant.turbo.Bits = .b4;
+                var spec = QuantSpec{};
                 while (!sub.atEnd()) {
                     const st = sub.tag() catch return malformedQuant("malformed turbo quantization");
+                    if (spec.readPlacement(&sub, st.field, 1, 3) catch return malformedQuant("malformed turbo quantization placement")) continue;
                     if (st.field == 2) {
                         const v = sub.varint() catch return malformedQuant("malformed turbo quantization bits");
                         bits = quant.turbo.Bits.fromProto(v) orelse
                             return .{ .rejected = .{ .status = .invalid_argument, .why = "quantization_config.turbo.bits: unknown bit size" } };
                     } else sub.skip(st.wire_type) catch return malformedQuant("malformed turbo quantization");
                 }
-                return .{ .spec = .{ .mode = .{ .turbo = bits } } };
+                spec.mode = .{ .turbo = bits };
+                return .{ .spec = spec };
             },
             else => r.skip(t.wire_type) catch return malformedQuant("malformed quantization_config"),
         }

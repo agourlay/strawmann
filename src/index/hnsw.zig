@@ -139,6 +139,29 @@ pub const Graph = struct {
     payload_offsets: []u32 = &.{},
     payload_links: []u32 = &.{},
 
+    /// Who owns `level0` and `upper_neighbours` when the allocator does not:
+    /// a file mapping under a placement (`core.collection.mapGraph`), the
+    /// links being what Qdrant places (`GraphLinksResidency`). Released by
+    /// `deinit`; null means they are the allocator's.
+    links_owner: ?LinksOwner = null,
+
+    pub const LinksOwner = struct {
+        ctx: *anyopaque,
+        release: *const fn (ctx: *anyopaque) void,
+    };
+
+    /// The lengths, in `u32`s, of the two link arrays a graph of `capacity`
+    /// holds: what a mapping for them must cover.
+    pub fn linksLen(params: Params, capacity: usize) struct { level0: usize, upper: usize } {
+        // Upper levels hold ~1/M of level 0's edges in expectation. Allocating
+        // for 1/4 of the nodes having one upper level is generous at M=16
+        // (expected fraction is 1/16) and avoids a second pass to size it.
+        return .{
+            .level0 = capacity * params.m0,
+            .upper = @max(params.m * 4, (capacity / 4 + 1) * params.m * 2),
+        };
+    }
+
     /// Whether the build filling this graph has been asked to stop.
     pub fn cancelled(self: *const Graph) bool {
         return if (self.cancel) |c| c.load(.acquire) else false;
@@ -172,24 +195,32 @@ pub const Graph = struct {
     }
 
     pub fn init(alloc: std.mem.Allocator, params: Params, capacity: usize) !Graph {
-        const level0 = try alloc.alloc(u32, capacity * params.m0);
+        const len = linksLen(params, capacity);
+        const level0 = try alloc.alloc(u32, len.level0);
         errdefer alloc.free(level0);
+        const upper_neighbours = try alloc.alloc(u32, len.upper);
+        errdefer alloc.free(upper_neighbours);
+        return initLinks(alloc, params, capacity, level0, upper_neighbours, null);
+    }
+
+    /// `init`, with the link arrays in memory `owner` provides (`linksLen`
+    /// long each) and releases at `deinit`. On failure they stay the caller's.
+    pub fn initBorrowed(alloc: std.mem.Allocator, params: Params, capacity: usize, level0: []u32, upper_neighbours: []u32, owner: LinksOwner) !Graph {
+        return initLinks(alloc, params, capacity, level0, upper_neighbours, owner);
+    }
+
+    fn initLinks(alloc: std.mem.Allocator, params: Params, capacity: usize, level0: []u32, upper_neighbours: []u32, owner: ?LinksOwner) !Graph {
+        const len = linksLen(params, capacity);
+        std.debug.assert(level0.len == len.level0 and upper_neighbours.len == len.upper);
         @memset(level0, empty_neighbour);
+        @memset(upper_neighbours, empty_neighbour);
 
         const node_levels = try alloc.alloc(u8, capacity);
         errdefer alloc.free(node_levels);
         @memset(node_levels, 0);
 
         const upper_offsets = try alloc.alloc(u32, capacity + 1);
-        errdefer alloc.free(upper_offsets);
         @memset(upper_offsets, 0);
-
-        // Upper levels hold ~1/M of level 0's edges in expectation. Allocating
-        // for 1/4 of the nodes having one upper level is generous at M=16
-        // (expected fraction is 1/16) and avoids a second pass to size it.
-        const upper_cap = @max(params.m * 4, (capacity / 4 + 1) * params.m * 2);
-        const upper_neighbours = try alloc.alloc(u32, upper_cap);
-        @memset(upper_neighbours, empty_neighbour);
 
         return .{
             .alloc = alloc,
@@ -199,12 +230,15 @@ pub const Graph = struct {
             .upper_neighbours = upper_neighbours,
             .upper_offsets = upper_offsets,
             .node_levels = node_levels,
+            .links_owner = owner,
         };
     }
 
     pub fn deinit(self: *Graph) void {
-        self.alloc.free(self.level0);
-        self.alloc.free(self.upper_neighbours);
+        if (self.links_owner) |o| o.release(o.ctx) else {
+            self.alloc.free(self.level0);
+            self.alloc.free(self.upper_neighbours);
+        }
         self.alloc.free(self.upper_offsets);
         self.alloc.free(self.node_levels);
         self.alloc.free(self.payload_offsets);

@@ -512,6 +512,28 @@ pub fn openSized(path: []const u8, size: usize, create: bool) Error!linux.fd_t {
     return fd;
 }
 
+/// An unnamed file of `size` bytes in the directory `dir` (`O_TMPFILE`),
+/// preallocated as `openSized` does. It has no name to collide with or to
+/// leave behind: the kernel frees it when the last descriptor and mapping go.
+/// For data that lives only as long as the process holds it, a graph mapped
+/// under a placement (`collection.mapGraph`).
+pub fn openUnnamed(dir: []const u8, size: usize) Error!linux.fd_t {
+    var dir_z: [512]u8 = undefined;
+    if (dir.len + 1 > dir_z.len) return Error.OpenFailed;
+    @memcpy(dir_z[0..dir.len], dir);
+    dir_z[dir.len] = 0;
+    // Linux's `O_TMPFILE` is `__O_TMPFILE | O_DIRECTORY`; std's `TMPFILE` is
+    // the first bit alone, which the kernel refuses.
+    const rc = linux.open(@ptrCast(&dir_z), .{ .ACCMODE = .RDWR, .TMPFILE = true, .DIRECTORY = true }, 0o600);
+    const fd: linux.fd_t = @intCast(try checked(rc, Error.OpenFailed));
+    errdefer _ = linux.close(fd);
+    const fa = linux.fallocate(fd, 0, 0, @intCast(size));
+    if (linux.errno(fa) != .SUCCESS) {
+        _ = try checked(linux.ftruncate(fd, @intCast(size)), Error.WriteFailed);
+    }
+    return fd;
+}
+
 /// Map a file region under `placement`.
 pub fn mapRegion(fd: linux.fd_t, offset: usize, size: usize, placement: Placement) Error!Region {
     const rounded = std.mem.alignForward(usize, size, 2 * 1024 * 1024);
