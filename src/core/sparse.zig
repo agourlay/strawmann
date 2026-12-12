@@ -46,6 +46,9 @@ pub const Space = struct {
     gens: []u32,
     /// Points holding a non-empty vector: the IDF's `N`.
     holders: usize = 0,
+    /// Postings an overwrite or a clear left behind, never decreasing. While
+    /// it is zero every posting is current and a search skips `gens`.
+    stale: usize = 0,
     lock: payload.RwLock = .{},
 
     pub fn init(alloc: std.mem.Allocator, name: []const u8, modifier: Modifier, capacity: usize) !Space {
@@ -101,6 +104,7 @@ pub const Space = struct {
             c.* -= 1;
         }
         if (old.len > 0) self.holders -= 1;
+        self.stale += old.len;
         self.alloc.free(old);
         const gen = self.gens[point] +% 1;
         self.gens[point] = gen;
@@ -120,6 +124,7 @@ pub const Space = struct {
         const old = self.vectors[point];
         for (old) |p| self.df.getPtr(p.dim).?.* -= 1;
         if (old.len > 0) self.holders -= 1;
+        self.stale += old.len;
         self.alloc.free(old);
         self.vectors[point] = &.{};
         self.gens[point] +%= 1;
@@ -132,23 +137,24 @@ pub const Space = struct {
         return @floatCast(@max(@log((nf - d + 0.5) / (d + 0.5) + 1.0), 0.0));
     }
 
-    /// Per-worker scratch: a score per point and the points touched.
+    /// Per-worker scratch: a score per point and a bit per point touched,
+    /// both zero between searches.
     pub const Scratch = struct {
         scores: []f32,
-        touched: std.ArrayList(u32) = .empty,
-        seen: std.DynamicBitSetUnmanaged,
+        seen: []u64,
 
         pub fn init(alloc: std.mem.Allocator, capacity: usize) !Scratch {
             const scores = try alloc.alloc(f32, capacity);
             errdefer alloc.free(scores);
             @memset(scores, 0);
-            return .{ .scores = scores, .seen = try .initEmpty(alloc, capacity) };
+            const seen = try alloc.alloc(u64, (capacity + 63) / 64);
+            @memset(seen, 0);
+            return .{ .scores = scores, .seen = seen };
         }
 
         pub fn deinit(self: *Scratch, alloc: std.mem.Allocator) void {
             alloc.free(self.scores);
-            self.touched.deinit(alloc);
-            self.seen.deinit(alloc);
+            alloc.free(self.seen);
         }
     };
 
@@ -163,17 +169,19 @@ pub const Space = struct {
         scratch: *Scratch,
         out: *heap.TopK,
     ) Error!void {
+        _ = alloc;
         if (indices.len != values.len) return error.LengthMismatch;
         self.lock.lockShared();
         defer self.lock.unlockShared();
         std.debug.assert(scratch.scores.len >= self.gens.len);
-        scratch.touched.clearRetainingCapacity();
-        defer {
-            for (scratch.touched.items) |p| {
-                scratch.scores[p] = 0;
-                scratch.seen.unset(p);
-            }
-        }
+        const words = (self.gens.len + 63) / 64;
+        std.debug.assert(scratch.seen.len >= words);
+        // A frequent dimension's list covers most points (W17's zipf
+        // vectors: 329,000 postings a query at 100,000 points), so the loop
+        // is the search: one bit OR and one add per posting, and the
+        // generation read only once something has gone stale. The touched
+        // list and the test before each bit cost 4.6 ns a posting.
+        const fresh = self.stale == 0;
         for (indices, values) |d, qv| {
             const list = self.postings.getPtr(d) orelse continue;
             const w = switch (self.modifier) {
@@ -181,17 +189,21 @@ pub const Space = struct {
                 .idf => qv * idf(self.holders, self.df.get(d) orelse 0),
             };
             for (list.items) |e| {
-                if (self.gens[e.point] != e.gen) continue;
-                if (!scratch.seen.isSet(e.point)) {
-                    scratch.seen.set(e.point);
-                    try scratch.touched.append(alloc, e.point);
-                }
+                if (!fresh and self.gens[e.point] != e.gen) continue;
+                scratch.seen[e.point / 64] |= @as(u64, 1) << @intCast(e.point % 64);
                 scratch.scores[e.point] += w * e.value;
             }
         }
-        for (scratch.touched.items) |p| {
-            if (admit) |a| if (!a.pred(a.ctx, p)) continue;
-            out.push(.{ .id = p, .score = scratch.scores[p] });
+        for (scratch.seen[0..words], 0..) |*word, wi| {
+            var left = word.*;
+            word.* = 0;
+            while (left != 0) : (left &= left - 1) {
+                const p: u32 = @intCast(wi * 64 + @ctz(left));
+                const score = scratch.scores[p];
+                scratch.scores[p] = 0;
+                if (admit) |a| if (!a.pred(a.ctx, p)) continue;
+                out.push(.{ .id = p, .score = score });
+            }
         }
     }
 };
@@ -224,7 +236,10 @@ test "an overwrite retires the old postings, a clear drops the point" {
     var s = try Space.init(testing.allocator, "sp", .none, 4);
     defer s.deinit();
     try s.set(0, &.{1}, &.{1.0});
+    try testing.expectEqual(@as(usize, 0), s.stale);
     try s.set(0, &.{2}, &.{1.0});
+    // The old posting is stale, so the search reads the generations again.
+    try testing.expectEqual(@as(usize, 1), s.stale);
     var sc = try Space.Scratch.init(testing.allocator, 4);
     defer sc.deinit(testing.allocator);
     var buf: [4]heap.Candidate = undefined;
@@ -240,6 +255,10 @@ test "an overwrite retires the old postings, a clear drops the point" {
     try testing.expectEqual(@as(usize, 0), out.finish().len);
     try testing.expectEqual(@as(usize, 0), s.holders);
     try testing.expectEqual(@as(u32, 0), s.df.get(2).?);
+    try testing.expectEqual(@as(usize, 2), s.stale);
+    // The scratch is clean for the next query.
+    for (sc.scores) |x| try testing.expectEqual(@as(f32, 0), x);
+    for (sc.seen) |w| try testing.expectEqual(@as(u64, 0), w);
 }
 
 test "the IDF modifier weighs a rare dimension over a common one, as Qdrant's fancy_idf" {
