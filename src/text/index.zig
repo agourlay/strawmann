@@ -36,7 +36,7 @@ const heap = @import("../index/heap.zig");
 pub const default_k1: f32 = 1.2;
 pub const default_b: f32 = 0.75;
 
-const Posting = struct { point: u32, tf: u32, gen: u32, len: u32 };
+pub const Posting = struct { point: u32, tf: u32, gen: u32, len: u32 };
 
 const TermCount = struct { term: u32, tf: u32 };
 
@@ -180,6 +180,34 @@ pub const TextIndex = struct {
         d.* = .{ .gen = d.gen, .live = true, .len = len, .terms = terms };
         self.documents += 1;
         self.total_tokens += len;
+    }
+
+    /// `token`'s term id, null for a token no document has held.
+    pub fn lookup(self: *const TextIndex, token: []const u8) ?u32 {
+        return self.term_ids.get(token);
+    }
+
+    /// `term`'s postings, stale entries included (`current`).
+    pub fn postingsOf(self: *const TextIndex, term: u32) []const Posting {
+        return self.postings.items[term].items;
+    }
+
+    /// Whether `p` belongs to its point's live document, not one a rewrite
+    /// or a delete replaced.
+    pub fn current(self: *const TextIndex, p: Posting) bool {
+        const d = self.docs.items[p.point];
+        return d.live and d.gen == p.gen;
+    }
+
+    /// Whether `point`'s live document holds every term in `terms`.
+    pub fn hasAll(self: *const TextIndex, point: u32, terms: []const u32) bool {
+        const d = self.docs.items[point];
+        for (terms) |t| {
+            for (d.terms) |tc| {
+                if (tc.term == t) break;
+            } else return false;
+        }
+        return true;
     }
 
     pub fn avgdl(self: *const TextIndex) ?f32 {

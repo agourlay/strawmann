@@ -1080,22 +1080,23 @@ fn unsupportedText(why: []const u8) TextIndexParse {
     return .{ .rejected = .{ .status = .unimplemented, .why = why } };
 }
 
-/// The text index decisions.md (2026-10-07) puts in scope, from Qdrant's
-/// `TextIndexParams`: the `word` tokenizer, `lowercase`, English stopwords
-/// and the English Snowball stemmer, scored with BM25. Everything else that
-/// would change what the index computes is refused by name; placement
-/// (`on_disk`, `memory`, `enable_hnsw`) and `phrase_matching`, which
-/// `scoring` forces on, do not change a score and are accepted.
+/// The text index decisions.md (2026-10-07, 2026-12-12) puts in scope, from
+/// Qdrant's `TextIndexParams`: the `word` tokenizer, `lowercase`, English
+/// stopwords and the English Snowball stemmer, scored with BM25 or, without
+/// `scoring`, serving full-text filters only. No params is Qdrant's default
+/// index (`word`, lowercase). `phrase_matching` is kept: without it a
+/// `phrase` filter on the field matches nothing, as in Qdrant, whose
+/// `scoring` does not turn it on. Everything else that would change what the
+/// index computes is refused by name; placement (`on_disk`, `memory`,
+/// `enable_hnsw`) changes neither a score nor a match and is accepted.
 fn textIndexOptions(params: ?msg.TextIndexParams) TextIndexParse {
-    const p = params orelse
-        return unsupportedText("a text index without `scoring` (full-text filters are a §1 non-goal)");
+    const p = params orelse return .{ .options = .{ .scoring = false } };
     switch (p.tokenizer) {
         .word => {},
         .unknown => return .{ .rejected = .{ .status = .invalid_argument, .why = "unknown tokenizer type" } },
         else => return unsupportedText("text index tokenizers other than `word`"),
     }
-    if (p.scoring == null) return unsupportedText("a text index without `scoring` (full-text filters are a §1 non-goal)");
-    if (p.scoring.? != .bm25) return unsupportedText("text index scoring other than BM25");
+    if (p.scoring) |s| if (s != .bm25) return unsupportedText("text index scoring other than BM25");
     if (p.token_len_bounds) return unsupportedText("text index `min_token_len` and `max_token_len`");
     if (p.ascii_folding orelse false) return unsupportedText("text index `ascii_folding`");
     if (p.custom_stopwords) return unsupportedText("custom text index stopwords");
@@ -1113,6 +1114,8 @@ fn textIndexOptions(params: ?msg.TextIndexParams) TextIndexParse {
         .lowercase = p.lowercase orelse true,
         .english_stopwords = english_stopwords,
         .english_stemmer = english_stemmer,
+        .scoring = p.scoring != null,
+        .phrase_matching = p.phrase_matching orelse false,
     } };
 }
 
@@ -1908,6 +1911,9 @@ fn sparseSearchOne(
 const PredicateState = struct {
     bits: core.payload.BitsCtx,
     eval: core.payload.EvalCtx,
+    /// The request's filter with its full-text matches bound to their
+    /// fields' tokenizers (`Store.bindText`), when it has any.
+    bound: core.payload.Filter,
 };
 
 const Prepared = struct {
@@ -1922,7 +1928,12 @@ const Prepared = struct {
 /// Build the admission predicate for `f`: from the index into this worker's
 /// bitset when a `must` condition has one, else by direct evaluation.
 /// `ensureHnsw` must have run, so `filter_bits` covers the collection.
-fn preparePredicate(ctx: *Context, coll: *core.Collection, f: *const core.payload.Filter, state: *PredicateState) Prepared {
+fn preparePredicate(ctx: *Context, coll: *core.Collection, request_filter: *const core.payload.Filter, state: *PredicateState) Prepared {
+    const f: *const core.payload.Filter = if (request_filter.hasText()) blk: {
+        state.bound = request_filter.*;
+        coll.payload.bindText(&state.bound);
+        break :blk &state.bound;
+    } else request_filter;
     const bound = coll.id_space.count();
     std.debug.assert(ctx.workspace.filter_bits.len * 64 >= coll.config.capacity);
     if (coll.payload.select(f, ctx.workspace.filter_bits, bound)) |sel| {
@@ -2571,12 +2582,15 @@ const testing = std.testing;
 test "textIndexOptions builds the word/BM25 index and names each refusal with its status" {
     const bm25: msg.TextIndexParams = .{ .tokenizer = .word, .scoring = .bm25 };
     try testing.expectEqual(text_mod.tokenizer.Options{}, textIndexOptions(bm25).options);
+    // Without `scoring`, or without params: a filter-only index.
+    try testing.expectEqual(text_mod.tokenizer.Options{ .scoring = false }, textIndexOptions(null).options);
+    try testing.expectEqual(text_mod.tokenizer.Options{ .scoring = false }, textIndexOptions(.{ .tokenizer = .word }).options);
+    // `phrase_matching` is kept, and `scoring` does not imply it.
+    try testing.expectEqual(text_mod.tokenizer.Options{ .phrase_matching = true }, textIndexOptions(.{ .tokenizer = .word, .scoring = .bm25, .phrase_matching = true }).options);
     const Case = struct { p: ?msg.TextIndexParams, status: Status, why: []const u8 };
     for ([_]Case{
-        .{ .p = null, .status = .unimplemented, .why = "a text index without `scoring` (full-text filters are a §1 non-goal)" },
         .{ .p = .{ .tokenizer = .unknown, .scoring = .bm25 }, .status = .invalid_argument, .why = "unknown tokenizer type" },
         .{ .p = .{ .tokenizer = .whitespace, .scoring = .bm25 }, .status = .unimplemented, .why = "text index tokenizers other than `word`" },
-        .{ .p = .{ .tokenizer = .word }, .status = .unimplemented, .why = "a text index without `scoring` (full-text filters are a §1 non-goal)" },
         .{ .p = .{ .tokenizer = .word, .scoring = @fromBackingInt(@intCast(1)) }, .status = .unimplemented, .why = "text index scoring other than BM25" },
     }) |c| {
         const rj = textIndexOptions(c.p).rejected;

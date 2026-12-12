@@ -5777,6 +5777,33 @@ class FeatureTableTests(unittest.TestCase):
             self.assertIn(f"path: {self.w.corpus_queries()}, strategy: from-start",
                           Path(cmd[cmd.index("--file") + 1]).read_text())
 
+    def test_text_rows_filter_the_corpus_by_a_full_text_match(self):
+        out = Path(self.tmp.name)
+        with self.features("text"):
+            t = self.w.by_id()
+            self.assertEqual(self.w.feature_groups(),
+                             [(["W24-upload", "W24", "W24-sat", "W24-wide-sat"], "bench24")])
+            for wid in ("W24", "W24-sat", "W24-wide-sat"):
+                self.assertEqual(t[wid].ratio_policy, self.w.TEXT_MATCH_RATIO_POLICY)
+                self.assertTrue(t[wid].needs_payload_index)
+            cmd = [str(a) for a in self.w.command_for(t["W24-upload"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn(f"source: {{ type: file, path: {self.w.corpus()}, strategy: from-start }}\n", cfg)
+            # Qdrant's default text index: no tokenizer options, no scoring.
+            self.assertIn("    - name: text_narrow\n      type: text\n      source: { type: random, "
+                          "vocab_size: 1024, min_length: 16, max_length: 16 }\n", cfg)
+            self.assertIn("    - name: text_wide\n      type: text\n      source: { type: random, "
+                          "vocab_size: 16, min_length: 16, max_length: 16 }\n", cfg)
+            self.assertNotIn("scoring", cfg)
+            cmd = [str(a) for a in self.w.command_for(t["W24-sat"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn(f"path: {self.w.corpus_queries()}, strategy: from-start", cfg)
+            self.assertIn("      - name: text_narrow\n        type: text\n        source: { type: random, "
+                          "vocab_size: 1024, min_length: 1, max_length: 1 }\n", cfg)
+            cmd = [str(a) for a in self.w.command_for(t["W24-wide-sat"], "http://h:6334", out, [])]
+            self.assertIn("vocab_size: 16, min_length: 2, max_length: 2 }\n",
+                          Path(cmd[cmd.index("--file") + 1]).read_text())
+
     def test_deletes_are_refused_by_name_until_bfb_can_send_them(self):
         with self.features("deletes"), self.assertRaises(ValueError) as cm:
             self.w.table()

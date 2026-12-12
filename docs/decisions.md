@@ -3046,3 +3046,45 @@ The eighth of the ten features put in scope on 2026-12-11.
   timing the vacuum, then searched at one client and saturating. bfb at the
   pin cannot send `--delete`, so the feature is refused by name
   (`BFB_LACKS`) until #197 is merged and bfb repinned.
+
+## Full-text match filters, as Qdrant answers them, decided 2026-12-12
+
+The ninth of the ten features put in scope on 2026-12-11.
+
+- **What Qdrant does.** `Match.text` admits a point whose field holds every
+  query token, `text_any` one that holds any, `phrase` one that holds them
+  consecutive and in order. On a field with a text index both sides go
+  through the index's tokenizer and the index answers; elsewhere the
+  default (`word`, lowercased) reads each string alone. A query with no
+  token, or for `text` and `phrase` with a token the index has never seen,
+  matches nothing. The index treats an array's strings as one document, a
+  phrase not running from one into the next. A phrase on an index built
+  without `phrase_matching` matches nothing: the index keeps no positions
+  (`get_document` is None), and `scoring` does not turn them on.
+- **What strawmANN did.** Refused all three by name, and refused a text
+  index without `scoring`, so neither the filter nor the index Qdrant's
+  default creates could be benchmarked.
+- **What strawmANN does.** The three are decoded and evaluated on every
+  filtered path. A request's filter is bound to its fields' text indexes
+  once per query (`Store.bindText`), taking the index's tokenizer and its
+  one-document reading of arrays. A text index without `scoring` is
+  accepted and answers filters only; a BM25 query on it is refused as on
+  an unindexed field. `phrase_matching` is kept and persisted.
+- **How it is answered.** The index picks the candidates: for `text` and
+  `phrase` the postings of the query's rarest token, for `text_any` every
+  token's. Where the index is trusted (one condition, no posting ever made
+  stale, as for keywords) `text` and `text_any` are decided by the index's
+  per-point terms; a phrase, or anything untrusted, is decided on the stored
+  text. The first cut decided everything on the stored text, and W24's wide
+  row ran at 187 queries a second at 20k points, 91% of it tokenizing; the
+  tokenizer's ASCII fast path and the index decision brought it to 7,370.
+- **Checked against Qdrant.** At the pin, 1,200 random filters over 3,000
+  points (strings and arrays, case, punctuation, Unicode, stemming, unseen
+  tokens, `must_not` and `should`, before and after a rewrite of a tenth of
+  them) returned the same ids from both engines, through qdrant-client. The
+  first such run found the positions rule above.
+- **The harness.** `FEATURES=text` adds W24: the corpus uploaded with two
+  16-word text fields, each under Qdrant's default text index, filtered by
+  bfb's `Match.text`, one word of 1,024 (about 1.6% of the points) at one
+  client and saturating, two words of 16 (about 41%) saturating. bfb sends
+  only `Match.text`; `phrase` and `text_any` have no row.

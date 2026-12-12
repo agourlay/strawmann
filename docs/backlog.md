@@ -257,6 +257,11 @@ Ranked by what a wrong or missing number costs.
   (decisions.md, "Deletes past Qdrant's threshold vacuum the graph"):
   `FEATURES=deletes` is refused until qdrant/bfb#197 is merged and
   `BFB_COMMIT` moves to it; then drop `deletes` from `BFB_LACKS`.
+- **Run W24 (text match) on a night.** Built 2026-12-12 (decisions.md,
+  "Full-text match filters, as Qdrant answers them"): `FEATURES=text` on any
+  vector corpus. The 20k smoke had strawmANN ahead on the narrow filter and
+  level on the wide one; Qdrant answers the wide one from its index too, so
+  that row compares the two indexes' intersection.
 - **Run W22 (disk) on a night, then cold.** Built 2026-12-11 (decisions.md,
   "The graph and the quantized codes take Qdrant's placements"): `FEATURES=disk`
   measures the mapped path warm. A read from disk needs the page cache dropped

@@ -2510,6 +2510,63 @@ BFB_LACKS = {"deletes": "--delete (qdrant/bfb#197)"}
 
 
 #: Each feature's rows, by its `FEATURES` name.
+#: W24: full-text match filters (decisions.md, 2026-12-12). Each point holds
+#: two text fields of `TEXT_MATCH_WORDS` words drawn uniformly from a vocab,
+#: each indexed by Qdrant's default text index (`word`, lowercased, no
+#: `scoring`); bfb's filter is `Match.text` (every token) of words from the
+#: same vocab. Its words are `word_<n>`, which the word tokenizer splits into
+#: `word` (every point has it) and `<n>`, so a query of q words over a vocab
+#: of V admits about (1 - (1 - 1/V)^L)^q of the points: the narrow field
+#: (one word of 1,024) about 1.6%, the wide (two words of 16) about 41%.
+W24_COLLECTION = "bench24"
+TEXT_MATCH_WORDS = 16
+TEXT_NARROW = ("text_narrow", 1024, 1)
+TEXT_WIDE = ("text_wide", 16, 2)
+TEXT_MATCH_RATIO_POLICY = "full-text filter over bfb's random words; no filtered ground truth, no recall join"
+
+
+def text_match_table() -> list[Workload]:
+    """W24: a narrow full-text filter at one client and saturating, a wide one
+    saturating."""
+    coll = W24_COLLECTION
+
+    def source(vocab: int, words: int) -> str:
+        return f"{{ type: random, vocab_size: {vocab}, min_length: {words}, max_length: {words} }}"
+
+    upload = FeatureSpec("text", "upload", coll, "  fields:\n" + "".join(
+        f"    - name: {name}\n"
+        "      type: text\n"
+        f"      source: {source(vocab, TEXT_MATCH_WORDS)}\n"
+        for name, vocab, _ in (TEXT_NARROW, TEXT_WIDE)), corpus_vectors=True)
+
+    def search(field: tuple[str, int, int]) -> FeatureSpec:
+        name, vocab, words = field
+        return FeatureSpec("text", "search", coll, (
+            "  - kind: dense\n"
+            f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
+            "    filters:\n"
+            f"      - name: {name}\n"
+            "        type: text\n"
+            f"        source: {source(vocab, words)}\n"))
+
+    def row(wid: str, what: str, spec: FeatureSpec, client: tuple) -> Workload:
+        return Workload(wid, f"text match: {what}", flags("-n", QUERIES, "--search-limit", 10, *client),
+                        query_collection=coll, ratio_policy=TEXT_MATCH_RATIO_POLICY,
+                        needs_payload_index=True, feature=spec)
+
+    narrow = search(TEXT_NARROW)
+    return [
+        Workload("W24-upload", f"text match: {feature_n():,} corpus vectors with two "
+                               f"{TEXT_MATCH_WORDS}-word text fields, both indexed",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        row("W24", "one word of 1,024 (about 1.6% of points), single client", narrow, ("-p", 1)),
+        row("W24-sat", "one word of 1,024 (about 1.6% of points), saturating", narrow, SATURATING_CLIENT),
+        row("W24-wide-sat", "two words of 16 (about 41% of points), saturating",
+            search(TEXT_WIDE), SATURATING_CLIENT),
+    ]
+
+
 FEATURE_TABLES = {
     "sparse": sparse_table,
     "tenants": tenants_table,
@@ -2518,6 +2575,7 @@ FEATURE_TABLES = {
     "range": range_table,
     "disk": disk_table,
     "deletes": deletes_table,
+    "text": text_match_table,
 }
 
 

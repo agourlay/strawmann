@@ -215,8 +215,9 @@ pub fn save(coll: *const Collection, dir: []const u8) !void {
     // "rebuildable" for the same reason), so only the schema is written:
     // per field, `[u8 kind][u16 name_len][name]`, and for a text field one
     // more byte of tokenizer options (bit 0 lowercase, 1 English stopwords,
-    // 2 English stemmer). A file from before text fields holds none, so it
-    // reads as it always did.
+    // 2 English stemmer, 3 filter-only: no `scoring`, set so a file from
+    // before it reads as the scoring index it was, 4 `phrase_matching`). A
+    // file from before text fields holds none, so it reads as it always did.
     if (coll.payload.fields.items.len > 0) {
         var total: usize = 0;
         for (coll.payload.fields.items) |f| total += 3 + f.name.len + @intFromBool(f.index == .text);
@@ -232,7 +233,9 @@ pub fn save(coll: *const Collection, dir: []const u8) !void {
                 const ti = f.index.text;
                 buf[w] = @as(u8, @intFromBool(ti.opts.lowercase)) |
                     @as(u8, @intFromBool(ti.opts.english_stopwords)) << 1 |
-                    @as(u8, @intFromBool(ti.opts.english_stemmer)) << 2;
+                    @as(u8, @intFromBool(ti.opts.english_stemmer)) << 2 |
+                    @as(u8, @intFromBool(!ti.opts.scoring)) << 3 |
+                    @as(u8, @intFromBool(ti.opts.phrase_matching)) << 4;
                 w += 1;
             }
         }
@@ -534,11 +537,13 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, dir: []const u8, placeme
                     if (r + 1 > bytes) return error.ShortFile;
                     const flags = buf[r];
                     r += 1;
-                    if (flags & ~@as(u8, 0b111) != 0) return error.BadPayloadIndexKind;
+                    if (flags & ~@as(u8, 0b11111) != 0) return error.BadPayloadIndexKind;
                     try coll.payload.createTextIndex(alloc, field_name, .{
                         .lowercase = flags & 1 != 0,
                         .english_stopwords = flags & 2 != 0,
                         .english_stemmer = flags & 4 != 0,
+                        .scoring = flags & 8 == 0,
+                        .phrase_matching = flags & 16 != 0,
                     }, n, &coll.deleted);
                 } else {
                     try coll.payload.createIndex(alloc, field_name, kind, n);
@@ -951,6 +956,24 @@ test "a text index keeps exact BM25 statistics through delete and the round-trip
     const back = again.finish();
     try testing.expectEqual(@as(usize, 1), back.len);
     try testing.expectEqual(out[0].score, back[0].score);
+}
+
+test "a filter-only text index reloads filter-only, ranking nothing" {
+    var c = try makeCollection(4, .dot, 64);
+    defer c.deinit();
+    const opts = text.tokenizer.Options{ .lowercase = false, .scoring = false, .phrase_matching = true };
+    try c.createPayloadTextIndex("body", opts);
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "text-filter-index");
+    try save(&c, dir);
+    var reloaded = try load(testing.allocator, "test", dir, .pinned);
+    defer reloaded.deinit();
+    try testing.expectEqual(opts, reloaded.payload.field("body").?.index.text.opts);
+    var scratch = text.index.SearchScratch.init(testing.allocator);
+    defer scratch.deinit();
+    var storage_a: [4]heap.Candidate = undefined;
+    var top = heap.TopK.init(&storage_a, 4);
+    try testing.expectError(error.NoTextIndex, reloaded.textSearch(&scratch, "body", "alpha", 1.2, 0.75, null, &top));
 }
 
 test "§6.4: hnsw_m, ef_construct and both id kinds survive the round-trip" {

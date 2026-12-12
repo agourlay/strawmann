@@ -35,6 +35,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const wire = @import("wire.zig");
 const payload = @import("../core/payload.zig");
+const text_mod = @import("../text/text.zig");
 const Reader = wire.Reader;
 const Writer = wire.Writer;
 
@@ -823,6 +824,26 @@ fn readDoubleBound(r: *Reader, wt: wire.WireType) DecodeError!f64 {
     return r.double();
 }
 
+/// `Match.text`, `phrase` or `text_any`. The query is checked once here
+/// rather than per point: valid UTF-8, and within the bounds `textMatches`
+/// holds on its stack. A token count under the default tokenizer bounds it
+/// under any index's, since stopwords only drop tokens.
+fn decodeTextMatch(query: []const u8, kind: payload.TextKind) DecodeError!payload.TextMatch {
+    if (!std.unicode.utf8ValidateSlice(query)) return invalidArgument("text match is not valid UTF-8");
+    if (query.len > payload.max_text_query_bytes)
+        return unimplemented("a full-text match longer than 2048 bytes");
+    // SAFETY: an allocator's backing store, written before it is read.
+    var scratch: [2048]u8 = undefined;
+    var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
+    var it = text_mod.tokenizer.TokenIterator.init(bfa.allocator(), .{}, query);
+    defer it.deinit();
+    var n: usize = 0;
+    while (it.next() catch return invalidArgument("text match is not valid UTF-8")) |_| n += 1;
+    if (n > payload.max_text_query_tokens)
+        return unimplemented("a full-text match of more than 64 tokens");
+    return .{ .query = query, .kind = kind };
+}
+
 /// `Match { keyword = 1; integer = 2; boolean = 3; text = 4; keywords = 5;
 /// integers = 6; except_integers = 7; except_keywords = 8; phrase = 9;
 /// text_any = 10; prefix = 11; }`.
@@ -834,7 +855,9 @@ fn decodeMatch(r: *Reader) DecodeError!payload.Match {
             1 => .{ .keyword = try r.bytes() },
             2 => .{ .integer = @bitCast(try r.varint()) },
             3 => .{ .boolean = try r.boolean() },
-            4, 9, 10 => return unimplemented("full-text match (§1 non-goal)"),
+            4 => .{ .text = try decodeTextMatch(try r.bytes(), .all) },
+            9 => .{ .text = try decodeTextMatch(try r.bytes(), .phrase) },
+            10 => .{ .text = try decodeTextMatch(try r.bytes(), .any) },
             5 => .{ .keywords = try r.bytes() },
             6 => .{ .integers = try r.bytes() },
             7, 8 => return unimplemented("except_* matches"),
@@ -1604,6 +1627,8 @@ pub const TextIndexParams = struct {
     /// `TextScoringParams { TextScoringType type = 1; }`; null when the
     /// index does not score.
     scoring: ?TextScoringType = null,
+    /// `phrase_matching = 7`: whether the index keeps token positions.
+    phrase_matching: ?bool = null,
 
     /// `TokenizerType` (VERIFIED, collections.proto; `Code` is newer than
     /// the revision above). Open: a value from a newer client is refused by
@@ -1685,9 +1710,9 @@ pub const TextIndexParams = struct {
                     out.scoring = @fromBackingInt(@intCast(kind));
                 },
                 13 => return unimplemented("nested (array element) payload indexes"),
-                // `on_disk`, `phrase_matching`, `enable_hnsw`, `memory`:
-                // placement and the phrase index, neither of which changes a
-                // BM25 score; `scoring` forces phrase matching on in Qdrant.
+                7 => out.phrase_matching = try r.boolean(),
+                // `on_disk`, `enable_hnsw`, `memory`: placement, which
+                // changes neither a score nor a match.
                 else => try r.skip(t.wire_type),
             }
         }
@@ -2780,20 +2805,35 @@ test "a Filter decodes must/should/must_not by field number, and refuses the res
     // An empty filter is empty.
     try testing.expect((try decodeFilter(&.{})).isEmpty());
 
-    // `Match.text` (4) is full-text search: refused, naming it.
-    var w2 = Writer.init(&buf);
-    {
+    // `Match.text` (4), `phrase` (9) and `text_any` (10) are full-text
+    // matches, each its kind; invalid UTF-8 is INVALID_ARGUMENT.
+    const TextCase = struct { field: u32, kind: payload.TextKind };
+    for ([_]TextCase{ .{ .field = 4, .kind = .all }, .{ .field = 9, .kind = .phrase }, .{ .field = 10, .kind = .any } }) |tc| {
+        var w2 = Writer.init(&buf);
         const cond = try w2.beginNested(2, 2);
         const fc = try w2.beginNested(1, 2);
         try w2.writeStringField(1, "a");
         const m = try w2.beginNested(2, 2);
-        try w2.writeStringField(4, "hello");
+        try w2.writeStringField(tc.field, "hello world");
         try w2.endNested(m);
         try w2.endNested(fc);
         try w2.endNested(cond);
+        const tf = try decodeFilter(w2.written());
+        try testing.expectEqual(tc.kind, tf.must[0].match.text.kind);
+        try testing.expectEqualStrings("hello world", tf.must[0].match.text.query);
     }
-    try testing.expectError(DecodeError.Unimplemented, decodeFilter(w2.written()));
-    try testing.expectEqualStrings("full-text match (§1 non-goal)", unimplemented_detail);
+    var wt = Writer.init(&buf);
+    {
+        const cond = try wt.beginNested(2, 2);
+        const fc = try wt.beginNested(1, 2);
+        try wt.writeStringField(1, "a");
+        const m = try wt.beginNested(2, 2);
+        try wt.writeStringField(4, "\xff");
+        try wt.endNested(m);
+        try wt.endNested(fc);
+        try wt.endNested(cond);
+    }
+    try testing.expectError(DecodeError.InvalidArgument, decodeFilter(wt.written()));
     // `has_id` (Condition = 3).
     var w3 = Writer.init(&buf);
     {

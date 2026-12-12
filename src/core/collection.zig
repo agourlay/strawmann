@@ -1117,6 +1117,8 @@ pub const Collection = struct {
             .text => |ti| ti,
             else => return error.NoTextIndex,
         };
+        // A filter-only text index (no `scoring`) ranks nothing, as in Qdrant.
+        if (!ti.opts.scoring) return error.NoTextIndex;
         const Allowed = struct {
             coll: *const Collection,
             filter: ?hnsw.Index.Filter,

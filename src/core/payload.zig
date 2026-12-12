@@ -110,7 +110,116 @@ pub const Match = union(enum) {
     /// all-of). It differs from `is_empty = true` only where a path reaches
     /// several values, `[1, null]` through `a[]` say.
     all_empty,
+    /// `Match.text`, `phrase` and `text_any`: full-text matches on a string
+    /// value (`textMatches`).
+    text: TextMatch,
 };
+
+/// Which full-text match: every query token (`text`), any (`text_any`), or
+/// all of them consecutive and in order (`phrase`).
+pub const TextKind = enum { all, any, phrase };
+
+/// A full-text match, as Qdrant answers it: the query and the stored string
+/// are tokenized alike and their tokens compared. With a text index on the
+/// field both go through the index's tokenizer (`Store.bindText`), without
+/// one through Qdrant's default, `word` lowercased
+/// (`DEFAULT_UNINDEXED_TEXT_TOKENIZER`, condition_checker.rs). A query with
+/// no token matches nothing. The `word` tokenizer tokenizes documents,
+/// queries and phrases the same way, so one iterator serves all three.
+pub const TextMatch = struct {
+    query: []const u8,
+    kind: TextKind,
+    opts: text.tokenizer.Options = .{},
+    /// Bound to a text index: as Qdrant's index reads a field, every string
+    /// the path reaches is one document (an array's elements together, a
+    /// phrase never spanning two), where unindexed each string is matched
+    /// alone (`ValueChecker` per element).
+    indexed: bool = false,
+};
+
+/// The most tokens a full-text match's query may have: they are a bitmask
+/// in `TextMatcher`. Refused past this at decode.
+pub const max_text_query_tokens = 64;
+/// The most bytes of query tokens `TextMatcher` holds.
+pub const max_text_query_bytes = 2048;
+
+/// A full-text match fed one string at a time. The tokenizer lowercases and
+/// stems into scratch, which a token past 1 KiB spills to the page
+/// allocator; otherwise nothing is allocated.
+pub const TextMatcher = struct {
+    tm: TextMatch,
+    // SAFETY: only the bytes behind the first `nq` tokens are read.
+    qbuf: [2 * max_text_query_bytes]u8 = undefined,
+    // SAFETY: only the first `nq` entries are read.
+    qtok: [max_text_query_tokens][]const u8 = undefined,
+    nq: usize = 0,
+    /// `all`: which query tokens were seen. `phrase`: shift-and, bit j set
+    /// when the last j + 1 tokens are the phrase's first j + 1.
+    state: u64 = 0,
+
+    /// Tokenize the query. A query with no token, or one that does not fit,
+    /// leaves `nq` 0, which matches nothing.
+    pub fn init(self: *TextMatcher, tm: TextMatch) void {
+        self.* = .{ .tm = tm };
+        if (tm.kind == .phrase and tm.indexed and !tm.opts.phrase_matching) return;
+        // SAFETY: an allocator's backing store, written before it is read.
+        var scratch: [2048]u8 = undefined;
+        var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
+        var it = text.tokenizer.TokenIterator.init(bfa.allocator(), tm.opts, tm.query);
+        defer it.deinit();
+        var used: usize = 0;
+        var n: usize = 0;
+        while (it.next() catch return) |t| {
+            if (n == self.qtok.len or used + t.len > self.qbuf.len) return;
+            @memcpy(self.qbuf[used..][0..t.len], t);
+            self.qtok[n] = self.qbuf[used..][0..t.len];
+            used += t.len;
+            n += 1;
+        }
+        self.nq = n;
+    }
+
+    /// Feed one string; true once the match holds.
+    pub fn feed(self: *TextMatcher, doc: []const u8) bool {
+        const nq = self.nq;
+        if (nq == 0) return false;
+        const full: u64 = if (nq == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(nq)) - 1;
+        const last: u64 = @as(u64, 1) << @intCast(nq - 1);
+        // A phrase does not continue across strings.
+        if (self.tm.kind == .phrase) self.state = 0;
+        // SAFETY: an allocator's backing store, written before it is read.
+        var scratch: [2048]u8 = undefined;
+        var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
+        var it = text.tokenizer.TokenIterator.init(bfa.allocator(), self.tm.opts, doc);
+        defer it.deinit();
+        while (it.next() catch return false) |t| {
+            var eq: u64 = 0;
+            for (self.qtok[0..nq], 0..) |q, j| {
+                if (std.mem.eql(u8, q, t)) eq |= @as(u64, 1) << @intCast(j);
+            }
+            switch (self.tm.kind) {
+                .any => if (eq != 0) return true,
+                .all => {
+                    self.state |= eq;
+                    if (self.state == full) return true;
+                },
+                .phrase => {
+                    self.state = ((self.state << 1) | 1) & eq;
+                    if (self.state & last != 0) return true;
+                },
+            }
+        }
+        return false;
+    }
+};
+
+/// Whether the string `doc` alone satisfies `tm`.
+pub fn textMatches(doc: []const u8, tm: TextMatch) bool {
+    // SAFETY: `init` writes every field.
+    var m: TextMatcher = undefined;
+    m.init(tm);
+    return m.feed(doc);
+}
 
 /// `Range { optional double lt = 1; gt = 2; gte = 3; lte = 4; }` (VERIFIED,
 /// qdrant_common.proto), normalized to one lower and one upper bound.
@@ -611,6 +720,15 @@ pub const Filter = struct {
         return self.steps[c.rest.start..][0..c.rest.len];
     }
 
+    /// Whether any condition is a full-text match, which `Store.bindText`
+    /// binds to its field's tokenizer.
+    pub fn hasText(self: *const Filter) bool {
+        for ([_][]const Condition{ self.musts(), self.mustNots(), self.shoulds() }) |cs| {
+            for (cs) |c| if (c.match == .text) return true;
+        }
+        return false;
+    }
+
     pub fn isEmpty(self: *const Filter) bool {
         return self.must_len == 0 and self.must_not_len == 0 and self.should_len == 0;
     }
@@ -650,10 +768,52 @@ fn conditionMatches(blob: []const u8, c: Condition, rest: []const PathStep) bool
         var v = ConditionVisitor{ .match = .{ .is_empty = false } };
         return !visitPath(blob, c.key, rest, &v);
     }
+    if (c.match == .text and c.match.text.indexed) {
+        // SAFETY: its one field is `init`ed on the next line.
+        var v: IndexedTextVisitor = undefined;
+        v.m.init(c.match.text);
+        return visitPath(blob, c.key, rest, &v);
+    }
     var v = ConditionVisitor{ .match = c.match, .or_match = c.or_match };
     if (visitPath(blob, c.key, rest, &v)) return true;
     return !v.present and missingMatches(c.match);
 }
+
+/// An indexed full-text match: every string the path reaches, an array's
+/// elements included, fed to one matcher, as Qdrant's index holds them as
+/// one document.
+const IndexedTextVisitor = struct {
+    m: TextMatcher,
+
+    fn visit(self: *IndexedTextVisitor, value: []const u8) bool {
+        var r = wire.Reader.init(value);
+        while (!r.atEnd()) {
+            const t = r.tag() catch return false;
+            switch (t.field) {
+                value_string => if (self.m.feed(r.bytes() catch return false)) return true,
+                value_list => {
+                    var list = wire.Reader.init(r.bytes() catch return false);
+                    while (!list.atEnd()) {
+                        const lt = list.tag() catch return false;
+                        if (lt.field != 1) {
+                            list.skip(lt.wire_type) catch return false;
+                            continue;
+                        }
+                        var item = wire.Reader.init(list.bytes() catch return false);
+                        while (!item.atEnd()) {
+                            const it = item.tag() catch return false;
+                            if (it.field == value_string) {
+                                if (self.m.feed(item.bytes() catch return false)) return true;
+                            } else item.skip(it.wire_type) catch return false;
+                        }
+                    }
+                },
+                else => r.skip(t.wire_type) catch return false,
+            }
+        }
+        return false;
+    }
+};
 
 const ConditionVisitor = struct {
     match: Match,
@@ -777,6 +937,7 @@ fn valueMatchesAt(value: []const u8, m: Match, descend: bool) bool {
                     // `Range<DateTimePayloadType>::check_match`: a string
                     // that does not parse is no match.
                     .datetime => |dr| if (parseDatetime(s)) |v| if (dr.contains(v)) return true,
+                    .text => |tm| if (textMatches(s, tm)) return true,
                     else => {},
                 }
             },
@@ -1581,6 +1742,29 @@ pub const Store = struct {
         return self.slots[offset].load(.acquire) != 0;
     }
 
+    /// Point each full-text match in `filter` at its field's text index
+    /// options, as Qdrant tokenizes a match on an indexed field with the
+    /// index's tokenizer. A field without one keeps the default.
+    pub fn bindText(self: *const Store, filter: *Filter) void {
+        const rw: *RwLock = @constCast(&self.index_lock);
+        rw.lockShared();
+        defer rw.unlockShared();
+        for ([_]struct { []Condition, usize }{
+            .{ &filter.must, filter.must_len },
+            .{ &filter.must_not, filter.must_not_len },
+            .{ &filter.should, filter.should_len },
+        }) |arr| {
+            for (arr[0][0..arr[1]]) |*c| {
+                if (c.match != .text) continue;
+                const f = self.fieldAt(c.key, filter.restOf(c.*)) orelse continue;
+                if (f.index == .text) {
+                    c.match.text.opts = f.index.text.opts;
+                    c.match.text.indexed = true;
+                }
+            }
+        }
+    }
+
     /// Whether `offset`'s payload satisfies `filter`. Lock-free.
     pub fn matches(self: *const Store, offset: u32, filter: *const Filter) bool {
         return filter.matchesBlob(self.get(offset));
@@ -1961,8 +2145,65 @@ pub const Store = struct {
         return best;
     }
 
+    /// What a full-text match reads from `ti`, its query tokenized as the
+    /// index tokenizes: the query's term ids, and the posting lists to walk,
+    /// for `all` and `phrase` only the shortest term's (every match holds
+    /// it), for `any` every term's. No list when the query has no token, or
+    /// for `all` and `phrase` a token no document holds: nothing matches.
+    const TextLists = struct {
+        // SAFETY: only the first `n_terms` entries are read.
+        terms: [max_text_query_tokens]u32 = undefined,
+        n_terms: usize = 0,
+        // SAFETY: only the first `n_lists` entries are read.
+        lists: [max_text_query_tokens][]const text.index.Posting = undefined,
+        n_lists: usize = 0,
+
+        fn init(self: *TextLists, ti: *const text.TextIndex, tm: TextMatch) void {
+            self.* = .{};
+            // SAFETY: an allocator's backing store, written before it is read.
+            var scratch: [2048]u8 = undefined;
+            var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
+            var it = text.tokenizer.TokenIterator.init(bfa.allocator(), ti.opts, tm.query);
+            defer it.deinit();
+            var unseen = false;
+            while (it.next() catch return) |t| {
+                if (self.n_terms == self.terms.len) return;
+                const id = ti.lookup(t) orelse {
+                    unseen = true;
+                    continue;
+                };
+                self.terms[self.n_terms] = id;
+                self.n_terms += 1;
+            }
+            if (self.n_terms == 0 or (unseen and tm.kind != .any)) return;
+            // An index without positions has no phrase to find (`TextMatcher`).
+            if (tm.kind == .phrase and !ti.opts.phrase_matching) return;
+            if (tm.kind == .any) {
+                for (self.terms[0..self.n_terms], 0..) |id, i| self.lists[i] = ti.postingsOf(id);
+                self.n_lists = self.n_terms;
+                return;
+            }
+            var best = ti.postingsOf(self.terms[0]);
+            for (self.terms[1..self.n_terms]) |id| {
+                const l = ti.postingsOf(id);
+                if (l.len < best.len) best = l;
+            }
+            self.lists[0] = best;
+            self.n_lists = 1;
+        }
+    };
+
     fn postingLen(f: *const Field, m: Match) ?usize {
         switch (m) {
+            .text => |tm| {
+                if (f.index != .text) return null;
+                // SAFETY: `init` writes every field.
+                var tl: TextLists = undefined;
+                tl.init(f.index.text, tm);
+                var n: usize = 0;
+                for (tl.lists[0..tl.n_lists]) |l| n += l.len;
+                return n;
+            },
             .keyword => |k| {
                 if (f.index != .keyword) return null;
                 return if (f.index.keyword.get(k)) |p| p.list.items.len else 0;
@@ -2072,6 +2313,27 @@ pub const Store = struct {
                 const m = microsRange(pick.c.match.datetime);
                 di.sorted.admitRange(m.range, self, filter, bits, bound, trusted and m.exact and !di.leap);
             },
+            // A trusted `all` or `any` is decided by the index, as Qdrant's
+            // is: a current posting is the point's document, and `all` asks
+            // it for every term. A phrase needs the order, which the index
+            // does not keep, so it is read from the stored text, as is
+            // anything untrusted.
+            .text => |ti| {
+                const tm = pick.c.match.text;
+                // SAFETY: `init` writes every field.
+                var tl: TextLists = undefined;
+                tl.init(ti, tm);
+                const decide = trusted and tm.kind != .phrase;
+                for (tl.lists[0..tl.n_lists]) |l| {
+                    for (l) |p| {
+                        if (decide) {
+                            if (!ti.current(p)) continue;
+                            if (tm.kind == .all and !ti.hasAll(p.point, tl.terms[0..tl.n_terms])) continue;
+                        }
+                        self.admit(filter, bits, bound, decide, p.point);
+                    }
+                }
+            },
             else => {},
         }
         var lists = PostingLists.init(pick.f, pick.c.match);
@@ -2138,7 +2400,8 @@ pub const Store = struct {
                 },
                 // A float or datetime field's entries are not postings;
                 // `select` reads them before this runs.
-                .boolean, .range, .datetime, .values_count, .is_empty, .is_null, .all_empty => return null,
+                // A text field's entries are not postings either.
+                .boolean, .range, .datetime, .values_count, .is_empty, .is_null, .all_empty, .text => return null,
                 .keywords => {
                     while (!self.r.atEnd()) {
                         const t = self.r.tag() catch return null;
@@ -2470,6 +2733,163 @@ test "a text field and a keyword field refuse each other's name, and a text fiel
     // A keyword match on the text field has no posting list to read.
     var bits: [1]u64 = undefined;
     try testing.expect(store.select(&keywordFilter("t", "k1"), &bits, 1) == null);
+}
+
+fn textFilter(key: []const u8, query: []const u8, kind: TextKind) Filter {
+    var f = Filter{};
+    f.add(.must, .{ .key = key, .match = .{ .text = .{ .query = query, .kind = kind } } }) catch @panic("test filter is full");
+    return f;
+}
+
+test "a full-text match: every token, any token, or the phrase in order, as Qdrant's word tokenizer reads them" {
+    const doc = "The quick, brown Fox jumps over the lazy dog.";
+    const Case = struct { q: []const u8, kind: TextKind, want: bool };
+    for ([_]Case{
+        // Lowercased, punctuation split away, order free.
+        .{ .q = "fox QUICK", .kind = .all, .want = true },
+        .{ .q = "fox cat", .kind = .all, .want = false },
+        .{ .q = "fox cat", .kind = .any, .want = true },
+        .{ .q = "cat bird", .kind = .any, .want = false },
+        // A phrase is consecutive and in order.
+        .{ .q = "brown fox", .kind = .phrase, .want = true },
+        .{ .q = "fox brown", .kind = .phrase, .want = false },
+        .{ .q = "quick fox", .kind = .phrase, .want = false },
+        .{ .q = "lazy dog", .kind = .phrase, .want = true },
+        // A query with no token matches nothing, whatever the kind.
+        .{ .q = " ,. ", .kind = .all, .want = false },
+        .{ .q = "", .kind = .any, .want = false },
+        .{ .q = "", .kind = .phrase, .want = false },
+    }) |c| {
+        try testing.expectEqual(c.want, textMatches(doc, .{ .query = c.q, .kind = c.kind }));
+    }
+    // A repeated token: the phrase restarts inside a run of it.
+    try testing.expect(textMatches("a a a b", .{ .query = "a a b", .kind = .phrase }));
+    try testing.expect(!textMatches("a b a b", .{ .query = "a a b", .kind = .phrase }));
+    // Without lowercase the case must agree.
+    try testing.expect(!textMatches(doc, .{ .query = "fox", .kind = .all, .opts = .{ .lowercase = false } }));
+    try testing.expect(textMatches(doc, .{ .query = "Fox", .kind = .all, .opts = .{ .lowercase = false } }));
+}
+
+test "a full-text match reads an indexed field with the index's tokenizer, and the index selects its candidates" {
+    var store = try Store.init(testing.allocator, 8);
+    defer store.deinit(testing.allocator);
+    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 8);
+    defer deleted.deinit(testing.allocator);
+    var m: [128]u8 = undefined;
+    var e: [96]u8 = undefined;
+    const docs = [_][]const u8{ "the runners running", "a quiet morning run", "nothing here", "running late again" };
+    for (docs, 0..) |d, i| try store.set(testing.allocator, @intCast(i), mapBytes(&m, &.{entryBytes(&e, "t", value_string, d)}), 3);
+    for (docs, 0..) |d, i| try store.set(testing.allocator, @intCast(i + 4), mapBytes(&m, &.{entryBytes(&e, "u", value_string, d)}), 3);
+    var bits: [1]u64 = undefined;
+
+    // Unindexed: the default tokenizer, no stemming, read from the blobs.
+    var unindexed = textFilter("t", "running", .all);
+    store.bindText(&unindexed);
+    try testing.expect(store.select(&unindexed, &bits, 8) == null);
+    try testing.expect(store.matches(0, &unindexed));
+    try testing.expect(!store.matches(1, &unindexed));
+    try testing.expect(store.matches(3, &unindexed));
+
+    // Indexed with the English stemmer: "running" is "run", in both sides.
+    try store.createTextIndex(testing.allocator, "t", .{ .english_stemmer = true, .scoring = false, .phrase_matching = true }, 8, &deleted);
+    var stemmed = textFilter("t", "running", .all);
+    store.bindText(&stemmed);
+    try testing.expect(stemmed.must[0].match.text.opts.english_stemmer);
+    const sel = store.select(&stemmed, &bits, 8).?;
+    try testing.expectEqual(@as(usize, 3), sel.count);
+    for (0..8) |i| try testing.expectEqual(i == 0 or i == 1 or i == 3, testBit(&bits, @intCast(i)));
+    // The field `u` is not indexed: the condition binds nothing there.
+    var other = textFilter("u", "running", .all);
+    store.bindText(&other);
+    try testing.expect(!other.must[0].match.text.opts.english_stemmer);
+
+    // `any` reads every token's postings, a phrase the rarest token's, and
+    // each candidate is decided on its text.
+    try testing.expectEqual(@as(usize, 2), store.select(&boundText(&store, "t", "late quiet", .any), &bits, 8).?.count);
+    try testing.expectEqual(@as(usize, 1), store.select(&boundText(&store, "t", "running late", .phrase), &bits, 8).?.count);
+    try testing.expectEqual(@as(usize, 0), store.select(&boundText(&store, "t", "late running", .phrase), &bits, 8).?.count);
+    // A token the index has never seen: an empty selection.
+    try testing.expectEqual(@as(usize, 0), store.select(&boundText(&store, "t", "running zebra", .all), &bits, 8).?.count);
+
+    // A rewrite: the old document's tokens no longer match it.
+    try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "t", value_string, "walking")}), 3);
+    try testing.expectEqual(@as(usize, 2), store.select(&stemmed, &bits, 8).?.count);
+    try testing.expect(!testBit(&bits, 0));
+}
+
+/// `{ key: [s, ...] }`.
+fn stringsEntry(buf: []u8, key: []const u8, strings: []const []const u8) []const u8 {
+    var w = wire.Writer.init(buf);
+    w.writeStringField(entry_key, key) catch @panic("test entry exceeds its buffer");
+    const val = w.beginNested(entry_value, 2) catch @panic("test entry exceeds its buffer");
+    const list = w.beginNested(value_list, 2) catch @panic("test entry exceeds its buffer");
+    for (strings) |str| {
+        const v = w.beginNested(1, 2) catch @panic("test entry exceeds its buffer");
+        w.writeStringField(value_string, str) catch @panic("test entry exceeds its buffer");
+        w.endNested(v) catch @panic("test entry exceeds its buffer");
+    }
+    w.endNested(list) catch @panic("test entry exceeds its buffer");
+    w.endNested(val) catch @panic("test entry exceeds its buffer");
+    return w.written();
+}
+
+test "an array of strings: one string at a time unindexed, one document indexed, as Qdrant reads each" {
+    var store = try Store.init(testing.allocator, 8);
+    defer store.deinit(testing.allocator);
+    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 8);
+    defer deleted.deinit(testing.allocator);
+    var m: [256]u8 = undefined;
+    var e: [192]u8 = undefined;
+    try store.set(testing.allocator, 0, mapBytes(&m, &.{stringsEntry(&e, "t", &.{ "red apple", "green pear" })}), 3);
+    try store.set(testing.allocator, 1, mapBytes(&m, &.{stringsEntry(&e, "t", &.{"red pear"})}), 3);
+    var bits: [1]u64 = undefined;
+
+    // Unindexed (`ValueChecker` per element): "apple pear" is in no one string.
+    try testing.expect(!store.matches(0, &boundText(&store, "t", "apple pear", .all)));
+    try testing.expect(store.matches(0, &boundText(&store, "t", "green pear", .phrase)));
+
+    try store.createTextIndex(testing.allocator, "t", .{ .scoring = false, .phrase_matching = true }, 2, &deleted);
+    // Indexed: the array is one document, so "apple pear" holds across its
+    // elements, but a phrase does not run from one into the next.
+    const all = boundText(&store, "t", "apple pear", .all);
+    try testing.expect(store.matches(0, &all));
+    try testing.expect(!store.matches(1, &all));
+    try testing.expect(!store.matches(0, &boundText(&store, "t", "apple green", .phrase)));
+    // The index decides it alike (nothing rewritten, so trusted) ...
+    try testing.expect(store.exact_postings.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), store.select(&all, &bits, 2).?.count);
+    try testing.expect(testBit(&bits, 0));
+    try testing.expectEqual(@as(usize, 2), store.select(&boundText(&store, "t", "apple pear", .any), &bits, 2).?.count);
+    try testing.expectEqual(@as(usize, 0), store.select(&boundText(&store, "t", "apple green", .phrase), &bits, 2).?.count);
+    // ... and once a rewrite makes it untrusted, from the stored text.
+    try store.set(testing.allocator, 1, mapBytes(&m, &.{stringsEntry(&e, "t", &.{ "pear", "apple" })}), 3);
+    try testing.expect(!store.exact_postings.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), store.select(&all, &bits, 2).?.count);
+}
+
+test "a phrase on a text index without positions matches nothing, as in Qdrant" {
+    var store = try Store.init(testing.allocator, 8);
+    defer store.deinit(testing.allocator);
+    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 8);
+    defer deleted.deinit(testing.allocator);
+    var m: [128]u8 = undefined;
+    var e: [96]u8 = undefined;
+    try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "t", value_string, "green pear")}), 3);
+    var bits: [1]u64 = undefined;
+    try testing.expect(store.matches(0, &boundText(&store, "t", "green pear", .phrase)));
+    // `phrase_matching` off, as Qdrant's default and its BM25 index leave it.
+    try store.createTextIndex(testing.allocator, "t", .{}, 1, &deleted);
+    const phrase = boundText(&store, "t", "green pear", .phrase);
+    try testing.expect(!store.matches(0, &phrase));
+    try testing.expectEqual(@as(usize, 0), store.select(&phrase, &bits, 1).?.count);
+    // `all` and `any` need no positions.
+    try testing.expectEqual(@as(usize, 1), store.select(&boundText(&store, "t", "pear green", .all), &bits, 1).?.count);
+}
+
+fn boundText(store: *const Store, key: []const u8, query: []const u8, kind: TextKind) Filter {
+    var f = textFilter(key, query, kind);
+    store.bindText(&f);
+    return f;
 }
 
 test "an overwrite leaves a stale posting that verification drops" {

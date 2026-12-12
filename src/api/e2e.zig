@@ -5692,6 +5692,7 @@ fn buildCreateTextIndex(buf: []u8, name: []const u8, field: []const u8, opts: st
     scoring: bool = true,
     stopwords: ?[]const u8 = "english",
     stemmer: ?[]const u8 = "english",
+    phrase_matching: bool = false,
 }) ![]const u8 {
     var w = wire.Writer.init(buf);
     try w.writeStringField(1, name);
@@ -5714,6 +5715,7 @@ fn buildCreateTextIndex(buf: []u8, name: []const u8, field: []const u8, opts: st
         try w.endNested(sb);
         try w.endNested(st);
     }
+    if (opts.phrase_matching) try w.writeBoolField(7, true);
     if (opts.scoring) {
         const sc = try w.beginNested(12, 2);
         try w.writeVarintFieldAlways(1, 0); // Bm25
@@ -5789,12 +5791,10 @@ test "e2e: BM25 over a text index, Qdrant's text query with its scores and refus
     // Outside decisions.md's scope, refused by name; an unset tokenizer is
     // Qdrant's own INVALID_ARGUMENT.
     const Refusal = struct { status: grpc.Status, says: []const u8, req: []const u8 };
-    var rb2: [1 << 12]u8 = undefined;
     var rb3: [1 << 12]u8 = undefined;
     var rb4: [1 << 12]u8 = undefined;
     for ([_]Refusal{
         .{ .status = .unimplemented, .says = "other than `word`", .req = try buildCreateTextIndex(&req_buf, "bm25", "body", .{ .tokenizer = 2 }) },
-        .{ .status = .unimplemented, .says = "without `scoring`", .req = try buildCreateTextIndex(&rb2, "bm25", "body", .{ .scoring = false }) },
         .{ .status = .invalid_argument, .says = "unknown tokenizer", .req = try buildCreateTextIndex(&rb3, "bm25", "body", .{ .tokenizer = 0 }) },
         .{ .status = .unimplemented, .says = "stopwords other than", .req = try buildCreateTextIndex(&rb4, "bm25", "body", .{ .stopwords = "german" }) },
     }) |r| {
@@ -5861,6 +5861,98 @@ test "e2e: BM25 over a text index, Qdrant's text query with its scores and refus
     }
     {
         const resp = try c.call("/qdrant.Points/QueryBatch", try buildTextQuery(&req_buf, "bm25", "title", "alpha", null), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        try testing.expect(std.mem.indexOf(u8, resp.message, "scoring text index") != null);
+    }
+}
+
+/// A dense QueryBatch of one query, `[1, 0, 0, 0]`, filtered by `must` one
+/// full-text match on `body`: `Match.text = 4`, `phrase = 9`, `text_any = 10`.
+fn buildTextMatchQuery(buf: []u8, name: []const u8, match_field: u32, query: []const u8) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    const qp = try w.beginNested(2, 3);
+    try w.writeStringField(1, name);
+    {
+        const q = try w.beginNested(3, 3);
+        const nearest = try w.beginNested(1, 3);
+        const dv = try w.beginNested(2, 3);
+        try w.writePackedFloats(1, &[_]f32{ 1, 0, 0, 0 });
+        try w.endNested(dv);
+        try w.endNested(nearest);
+        try w.endNested(q);
+    }
+    {
+        const fl = try w.beginNested(5, 2);
+        const cond = try w.beginNested(2, 2); // must
+        const fc = try w.beginNested(1, 2); // FieldCondition
+        try w.writeStringField(1, "body");
+        const m = try w.beginNested(2, 2);
+        try w.writeStringField(match_field, query);
+        try w.endNested(m);
+        try w.endNested(fc);
+        try w.endNested(cond);
+        try w.endNested(fl);
+    }
+    try w.writeVarintFieldAlways(8, 10);
+    try w.endNested(qp);
+    return w.written();
+}
+
+test "e2e: full-text match filters, indexed with the index's tokenizer or not, as Qdrant answers them" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "ft", 4, 3), &out);
+    const docs = [_][]const u8{ "Running shoes for trail", "trail running guide", "a quiet road", "shoes on the road" };
+    for (docs, 1..) |d, id| _ = try c.call("/qdrant.Points/Upsert", try buildUpsertText(&req_buf, "ft", id, &.{d}, false), &out);
+
+    const Case = struct { field: u32, q: []const u8, ids: []const u64 };
+    var pts: [8]PointPayload = undefined;
+    const check = struct {
+        fn run(cl: *Client, rb: []u8, ob: []u8, ps: []PointPayload, cases: []const Case) !void {
+            for (cases) |cs| {
+                const resp = try cl.call("/qdrant.Points/QueryBatch", try buildTextMatchQuery(rb, "ft", cs.field, cs.q), ob);
+                try testing.expectEqual(grpc.Status.ok, resp.status);
+                const n = try readFirstBatchPayloads(resp.body, ps);
+                try testing.expectEqual(cs.ids.len, n);
+                for (cs.ids) |want| {
+                    var seen = false;
+                    for (ps[0..n]) |p| seen = seen or p.id == want;
+                    try testing.expect(seen);
+                }
+            }
+        }
+    }.run;
+
+    // Unindexed: Qdrant's default word tokenizer, lowercased, no stemming.
+    try check(&c, &req_buf, &out, &pts, &.{
+        .{ .field = 4, .q = "RUNNING trail", .ids = &.{ 1, 2 } },
+        .{ .field = 4, .q = "run", .ids = &.{} },
+        .{ .field = 10, .q = "quiet shoes", .ids = &.{ 1, 3, 4 } },
+        .{ .field = 9, .q = "trail running", .ids = &.{2} },
+        .{ .field = 9, .q = "running trail", .ids = &.{} },
+    });
+
+    // A filter-only index (no `scoring`) with the English stemmer and
+    // positions: "run" and "running" are one token now, on both sides.
+    {
+        const resp = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateTextIndex(&req_buf, "ft", "body", .{ .scoring = false, .stopwords = null, .phrase_matching = true }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    try check(&c, &req_buf, &out, &pts, &.{
+        .{ .field = 4, .q = "run", .ids = &.{ 1, 2 } },
+        .{ .field = 4, .q = "runs trails", .ids = &.{ 1, 2 } },
+        .{ .field = 9, .q = "trail runs", .ids = &.{2} },
+        .{ .field = 10, .q = "roads zebra", .ids = &.{ 3, 4 } },
+    });
+    // It answers filters, not BM25 queries.
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildTextQuery(&req_buf, "ft", "body", "run", null), &out);
         try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
         try testing.expect(std.mem.indexOf(u8, resp.message, "scoring text index") != null);
     }

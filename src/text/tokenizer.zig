@@ -21,6 +21,15 @@ pub const Options = struct {
     lowercase: bool = true,
     english_stopwords: bool = false,
     english_stemmer: bool = false,
+    /// Not the tokenizer's: whether the index answers BM25 `text` queries
+    /// (Qdrant's `scoring`) or only full-text filters. Carried here because
+    /// these are the index's options, compared and persisted together.
+    scoring: bool = true,
+    /// Not the tokenizer's either: whether the index keeps positions
+    /// (Qdrant's `phrase_matching`). Without them Qdrant's index answers a
+    /// `phrase` filter with no point (`get_document` is None), and so does
+    /// this one.
+    phrase_matching: bool = false,
 };
 
 const stopword_set = std.StaticStringMap(void).initComptime(blk: {
@@ -160,20 +169,31 @@ pub const TokenIterator = struct {
         const s = self.text;
         // Skip separators.
         while (self.pos < s.len) {
-            const n = try std.unicode.utf8ByteSequenceLength(s[self.pos]);
-            const cp = try std.unicode.utf8Decode(s[self.pos..][0..n]);
-            if (isAlphanumeric(cp)) break;
+            const n, const alnum = try charAt(s, self.pos);
+            if (alnum) break;
             self.pos += n;
         }
         if (self.pos >= s.len) return null;
         const start = self.pos;
         while (self.pos < s.len) {
-            const n = try std.unicode.utf8ByteSequenceLength(s[self.pos]);
-            const cp = try std.unicode.utf8Decode(s[self.pos..][0..n]);
-            if (!isAlphanumeric(cp)) break;
+            const n, const alnum = try charAt(s, self.pos);
+            if (!alnum) break;
             self.pos += n;
         }
         return s[start..self.pos];
+    }
+
+    /// The length of the character at `i` and whether it is alphanumeric.
+    /// ASCII skips the decode and the tables: `char::is_alphanumeric` of an
+    /// ASCII character is `[A-Za-z0-9]`. A full-text filter tokenizes every
+    /// candidate's text, and the tables were 70% of its time.
+    inline fn charAt(s: []const u8, i: usize) !struct { usize, bool } {
+        const b = s[i];
+        if (b < 0x80) return .{ 1, std.ascii.isAlphanumeric(b) };
+        const n = try std.unicode.utf8ByteSequenceLength(b);
+        if (i + n > s.len) return error.Utf8InvalidStartByte;
+        const cp = try std.unicode.utf8Decode(s[i..][0..n]);
+        return .{ n, isAlphanumeric(cp) };
     }
 
     pub fn next(self: *TokenIterator) !?[]const u8 {
@@ -216,6 +236,15 @@ fn expectTokens(opts: Options, text: []const u8, want: []const []const u8) !void
         try testing.expectEqualStrings(want[i], t);
     }
     try testing.expectEqual(want.len, i);
+}
+
+test "the ASCII fast path agrees with the tables on every ASCII character" {
+    for (0..0x80) |c| {
+        const s = [_]u8{@intCast(c)};
+        const n, const alnum = try TokenIterator.charAt(&s, 0);
+        try testing.expectEqual(@as(usize, 1), n);
+        try testing.expectEqual(isAlphanumeric(@intCast(c)), alnum);
+    }
 }
 
 test "the word tokenizer splits on anything not alphanumeric" {
