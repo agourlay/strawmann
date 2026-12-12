@@ -1860,6 +1860,19 @@ class PlacementInvariantTests(FullrunCase):
         # One arm drifting mid-run is a mismatch even against itself.
         self._label("b", ["cached", "pinned"])
         self.assertIsNotNone(f.placement_mismatch(["a", "b"]))
+        # A row that asks for its own residency on both engines is no
+        # mismatch: the 1211 night refused "cached, cold" against "cached, cold".
+        self._label("a", ["cached", "cold"])
+        self._label("b", ["cached", "cold"])
+        self.assertIsNone(f.placement_mismatch(["a", "b"]))
+        # The same collection at two residencies is, and it is named.
+        self._label("b", ["cached", "cached"])
+        why = f.placement_mismatch(["a", "b"])
+        self.assertIn("bench1: a cold, b cached", why)
+        # A collection only one arm built (an n/a upload) has no ratio.
+        self._label("a", ["cached", "cold", "cached"])
+        self._label("b", ["cached", "cold"])
+        self.assertIsNone(f.placement_mismatch(["a", "b"]))
 
 
 class FullrunRowInvocationTests(FullrunCase):

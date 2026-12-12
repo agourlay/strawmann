@@ -1385,7 +1385,7 @@ def placement_mismatch(labels: list[str]) -> str | None:
     `collections.json` back and compares what the engines *said* they served
     from, per collection, after both arms have run.
     """
-    seen: dict[str, set] = {}
+    seen: dict[str, dict] = {}
     for label in labels:
         f = RESULTS / label / "collections.json"
         if not f.exists():
@@ -1394,15 +1394,20 @@ def placement_mismatch(labels: list[str]) -> str | None:
             doc = json.loads(f.read_text())
         except (OSError, json.JSONDecodeError):
             continue
-        seen[label] = {c.get("placement") for c in doc.get("collections") or []
-                       if c.get("collection")}
+        seen[label] = {c["collection"]: c.get("placement")
+                       for c in doc.get("collections") or [] if c.get("collection")}
     if len(seen) < 2:
         return None
-    flat = {p for ps in seen.values() for p in ps}
-    if len(flat) == 1 and None not in flat:
+    # Per collection: a row may ask for its own residency (W22 is cold on
+    # both engines), and a collection one arm never built has no ratio.
+    shared = set.intersection(*(set(m) for m in seen.values()))
+    bad = sorted(c for c in shared
+                 if len({m[c] for m in seen.values()}) != 1
+                 or any(m[c] is None for m in seen.values()))
+    if not bad:
         return None
-    detail = "; ".join(f"{lab}: {', '.join(str(p) for p in sorted(ps, key=str))}"
-                       for lab, ps in seen.items())
+    detail = "; ".join(f"{c}: " + ", ".join(f"{lab} {m[c]}" for lab, m in seen.items())
+                       for c in bad)
     return (f"the arms did not serve from one residency ({detail}). A ratio "
             f"between two residencies measures the residency.")
 
