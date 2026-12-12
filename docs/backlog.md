@@ -253,10 +253,10 @@ Ranked by what a wrong or missing number costs.
   integer index answers range filters"), unmeasured: `FEATURES=range` on any
   vector corpus. The integer row spans every selectivity, so it is the
   planner's comparison as much as the index's.
-- **Repin bfb on #197, then run W23 (deletes) on a night.** Built 2026-12-12
-  (decisions.md, "Deletes past Qdrant's threshold vacuum the graph"):
-  `FEATURES=deletes` is refused until qdrant/bfb#197 is merged and
-  `BFB_COMMIT` moves to it; then drop `deletes` from `BFB_LACKS`.
+- **Run W23 (deletes) on a night.** Built 2026-12-12 (decisions.md,
+  "Deletes past Qdrant's threshold vacuum the graph"): `FEATURES=deletes`.
+  bfb is pinned to the draft qdrant/bfb#198 (stacked on #197); repin on dev
+  once both merge.
 - **Run W24 (text match) on a night.** Built 2026-12-12 (decisions.md,
   "Full-text match filters, as Qdrant answers them"): `FEATURES=text` on any
   vector corpus. The 20k smoke had strawmANN ahead on the narrow filter and

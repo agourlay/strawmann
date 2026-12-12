@@ -820,14 +820,20 @@ W9_PARALLEL = int(os.environ.get("W9_PARALLEL", 8))
 #: unchanged, so the client, its codec and every request a row sends outside
 #: `src/dataset/conditions.rs` (W16's conditions) are the same bytes. It flips
 #: `paths.BFB_SENDS_KEYWORD_MATCH`, which puts h-and-m's W16 rows in its table.
-BFB_PIN = ("dev @ 1498125 (qdrant/bfb#193, dataset match strings sent as keyword "
-           "matches; carries #189's TextQuery oneof at field 2 for qdrant#11112, "
-           "#187's dependency update, #185's text requests and #172, findings 32's "
-           "--rps reaping fix)")
+#: Moved on 2026-12-12 to `4a5ae54`, the head of qdrant/bfb#198 (`mmr` and
+#: `formula` on dense requests) stacked on #197 (`--delete`), both drafts, so
+#: W23 and W25 can run before they merge. Their base is dev at 8cbc479, three
+#: commits past 1498125: #194's text prefetch stages, #195's dataset text
+#: pairing and #196's nDCG. `Cargo.lock` is unchanged and none of the five
+#: touches a request an older row sends.
+BFB_PIN = ("qdrant/bfb#198 @ 4a5ae54 (mmr and formula, stacked on #197's --delete, "
+           "off dev 8cbc479: #194-#196 on top of #193's keyword match strings, "
+           "#189's TextQuery oneof at field 2 for qdrant#11112, #187's dependency "
+           "update, #185's text requests and #172, findings 32's --rps reaping fix)")
 
 #: The short hash inside `BFB_PIN`, which is what the checkout is checked
 #: against. Written once, parsed once, rather than repeated.
-BFB_COMMIT = "1498125"
+BFB_COMMIT = "4a5ae54"
 BFB_CLIENT = "qdrant-client 1.16.1-dev (git dev branch)"
 HARNESS_CLIENT = "qdrant-client git 0309260 (dev, qdrant/rust-client#302 merged, 1.16.1-dev line)"
 
@@ -2506,7 +2512,7 @@ def deletes_table() -> list[Workload]:
 
 #: Features whose rows the pinned bfb cannot send, and what it lacks.
 #: Refused by name rather than run into bfb's usage error.
-BFB_LACKS = {"deletes": "--delete (qdrant/bfb#197)"}
+BFB_LACKS: dict[str, str] = {}
 
 
 #: Each feature's rows, by its `FEATURES` name.

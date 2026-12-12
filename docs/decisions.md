@@ -3045,7 +3045,8 @@ The eighth of the ten features put in scope on 2026-12-11.
   (qdrant/bfb#197, drafted 2026-12-12) with the wait for green after it
   timing the vacuum, then searched at one client and saturating. bfb at the
   pin cannot send `--delete`, so the feature is refused by name
-  (`BFB_LACKS`) until #197 is merged and bfb repinned.
+  (`BFB_LACKS`) until #197 is merged and bfb repinned. Later the same day
+  bfb was pinned to the draft #198, stacked on #197, and W23 runs.
 
 ## Full-text match filters, as Qdrant answers them, decided 2026-12-12
 

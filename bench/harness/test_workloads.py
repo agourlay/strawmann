@@ -5804,14 +5804,16 @@ class FeatureTableTests(unittest.TestCase):
             self.assertIn("vocab_size: 16, min_length: 2, max_length: 2 }\n",
                           Path(cmd[cmd.index("--file") + 1]).read_text())
 
-    def test_deletes_are_refused_by_name_until_bfb_can_send_them(self):
-        with self.features("deletes"), self.assertRaises(ValueError) as cm:
+    def test_a_feature_the_pinned_bfb_lacks_is_refused_by_name(self):
+        with self.features("deletes"), \
+                mock.patch.object(self.w, "BFB_LACKS", {"deletes": "--delete (qdrant/bfb#197)"}), \
+                self.assertRaises(ValueError) as cm:
             self.w.table()
         self.assertIn("qdrant/bfb#197", str(cm.exception))
 
     def test_deletes_rows_delete_a_share_by_id_then_search_the_survivors(self):
         out = Path(self.tmp.name)
-        with self.features("deletes"), mock.patch.object(self.w, "BFB_LACKS", {}):
+        with self.features("deletes"):
             t = self.w.by_id()
             ids = ["W23-upload", "W23-delete", "W23", "W23-sat"]
             self.assertEqual(self.w.feature_groups(), [(ids, "bench23")])
