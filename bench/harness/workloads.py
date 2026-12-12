@@ -3187,6 +3187,29 @@ def created_collection_of(w: Workload) -> str | None:
     return collection_of(w)
 
 
+def declined_upstream(w: Workload, declined: dict[str, tuple[str, str]]) -> str | None:
+    """Why `w` cannot run because the upload that creates its collection was
+    declined, or None. `declined` maps a collection to (upload row, detail).
+
+    The 1211 night sent W20 and W20-sat to a collection whose upload had
+    answered UNIMPLEMENTED: both came back FAILED on "collection not found",
+    and a FAILED row refused the README over a documented non-goal.
+    """
+    c = None if w.upload_only else collection_of(w)
+    if c is None or c not in declined:
+        return None
+    row, detail = declined[c]
+    return f"{row} was declined: {detail}"
+
+
+def unimplemented_detail(text: str) -> str:
+    """What an UNIMPLEMENTED answer named, from bfb's output. The message runs
+    to the gRPC metadata or the end of the line; a pattern that stopped at the
+    first capital M cut "always in RAM" to "always in RA"."""
+    m = re.search(r"not supported (.*?)(?: MetadataMap \{|$)", text, re.MULTILINE)
+    return m.group(1).strip() if m and m.group(1).strip() else "documented non-goal"
+
+
 def batch_size_of(w: Workload) -> int:
     v = _flag_int(w.args, "--search-batch-size")
     return v if v is not None else 1
@@ -3835,9 +3858,7 @@ def run_one(w: Workload, uri: str, results: Path, common: list[str],
     elif proc.returncode == 0 and bg_rc == 0:
         status, detail = Status.ok, ""
     elif _UNIMPL in text:
-        status = Status.not_applicable
-        m = re.search(r"not supported ([^M]*)", text)
-        detail = (m.group(1).strip() if m else "documented non-goal")
+        status, detail = Status.not_applicable, unimplemented_detail(text)
     elif proc.returncode != 0:
         status, detail = Status.failed, "\n".join(text.strip().splitlines()[-4:])
     else:
@@ -4445,11 +4466,18 @@ def main(argv: list[str]) -> int:
         print(f"  -n factors pinned from this arm's first pass: "
               f"{', '.join(f'{k} x{v}' for k, v in sorted(n_pins.items()) if v > 1) or 'all 1x'}")
     out: list[Result] = []
+    declined: dict[str, tuple[str, str]] = {}
     for table_row in rows:
         # §4's open-loop arms are a fraction of *measured* saturation, so the
         # rate is only known once W4 has run. Resolved here rather than in
         # `table()`, which cannot see a measurement.
         w = with_placement(table_row, memory_vectors)
+        if (why := declined_upstream(w, declined)) is not None:
+            print(f"\n=== {w.id} ===\n    n/a, not run: {why}")
+            out.append(Result(id=w.id, status=Status.not_applicable, seconds=0,
+                              load_start=0, load_end=0, foreign="", detail=why,
+                              when=provenance.now_iso()))
+            continue
         rate, sat = None, None
         if w.rps_fraction is not None:
             # The pinned reference wins where one was given: it is what makes
@@ -4571,6 +4599,9 @@ def main(argv: list[str]) -> int:
             r = offered(run_one(w, uri, results, common, storage, final_factor,
                                 stamp, build, warmup, perf_set, sched_sampler))
         out.append(r)
+        if (w.upload_only and r.status == Status.not_applicable
+                and (made := created_collection_of(w)) is not None):
+            declined[made] = (w.id, r.detail)
         if r.status == Status.ok:
             unit = ""
             if r.qps is not None:

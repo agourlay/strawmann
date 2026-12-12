@@ -5592,6 +5592,26 @@ class FeatureTableTests(unittest.TestCase):
     def features(self, *names: str):
         return mock.patch.object(self.w, "FEATURES", names)
 
+    def test_a_declined_upload_makes_its_searches_n_a_not_failed(self):
+        """The 1211 night: W20-upload answered UNIMPLEMENTED, then W20 and
+        W20-sat ran against no collection and FAILED, which refused the README."""
+        w = self.w
+        line = ('Error: Error in the response: Operation is not implemented or not '
+                'supported multivector placement: the sub-vectors are always in RAM '
+                'MetadataMap { headers: {"content-type": "application/grpc"} }')
+        detail = w.unimplemented_detail(line)
+        self.assertEqual(detail, "multivector placement: the sub-vectors are always in RAM")
+        self.assertEqual(w.unimplemented_detail("nothing named"), "documented non-goal")
+        with self.features("multivector", "disk"):
+            rows = {r.id: r for r in w.table() if r.feature is not None}
+        declined = {w.created_collection_of(rows["W20-upload"]): ("W20-upload", detail)}
+        for rid in ("W20", "W20-sat"):
+            why = w.declined_upstream(rows[rid], declined)
+            self.assertEqual(why, f"W20-upload was declined: {detail}")
+        # Other collections run, and an upload row is never skipped by this.
+        self.assertIsNone(w.declined_upstream(rows["W22"], declined))
+        self.assertIsNone(w.declined_upstream(rows["W20-upload"], declined))
+
     def test_unset_no_row_and_no_stamp_moves(self):
         self.assertEqual(self.w.FEATURES, ())
         self.assertFalse([r.id for r in self.w.table() if r.feature is not None])
