@@ -1587,6 +1587,31 @@ class ResultsSinkTests(unittest.TestCase):
         self.assertNotIn("REJECTED", err.getvalue())
         self.assertIn("refused by design: W11 on bench2 mutates the collection it searches", err.getvalue())
 
+    def test_a_row_with_a_ratio_policy_is_no_caught_refusal(self):
+        """The 1211 night headlined 15 feature rows as "the gate working" and
+        sent readers after sweeps that cannot exist: they run without one by
+        design, and their `ratio_policy` says so."""
+        import contextlib
+        import io
+        res = self.res
+        root = Path(self.tmp.name)
+        self._sift_label("arm", [
+            _row("W21", 800.0, collection="bench21",
+                 ratio_policy="range filter over bfb's random values; no recall join"),
+            _row("W12", 26.0, collection="bench12")])
+        db = res.connect(":memory:")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            res.ingest_run(db, "arm", root)
+        out = err.getvalue()
+        headline = next(ln for ln in out.splitlines() if "REJECTED" in ln)
+        self.assertIn("W12", headline)
+        self.assertNotIn("W21", headline)
+        self.assertIn("no recall join by design: W21 on bench21 (range filter", out)
+        self.assertIn("none is on disk for W12 on bench12.", out)
+        self.assertNotIn("W21 on bench21.", out)
+        self.assertNotIn("refused by design", out)
+
     def test_ingest_binds_the_row_to_the_conformance_build(self):
         import contextlib
         import io

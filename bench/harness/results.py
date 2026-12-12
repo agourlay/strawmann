@@ -557,7 +557,12 @@ def ingest_run(db, label: str, root: Path) -> int:
             rejected += 1
             refused.append((r["id"], compare.recall_key_of(r, r["id"])[0] or "", str(e)))
 
-    joinable = {r["id"]: compare.recall_key_of(r, r["id"])[2] for r in rows}
+    mutating = {r["id"] for r in rows if not compare.recall_key_of(r, r["id"])[2]}
+    # A row whose `ratio_policy` says it has no recall join (the feature rows,
+    # run without a sweep by design) is no catch either. The 1211 night
+    # headlined 15 of them and sent readers after sweeps that cannot exist.
+    policy = {r["id"]: r.get("ratio_policy") or "" for r in rows}
+    joinable = {r["id"]: r["id"] not in mutating and not policy[r["id"]] for r in rows}
     # The headline is for a refusal the gate caught, not for rows that can
     # never carry recall and say so below ("refused by design").
     caught = [(rid, why) for rid, _c, why in refused if joinable.get(rid, True)]
@@ -576,7 +581,9 @@ def ingest_run(db, label: str, root: Path) -> int:
         # collection can never have a sweep, and naming it among the rows whose
         # sweep is "not on disk" sent readers of three nights looking for a
         # file that exists (bench2's sweep is on disk; W11 wrote over bench2).
-        by_design = [(rid, coll) for rid, coll in without if not joinable.get(rid, True)]
+        by_design = [(rid, coll) for rid, coll in without if rid in mutating]
+        by_policy = [(rid, coll) for rid, coll in without
+                     if rid not in mutating and policy.get(rid)]
         missing = [(rid, coll) for rid, coll in without if joinable.get(rid, True)]
         if by_design:
             print("  refused by design: "
@@ -584,6 +591,10 @@ def ingest_run(db, label: str, root: Path) -> int:
                   + (" mutate the collections they search, so no sweep can speak "
                      "for them." if len(by_design) > 1 else
                      " mutates the collection it searches, so no sweep can speak for it."),
+                  file=sys.stderr)
+        if by_policy:
+            print("  no recall join by design: "
+                  + ", ".join(f"{rid} on {coll or '?'} ({policy[rid]})" for rid, coll in by_policy),
                   file=sys.stderr)
         if missing:
             # The hint used to send the operator to sweep a collection that
