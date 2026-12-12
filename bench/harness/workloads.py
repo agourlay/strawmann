@@ -2573,6 +2573,64 @@ def text_match_table() -> list[Workload]:
     ]
 
 
+#: W25: re-ranking, MMR and score formulas (decisions.md, 2026-12-12). Each
+#: point carries a float `price` in [0, 1) and a keyword `color` of ten;
+#: MMR picks 10 of the 100 nearest at diversity 0.5, and the formula rescores
+#: the 100 nearest by their score, the price, a decay around 0.5 and one
+#: color, so both rows read every candidate's vector or payload.
+W25_COLLECTION = "bench25"
+RERANK_CANDIDATES = 100
+RERANK_RATIO_POLICY = "re-ranked results (MMR or a formula); no ground truth, no recall join"
+RERANK_FORMULA = (
+    "      expression:\n"
+    "        sum:\n"
+    "          - \"$score\"\n"
+    "          - mult: [0.1, price]\n"
+    "          - mult: [0.05, { condition: { key: color, match: keyword_0 } }]\n"
+    "          - gauss_decay: { x: price, target: 0.5, scale: 0.25 }\n")
+
+
+def rerank_table() -> list[Workload]:
+    """W25: MMR and a formula over the corpus's nearest, each at one client
+    and saturating."""
+    coll = W25_COLLECTION
+    upload = FeatureSpec("rerank", "upload", coll, (
+        "  fields:\n"
+        "    - name: price\n"
+        "      type: float\n"
+        "      source: { type: random, min: 0, max: 1 }\n"
+        "    - name: color\n"
+        "      type: keyword\n"
+        "      source: { type: random, cardinality: 10 }\n"), corpus_vectors=True)
+
+    def search(rerank: str) -> FeatureSpec:
+        return FeatureSpec("rerank", "search", coll, (
+            "  - kind: dense\n"
+            f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
+            + rerank))
+
+    mmr = search(f"    mmr: {{ diversity: 0.5, candidates_limit: {RERANK_CANDIDATES} }}\n")
+    formula = search(f"    formula:\n      candidates: {RERANK_CANDIDATES}\n" + RERANK_FORMULA)
+
+    def row(wid: str, what: str, spec: FeatureSpec, client: tuple) -> Workload:
+        return Workload(wid, f"rerank: {what}", flags("-n", QUERIES, "--search-limit", 10, *client),
+                        query_collection=coll, ratio_policy=RERANK_RATIO_POLICY, feature=spec)
+
+    of = f"10 of the {RERANK_CANDIDATES} nearest"
+    return [
+        Workload("W25-upload", f"rerank: {feature_n():,} corpus vectors with a float price "
+                               "and a keyword of ten",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        row("W25-mmr", f"MMR at diversity 0.5, {of}, single client", mmr, ("-p", 1)),
+        row("W25-mmr-sat", f"MMR at diversity 0.5, {of}, saturating", mmr, SATURATING_CLIENT),
+        row("W25-formula", f"a score, price, decay and color formula, {of}, single client",
+            formula, ("-p", 1)),
+        row("W25-formula-sat", f"a score, price, decay and color formula, {of}, saturating",
+            formula, SATURATING_CLIENT),
+    ]
+
+
 FEATURE_TABLES = {
     "sparse": sparse_table,
     "tenants": tenants_table,
@@ -2582,6 +2640,7 @@ FEATURE_TABLES = {
     "disk": disk_table,
     "deletes": deletes_table,
     "text": text_match_table,
+    "rerank": rerank_table,
 }
 
 

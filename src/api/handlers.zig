@@ -1456,7 +1456,7 @@ fn runGatheredExact(
                 .dense => |d| d,
                 .none, .id, .sparse, .multi => return null,
             },
-            .text, .fusion => return null,
+            .text, .fusion, .mmr, .formula => return null,
         };
         if (dense.dim() != coll.config.dim) return null;
         n += 1;
@@ -1550,6 +1550,8 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
         .nearest => |near| near,
         .text => |tq| return textSearchOne(ctx, coll, q, tq, filter_opt, want),
         .fusion => return refuse(.invalid_argument, "a fusion query needs prefetch stages to fuse"),
+        .mmr => |m| return mmrSearchOne(ctx, coll, q, m, want),
+        .formula => return refuse(.invalid_argument, "Validation failed: cannot apply Formula without prefetches"),
     };
     if (nearest == .sparse) return sparseSearchOne(ctx, coll, q, nearest.sparse, filter_opt, want);
     // The dense space by its name, or unnamed; Qdrant's message otherwise.
@@ -1804,6 +1806,7 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
     const query = q.query orelse return refuse(.unimplemented, "prefetch stages without a query (ordering by id)");
     const fusion = switch (query) {
         .fusion => |f| f,
+        .formula => |bytes| return formulaSearchOne(ctx, coll, q, bytes, want),
         else => return refuse(.unimplemented, "rescoring prefetched candidates with a vector or text query"),
     };
     const n = q.prefetch_len;
@@ -1865,6 +1868,155 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
         i = j;
     }
     return .{ .hits = top.finish() };
+}
+
+/// One prefetch stage of `q`, run as `fusedSearchOne` runs it: the root
+/// filter pushed down, the stage's limit bounded by the page.
+fn runStage(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, i: usize) union(enum) { hits: struct { stage: msg.QueryPoints, hits: []index.Candidate }, refused: QueryFailure } {
+    var stage = q.prefetchStage(i) catch |e| return .{ .refused = switch (e) {
+        msg.DecodeError.Unimplemented => .{ .status = .unimplemented, .message = msg.unimplemented_detail },
+        else => .{ .status = .invalid_argument, .message = "malformed prefetch stage" },
+    } };
+    if (stage.score_threshold != null) return .{ .refused = .{ .status = .unimplemented, .message = "a prefetch stage's score_threshold" } };
+    if (stage.filter_raw != null and q.filter_raw != null) return .{ .refused = .{ .status = .unimplemented, .message = "a filter on both a prefetch stage and its query" } };
+    if (stage.filter_raw == null) stage.filter_raw = q.filter_raw;
+    const stage_want = std.math.cast(usize, stage.limit) orelse Workspace.max_limit + 1;
+    if (stage_want > Workspace.max_limit) return .{ .refused = .{ .status = .invalid_argument, .message = "prefetch limit past the page bound" } };
+    return switch (searchOne(ctx, coll, stage, stage_want)) {
+        .hits => |h| .{ .hits = .{ .stage = stage, .hits = h } },
+        .refused => |r| .{ .refused = r },
+    };
+}
+
+/// A formula over the points its prefetch stages return
+/// (`core/formula.zig`): each point once, scored by the expression over its
+/// stage scores (as each stage reports them) and its payload. A point the
+/// formula cannot score fails the query, as in Qdrant.
+fn formulaSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, bytes: []const u8, want: usize) Searched {
+    var f: core.formula.Formula = .{};
+    msg.decodeFormula(bytes, &f) catch |e| return switch (e) {
+        msg.DecodeError.Unimplemented => refuse(.unimplemented, msg.unimplemented_detail),
+        msg.DecodeError.InvalidArgument => blk: {
+            const detail = msg.takeInvalidDetail();
+            break :blk refuse(.invalid_argument, if (detail.len > 0) detail else "malformed formula");
+        },
+        else => refuse(.invalid_argument, "malformed formula"),
+    };
+    if (f.conds.hasText()) coll.payload.bindText(&f.conds);
+    const buf = ctx.workspace.ensureFusion(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    // Each hit's stage in the id's high bits would not fit a u32; the
+    // stage rides in the candidate order instead: `stage_of[k]` for `buf[k]`.
+    var stage_of: [msg.max_prefetch * Workspace.max_limit]u8 = undefined;
+    var total: usize = 0;
+    for (0..q.prefetch_len) |i| {
+        const run = switch (runStage(ctx, coll, q, i)) {
+            .hits => |h| h,
+            .refused => |r| return .{ .refused = r },
+        };
+        for (run.hits) |c| {
+            buf[total] = .{ .id = c.id, .score = reportedScore(coll, run.stage, c.score) };
+            stage_of[total] = @intCast(i);
+            total += 1;
+        }
+    }
+    // Grouped by point; a stable sort keeps each point's stages in order.
+    var order: [msg.max_prefetch * Workspace.max_limit]u32 = undefined;
+    for (order[0..total], 0..) |*o, k| o.* = @intCast(k);
+    std.mem.sort(u32, order[0..total], buf, struct {
+        fn lt(b: []index.Candidate, x: u32, y: u32) bool {
+            return b[x].id < b[y].id or (b[x].id == b[y].id and x < y);
+        }
+    }.lt);
+    var top = index.TopK.init(ctx.workspace.results, want);
+    var i: usize = 0;
+    while (i < total) {
+        const id = buf[order[i]].id;
+        var scores: core.formula.Scores = @splat(null);
+        while (i < total and buf[order[i]].id == id) : (i += 1) {
+            const k = order[i];
+            if (scores[stage_of[k]] == null) scores[stage_of[k]] = buf[k].score;
+        }
+        var detail: []const u8 = "";
+        const s = core.formula.score(&f, .{ .blob = coll.payload.get(id), .scores = &scores }, &detail) catch |e| {
+            return refuse(.invalid_argument, formulaFailure(e, detail));
+        };
+        top.push(.{ .id = id, .score = s });
+    }
+    return .{ .hits = top.finish() };
+}
+
+threadlocal var formula_detail: [256]u8 = undefined;
+
+/// Qdrant's messages for a point the formula cannot score.
+fn formulaFailure(e: core.formula.EvalError, detail: []const u8) []const u8 {
+    const shown = detail[0..@min(detail.len, 120)];
+    return switch (e) {
+        error.NoValue => std.fmt.bufPrint(&formula_detail, "Expected number value for {s} in the payload and/or in the formula defaults. Error: No value found in a payload nor defaults", .{shown}),
+        error.NotANumber => std.fmt.bufPrint(&formula_detail, "Expected number value for {s} in the payload and/or in the formula defaults. Error: Value is not a number", .{shown}),
+        error.NonFinite => std.fmt.bufPrint(&formula_detail, "The expression {s} produced a non-finite number", .{shown}),
+    } catch "the formula could not score a point";
+}
+
+/// Maximal marginal relevance, as Qdrant's `maximal_marginal_relevance`
+/// (lib/shard/src/query/mmr/mod.rs at dee95af44): the `candidates_limit`
+/// nearest (the request's `limit` by default), then greedily the one with
+/// the best `lambda * relevance - (1 - lambda) * max similarity to those
+/// already picked`, `lambda = 1 - diversity`. Relevance is each candidate's
+/// score against the query and similarity is between stored vectors, both
+/// in the metric's internal score. Ties go to the last candidate in
+/// Qdrant's order, which moves the last remaining candidate into a picked
+/// one's place. Each point keeps its nearest score.
+fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: msg.Mmr, want: usize) Searched {
+    if (coll.multi != null) return refuse(.unimplemented, "MMR over a multivector");
+    if (q.score_threshold != null) return refuse(.unimplemented, "score_threshold with an MMR query");
+    if (m.nearest == .sparse) return refuse(.unimplemented, "MMR over a sparse vector");
+    const diversity: f32 = m.diversity orelse 0.5;
+    if (!(diversity >= 0 and diversity <= 1)) return refuse(.invalid_argument, "MMR diversity must be in [0, 1]");
+    const lambda = 1.0 - diversity;
+    const cands_want: usize = m.candidates_limit orelse std.math.cast(u32, q.limit) orelse Workspace.max_limit + 1;
+    if (cands_want > Workspace.max_limit) return refuse(.invalid_argument, "MMR candidates_limit past the page bound");
+    var stage = q;
+    stage.query = .{ .nearest = m.nearest };
+    stage.limit = cands_want;
+    stage.offset = 0;
+    const hits = switch (searchOne(ctx, coll, stage, cands_want)) {
+        .hits => |h| h,
+        .refused => |r| return .{ .refused = r },
+    };
+    const n = hits.len;
+    if (n < 2 or want == 0) return .{ .hits = hits[0..@min(n, want)] };
+    const buf = ctx.workspace.ensureFusion(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    // `buf[0..n]` the candidates, `buf[n..2n]` each one's best similarity
+    // to the picks so far, `remaining` Qdrant's index set.
+    const cands = buf[0..n];
+    @memcpy(cands, hits);
+    const max_sim = buf[n .. 2 * n];
+    var remaining: [Workspace.max_limit]u16 = undefined;
+    for (remaining[0..n], 0..) |*r, k| r.* = @intCast(k);
+    var n_rem = n;
+    const out = ctx.workspace.results;
+    var picked: usize = 0;
+    while (picked < want and n_rem > 0) {
+        var best_pos: usize = 0;
+        var best: f32 = -std.math.inf(f32);
+        for (remaining[0..n_rem], 0..) |c, pos| {
+            const v = if (picked == 0) cands[c].score else lambda * cands[c].score - (1.0 - lambda) * max_sim[c].score;
+            if (v >= best) {
+                best = v;
+                best_pos = pos;
+            }
+        }
+        const chosen = remaining[best_pos];
+        remaining[best_pos] = remaining[n_rem - 1];
+        n_rem -= 1;
+        out[picked] = cands[chosen];
+        picked += 1;
+        for (remaining[0..n_rem]) |c| {
+            const sim = core.collection.scoreStored(coll, cands[c].id, cands[chosen].id);
+            if (picked == 1 or sim > max_sim[c].score) max_sim[c].score = sim;
+        }
+    }
+    return .{ .hits = out[0..picked] };
 }
 
 /// A sparse query over the sparse space `using` names (`core/sparse.zig`):
@@ -1957,7 +2109,7 @@ fn isTextQuery(q: msg.QueryPoints) bool {
 }
 
 fn isFusionQuery(q: msg.QueryPoints) bool {
-    return if (q.query) |query| query == .fusion else false;
+    return if (q.query) |query| query == .fusion or query == .formula else false;
 }
 
 /// A sparse dot product is reported as computed, as BM25 is.

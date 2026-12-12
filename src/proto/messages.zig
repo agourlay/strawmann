@@ -35,6 +35,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const wire = @import("wire.zig");
 const payload = @import("../core/payload.zig");
+const formula = @import("../core/formula.zig");
 const text_mod = @import("../text/text.zig");
 const Reader = wire.Reader;
 const Writer = wire.Writer;
@@ -596,6 +597,222 @@ pub fn decodeFilter(bytes: []const u8) DecodeError!payload.Filter {
     var r = Reader.init(bytes);
     try decodeFilterInto(&r, &out, null);
     return out;
+}
+
+/// `Formula { Expression expression = 1; map<string, Value> defaults = 2; }`
+/// and its `Expression` oneof (VERIFIED, points.proto at dee95af44), into
+/// `out`. Geo distances and datetimes are refused by name; past 64 nodes,
+/// 16 payload variables or 16 conditions, the formula is refused rather
+/// than cut. What Qdrant refuses when it parses a formula is refused here
+/// alike: an empty list operation, a decay's midpoint or scale out of
+/// range, an expression with no variant.
+pub fn decodeFormula(bytes: []const u8, out: *formula.Formula) DecodeError!void {
+    out.* = .{};
+    var r = Reader.init(bytes);
+    var expression: ?[]const u8 = null;
+    var defaults: [payload.max_conditions + formula.max_scores]struct { key: []const u8, value: []const u8 } = undefined;
+    var n_defaults: usize = 0;
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        switch (t.field) {
+            1 => expression = try r.bytes(),
+            2 => {
+                var entry = try r.nested();
+                var key: []const u8 = &.{};
+                var value: []const u8 = &.{};
+                while (!entry.atEnd()) {
+                    const et = try entry.tag();
+                    switch (et.field) {
+                        1 => key = try entry.bytes(),
+                        2 => value = try entry.bytes(),
+                        else => try entry.skip(et.wire_type),
+                    }
+                }
+                if (n_defaults == defaults.len) return unimplemented("more than 24 formula defaults");
+                defaults[n_defaults] = .{ .key = key, .value = value };
+                n_defaults += 1;
+            },
+            else => try r.skip(t.wire_type),
+        }
+    }
+    out.root = try decodeExpression(expression orelse return invalidArgument("a formula needs an expression"), out);
+    for (defaults[0..n_defaults]) |d| {
+        const number = payload.valueNumber(d.value);
+        if (scoreIndex(d.key)) |i| {
+            if (i < formula.max_scores) out.score_defaults[i] = number;
+            continue;
+        }
+        for (out.var_names[0..out.vars.must_len], 0..) |name, i| {
+            if (std.mem.eql(u8, name, d.key)) out.var_defaults[i] = if (number) |x| .{ .number = x } else .not_number;
+        }
+    }
+}
+
+/// `$score` is `$score[0]`; `$score[i]` is prefetch `i`. Null for a
+/// payload variable.
+fn scoreIndex(name: []const u8) ?usize {
+    if (std.mem.eql(u8, name, "$score")) return 0;
+    if (!std.mem.startsWith(u8, name, "$score[") or !std.mem.endsWith(u8, name, "]")) return null;
+    return std.fmt.parseInt(usize, name["$score[".len .. name.len - 1], 10) catch null;
+}
+
+fn formulaFull() DecodeError {
+    return unimplemented("a formula of more than 64 nodes");
+}
+
+fn decodeExpression(bytes: []const u8, f: *formula.Formula) DecodeError!u16 {
+    var r = Reader.init(bytes);
+    var result: ?u16 = null;
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        result = switch (t.field) {
+            1 => f.add(.{ .op = .constant, .value = try r.float() }) catch return formulaFull(),
+            2 => try decodeVariable(try r.bytes(), f),
+            3 => blk: {
+                if (f.n_conds == payload.max_conditions) return unimplemented("more than 16 conditions in a formula");
+                const start = f.conds.must_len;
+                var cond = try r.nested();
+                try decodeCondition(&cond, &f.conds, .must);
+                f.cond_start[f.n_conds] = @intCast(start);
+                f.cond_len[f.n_conds] = @intCast(f.conds.must_len - start);
+                f.n_conds += 1;
+                break :blk f.add(.{ .op = .condition, .a = f.n_conds - 1 }) catch return formulaFull();
+            },
+            4 => return unimplemented("geo_distance in a formula"),
+            5, 6 => return unimplemented("datetime in a formula"),
+            7, 8, 21, 22 => blk: {
+                var kids: [formula.max_nodes]u16 = undefined;
+                var n: usize = 0;
+                var sub = try r.nested();
+                while (!sub.atEnd()) {
+                    const st = try sub.tag();
+                    if (st.field != 1) {
+                        try sub.skip(st.wire_type);
+                        continue;
+                    }
+                    if (n == kids.len) return formulaFull();
+                    kids[n] = try decodeExpression(try sub.bytes(), f);
+                    n += 1;
+                }
+                if (n == 0) return invalidArgument("a formula operation over a list needs at least one operand");
+                const start = f.addKids(kids[0..n]) catch return formulaFull();
+                const op: formula.Op = switch (t.field) {
+                    7 => .mult,
+                    8 => .sum,
+                    21 => .max,
+                    else => .min,
+                };
+                break :blk f.add(.{ .op = op, .a = start, .b = @intCast(n) }) catch return formulaFull();
+            },
+            9 => blk: {
+                var sub = try r.nested();
+                var left: ?u16 = null;
+                var right: ?u16 = null;
+                var default: ?f32 = null;
+                while (!sub.atEnd()) {
+                    const st = try sub.tag();
+                    switch (st.field) {
+                        1 => left = try decodeExpression(try sub.bytes(), f),
+                        2 => right = try decodeExpression(try sub.bytes(), f),
+                        3 => default = try sub.float(),
+                        else => try sub.skip(st.wire_type),
+                    }
+                }
+                break :blk f.add(.{
+                    .op = .div,
+                    .a = left orelse return invalidArgument("a formula's div needs `left`"),
+                    .b = right orelse return invalidArgument("a formula's div needs `right`"),
+                    .extra = default != null,
+                    .value = default orelse 0,
+                }) catch return formulaFull();
+            },
+            10, 11, 12, 14, 15, 16, 20 => blk: {
+                const child = try decodeExpression(try r.bytes(), f);
+                const op: formula.Op = switch (t.field) {
+                    10 => .neg,
+                    11 => .abs,
+                    12 => .sqrt,
+                    14 => .exp,
+                    15 => .log10,
+                    16 => .ln,
+                    else => .acosh,
+                };
+                break :blk f.add(.{ .op = op, .a = child }) catch return formulaFull();
+            },
+            13 => blk: {
+                var sub = try r.nested();
+                var base: ?u16 = null;
+                var exponent: ?u16 = null;
+                while (!sub.atEnd()) {
+                    const st = try sub.tag();
+                    switch (st.field) {
+                        1 => base = try decodeExpression(try sub.bytes(), f),
+                        2 => exponent = try decodeExpression(try sub.bytes(), f),
+                        else => try sub.skip(st.wire_type),
+                    }
+                }
+                break :blk f.add(.{
+                    .op = .pow,
+                    .a = base orelse return invalidArgument("a formula's pow needs `base`"),
+                    .b = exponent orelse return invalidArgument("a formula's pow needs `exponent`"),
+                }) catch return formulaFull();
+            },
+            17, 18, 19 => blk: {
+                const op: formula.Op = switch (t.field) {
+                    17 => .exp_decay,
+                    18 => .gauss_decay,
+                    else => .lin_decay,
+                };
+                var sub = try r.nested();
+                var x: ?u16 = null;
+                var target: ?u16 = null;
+                var scale: ?f32 = null;
+                var midpoint: ?f32 = null;
+                while (!sub.atEnd()) {
+                    const st = try sub.tag();
+                    switch (st.field) {
+                        1 => x = try decodeExpression(try sub.bytes(), f),
+                        2 => target = try decodeExpression(try sub.bytes(), f),
+                        3 => scale = try sub.float(),
+                        4 => midpoint = try sub.float(),
+                        else => try sub.skip(st.wire_type),
+                    }
+                }
+                const lambda = formula.decayLambda(op, midpoint, scale) catch |e| return switch (e) {
+                    error.BadMidpoint => invalidArgument(if (op == .lin_decay)
+                        "Linear decay midpoint should be in the range [0.0, 1.0]"
+                    else
+                        "Decay midpoint should be in the range (0.0, 1.0)"),
+                    error.BadScale => invalidArgument("Decay scale should be non-zero positive"),
+                };
+                break :blk f.add(.{
+                    .op = op,
+                    .a = x orelse return invalidArgument("a formula's decay needs `x`"),
+                    .b = target orelse 0,
+                    .extra = target != null,
+                    .value = lambda,
+                }) catch return formulaFull();
+            },
+            else => blk: {
+                try r.skip(t.wire_type);
+                break :blk result;
+            },
+        };
+    }
+    return result orelse invalidArgument("a formula expression with no variant");
+}
+
+/// `$score`, `$score[i]`, or a payload key, read as the JSON path a
+/// filter's key is.
+fn decodeVariable(name: []const u8, f: *formula.Formula) DecodeError!u16 {
+    if (scoreIndex(name)) |i| {
+        return f.add(.{ .op = .score, .a = std.math.cast(u16, i) orelse std.math.maxInt(u16) }) catch formulaFull();
+    }
+    if (std.mem.startsWith(u8, name, "$")) return invalidArgument("a formula variable starting with `$` other than `$score`");
+    if (f.vars.must_len == payload.max_conditions) return unimplemented("more than 16 payload variables in a formula");
+    f.var_names[f.vars.must_len] = name;
+    try addKeyed(&f.vars, .must, .{ .key = name, .match = .{ .is_null = true } });
+    return f.add(.{ .op = .payload, .a = @intCast(f.vars.must_len - 1) }) catch formulaFull();
 }
 
 fn decodeFilterInto(r: *Reader, out: *payload.Filter, forced: ?payload.Filter.Clause) DecodeError!void {
@@ -1198,6 +1415,41 @@ pub const TextQuery = struct {
     }
 };
 
+/// `NearestInputWithMmr { VectorInput nearest = 1; Mmr mmr = 2; }` and
+/// `Mmr { optional float diversity = 2; optional uint32 candidates_limit = 3; }`
+/// (VERIFIED, points.proto at dee95af44).
+pub const Mmr = struct {
+    nearest: VectorInput = .none,
+    diversity: ?f32 = null,
+    candidates_limit: ?u32 = null,
+
+    pub fn decode(r: *Reader) DecodeError!Mmr {
+        var out: Mmr = .{};
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => {
+                    var sub = try r.nested();
+                    out.nearest = try VectorInput.decode(&sub);
+                },
+                2 => {
+                    var sub = try r.nested();
+                    while (!sub.atEnd()) {
+                        const st = try sub.tag();
+                        switch (st.field) {
+                            2 => out.diversity = try sub.float(),
+                            3 => out.candidates_limit = std.math.cast(u32, try sub.varint()) orelse return DecodeError.InvalidVarint,
+                            else => try sub.skip(st.wire_type),
+                        }
+                    }
+                },
+                else => try r.skip(t.wire_type),
+            }
+        }
+        return out;
+    }
+};
+
 /// The most prefetch stages one query may fuse here. Qdrant sets none; past
 /// this a query is refused by name rather than truncated.
 pub const max_prefetch = 8;
@@ -1238,6 +1490,10 @@ pub const Query = union(enum) {
     nearest: VectorInput,
     text: TextQuery,
     fusion: Fusion,
+    /// `nearest_with_mmr = 9`.
+    mmr: Mmr,
+    /// `formula = 8`, the `Formula` message's bytes (`decodeFormula`).
+    formula: []const u8,
 
     pub fn decode(r: *Reader) DecodeError!Query {
         // A oneof: the last variant on the wire wins, as protobuf has it.
@@ -1259,8 +1515,11 @@ pub const Query = union(enum) {
                     else => return invalidArgument("unknown fusion"),
                 } } },
                 7 => return unimplemented("sample queries"),
-                8 => return unimplemented("formula queries"),
-                9 => return unimplemented("MMR queries"),
+                8 => out = .{ .formula = try r.bytes() },
+                9 => {
+                    var sub = try r.nested();
+                    out = .{ .mmr = try Mmr.decode(&sub) };
+                },
                 10 => {
                     var sub = try r.nested();
                     var f = Fusion{ .kind = .rrf };
@@ -2249,6 +2508,92 @@ test "a nested (array element) field index is refused by name, in every variant"
     }
 }
 
+test "an MMR query and a formula decode as Qdrant's points.proto lays them out" {
+    var buf: [512]u8 = undefined;
+    var w = Writer.init(&buf);
+    // Query.nearest_with_mmr = 9 { nearest = 1 { dense }, mmr = 2 { diversity = 2, candidates_limit = 3 } }
+    const q = try w.beginNested(9, 2);
+    const near = try w.beginNested(1, 1);
+    const dense = try w.beginNested(2, 1);
+    try w.writePackedFloats(1, &.{ 1, 2 });
+    try w.endNested(dense);
+    try w.endNested(near);
+    const mmr = try w.beginNested(2, 1);
+    try w.writeFloatField(2, 0.25);
+    try w.writeVarintField(3, 40);
+    try w.endNested(mmr);
+    try w.endNested(q);
+    var r = Reader.init(w.written());
+    const got = (try Query.decode(&r)).mmr;
+    try testing.expectEqual(@as(?f32, 0.25), got.diversity);
+    try testing.expectEqual(@as(?u32, 40), got.candidates_limit);
+    try testing.expect(got.nearest == .dense);
+
+    // Formula { expression = 1 { sum = 8 { [ variable "$score", div = 9 { left = variable "price", right = constant 0, by_zero_default = 3 } ] } },
+    //           defaults = 2 { "price" -> Value { double 2 } } }
+    w = Writer.init(&buf);
+    const expr = try w.beginNested(1, 1);
+    const sum = try w.beginNested(8, 1);
+    const e1 = try w.beginNested(1, 1);
+    try w.writeStringField(2, "$score");
+    try w.endNested(e1);
+    const e2 = try w.beginNested(1, 1);
+    const div = try w.beginNested(9, 1);
+    const left = try w.beginNested(1, 1);
+    try w.writeStringField(2, "price");
+    try w.endNested(left);
+    const right = try w.beginNested(2, 1);
+    try w.writeFloatFieldAlways(1, 0);
+    try w.endNested(right);
+    try w.writeFloatField(3, 3);
+    try w.endNested(div);
+    try w.endNested(e2);
+    try w.endNested(sum);
+    try w.endNested(expr);
+    const entry = try w.beginNested(2, 1);
+    try w.writeStringField(1, "price");
+    const value = try w.beginNested(2, 1);
+    try w.writeDoubleField(2, 2);
+    try w.endNested(value);
+    try w.endNested(entry);
+    var f: formula.Formula = .{};
+    try decodeFormula(w.written(), &f);
+    try testing.expectEqual(formula.Op.sum, f.nodes[f.root].op);
+    try testing.expectEqual(@as(u16, 1), f.vars.must_len);
+    try testing.expectEqualStrings("price", f.var_names[0]);
+    try testing.expectEqual(formula.Default{ .number = 2 }, f.var_defaults[0]);
+    var scores: formula.Scores = @splat(null);
+    scores[0] = 0.5;
+    var detail: []const u8 = "";
+    // 0.5 + (price / 0 -> 3): the quotient's default, the payload missing.
+    try testing.expectEqual(@as(f32, 3.5), try formula.score(&f, .{ .blob = &.{}, .scores = &scores }, &detail));
+
+    // Geo and datetime are refused by name; a decay's midpoint is checked.
+    for ([_]struct { u32, []const u8 }{ .{ 4, "geo_distance in a formula" }, .{ 5, "datetime in a formula" } }) |c| {
+        w = Writer.init(&buf);
+        const e = try w.beginNested(1, 1);
+        if (c[0] == 4) {
+            const g = try w.beginNested(4, 1);
+            try w.writeStringField(2, "loc");
+            try w.endNested(g);
+        } else try w.writeStringField(5, "2026-12-12");
+        try w.endNested(e);
+        try testing.expectError(DecodeError.Unimplemented, decodeFormula(w.written(), &f));
+        try testing.expectEqualStrings(c[1], unimplemented_detail);
+    }
+    w = Writer.init(&buf);
+    const e = try w.beginNested(1, 1);
+    const decay = try w.beginNested(17, 1);
+    const x = try w.beginNested(1, 1);
+    try w.writeStringField(2, "$score");
+    try w.endNested(x);
+    try w.writeFloatField(4, 1.0);
+    try w.endNested(decay);
+    try w.endNested(e);
+    try testing.expectError(DecodeError.InvalidArgument, decodeFormula(w.written(), &f));
+    try testing.expectEqualStrings("Decay midpoint should be in the range (0.0, 1.0)", takeInvalidDetail());
+}
+
 test "every rejected Query variant names itself" {
     const cases = [_]struct { u32, []const u8 }{
         .{ 2, "recommend queries" },
@@ -2256,8 +2601,6 @@ test "every rejected Query variant names itself" {
         .{ 4, "context queries" },
         .{ 5, "order_by queries" },
         .{ 7, "sample queries" },
-        .{ 8, "formula queries" },
-        .{ 9, "MMR queries" },
         .{ 11, "relevance feedback queries" },
     };
     var buf: [64]u8 = undefined;

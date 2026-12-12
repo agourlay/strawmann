@@ -262,6 +262,10 @@ Ranked by what a wrong or missing number costs.
   vector corpus. The 20k smoke had strawmANN ahead on the narrow filter and
   level on the wide one; Qdrant answers the wide one from its index too, so
   that row compares the two indexes' intersection.
+- **Run W25 (rerank) on a night.** Built 2026-12-12 (decisions.md, "MMR
+  and formula queries, as Qdrant answers them"): `FEATURES=rerank` on any
+  vector corpus. MMR costs `candidates x picks` stored-row comparisons, the
+  formula one payload read per candidate.
 - **Run W22 (disk) on a night, then cold.** Built 2026-12-11 (decisions.md,
   "The graph and the quantized codes take Qdrant's placements"): `FEATURES=disk`
   measures the mapped path warm. A read from disk needs the page cache dropped

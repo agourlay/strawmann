@@ -921,6 +921,91 @@ fn valueKind(value: []const u8) ?struct { kind: u32, body: []const u8 } {
     return .{ .kind = kind, .body = body };
 }
 
+/// What a formula reads at a payload path (`FormulaScorer`'s
+/// `get_payload_value`): Qdrant collects the values there, a list's
+/// elements each one, and takes a single one as the variable; none is
+/// missing, and several, or one that is not a number, is not a number.
+pub const NumberAt = union(enum) { missing, number: f64, not_number };
+
+pub fn numberAt(blob: []const u8, c: Condition, rest: []const PathStep) NumberAt {
+    const Visitor = struct {
+        count: usize = 0,
+        last: ?f64 = null,
+
+        fn visit(self: *@This(), value: []const u8) bool {
+            const k = valueKind(value) orelse {
+                self.add(null);
+                return false;
+            };
+            if (k.kind != value_list) {
+                self.add(scalarNumber(value));
+                return false;
+            }
+            var r = wire.Reader.init(k.body);
+            while (!r.atEnd()) {
+                const t = r.tag() catch return false;
+                if (t.field != 1 or t.wire_type != .length_delimited) {
+                    r.skip(t.wire_type) catch return false;
+                    continue;
+                }
+                self.add(scalarNumber(r.bytes() catch return false));
+            }
+            return false;
+        }
+
+        fn add(self: *@This(), n: ?f64) void {
+            self.count += 1;
+            self.last = n;
+        }
+    };
+    var v = Visitor{};
+    _ = visitPath(blob, c.key, rest, &v);
+    return switch (v.count) {
+        0 => .missing,
+        1 => if (v.last) |n| .{ .number = n } else .not_number,
+        else => .not_number,
+    };
+}
+
+/// A `Value`'s number, an integer read as `f64` (`as_f64`); null for any
+/// other kind.
+pub fn valueNumber(value: []const u8) ?f64 {
+    return scalarNumber(value);
+}
+
+fn scalarNumber(value: []const u8) ?f64 {
+    var r = wire.Reader.init(value);
+    var out: ?f64 = null;
+    while (!r.atEnd()) {
+        const t = r.tag() catch return null;
+        switch (t.field) {
+            value_integer => {
+                const v: i64 = @bitCast(r.varint() catch return null);
+                out = @floatFromInt(v);
+            },
+            value_double => {
+                if (t.wire_type != .fixed64) return null;
+                out = r.double() catch return null;
+            },
+            value_null, value_string, value_bool, value_struct, value_list => {
+                r.skip(t.wire_type) catch return null;
+                out = null;
+            },
+            else => r.skip(t.wire_type) catch return null,
+        }
+    }
+    return out;
+}
+
+/// Whether `blob` satisfies every condition in `filter.must[start..][0..len]`:
+/// one formula condition, which a nested filter may make several.
+pub fn mustRangeMatches(blob: []const u8, filter: *const Filter, start: usize, len: usize) bool {
+    for (filter.must[start..][0..len]) |c| {
+        if (!conditionMatches(blob, c, filter.restOf(c))) return false;
+    }
+    return true;
+}
+
 /// One walk over a `Value`'s scalar arms, with the list descent as a flag
 /// rather than a second copy of the arms: a list of lists is not a keyword
 /// field, so the descent stops after one level.

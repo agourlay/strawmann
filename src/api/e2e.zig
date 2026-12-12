@@ -5973,6 +5973,139 @@ fn writeSparse(w: *wire.Writer, field: u32, indices: []const u32, values: []cons
 
 /// One point with a dense vector under `dense_name` and a sparse one under
 /// "s", as bfb sends them: `Vectors.vectors = 2`, a `NamedVectors` map.
+/// A one-query `QueryBatch` of `Query.nearest_with_mmr = 9`, or, with
+/// `formula` (an `Expression`'s encoded fields), one prefetch stage of the
+/// nearest `stage_limit` and `Query.formula = 8` over it.
+fn buildRerankQuery(buf: []u8, name: []const u8, q: []const f32, opts: struct {
+    limit: u64,
+    diversity: ?f32 = null,
+    candidates_limit: ?u32 = null,
+    formula: ?[]const u8 = null,
+    prefetch: bool = true,
+    stage_limit: u64 = 10,
+}) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    const qp = try w.beginNested(2, 3);
+    try w.writeStringField(1, name);
+    if (opts.formula) |expr| {
+        if (opts.prefetch) {
+            const pf = try w.beginNested(2, 3);
+            const pq = try w.beginNested(2, 3);
+            const nearest = try w.beginNested(1, 3);
+            const dv = try w.beginNested(2, 3);
+            try w.writePackedFloats(1, q);
+            try w.endNested(dv);
+            try w.endNested(nearest);
+            try w.endNested(pq);
+            try w.writeVarintField(7, opts.stage_limit);
+            try w.endNested(pf);
+        }
+        const query = try w.beginNested(3, 3);
+        const f = try w.beginNested(8, 3);
+        const e = try w.beginNested(1, 3);
+        try w.raw(expr);
+        try w.endNested(e);
+        try w.endNested(f);
+        try w.endNested(query);
+    } else {
+        const query = try w.beginNested(3, 3);
+        const mmr = try w.beginNested(9, 3);
+        const nearest = try w.beginNested(1, 3);
+        const dv = try w.beginNested(2, 3);
+        try w.writePackedFloats(1, q);
+        try w.endNested(dv);
+        try w.endNested(nearest);
+        const params = try w.beginNested(2, 2);
+        if (opts.diversity) |d| try w.writeFloatFieldAlways(2, d);
+        if (opts.candidates_limit) |cl| try w.writeVarintField(3, cl);
+        try w.endNested(params);
+        try w.endNested(mmr);
+        try w.endNested(query);
+    }
+    try w.writeVarintFieldAlways(8, opts.limit);
+    try w.endNested(qp);
+    return w.written();
+}
+
+test "e2e: MMR spreads the picks and a formula rescores a prefetch, as Qdrant answers them" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "rr", 2, 1), &out);
+    // Point 2 nearly duplicates point 1; point 4 is orthogonal to both.
+    const vecs = [_][]const f32{ &.{ 1, 0 }, &.{ 0.99, 0.14 }, &.{ 0.7, 0.7 }, &.{ 0, 1 } };
+    {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertWithPayload(&req_buf, "rr", &.{ 1, 2, 3, 4 }, &vecs, &.{ "a", "a", "a", "a" }, &.{ 0, 1, 2, 30 }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    const q = [_]f32{ 1, 0.05 };
+    var ids: [8]u64 = undefined;
+    var scores: [8]f32 = undefined;
+    var nearest_scores: [8]f32 = undefined;
+    // No diversity is the nearest; the default candidates are `limit`.
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildRerankQuery(&req_buf, "rr", &q, .{ .limit = 4, .diversity = 0 }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(@as(usize, 4), try readFirstBatch(resp.body, &ids, &nearest_scores));
+        try testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, ids[0..4]);
+    }
+    // At 0.8, the near duplicate loses to the orthogonal point, and each
+    // point keeps its nearest score.
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildRerankQuery(&req_buf, "rr", &q, .{ .limit = 2, .diversity = 0.8, .candidates_limit = 4 }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(@as(usize, 2), try readFirstBatch(resp.body, &ids, &scores));
+        try testing.expectEqualSlices(u64, &.{ 1, 4 }, ids[0..2]);
+        try testing.expectEqual(nearest_scores[3], scores[1]);
+    }
+    // $score + 0.1 * n: point 4's payload carries it to the top, and
+    // point 2's lifts it past point 1.
+    var expr_buf: [256]u8 = undefined;
+    var ew = wire.Writer.init(&expr_buf);
+    {
+        const sum = try ew.beginNested(8, 2);
+        const e1 = try ew.beginNested(1, 2);
+        try ew.writeStringField(2, "$score");
+        try ew.endNested(e1);
+        const e2 = try ew.beginNested(1, 2);
+        const mult = try ew.beginNested(7, 2);
+        const m1 = try ew.beginNested(1, 2);
+        try ew.writeFloatField(1, 0.1);
+        try ew.endNested(m1);
+        const m2 = try ew.beginNested(1, 2);
+        try ew.writeStringField(2, "n");
+        try ew.endNested(m2);
+        try ew.endNested(mult);
+        try ew.endNested(e2);
+        try ew.endNested(sum);
+    }
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildRerankQuery(&req_buf, "rr", &q, .{ .limit = 2, .formula = ew.written() }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(@as(usize, 2), try readFirstBatch(resp.body, &ids, &scores));
+        try testing.expectEqualSlices(u64, &.{ 4, 2 }, ids[0..2]);
+        try testing.expectApproxEqAbs(nearest_scores[3] + 3.0, scores[0], 1e-5);
+    }
+    // A formula without a prefetch, and a variable no point has, are refused.
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildRerankQuery(&req_buf, "rr", &q, .{ .limit = 2, .formula = ew.written(), .prefetch = false }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        try testing.expectEqualStrings("Validation failed: cannot apply Formula without prefetches", resp.message);
+    }
+    ew = wire.Writer.init(&expr_buf);
+    try ew.writeStringField(2, "price");
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildRerankQuery(&req_buf, "rr", &q, .{ .limit = 2, .formula = ew.written() }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        try testing.expect(std.mem.indexOf(u8, resp.message, "Expected number value for price") != null);
+    }
+}
+
 fn buildUpsertNamedSparse(buf: []u8, name: []const u8, dense_name: []const u8, id: u64, kw: []const u8, dense: []const f32, indices: []const u32, values: []const f32) ![]const u8 {
     var w = wire.Writer.init(buf);
     try w.writeStringField(1, name);

@@ -5804,6 +5804,28 @@ class FeatureTableTests(unittest.TestCase):
             self.assertIn("vocab_size: 16, min_length: 2, max_length: 2 }\n",
                           Path(cmd[cmd.index("--file") + 1]).read_text())
 
+    def test_rerank_rows_send_mmr_and_a_formula_over_the_corpus_nearest(self):
+        out = Path(self.tmp.name)
+        with self.features("rerank"):
+            t = self.w.by_id()
+            ids = ["W25-upload", "W25-mmr", "W25-mmr-sat", "W25-formula", "W25-formula-sat"]
+            self.assertEqual(self.w.feature_groups(), [(ids, "bench25")])
+            for wid in ids[1:]:
+                self.assertEqual(t[wid].ratio_policy, self.w.RERANK_RATIO_POLICY)
+            cmd = [str(a) for a in self.w.command_for(t["W25-upload"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn("    - name: price\n      type: float\n", cfg)
+            self.assertIn("    - name: color\n      type: keyword\n      source: { type: random, cardinality: 10 }\n", cfg)
+            cmd = [str(a) for a in self.w.command_for(t["W25-mmr-sat"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn(f"path: {self.w.corpus_queries()}, strategy: from-start", cfg)
+            self.assertIn("    mmr: { diversity: 0.5, candidates_limit: 100 }\n", cfg)
+            cmd = [str(a) for a in self.w.command_for(t["W25-formula"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn("    formula:\n      candidates: 100\n      expression:\n        sum:\n", cfg)
+            self.assertIn("match: keyword_0", cfg)
+            self.assertNotIn("mmr", cfg)
+
     def test_a_feature_the_pinned_bfb_lacks_is_refused_by_name(self):
         with self.features("deletes"), \
                 mock.patch.object(self.w, "BFB_LACKS", {"deletes": "--delete (qdrant/bfb#197)"}), \

@@ -3089,3 +3089,47 @@ The ninth of the ten features put in scope on 2026-12-11.
   bfb's `Match.text`, one word of 1,024 (about 1.6% of the points) at one
   client and saturating, two words of 16 (about 41%) saturating. bfb sends
   only `Match.text`; `phrase` and `text_any` have no row.
+
+## MMR and formula queries, as Qdrant answers them, decided 2026-12-12
+
+The tenth of the ten features put in scope on 2026-12-11.
+
+- **What Qdrant does.** `nearest_with_mmr` fetches the `candidates_limit`
+  nearest (the request's `limit` by default, the offset not counted), then
+  picks greedily: first the most relevant, then each time the candidate
+  with the best `lambda * relevance - (1 - lambda) * max similarity to the
+  picks`, `lambda = 1 - diversity` (0.5 by default). Both terms are the
+  metric's raw score (cosine on normalised vectors, Euclid's negative
+  squared distance); each point keeps its nearest score. A `formula`
+  rescores the points its prefetch stages return, in `f64`, with `$score[i]`
+  the point's score in stage `i`, payload variables, conditions as 1 or 0,
+  and the arithmetic, logarithms, powers and three decays. A product stops
+  at a zero and a quotient at a zero numerator; a missing variable with no
+  default, several values or a non-number at its path, and any non-finite
+  intermediate fail the whole query. No prefetch is "cannot apply Formula
+  without prefetches".
+- **What strawmANN did.** Refused both by name.
+- **What strawmANN does.** Both, in `core/formula.zig` and `mmrSearchOne`
+  and `formulaSearchOne` in `api/handlers.zig`. The formula is decoded once
+  per query into a fixed array of nodes; its payload variables are read
+  through the filter's JSON paths, its conditions are filter conditions.
+  MMR's relevance is each candidate's nearest score, exact on a float
+  collection; the similarities are between stored rows (`scoreStored`),
+  updated incrementally as a running maximum per candidate. Ties follow
+  Qdrant's order: the last best wins, and a pick swaps the last remaining
+  candidate into its place, as `IndexSet::swap_remove` does. Geo distance
+  and datetimes in a formula, MMR over a multivector or sparse vector, and
+  MMR with a `score_threshold` are refused by name.
+- **Checked against Qdrant.** At the pin, through qdrant-client, on 2,000
+  points per metric (cosine, Euclid, dot): 600 MMR queries (diversity 0 to
+  1, default and explicit candidate limits, with and without a filter)
+  returned the same ids and scores; 1,200 random formula trees over two
+  prefetch stages (every operation, defaults, conditions, missing and
+  non-numeric variables) gave the same results for the 604 both answered
+  and the same refusal status for the other 596. Among equal scores neither
+  engine promises an order, so ties were compared as ties.
+- **The harness.** `FEATURES=rerank` adds W25: the corpus uploaded with a
+  float `price` and a keyword `color`, then MMR at diversity 0.5 and a
+  formula (score, price, a Gaussian decay, one color), each picking 10 of
+  the 100 nearest, at one client and saturating. bfb sends both through
+  qdrant/bfb#198.
