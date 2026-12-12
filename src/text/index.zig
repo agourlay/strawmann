@@ -199,6 +199,19 @@ pub const TextIndex = struct {
         return d.live and d.gen == p.gen;
     }
 
+    /// Set the bit of every point below `bound` whose live document holds
+    /// `term`. Reads the postings in order and no document unless an entry
+    /// may be stale, so a frequent term costs its list and not a random read
+    /// per entry, as `hasAll` does.
+    pub fn markHolders(self: *const TextIndex, term: u32, out: []u64, bound: usize) void {
+        const may_be_stale = self.stale_postings > 0;
+        for (self.postingsOf(term)) |p| {
+            if (p.point >= bound) continue;
+            if (may_be_stale and !self.current(p)) continue;
+            out[p.point / 64] |= @as(u64, 1) << @intCast(p.point % 64);
+        }
+    }
+
     /// Whether `point`'s live document holds every term in `terms`.
     pub fn hasAll(self: *const TextIndex, point: u32, terms: []const u32) bool {
         const d = self.docs.items[point];

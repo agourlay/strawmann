@@ -400,6 +400,7 @@ pub const Workspace = struct {
     /// One bit per point: the set a payload filter admits, built per query
     /// by `payload.Store.select` from the index (§6.3: preallocated, sized
     /// with the HNSW scratch to the largest collection this worker served).
+    /// Two words per 64 points: the second half is `select`'s scratch.
     filter_bits: []u64 = &.{},
     /// A decoded sparse vector (upsert or query), `max_sparse_nnz` long, and
     /// the sparse search's per-point scores.
@@ -450,7 +451,9 @@ pub const Workspace = struct {
         const want_cap = @max(capacity, self.hnsw_capacity);
         var fresh = try index.hnsw.Index.Scratch.init(alloc, want_cap, max_ef);
         errdefer fresh.deinit(alloc);
-        const bits = try alloc.alloc(u64, (want_cap + 63) / 64);
+        // Twice the words: the second half is `select`'s scratch for a
+        // full-text match of several terms.
+        const bits = try alloc.alloc(u64, 2 * ((want_cap + 63) / 64));
         errdefer alloc.free(bits);
         if (self.hnsw_owned) |*old| old.deinit(alloc);
         if (self.filter_bits.len > 0) alloc.free(self.filter_bits);

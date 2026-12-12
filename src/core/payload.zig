@@ -2409,7 +2409,24 @@ pub const Store = struct {
                 var tl: TextLists = undefined;
                 tl.init(ti, tm);
                 const decide = trusted and tm.kind != .phrase;
-                for (tl.lists[0..tl.n_lists]) |l| {
+                // A trusted `all` with scratch for a second set is each
+                // term's holders ANDed, masked to the published points.
+                // Walking the rarest list and asking `hasAll` of each entry
+                // read a document per entry: 4.7 ms a query for two words of
+                // sixteen at 100,000 points (W24-wide-sat, 1212).
+                if (decide and tm.kind == .all and tl.n_lists == 1 and bits.len >= 2 * words) {
+                    const scratch = bits[words .. 2 * words];
+                    for (tl.terms[0..tl.n_terms], 0..) |id, i| {
+                        if (std.mem.indexOfScalar(u32, tl.terms[0..i], id) != null) continue;
+                        const out = if (i == 0) bits[0..words] else scratch;
+                        if (i != 0) @memset(scratch, 0);
+                        ti.markHolders(id, out, bound);
+                        if (i != 0) for (bits[0..words], scratch) |*w, x| {
+                            w.* &= x;
+                        };
+                    }
+                    for (bits[0..words], self.published[0..words]) |*w, *pw| w.* &= pw.load(.acquire);
+                } else for (tl.lists[0..tl.n_lists]) |l| {
                     for (l) |p| {
                         if (decide) {
                             if (!ti.current(p)) continue;
@@ -4312,4 +4329,42 @@ test "a keyword whose key copy fails leaves no entry behind" {
     try f.addKeyword(testing.allocator, 1, &key);
     key[0] = 'z';
     try testing.expect(f.index.keyword.get("ab") != null);
+}
+
+test "a trusted all match ANDs its terms' holders when given scratch, and selects what the per-entry check selects" {
+    var store = try Store.init(testing.allocator, 200);
+    defer store.deinit(testing.allocator);
+    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 200);
+    defer deleted.deinit(testing.allocator);
+    var m: [256]u8 = undefined;
+    var e: [200]u8 = undefined;
+    var doc: [96]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(3);
+    const rnd = prng.random();
+    try store.createTextIndex(testing.allocator, "t", .{}, 200, &deleted);
+    for (0..130) |i| {
+        var len: usize = 0;
+        for (0..4) |_| len += (try std.fmt.bufPrint(doc[len..], "w_{d} ", .{rnd.uintLessThan(u32, 4)})).len;
+        try store.set(testing.allocator, @intCast(i), mapBytes(&m, &.{entryBytes(&e, "t", value_string, doc[0..len])}), 3);
+    }
+    // SAFETY: `select` clears the words it reads.
+    var two: [8]u64 = undefined;
+    // SAFETY: as above.
+    var one: [3]u64 = undefined;
+    const queries = [_][]const u8{ "w_1 w_2", "w_2", "w_1 w_1 w_3", "w_0 w_1 w_2 w_3", "w_9", "w_1 w_9" };
+    for (0..2) |round| {
+        for (queries) |q| {
+            const f = boundText(&store, "t", q, .all);
+            const a = store.select(&f, &one, 130).?;
+            const b = store.select(&f, &two, 130).?;
+            try testing.expectEqual(a.count, b.count);
+            try testing.expectEqualSlices(u64, one[0..3], two[0..3]);
+            if (round == 0 and std.mem.eql(u8, q, "w_2")) try testing.expect(a.count > 0);
+        }
+        // A cleared payload leaves its postings behind while they stay
+        // trusted, so the holders must skip the stale ones.
+        if (round == 0) for (0..40) |i| store.forgetPoint(@intCast(i * 3));
+        try testing.expect(store.exact_postings.load(.acquire));
+        try testing.expect(store.field("t").?.index.text.stale_postings > 0);
+    }
 }
