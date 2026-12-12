@@ -448,9 +448,12 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, dir: []const u8, placeme
 
         // §6.4 calls idmap.bin "rebuildable"; rebuilding is cheaper than
         // validating a persisted open-addressed table, and it cannot be stale.
+        // In offset order and the later offset wins: a point a vacuum left
+        // out and that was upserted again is in the table twice, its old
+        // offset a tombstone and its new one live (`Collection.unlinked`).
         coll.id_space.map.clear();
         for (0..n) |i| {
-            _ = try coll.id_space.map.getOrInsert(coll.id_space.table.ids[i], @intCast(i));
+            coll.id_space.map.put(coll.id_space.table.ids[i], @intCast(i));
         }
     }
 
@@ -478,6 +481,10 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, dir: []const u8, placeme
                     if (i >= n) return error.Mismatch;
                     coll.deleted.set(i);
                     coll.deleted_count += 1;
+                    // Whether the reloaded graph links it is not recorded,
+                    // and moving a tombstone's point on its next upsert is
+                    // correct either way.
+                    coll.unlinked.set(i);
                 }
             }
         } else |_| {}
@@ -641,6 +648,29 @@ test "a data dir longer than the path buffer is an error, not illegal behaviour"
     // And the ordinary case still produces the path it always did.
     const ok = try Persistence.path(&buf, "/tmp/x", "vectors.bin");
     try std.testing.expectEqualStrings("/tmp/x/vectors.bin", ok);
+}
+
+test "§6.4: a point moved by a vacuum reloads at its new offset" {
+    var c = try makeCollection(8, .euclid, 1024);
+    defer c.deinit();
+    c.config.vacuum_min_vector_number = 10;
+    var prng = std.Random.DefaultPrng.init(0x7ae);
+    try tu.upsertRandom(&c, prng.random(), 8, 0, 100);
+    try buildIndex(&c, .serial, 1);
+    for (0..50) |i| _ = c.delete(.{ .num = i });
+    try buildIndex(&c, .serial, 1);
+    var v = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    try testing.expectEqual(@as(u32, 100), try c.upsert(.{ .num = 3 }, &v));
+
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "vacuum-moved");
+    try save(&c, dir);
+    var reloaded = try load(testing.allocator, "test", dir, .pinned);
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(?u32, 100), reloaded.id_space.lookup(.{ .num = 3 }));
+    try testing.expectEqual(c.count(), reloaded.count());
+    // Every tombstone is treated as left out after a reload.
+    try testing.expect(reloaded.unlinked.isSet(10));
 }
 
 test "§6.4: a collection round-trips through save and load" {

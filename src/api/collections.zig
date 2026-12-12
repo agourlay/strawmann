@@ -51,6 +51,8 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     // configuration than the one on the results row.
     var top_hnsw: ?msg.HnswConfigDiff = null;
     var top_quant_raw: ?[]const u8 = null;
+    var deleted_threshold: f64 = 0.2;
+    var vacuum_min_vector_number: u64 = 1000;
 
     while (!r.atEnd()) {
         const t = r.tag() catch |e| return decodeErr(req, e);
@@ -62,18 +64,27 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
                 var sub = r.nested() catch |e| return decodeErr(req, e);
                 top_hnsw = msg.HnswConfigDiff.decode(&sub) catch |e| return decodeErr(req, e);
             },
-            // `optional OptimizersConfigDiff optimizers_config = 6`. Accepted
-            // and inert, deliberately: every field in it
-            // (`default_segment_number`, `indexing_threshold`,
-            // `memmap_threshold`, `max_segment_size`, `flush_interval_sec`,
-            // ...) tunes Qdrant's segment optimiser, and strawmann has exactly
-            // one segment and no optimiser (§2's declared gap: "single segment
-            // vs Qdrant's multi-segment"). None of them changes what a query
-            // returns, so none of them is a §1 silent degradation; refusing
-            // them would refuse every bfb run, which sends the message
-            // unconditionally. Nothing is recorded because there is nothing
-            // to apply it to.
-            6 => r.skip(t.wire_type) catch |e| return decodeErr(req, e),
+            // `optional OptimizersConfigDiff optimizers_config = 6`. Two of its
+            // fields apply: `deleted_threshold = 1` and
+            // `vacuum_min_vector_number = 2` (VERIFIED, collections.proto),
+            // the vacuum's trigger (`core.collection.vacuumDue`). The rest
+            // tune Qdrant's segment optimiser, and strawmann has one segment
+            // and no optimiser (§2's declared gap); none changes what a query
+            // returns, and refusing them would refuse every bfb run, which
+            // sends the message unconditionally.
+            6 => {
+                var sub = r.nested() catch |e| return decodeErr(req, e);
+                while (!sub.atEnd()) {
+                    const ot = sub.tag() catch |e| return decodeErr(req, e);
+                    switch (ot.field) {
+                        1 => deleted_threshold = sub.double() catch |e| return decodeErr(req, e),
+                        2 => vacuum_min_vector_number = sub.varint() catch |e| return decodeErr(req, e),
+                        else => sub.skip(ot.wire_type) catch |e| return decodeErr(req, e),
+                    }
+                }
+                if (!(deleted_threshold >= 0 and deleted_threshold <= 1))
+                    return err(req, .invalid_argument, "optimizers_config.deleted_threshold must be in [0, 1]");
+            },
             // VERIFIED against the generated qdrant-client: `vectors_config` is
             // field **10** on CreateCollection, not 6. With the wrong number
             // the field is skipped as unknown and every create fails with
@@ -341,6 +352,8 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         .codes_placement = codes_placement,
         .dir = ctx.engine.data_dir,
         .hnsw_m = if (p.hnsw_m) |m| @intCast(m) else 16,
+        .deleted_threshold = deleted_threshold,
+        .vacuum_min_vector_number = @intCast(@min(vacuum_min_vector_number, @as(u64, std.math.maxInt(usize)))),
         .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| @intCast(e) else 100,
         .hnsw_payload_m = if (p.hnsw_payload_m) |m| @intCast(m) else null,
         .dense_name = dense_name,

@@ -625,6 +625,10 @@ pub const CreateOptions = struct {
     /// `hnsw_config.m` and `hnsw_config.ef_construct`, unset when `null`.
     m: ?u64 = null,
     ef_construct: ?u64 = null,
+    /// `optimizers_config` (field 6): `deleted_threshold` and
+    /// `vacuum_min_vector_number`, unset when `null`.
+    deleted_threshold: ?f64 = null,
+    vacuum_min_vector_number: ?u64 = null,
 };
 
 /// A CreateCollection request: `hnsw_config` (field 4) when any of its
@@ -639,6 +643,12 @@ pub fn buildCreateCollectionWith(buf: []u8, name: []const u8, dim: u64, distance
         if (opts.ef_construct) |ef| try w.writeVarintField(2, ef);
         if (opts.full_scan_threshold) |t| try w.writeVarintFieldAlways(3, t);
         try w.endNested(hc);
+    }
+    if (opts.deleted_threshold != null or opts.vacuum_min_vector_number != null) {
+        const oc = try w.beginNested(6, 2);
+        if (opts.deleted_threshold) |t| try w.writeDoubleField(1, t);
+        if (opts.vacuum_min_vector_number) |v| try w.writeVarintFieldAlways(2, v);
+        try w.endNested(oc);
     }
     const vc = try w.beginNested(10, 2); // vectors_config (VERIFIED: field 10)
     const p = try w.beginNested(1, 2); // params

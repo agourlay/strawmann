@@ -3009,3 +3009,40 @@ The seventh of the ten features put in scope on 2026-12-11.
   reads from disk. Smoke-tested 2026-12-11 at 20,000 sift1m points; both
   engines read back cold vectors, a cold graph and SQ8 with `always_ram`
   false.
+
+## Deletes past Qdrant's threshold vacuum the graph, decided 2026-12-12
+
+The eighth of the ten features put in scope on 2026-12-11.
+
+- **What Qdrant does.** A delete marks the point deleted in its segment.
+  The vacuum optimizer rebuilds a segment once `deleted_threshold` of it
+  (default 0.2) is deleted and it holds at least `vacuum_min_vector_number`
+  points (default 1000), and the new segment has neither the deleted
+  points' storage nor their graph nodes. Until then the collection is
+  Yellow. An upsert of a deleted id writes a new point to the appendable
+  segment.
+- **What strawmANN did.** A delete set a tombstone and nothing else. The
+  graph kept every deleted node and its edges, so a query walked through
+  them for as long as the collection lived, and both thresholds were
+  accepted and ignored.
+- **What strawmANN does.** The two thresholds are read from
+  `optimizers_config` with Qdrant's defaults. Once that share of the graph's
+  points has been deleted since it was built (`vacuumDue`), the collection
+  goes Yellow and rebuilds, and the rebuild leaves every point tombstoned at
+  its start out of the graph: no edge from it, none to it, never the entry
+  point (`hnsw.Graph.left_out`). An upsert of a point a rebuild left out
+  moves it to a fresh offset at the tail, where the tail scan and the
+  drainer cover it, as Qdrant's appendable segment does; in place it would
+  be live and unreachable. A point deleted after the build is still linked
+  and revives in place, as before. A reload treats every tombstone as left
+  out, since moving one is correct either way.
+- **What is not reclaimed.** A deleted point's vector, payload and offset
+  stay where they were, so capacity is not given back (§1 keeps that out).
+  The vacuum is the graph's half of Qdrant's: what a query reads, which is
+  what the benchmark measures.
+- **The harness.** `FEATURES=deletes` adds W23: the corpus uploaded with the
+  two thresholds sent, 30% of it deleted by id through bfb's `--delete`
+  (qdrant/bfb#197, drafted 2026-12-12) with the wait for green after it
+  timing the vacuum, then searched at one client and saturating. bfb at the
+  pin cannot send `--delete`, so the feature is refused by name
+  (`BFB_LACKS`) until #197 is merged and bfb repinned.

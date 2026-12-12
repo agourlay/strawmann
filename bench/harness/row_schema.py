@@ -201,6 +201,8 @@ class IngestFields:
     wall_s: float | None = None
     #: bfb's own phase timings and the polling-floor flag. See `phases_of`.
     upload_s: float | None = None
+    #: `--delete N`'s deletes (W23-delete), before its index wait.
+    delete_s: float | None = None
     index_wait_s: float | None = None
     #: How long the harness waited after this row for the engine's own CPU to
     #: go quiet, and what it was still using when it stopped waiting. Only

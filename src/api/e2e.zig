@@ -5056,6 +5056,57 @@ test "e2e: two concurrent Creates of one name: one result=true, one ALREADY_EXIS
     try testing.expectEqual(winner_dim, h.engine.find("twice").?.config.dim);
 }
 
+test "e2e: deletes past deleted_threshold vacuum the graph, and the wait for green covers it" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 16]u8 = undefined;
+    var out: [1 << 16]u8 = undefined;
+
+    // Qdrant's semantics for the two fields, and its range for the first.
+    const bad = try c.call("/qdrant.Collections/Create", try buildCreateCollectionWith(&req_buf, "bad", 4, 1, .{ .deleted_threshold = 1.5 }), &out);
+    try testing.expectEqual(grpc.Status.invalid_argument, bad.status);
+
+    const dim = 4;
+    const n = 300;
+    const create = try buildCreateCollectionWith(&req_buf, "vac", dim, 1, .{ .deleted_threshold = 0.25, .vacuum_min_vector_number = 100 });
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Collections/Create", create, &out)).status);
+    const coll = h.engine.find("vac").?;
+    try testing.expectEqual(@as(f64, 0.25), coll.config.deleted_threshold);
+    try testing.expectEqual(@as(usize, 100), coll.config.vacuum_min_vector_number);
+
+    var prng = std.Random.DefaultPrng.init(0x7af);
+    const stored = try testing.allocator.alloc(f32, n * dim);
+    defer testing.allocator.free(stored);
+    for (stored) |*x| x.* = prng.random().floatNorm(f32);
+    try uploadRandom(&c, "vac", dim, stored, &req_buf, &out);
+    _ = try waitGreen(&c, "vac", &req_buf, &out);
+
+    // A third deleted, one request.
+    {
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, "vac");
+        try w.writeBoolField(2, true);
+        const sel = try w.beginNested(3, 2);
+        const ids = try w.beginNested(1, 2);
+        for (0..n / 3) |i| {
+            const pid = try w.beginNested(1, 2);
+            try w.writeVarintFieldAlways(1, i * 3);
+            try w.endNested(pid);
+        }
+        try w.endNested(ids);
+        try w.endNested(sel);
+        try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/Delete", w.written(), &out)).status);
+    }
+    try testing.expect(core.collection.vacuumDue(coll));
+    _ = try waitGreen(&c, "vac", &req_buf, &out);
+    try testing.expect(!core.collection.vacuumDue(coll));
+    try testing.expect(coll.unlinked.isSet(0));
+    try testing.expect(coll.unlinked.isSet(3));
+    try testing.expect(!coll.unlinked.isSet(1));
+}
+
 test "e2e: a collection created with m 0 reads m 0 back, as Qdrant does" {
     // The 1211 night read bench18 (m 0) back as `"hnsw_m": null` from
     // strawmANN and 0 from Qdrant: the field is `optional uint64`, and a

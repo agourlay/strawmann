@@ -5777,6 +5777,47 @@ class FeatureTableTests(unittest.TestCase):
             self.assertIn(f"path: {self.w.corpus_queries()}, strategy: from-start",
                           Path(cmd[cmd.index("--file") + 1]).read_text())
 
+    def test_deletes_are_refused_by_name_until_bfb_can_send_them(self):
+        with self.features("deletes"), self.assertRaises(ValueError) as cm:
+            self.w.table()
+        self.assertIn("qdrant/bfb#197", str(cm.exception))
+
+    def test_deletes_rows_delete_a_share_by_id_then_search_the_survivors(self):
+        out = Path(self.tmp.name)
+        with self.features("deletes"), mock.patch.object(self.w, "BFB_LACKS", {}):
+            t = self.w.by_id()
+            ids = ["W23-upload", "W23-delete", "W23", "W23-sat"]
+            self.assertEqual(self.w.feature_groups(), [(ids, "bench23")])
+            n = self.w.feature_n()
+            self.assertEqual(self.w.deletes_n(), int(n * 0.3))
+            # The upload sends Qdrant's vacuum thresholds rather than relying
+            # on either engine's default.
+            cmd = [str(a) for a in self.w.command_for(t["W23-upload"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn("  optimizers:\n", cfg)
+            self.assertIn("    deleted_threshold: 0.2\n    vacuum_min_vector_number: 1000\n", cfg)
+            # The deletes: bfb's flag path on the existing collection, applied
+            # before acknowledged, then bfb's wait for green.
+            row = self.w.with_placement(t["W23-delete"], "cached")
+            cmd = [str(a) for a in self.w.command_for(row, "http://h:6334", out, [])]
+            self.assertNotIn("--file", cmd)
+            self.assertNotIn("--memory-vectors", cmd)
+            for flag in ("--skip-create", "--skip-upload", "--wait-on-upsert"):
+                self.assertIn(flag, cmd)
+            self.assertEqual(cmd[cmd.index("--collection-name") + 1], "bench23")
+            self.assertEqual(cmd[cmd.index("--delete") + 1], str(self.w.deletes_n()))
+            self.assertNotIn("--skip-wait-index", cmd)
+            self.assertEqual(self.w.load_mode_of(t["W23-delete"]), self.w.LoadMode.upload)
+            for wid in ("W23", "W23-sat"):
+                self.assertEqual(t[wid].ratio_policy, self.w.DELETES_RATIO_POLICY)
+        # bfb's `results.delete` is the row's delete time.
+        (out / "W23-delete.json").write_text(json.dumps({"results": {
+            "delete": {"duration_secs": 1.23456, "num_points": 30000},
+            "index": {"wait_secs": 7.5}}}))
+        got = self.w.phases_of(out, "W23-delete")
+        self.assertEqual(got["delete_s"], 1.2346)
+        self.assertEqual(got["index_wait_s"], 7.5)
+
     def test_hybrid_rows_fuse_a_named_dense_stage_and_a_sparse_one(self):
         out = Path(self.tmp.name)
         with self.features("hybrid"):

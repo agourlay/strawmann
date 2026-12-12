@@ -1828,14 +1828,15 @@ def text_variants() -> list[TextVariant]:
 
 
 def config_collection_header(collection: str, indexing_kb: int | None,
-                             hnsw: str | None = None) -> str:
+                             hnsw: str | None = None, optimizers: tuple[str, ...] = ()) -> str:
     """The `collection:` lines of a config-path upload, through its
     `optimizers:` block: the settings `collection_settings()` claims for every
     row. Without them bench15 took bfb's on_disk_payload true and Qdrant's
     10,000 KB full-scan threshold under a stamp saying false and 10.
     `indexing_kb` is the final threshold, None to leave bfb's default.
     `hnsw` replaces `payload_m_config()` under `hnsw:` for a collection that
-    sets its own graph (the tenant feature's `m: 0`)."""
+    sets its own graph (the tenant feature's `m: 0`). `optimizers` adds
+    lines under `optimizers:` (the deletes feature's vacuum thresholds)."""
     seg, ceiling = segments(), max_segment_size_kb()
     out = (
         "collection:\n"
@@ -1848,7 +1849,7 @@ def config_collection_header(collection: str, indexing_kb: int | None,
     opt = ([f"    default_segment_number: {seg}"] if seg is not None else []) + (
         [f"    max_segment_size: {ceiling}"] if ceiling is not None else []) + (
         [f"    indexing_threshold: {upload_indexing_threshold_kb(indexing_kb)}"]
-        if indexing_kb is not None else [])
+        if indexing_kb is not None else []) + [f"    {x}" for x in optimizers]
     if opt:
         out += "  optimizers:\n" + "".join(f"{x}\n" for x in opt)
     return out
@@ -2119,6 +2120,8 @@ class FeatureSpec:
     #: The dense vector's placement, in place of the run's, or None for the
     #: run's.
     memory: str | None = None
+    #: Lines under the upload's `optimizers:`, as `key: value`.
+    optimizers: tuple[str, ...] = ()
 
 
 def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
@@ -2137,7 +2140,8 @@ def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
         size, distance, source = FEATURE_PLACEHOLDER_DIM, "dot", "random"
     first = f"    - name: {spec.dense_name}\n      size: {size}\n" if spec.dense_name \
         else f"    - size: {size}\n"
-    return (config_collection_header(spec.collection, INDEXING_THRESHOLD_KB, spec.hnsw)
+    return (config_collection_header(spec.collection, INDEXING_THRESHOLD_KB, spec.hnsw,
+                                     spec.optimizers)
             + "  vectors:\n"
             + first
             + f"      distance: {distance}\n"
@@ -2455,6 +2459,56 @@ def disk_table() -> list[Workload]:
     ]
 
 
+#: W23's collection, and the share of its points deleted: above Qdrant's
+#: default `deleted_threshold` (0.2), so both engines vacuum, and the
+#: thresholds are sent rather than left to either engine's default.
+W23_COLLECTION = "bench23"
+DELETE_FRACTION = 0.3
+VACUUM_OPTIMIZERS = ("deleted_threshold: 0.2", "vacuum_min_vector_number: 1000")
+DELETES_RATIO_POLICY = (f"search after deleting {DELETE_FRACTION:.0%} of the points; "
+                        "no ground truth over the survivors, no recall join")
+
+
+def deletes_n() -> int:
+    return int(feature_n() * DELETE_FRACTION)
+
+
+def deletes_table() -> list[Workload]:
+    """W23: delete a share of a corpus collection by id, time the return to
+    green (the vacuum), then search what survives."""
+    coll = W23_COLLECTION
+    upload = FeatureSpec("deletes", "upload", coll, "", corpus_vectors=True,
+                         optimizers=VACUUM_OPTIMIZERS)
+    delete = FeatureSpec("deletes", "delete", coll, "")
+    search = FeatureSpec("deletes", "search", coll, (
+        "  - kind: dense\n"
+        f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"))
+
+    def row(wid: str, client: tuple, who: str) -> Workload:
+        return Workload(wid, f"deletes: search after {DELETE_FRACTION:.0%} deleted, {who}",
+                        flags("-n", QUERIES, "--search-limit", 10, *client),
+                        query_collection=coll, ratio_policy=DELETES_RATIO_POLICY, feature=search)
+
+    return [
+        Workload("W23-upload", f"deletes: {feature_n():,} corpus vectors",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        # bfb's flag path: ids 0 .. deletes_n(), the first of what the upload
+        # wrote, acknowledged once applied, then its wait for green.
+        Workload("W23-delete", f"deletes: {deletes_n():,} points by id, then the "
+                               f"wait for green (the vacuum)",
+                 flags("--delete", deletes_n(), "--wait-on-upsert", "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=delete),
+        row("W23", ("-p", 1), "single client"),
+        row("W23-sat", SATURATING_CLIENT, "saturating"),
+    ]
+
+
+#: Features whose rows the pinned bfb cannot send, and what it lacks.
+#: Refused by name rather than run into bfb's usage error.
+BFB_LACKS = {"deletes": "--delete (qdrant/bfb#197)"}
+
+
 #: Each feature's rows, by its `FEATURES` name.
 FEATURE_TABLES = {
     "sparse": sparse_table,
@@ -2463,6 +2517,7 @@ FEATURE_TABLES = {
     "multivector": multivector_table,
     "range": range_table,
     "disk": disk_table,
+    "deletes": deletes_table,
 }
 
 
@@ -2473,6 +2528,10 @@ def feature_table() -> list[Workload]:
     if unknown:
         raise ValueError(f"FEATURES names {', '.join(unknown)}; known: "
                          f"{', '.join(FEATURE_TABLES)}")
+    lacking = [f"{f} needs {BFB_LACKS[f]}" for f in FEATURES if f in BFB_LACKS]
+    if lacking:
+        raise ValueError(f"FEATURES: bfb {BFB_COMMIT} cannot send these rows: "
+                         + "; ".join(lacking))
     return [w for f in FEATURES for w in FEATURE_TABLES[f]()]
 
 
@@ -3284,6 +3343,11 @@ def command_for(w: Workload, uri: str, results: Path, common: list[str]) -> list
         cfg.write_text(tests_upload_config(W16_COLLECTION, memory)
                        if w.dataset_tests == "upload" else tests_search_config(W16_COLLECTION))
         return [*base, w.dataset_tests, "--file", str(cfg), *args]
+    if w.feature is not None and w.feature.kind == "delete":
+        # The flag path: an existing collection, nothing created or uploaded.
+        _memory, args = _placement_of(w.args)
+        return [*base, "--collection-name", w.feature.collection,
+                "--skip-create", "--skip-upload", *args]
     if w.feature is not None:
         memory, args = _placement_of(w.args)
         cfg = results / f"{w.id}.{w.feature.kind}.yaml"
@@ -4613,10 +4677,12 @@ def main(argv: list[str]) -> int:
                     unit += f" ({r.rps:.0f} req/s)"
             wall = f"{r.wall_s:.1f}" if r.wall_s is not None else str(r.seconds)
             print(f"    ok in {wall}s  load {r.load_start}%->{r.load_end}%{unit}")
-            if r.upload_s is not None or r.index_wait_s is not None:
+            if r.upload_s is not None or r.delete_s is not None or r.index_wait_s is not None:
                 parts = []
                 if r.upload_s is not None:
                     parts.append(f"upload {r.upload_s:.3f}s")
+                if r.delete_s is not None:
+                    parts.append(f"delete {r.delete_s:.3f}s")
                 if r.index_wait_s is not None:
                     parts.append(f"time-to-green {r.index_wait_s:.3f}s")
                 print(f"    phase {', '.join(parts)}  [bfb's own timings]")

@@ -148,6 +148,12 @@ pub const Config = struct {
     /// Where the graph's links live (`mapGraph`): Qdrant's
     /// `HnswConfig.memory`. A mapped placement maps an unnamed file in `dir`.
     graph_placement: storage.Placement = .pinned,
+    /// Qdrant's vacuum (`OptimizersConfigDiff.deleted_threshold` and
+    /// `vacuum_min_vector_number`, with Qdrant's defaults): rebuild once this
+    /// fraction of a graph of at least that many points has been deleted, and
+    /// leave the deleted points out of it (`vacuumDue`).
+    deleted_threshold: f64 = 0.2,
+    vacuum_min_vector_number: usize = 1000,
     /// Where quantized codes live (`quantized.codesPlacement`): Qdrant's
     /// quantization `memory`. A mapped placement maps an unnamed file in `dir`.
     codes_placement: storage.Placement = .pinned,
@@ -689,6 +695,15 @@ pub const Collection = struct {
     /// overwrites, so without this the graph never rebuilt however far every
     /// point had moved. Reset when a build publishes.
     overwritten_since_build: std.atomic.Value(usize) = .init(0),
+    /// Points the published graph links that have been deleted since: what
+    /// a vacuum would drop (`vacuumDue`). Written under `write_lock`.
+    deleted_since_build: std.atomic.Value(usize) = .init(0),
+    /// Offsets a build left out of its graph (`hnsw.Graph.left_out`): every
+    /// one is a tombstone, and nothing links to it. An upsert of the point
+    /// moves it to a fresh offset at the tail instead of reviving the old one
+    /// in place, where no search would reach it. Never cleared: moving is
+    /// correct for any tombstone, and a reload sets every one (`persist`).
+    unlinked: std.bit_set.Dynamic,
     /// Rows overwritten while a build is running, one bit per offset.
     ///
     /// The builder reads the arena over tens of seconds and publishes at the
@@ -762,6 +777,8 @@ pub const Collection = struct {
         // `row_versions`: the write that needs it has already been accepted.
         var overwrite_log = try std.bit_set.Dynamic.initEmpty(alloc, config.capacity);
         errdefer overwrite_log.deinit(alloc);
+        var unlinked = try std.bit_set.Dynamic.initEmpty(alloc, config.capacity);
+        errdefer unlinked.deinit(alloc);
 
         var payload = try payload_mod.Store.init(alloc, config.capacity);
         errdefer payload.deinit(alloc);
@@ -797,6 +814,7 @@ pub const Collection = struct {
             .payload = payload,
             .row_versions = versions,
             .overwrite_log = overwrite_log,
+            .unlinked = unlinked,
         };
     }
 
@@ -836,6 +854,7 @@ pub const Collection = struct {
         self.id_space.deinit(self.alloc);
         self.deleted.deinit(self.alloc);
         self.overwrite_log.deinit(self.alloc);
+        self.unlinked.deinit(self.alloc);
         self.payload.deinit(self.alloc);
         if (self.sparse) |*sp| sp.deinit();
         if (self.multi) |*m| m.deinit();
@@ -930,10 +949,15 @@ pub const Collection = struct {
         defer self.write_lock.unlock();
         scroll_mod.dropScrollOrder(self);
 
-        const r = self.id_space.reserve(id) catch |e| return switch (e) {
+        var r = self.id_space.reserve(id) catch |e| return switch (e) {
             error.MapFull => Error.MapFull,
             error.CapacityExceeded => Error.CapacityExceeded,
         };
+        // A point a vacuum left out of the graph comes back at the tail, as
+        // Qdrant writes an upserted point to its appendable segment: in place
+        // it would be live and unreachable. The old offset stays a tombstone.
+        const moved = !r.is_new and self.unlinked.isSet(r.offset);
+        if (moved) r = .{ .offset = self.id_space.reserveFresh() catch return Error.CapacityExceeded, .is_new = true };
 
         // §8.3 normalises cosine at ingest so the search path is a plain dot
         // product, but that rule belongs to the *storage type*, not to the
@@ -963,7 +987,7 @@ pub const Collection = struct {
                 error.OutOfMemory => Error.OutOfMemory,
                 else => Error.PayloadRejected,
             };
-            self.id_space.publish(id, r.offset) catch |e| return switch (e) {
+            (if (moved) self.id_space.publishMoved(id, r.offset) else self.id_space.publish(id, r.offset)) catch |e| return switch (e) {
                 error.MapFull => Error.MapFull,
                 error.CapacityExceeded => Error.CapacityExceeded,
             };
@@ -1000,6 +1024,8 @@ pub const Collection = struct {
         if (self.deleted.isSet(r.offset)) {
             self.deleted.unset(r.offset);
             self.deleted_count -= 1;
+            if (r.offset < self.graph_count.load(.acquire) and self.deleted_since_build.load(.acquire) > 0)
+                _ = self.deleted_since_build.fetchSub(1, .release);
         }
 
         // A write that lands while a build is running needs no mark: the
@@ -1060,6 +1086,8 @@ pub const Collection = struct {
         if (self.deleted.isSet(off)) return false;
         self.deleted.set(off);
         self.deleted_count += 1;
+        if (off < self.graph_count.load(.acquire) and !self.unlinked.isSet(off))
+            _ = self.deleted_since_build.fetchAdd(1, .release);
         // BM25's statistics are exact: a deleted point leaves N and df now,
         // not at a rebuild (decisions.md, the deletions gap).
         self.payload.forgetPoint(off);
@@ -2283,6 +2311,9 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         if (mode != .parallel) break :blk 0;
         const old_g = prior orelse break :blk 0;
         if (coll.overwritten_since_build.load(.acquire) != 0) break :blk 0;
+        // A vacuum is a whole rebuild: the copy would keep every tombstone
+        // it links.
+        if (vacuumDue(coll)) break :blk 0;
         if (old_g.count == 0 or old_g.count >= n) break :blk 0;
         if (!std.meta.eql(old_g.params, g.params)) break :blk 0;
         if (old_g.capacity != g.capacity) break :blk 0;
@@ -2293,6 +2324,24 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         "index: extending from {d} rather than rebuilding {d}\n",
         .{ extend_from, n },
     );
+    // The vacuum: every point tombstoned now, in the range this build links,
+    // is left out of the graph (`hnsw.Graph.left_out`). Taken under the
+    // lock so it is one instant's tombstones, and recorded in `unlinked`
+    // before any of them can be upserted again.
+    var left_out = try std.bit_set.Dynamic.initEmpty(coll.alloc, coll.config.capacity);
+    defer left_out.deinit(coll.alloc);
+    {
+        coll.write_lock.lock();
+        defer coll.write_lock.unlock();
+        var it = coll.deleted.iterator(.{});
+        while (it.next()) |off| {
+            if (off >= extend_from and off < n) left_out.set(off);
+        }
+        coll.unlinked.setUnion(left_out);
+    }
+    const left_out_n = left_out.count();
+    g.left_out = &left_out;
+    defer g.left_out = null;
     // §6.7's codes first, and the graph built with them where a code-to-code
     // score exists (`CodeScorer`): findings 68, a quantized collection's graph
     // cost what the fp32 one does (dbpedia W7-upload 275 s against Qdrant's
@@ -2393,6 +2442,16 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // subtracting) is exact here because every writer of this counter holds
     // the lock this thread holds.
     coll.overwritten_since_build.store(moved, .release);
+    // Tombstones this graph links: deleted after the snapshot above, or below
+    // `extend_from` in the copied graph. What the next vacuum would drop.
+    {
+        var linked_dead: usize = 0;
+        var it = coll.deleted.iterator(.{});
+        while (it.next()) |off| {
+            if (off < n) linked_dead += 1;
+        }
+        coll.deleted_since_build.store(linked_dead -| left_out_n, .release);
+    }
 
     // Publish first, *then* ask whether ingest already outran this graph.
     //
@@ -2687,11 +2746,23 @@ pub fn needsRebuild(coll: *const Collection) bool {
     const covered_n = coll.graph_count.load(.acquire);
     if (covered_n == 0) return total > 0;
     std.debug.assert(covered_n <= total);
+    if (vacuumDue(coll)) return true;
     const overwritten = coll.overwritten_since_build.load(.acquire);
     if (total <= covered_n and overwritten == 0) return false;
     const pending: f64 = @floatFromInt(total - covered_n + overwritten);
     const covered: f64 = @floatFromInt(covered_n);
     return pending / covered >= rebuild_ratio;
+}
+
+/// Qdrant's vacuum condition: at least `deleted_threshold` of a graph of at
+/// least `vacuum_min_vector_number` points deleted since it was built. The
+/// rebuild it triggers leaves every tombstone out (`buildIndex`), so a query
+/// no longer walks through them.
+pub fn vacuumDue(coll: *const Collection) bool {
+    const covered = coll.graph_count.load(.acquire);
+    if (covered == 0 or covered < coll.config.vacuum_min_vector_number) return false;
+    const dead: f64 = @floatFromInt(coll.deleted_since_build.load(.acquire));
+    return dead >= coll.config.deleted_threshold * @as(f64, @floatFromInt(covered));
 }
 
 /// Record that points were written.
@@ -4018,6 +4089,96 @@ test "exact:true bypasses the graph even when one exists" {
     const b = brute.finish();
     try testing.expectEqual(b.len, e.len);
     for (e, b) |x, y| try testing.expectEqual(y.id, x.id);
+}
+
+test "a vacuum leaves the deleted points out of the graph, at Qdrant's threshold" {
+    var c = try makeCollection(8, .euclid, 4096);
+    defer c.deinit();
+    var prng = std.Random.DefaultPrng.init(0x7ac);
+    const rnd = prng.random();
+    const n = 2000;
+    try tu.upsertRandom(&c, rnd, 8, 0, n);
+    try buildIndex(&c, .parallel, 2);
+
+    // A tenth deleted: under Qdrant's default 0.2, so no vacuum.
+    for (0..n / 10) |i| _ = c.delete(.{ .num = i * 10 });
+    try testing.expect(!vacuumDue(&c));
+    try testing.expectEqual(Status.green, c.status());
+    // A fifth: due, and the collection is Yellow until it has run.
+    for (0..n / 10) |i| _ = c.delete(.{ .num = i * 10 + 1 });
+    try testing.expect(vacuumDue(&c));
+    try testing.expectEqual(Status.yellow, c.status());
+    try buildIndex(&c, .parallel, 2);
+    try testing.expect(!vacuumDue(&c));
+    try testing.expectEqual(Status.green, c.status());
+    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+
+    // Nothing links a tombstone, and none is the entry point.
+    const g = publishedGraph(&c).?;
+    try testing.expect(!c.deleted.isSet(g.entry_point));
+    for (0..n) |i| {
+        if (c.deleted.isSet(i)) {
+            try testing.expect(c.unlinked.isSet(i));
+            try testing.expectEqual(hnsw.empty_neighbour, g.level0Slice(@intCast(i))[0]);
+        }
+        for (g.level0Slice(@intCast(i))) |nb| {
+            if (nb == hnsw.empty_neighbour) break;
+            try testing.expect(!c.deleted.isSet(nb));
+        }
+    }
+
+    // And every live point is still found: its own vector's top-1.
+    var scratch = try hnsw.Index.Scratch.init(testing.allocator, 4096, 64);
+    defer scratch.deinit(testing.allocator);
+    var buf: [8]f32 = undefined;
+    var hits: usize = 0;
+    var live: usize = 0;
+    for (0..n) |i| {
+        if (c.deleted.isSet(i)) continue;
+        live += 1;
+        var gb: [1]Candidate = undefined;
+        var got = heap.TopK.init(&gb, 1);
+        search(&c, c.space.readInto(@intCast(i), &buf), 64, .approximate, &scratch, &got);
+        if (got.len == 1 and got.items[0].id == i) hits += 1;
+    }
+    try testing.expect(hits * 100 >= live * 99);
+}
+
+test "a point the vacuum left out comes back at the tail; one deleted since, in place" {
+    var c = try makeCollection(8, .euclid, 4096);
+    defer c.deinit();
+    c.config.vacuum_min_vector_number = 10;
+    var prng = std.Random.DefaultPrng.init(0x7ad);
+    const rnd = prng.random();
+    const n = 200;
+    try tu.upsertRandom(&c, rnd, 8, 0, n);
+    try buildIndex(&c, .parallel, 2);
+    for (0..n / 2) |i| _ = c.delete(.{ .num = i });
+    try buildIndex(&c, .parallel, 2); // the vacuum
+    try testing.expect(c.unlinked.isSet(0));
+
+    // Left out: a new offset, the old one stays a tombstone, and it is found.
+    var v = [_]f32{ 9, 9, 9, 9, 9, 9, 9, 9 };
+    try testing.expectEqual(@as(u32, n), try c.upsert(.{ .num = 0 }, &v));
+    try testing.expectEqual(@as(?u32, n), c.id_space.lookup(.{ .num = 0 }));
+    try testing.expect(c.deleted.isSet(0));
+    try testing.expectEqual(@as(usize, n / 2 + 1), c.count());
+    var scratch = try hnsw.Index.Scratch.init(testing.allocator, 4096, 64);
+    defer scratch.deinit(testing.allocator);
+    var gb: [1]Candidate = undefined;
+    var got = heap.TopK.init(&gb, 1);
+    search(&c, &v, 64, .approximate, &scratch, &got);
+    try testing.expectEqual(@as(u32, n), got.items[0].id);
+    // Deleting it again and upserting once more lands it in place: the
+    // tail offset was never left out of a graph.
+    try testing.expect(c.delete(.{ .num = 0 }));
+    try testing.expectEqual(@as(u32, n), try c.upsert(.{ .num = 0 }, &v));
+
+    // Deleted after the vacuum, so still linked: revived in place.
+    try testing.expect(c.delete(.{ .num = n - 1 }));
+    try testing.expectEqual(@as(usize, 1), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(u32, n - 1), try c.upsert(.{ .num = n - 1 }, &v));
+    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
 }
 
 test "deleted points are filtered from graph results without disconnecting it" {

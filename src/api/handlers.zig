@@ -1131,10 +1131,15 @@ fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8, out
     if (dp.ids_raw == null) return err(req, .invalid_argument, "points selector is required");
 
     var it = dp.idIterator();
+    // As an upsert does: a delete that makes a vacuum due must take the
+    // collection out of `.ready`, or the poll that would start the rebuild
+    // (`ensureIndexBuilding`) never does (`core.collection.vacuumDue`).
+    var deleted: usize = 0;
+    defer if (deleted > 0) core.collection.invalidateIndex(coll);
     while (it.next() catch |e| return decodeErr(req, e)) |pid| {
         const external = toExternalId(pid) orelse
             return err(req, .invalid_argument, "malformed point id");
-        _ = coll.delete(external);
+        if (coll.delete(external)) deleted += 1;
     }
     return writeOperationResponse(req, out, coll, if (dp.wait) .completed else .acknowledged);
 }

@@ -120,6 +120,10 @@ pub const Graph = struct {
     ///
     /// Borrowed, not owned, and covers `[from, count)` at its own indices.
     insert_order: ?[]const u32 = null,
+    /// Nodes the build leaves unlinked: the collection's tombstones when the
+    /// build started, which is Qdrant's vacuum (a segment rebuilt without
+    /// its deleted points). Borrowed for the build and cleared after it.
+    left_out: ?*const std.bit_set.Dynamic = null,
 
     entry_point: u32 = empty_neighbour,
     max_level: u8 = 0,
@@ -165,6 +169,13 @@ pub const Graph = struct {
     /// Whether the build filling this graph has been asked to stop.
     pub fn cancelled(self: *const Graph) bool {
         return if (self.cancel) |c| c.load(.acquire) else false;
+    }
+
+    /// Whether a build leaves `node` out: no edges from it, none to it, and
+    /// never the entry point, so no search reaches it (`left_out`).
+    pub fn leavesOut(self: *const Graph, node: u32) bool {
+        const s = self.left_out orelse return false;
+        return node < s.bit_length and s.isSet(node);
     }
 
     /// Take `other`'s nodes, edges and entry point as this graph's starting

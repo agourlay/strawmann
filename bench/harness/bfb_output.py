@@ -98,6 +98,11 @@ def phases_of(results: Path, wid: str) -> dict:
         v = res["upload"].get("duration_secs")
         if isinstance(v, (int, float)):
             out["upload_s"] = round(float(v), 4)
+    # `--delete N` (qdrant/bfb#197): the deletes, before the index wait.
+    if isinstance(res.get("delete"), dict):
+        v = res["delete"].get("duration_secs")
+        if isinstance(v, (int, float)):
+            out["delete_s"] = round(float(v), 4)
     if isinstance(res.get("index"), dict):
         v = res["index"].get("wait_secs")
         if isinstance(v, (int, float)):

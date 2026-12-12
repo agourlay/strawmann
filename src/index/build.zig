@@ -285,10 +285,14 @@ pub const Builder = struct {
 
         for (0..count) |i| {
             if (g.cancelled()) return error.Cancelled;
-            self.insertOne(@intCast(i));
-            self.promoteEntry(@intCast(i));
+            if (!g.leavesOut(@intCast(i))) {
+                self.insertOne(@intCast(i));
+                self.promoteEntry(@intCast(i));
+            }
             g.count = i + 1;
         }
+        // Every node left out: entered at one every search rejects.
+        if (count > 0 and g.entry_point == empty_neighbour) g.entry_point = 0;
     }
 
     fn insertOne(self: *Builder, node: u32) void {
@@ -717,6 +721,8 @@ pub fn extendParallel(
     var locks = try NodeLocks.init(alloc, count);
     defer locks.deinit(alloc);
 
+    // The node the bulk build seeds the graph with; the workers skip it.
+    var seed: u32 = empty_neighbour;
     // Seed the graph with node 0 serially. Every insertion needs an entry
     // point, and racing to create the first one is a special case not worth
     // the concurrency it would buy on one node.
@@ -727,9 +733,23 @@ pub fn extendParallel(
         // links its points in another sequence must seed from the point it
         // links first, or every other insertion descends from a node with no
         // edges yet.
-        const first: u32 = if (graph.insert_order) |o| o[0] else 0;
+        // The first one the build links: a node it leaves out has no edges
+        // to descend from.
+        const first: u32 = for (0..count) |k| {
+            const node: u32 = if (graph.insert_order) |o| o[k] else @intCast(k);
+            if (!graph.leavesOut(node)) break node;
+        } else {
+            // Every node left out: a graph of no edges, entered at a node
+            // every search rejects, so it finds nothing.
+            const any: u32 = if (graph.insert_order) |o| o[0] else 0;
+            graph.entry_point = any;
+            graph.max_level = graph.node_levels[any];
+            graph.count = count;
+            return .{ .threads = threads, .nodes = count };
+        };
         graph.entry_point = first;
         graph.max_level = graph.node_levels[first];
+        seed = first;
     }
     graph.count = count; // neighbours() needs the full range addressable
 
@@ -737,6 +757,7 @@ pub fn extendParallel(
         graph: *Graph,
         scorer: Scorer,
         locks: *NodeLocks,
+        seed: u32,
         next: std.atomic.Value(usize),
         count: usize,
         entry_lock: NodeLocks,
@@ -754,9 +775,11 @@ pub fn extendParallel(
         .graph = graph,
         .scorer = scorer,
         .locks = &locks,
-        // Node 0 is already placed on a bulk build; an extension starts at
-        // the first node the copied graph does not have.
-        .next = .init(if (from == 0) 1 else from),
+        // A bulk build walks the whole order and skips the seed, which is
+        // already placed; an extension starts at the first node the copied
+        // graph does not have.
+        .seed = seed,
+        .next = .init(from),
         .count = count,
         .entry_lock = try NodeLocks.init(alloc, 1),
         .entry = .init((EntrySnapshot{
@@ -785,6 +808,7 @@ pub fn extendParallel(
                 const i = sh.next.fetchAdd(1, .monotonic);
                 if (i >= sh.count) break;
                 const node: u32 = if (sh.graph.insert_order) |o| o[i] else @intCast(i);
+                if (node == sh.seed or sh.graph.leavesOut(node)) continue;
                 b.insertOne(node);
 
                 // Entry point promotion, under its own lock. The unlocked
@@ -1731,7 +1755,8 @@ pub fn repairUnreachable(alloc: std.mem.Allocator, g: *Graph) !usize {
         // legitimately be donated to by an earlier repaired one.
         for (0..n) |i| {
             const orphan: u32 = @intCast(i);
-            if (seen[orphan]) continue;
+            // Unreachable on purpose: the vacuum left it out.
+            if (seen[orphan] or g.leavesOut(orphan)) continue;
 
             // Candidate donors, nearest first: the orphan's own out-neighbours
             // are close to it by construction, so the edge added is a short

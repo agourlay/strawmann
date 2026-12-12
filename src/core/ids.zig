@@ -201,6 +201,28 @@ pub const IdMap = struct {
             i = (i + 1) & self.mask;
         }
     }
+
+    /// `id` now names `offset`: inserted if absent, rebound if present. A
+    /// rebind is one aligned store, so a reader sees the old offset or the
+    /// new one.
+    pub fn put(self: *IdMap, id: ExternalId, offset: u32) void {
+        var i = id.hash() & self.mask;
+        while (true) {
+            const slot = self.slots[i];
+            if (slot == empty_slot) {
+                std.debug.assert(self.count + 1 < self.slots.len);
+                self.keys[i] = id;
+                @atomicStore(u32, &self.slots[i], offset, .release);
+                self.count += 1;
+                return;
+            }
+            if (self.keys[i].eql(id)) {
+                @atomicStore(u32, &self.slots[i], offset, .release);
+                return;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
 };
 
 /// Internal offset → external ID. A flat array, indexed directly.
@@ -283,6 +305,23 @@ pub const IdSpace = struct {
             return Error.CapacityExceeded;
         }
         return .{ .offset = @intCast(n), .is_new = true };
+    }
+
+    /// The next offset, for a known point moving to the tail (a point a
+    /// vacuum left out, upserted again). Published with `publishMoved`.
+    pub fn reserveFresh(self: *IdSpace) Error!u32 {
+        const n = self.next.load(.monotonic);
+        if (n >= self.capacity) return Error.CapacityExceeded;
+        return @intCast(n);
+    }
+
+    /// `publish` for a point that already has an offset: it now names
+    /// `offset`, and its old offset keeps its id in the table, unreachable
+    /// by id.
+    pub fn publishMoved(self: *IdSpace, id: ExternalId, offset: u32) Error!void {
+        self.map.put(id, offset);
+        self.table.set(offset, id);
+        self.next.store(@as(usize, offset) + 1, .release);
     }
 
     /// Make a reserved offset visible, after its row has been written.
@@ -504,4 +543,14 @@ test "clear resets both directions" {
     // And offsets restart from zero.
     const r = try upsertBoth(&sp, .{ .num = 77 });
     try testing.expectEqual(@as(u32, 0), r.offset);
+}
+
+test "put inserts a new id and rebinds a known one" {
+    var map = try IdMap.init(testing.allocator, 16);
+    defer map.deinit(testing.allocator);
+    map.put(.{ .num = 7 }, 3);
+    try testing.expectEqual(@as(?u32, 3), map.get(.{ .num = 7 }));
+    map.put(.{ .num = 7 }, 11);
+    try testing.expectEqual(@as(?u32, 11), map.get(.{ .num = 7 }));
+    try testing.expectEqual(@as(usize, 1), map.count);
 }
