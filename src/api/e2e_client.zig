@@ -634,7 +634,8 @@ pub fn buildCreateCollectionWith(buf: []u8, name: []const u8, dim: u64, distance
     try w.writeStringField(1, name);
     if (opts.m != null or opts.ef_construct != null or opts.full_scan_threshold != null) {
         const hc = try w.beginNested(4, 2);
-        if (opts.m) |m| try w.writeVarintField(1, m);
+        // `optional uint64`: an m of 0 (no graph) is sent, not elided.
+        if (opts.m) |m| try w.writeVarintFieldAlways(1, m);
         if (opts.ef_construct) |ef| try w.writeVarintField(2, ef);
         if (opts.full_scan_threshold) |t| try w.writeVarintFieldAlways(3, t);
         try w.endNested(hc);

@@ -2131,7 +2131,8 @@ const Info = struct {
     size: u64 = 0,
     distance: u64 = 0,
     datatype: u64 = 0,
-    hnsw_m: u64 = 0,
+    /// Null when absent: `optional uint64`, and an m of 0 must arrive as 0.
+    hnsw_m: ?u64 = null,
     hnsw_ef_construct: u64 = 0,
     /// Null when the field was absent: it is `optional uint64`, and a
     /// threshold of 0 must arrive as 0, not as nothing.
@@ -2325,7 +2326,7 @@ test "e2e: top-level hnsw_config and quantization_config take effect, and read b
     try testing.expectEqual(@as(u64, 16), info.size);
     try testing.expectEqual(@as(u64, 3), info.distance);
     try testing.expectEqual(@as(u64, 1), info.datatype); // Float32
-    try testing.expectEqual(@as(u64, 32), info.hnsw_m);
+    try testing.expectEqual(@as(?u64, 32), info.hnsw_m);
     try testing.expectEqual(@as(u64, 64), info.hnsw_ef_construct);
     try testing.expectEqual(@as(u64, 1), info.quant_kind); // scalar
     try testing.expectApproxEqAbs(@as(f32, 0.9), info.quantile, 1e-6);
@@ -5053,6 +5054,21 @@ test "e2e: two concurrent Creates of one name: one result=true, one ALREADY_EXIS
     try testing.expectEqual(@as(usize, 1), oks);
     try testing.expectEqual(@as(usize, 1), exists);
     try testing.expectEqual(winner_dim, h.engine.find("twice").?.config.dim);
+}
+
+test "e2e: a collection created with m 0 reads m 0 back, as Qdrant does" {
+    // The 1211 night read bench18 (m 0) back as `"hnsw_m": null` from
+    // strawmANN and 0 from Qdrant: the field is `optional uint64`, and a
+    // zero was elided on the wire.
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+    const resp = try c.call("/qdrant.Collections/Create", try buildCreateCollectionWith(&req_buf, "nograph", 4, 3, .{ .m = 0 }), &out);
+    try testing.expectEqual(grpc.Status.ok, resp.status);
+    try testing.expectEqual(@as(?u64, 0), (try getInfo(&c, "nograph", &req_buf, &out)).hnsw_m);
 }
 
 test "e2e: below full_scan_threshold a query is answered exactly, as Qdrant 1.19 answers it" {

@@ -565,7 +565,9 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
         // `ef_construct`, which are the two knobs bfb sets and the two that
         // change recall.
         const hc = try w.beginNested(2, 2);
-        try w.writeVarintField(1, coll.config.hnsw_m);
+        // `optional uint64` (collections.proto): an m of 0 is a collection
+        // built without a graph, and Qdrant reads it back as 0, not absent.
+        try w.writeVarintFieldAlways(1, coll.config.hnsw_m);
         try w.writeVarintField(2, coll.config.hnsw_ef_construct);
         // `full_scan_threshold = 3`: the third knob, and the one that decides
         // whether the graph is consulted at all (`fullScanPreferred`).
