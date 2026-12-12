@@ -68,6 +68,10 @@
   `nightrun.py --print-prev DATE DATASET` and `--print-ref`.
 - Launch with a timer, several corpora chained with `;` in one `sh -c`:
   `systemd-run --user --unit=strawmann-night-MMDD --on-calendar='YYYY-MM-DD HH:MM' -p WorkingDirectory=$PWD --setenv=QDRANT_BINARY=... --setenv=BFB=... --setenv=OVERSAMPLING_POLICY=pool /bin/sh -c '/usr/bin/python3 bench/harness/nightrun.py YYYY-MM-DD sift1m; ...'`
+- `nightrun.py --features-only DATE DATASET` runs only the tables `$FEATURES`
+  names (W17 onwards), both engines, under `sm-<family>-feat-MMDD` labels and
+  `night-YYYYMMDD-<dataset>-features/`, with no §8 differ. In a full night they
+  come last, so a night cut short has them on strawmANN only.
 - Each night leaves `bench/results/night-YYYYMMDD-<dataset>/` with
   `night.log`, `fullrun.out` and `analysis.md`. A failed analysis is redone
   with `nightrun.py --analysis-only DATE DATASET`.

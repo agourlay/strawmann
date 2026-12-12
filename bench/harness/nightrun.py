@@ -86,14 +86,18 @@ def child_env() -> dict[str, str]:
     return {**os.environ, "PATH": path}
 
 
-def family(dataset: str) -> str:
-    return FAMILIES.get(dataset, f"{dataset}-perf")
+def family(dataset: str, features_only: bool = False) -> str:
+    """A dataset's label family. A `--features-only` night is its own family
+    (`-perf` becomes `-feat`), so it never becomes the previous pair a full
+    night takes its reference from."""
+    fam = FAMILIES.get(dataset, f"{dataset}-perf")
+    return fam.removesuffix("-perf") + "-feat" if features_only else fam
 
 
-def labels(date: str, dataset: str) -> tuple[str, str]:
+def labels(date: str, dataset: str, features_only: bool = False) -> tuple[str, str]:
     """This night's two labels, `sm-<family>-MMDD` and `qd-<family>-MMDD`."""
     tag = date[5:7] + date[8:10]
-    fam = family(dataset)
+    fam = family(dataset, features_only)
     return f"sm-{fam}-{tag}", f"qd-{fam}-{tag}"
 
 
@@ -134,7 +138,7 @@ def qdrant_provenance(binary: Path) -> str:
     return f"qdrant binary {binary} sha256={digest} commit={commit}{predates}"
 
 
-def night_dir(root: Path, date: str, dataset: str) -> Path:
+def night_dir(root: Path, date: str, dataset: str, features_only: bool = False) -> Path:
     """A run's own directory, by date *and* dataset.
 
     By date alone until 2026-09-27, when a laion-small-clip run on the day of
@@ -142,7 +146,8 @@ def night_dir(root: Path, date: str, dataset: str) -> Path:
     refused, correctly, to share its log. Directories from before keep the
     date-only name.
     """
-    return root / "bench/results" / f"night-{date.replace('-', '')}-{dataset}"
+    tail = "-features" if features_only else ""
+    return root / "bench/results" / f"night-{date.replace('-', '')}-{dataset}{tail}"
 
 
 def qdrant_build_recorded(meta_path: Path) -> str | None:
@@ -295,6 +300,10 @@ def main(argv: list[str], root: Path = ROOT) -> int:
     # 226 minutes of measurement. Redoing it must not need the night again.
     ap.add_argument("--analysis-only", action="store_true",
                     help="redo the analysis of a night that already ran, into its directory")
+    # The feature tables come last in an arm, so a night cut short has them on
+    # strawmANN only (1212). This measures them alone, both engines, in an hour.
+    ap.add_argument("--features-only", action="store_true",
+                    help="run only the tables $FEATURES names, under the <family>-feat labels")
     ap.add_argument("date", help="YYYY-MM-DD, which names the labels and the night directory")
     ap.add_argument("dataset", nargs="?", default="sift1m")
     args = ap.parse_args(argv)
@@ -308,7 +317,7 @@ def main(argv: list[str], root: Path = ROOT) -> int:
         ap.error(f"date {args.date!r}: want YYYY-MM-DD, zero-padded")
 
     import fullrun
-    sm, qd = labels(args.date, args.dataset)
+    sm, qd = labels(args.date, args.dataset, args.features_only)
     pair = fullrun.previous_pair([sm, qd])
     if args.print_prev:
         if pair:
@@ -334,7 +343,7 @@ def main(argv: list[str], root: Path = ROOT) -> int:
     # launch recreated it, so a stray "analysis exited 0" from the dead run
     # landed in the middle of the live one's log. A second run of one dataset
     # on one night needs the first moved aside.
-    night = night_dir(root, args.date, args.dataset)
+    night = night_dir(root, args.date, args.dataset, args.features_only)
     if args.analysis_only:
         if not (night / "night.log").exists():
             print(f"nightrun: no {night / 'night.log'}; --analysis-only reads a night "
@@ -403,7 +412,8 @@ def main(argv: list[str], root: Path = ROOT) -> int:
            "--perf", "--qdrant-binary", str(binary),
            "--wait-for-gate", f"{WAIT_FOR_GATE_MIN:g}",
            "--strawmann-label", sm, "--qdrant-label", qd,
-           *(["--rps-reference", rps_override] if rps_override else [])]
+           *(["--rps-reference", rps_override] if rps_override else []),
+           *(["--features-only"] if args.features_only else [])]
     # The one line an analysis otherwise has to reconstruct from this file.
     log("command: " + shlex.join(cmd))
     out = night / "fullrun.out"

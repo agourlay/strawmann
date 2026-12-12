@@ -3398,6 +3398,13 @@ class NightrunTests(unittest.TestCase):
         self.assertEqual(self.n.labels("2026-10-01", "dbpedia-openai-1m"),
                          ("sm-dbp1m-perf-1001", "qd-dbp1m-perf-1001"))
         self.assertEqual(self.n.family("glove-100"), "glove-100-perf")
+        # A features-only night is its own family and directory, so it is
+        # never a full night's previous pair nor shares its log.
+        self.assertEqual(self.n.labels("2026-12-13", "sift1m", features_only=True),
+                         ("sm-sift-feat-1213", "qd-sift-feat-1213"))
+        self.assertEqual(self.n.family("glove-100", features_only=True), "glove-100-feat")
+        self.assertEqual(self.n.night_dir(Path("/r"), "2026-12-13", "sift1m", True).name,
+                         "night-20261213-sift1m-features")
 
     def test_a_date_that_would_mislabel_the_night_is_refused(self):
         """`labels` slices the string: `2026-12-8` made `sm-sift-perf-128`."""
@@ -3646,6 +3653,14 @@ class NightrunTests(unittest.TestCase):
         log = (self.n.night_dir(self.root, "2026-09-28", "scifact") / "night.log").read_text()
         self.assertIn("rps reference: none needed, scifact's table has no open-loop row", log)
         self.assertNotIn("each engine uses its own saturation", log)
+        # A features-only night forwards the flag, under its own labels.
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(fullrun, "previous_pair", lambda labels: None):
+            self.assertEqual(self.n.main(["--features-only", "2026-09-29", "sift1m"],
+                                         root=self.root), 0)
+        night = self.n.night_dir(self.root, "2026-09-29", "sift1m", features_only=True)
+        out = (night / "fullrun.out").read_text()
+        self.assertIn("--qdrant-label qd-sift-feat-0929 --features-only", out)
 
 
 class OversamplingPolicyTests(unittest.TestCase):
@@ -5619,6 +5634,43 @@ class FeatureTableTests(unittest.TestCase):
         before = self.w.stamp_hash(self.w.harness_stamp())
         with self.features():
             self.assertEqual(self.w.stamp_hash(self.w.harness_stamp()), before)
+
+    def test_features_only_runs_the_feature_groups_and_nothing_else(self):
+        """1212 was stopped after Qdrant's W18, so W19 to W25 had numbers for
+        strawmANN only: the feature tables come last in an arm. A
+        `--features-only` arm is those groups alone, each read back and
+        dropped, with no §4 row and no sweep."""
+        import fullrun
+        calls = []
+
+        def rec(kind):
+            return lambda *a, only=None, names=None, **k: calls.append(
+                (kind, tuple(only or names or ()))) or 0
+
+        with self.features("sparse", "rerank"), \
+                mock.patch.object(fullrun, "FEATURES_ONLY", True), \
+                mock.patch.object(fullrun, "PHASES", []), \
+                mock.patch.object(fullrun, "run_workloads", rec("rows")), \
+                mock.patch.object(fullrun, "run_recall", rec("sweep")), \
+                mock.patch.object(fullrun, "capture_collections", rec("capture")), \
+                mock.patch.object(fullrun, "drop_collections",
+                                  lambda uri, cpus, names: calls.append(("drop", tuple(names)))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            groups = self.w.feature_groups()
+            self.assertEqual(fullrun.measure("http://x", "lbl", "0-3", None), 0)
+            self.assertEqual(fullrun.invocations_per_arm(), len(groups))
+            self.assertEqual(fullrun.planned_rows(), [r for g, _ in groups for r in g])
+        self.assertEqual(len(groups), 2)
+        want = [c for rows, coll in groups
+                for c in (("rows", tuple(rows)), ("capture", (coll,)), ("drop", (coll,)))]
+        self.assertEqual(calls, want)
+
+    def test_features_only_is_refused_where_it_would_run_nothing(self):
+        import fullrun
+        self.assertIsNone(fullrun.features_only_refusal(False, "sift1m", ()))
+        self.assertIsNone(fullrun.features_only_refusal(True, "sift1m", ("rerank",)))
+        self.assertIn("names no table", fullrun.features_only_refusal(True, "sift1m", ()))
+        self.assertIn("text corpus", fullrun.features_only_refusal(True, "scifact", ("rerank",)))
 
     def test_an_unknown_feature_is_refused_not_run_as_nothing(self):
         with self.features("sparse", "nope"), self.assertRaisesRegex(ValueError, "nope"):

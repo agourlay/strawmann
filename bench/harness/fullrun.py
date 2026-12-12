@@ -494,6 +494,8 @@ def iso(stamp: str) -> dt.datetime:
 def planned_rows() -> list[str] | None:
     """The rows a pass will make, which `estimated_minutes` prices. None prices
     each basis arm as it ran."""
+    if FEATURES_ONLY:
+        return [r for group, _ in workloads.feature_groups() for r in group]
     return [w.id for w in workloads.table()]
 
 
@@ -1353,6 +1355,11 @@ def run_workloads(uri: str, label: str, client_cpus: str, storage: str | None,
 #: between the two bounds the confound.
 PLACEMENT = workloads.Placement.cached
 
+#: `--features-only`: each arm runs the `FEATURES` tables and nothing else.
+#: They come last in a full arm, so a night cut short (1212, stopped after
+#: Qdrant's W18) leaves them measured on one engine only.
+FEATURES_ONLY = False
+
 #: Residencies each engine can actually serve, measured rather than assumed.
 #: `preflight_placement` refuses in a second rather than after an hour.
 _SERVES = {
@@ -1917,6 +1924,8 @@ def invocations_per_arm() -> int:
     """How many times `measure` runs `workloads.py` for one arm, each behind
     its own `settle`: the stable rows (in two parts around a dead writer), then
     the mutating rows."""
+    if FEATURES_ONLY:
+        return len(workloads.feature_groups())
     rows = [w.id for w in workloads.table()]
     mutators = mutating_rows()
     groups = workloads.isolated_groups() + workloads.feature_groups()
@@ -1978,11 +1987,39 @@ def measure_text(uri: str, label: str, client_cpus: str, storage: str | None,
     return rc
 
 
+def features_only_refusal(asked: bool, dataset: str, features: tuple[str, ...]) -> str | None:
+    """Why `--features-only` cannot run, or None. A text corpus has no feature
+    tables, and an empty `$FEATURES` would make an arm of nothing."""
+    if not asked:
+        return None
+    if paths.is_text(dataset):
+        return f"{dataset} is a text corpus, and the feature tables are vector rows"
+    if not features:
+        return "$FEATURES names no table, so each arm would run nothing"
+    return None
+
+
+def measure_features(uri: str, label: str, client_cpus: str, storage: str | None,
+                     placement: str | None = None) -> int:
+    """The feature rows, one collection at a time and without a sweep: bfb
+    generates their points, so no ground truth describes them
+    (`workloads.feature_groups`)."""
+    rc = 0
+    for group, coll in workloads.feature_groups():
+        say(f"{label}: {', '.join(group)} in {coll}, then it goes")
+        rc |= run_workloads(uri, label, client_cpus, storage, only=group, placement=placement)
+        capture_collections(uri, label, client_cpus, names=[coll])
+        drop_collections(uri, client_cpus, [coll])
+    return rc
+
+
 def measure(uri: str, label: str, client_cpus: str, storage: str | None,
             placement: str | None = None) -> int:
     """Every row, the recall sweeps, then the rows that would invalidate them."""
     if paths.is_text(DATASET):
         return measure_text(uri, label, client_cpus, storage, placement)
+    if FEATURES_ONLY:
+        return measure_features(uri, label, client_cpus, storage, placement)
     rows = [w.id for w in workloads.table()]
     mutators = mutating_rows()
     groups = workloads.isolated_groups()
@@ -2033,13 +2070,7 @@ def measure(uri: str, label: str, client_cpus: str, storage: str | None,
         capture_collections(uri, label, client_cpus, names=[coll])
         drop_collections(uri, client_cpus, [coll])
 
-    # The feature rows the same way, without a sweep: bfb generates their
-    # points, so no ground truth describes them (`workloads.feature_groups`).
-    for group, coll in features:
-        say(f"{label}: {', '.join(group)} in {coll}, then it goes")
-        rc |= run_workloads(uri, label, client_cpus, storage, only=group, placement=placement)
-        capture_collections(uri, label, client_cpus, names=[coll])
-        drop_collections(uri, client_cpus, [coll])
+    rc |= measure_features(uri, label, client_cpus, storage, placement)
 
     # Only the survivors: the rest were read back before they were dropped,
     # and the merge above keeps all of it in one file.
@@ -2628,6 +2659,9 @@ def main(argv: list[str]) -> int:
                          "strawmANN at its own default instead")
     ap.add_argument("--strawmann-label", default="strawmann")
     ap.add_argument("--qdrant-label", default="qdrant")
+    ap.add_argument("--features-only", action="store_true",
+                    help="each arm runs the tables $FEATURES names and nothing else: "
+                         "no §4 rows, no recall sweeps")
     ap.add_argument("--skip", action="append", default=[],
                     choices=["build", "strawmann", "qdrant", "conformance", "render"],
                     help="phases to leave alone (repeatable)")
@@ -2686,9 +2720,17 @@ def main(argv: list[str]) -> int:
     # Exported as $STRAWMANN_DATA, so `workloads.py` and `recall.py` — which
     # this spawns — read the same root without being passed the flag again.
     paths.use_data_dir(args.data_dir)
-    global RPS_REFERENCE, DATASET, PERF_SET, QDRANT_BINARY, SEGMENT_POLICY
+    global RPS_REFERENCE, DATASET, PERF_SET, QDRANT_BINARY, SEGMENT_POLICY, FEATURES_ONLY
     global OVERSAMPLING_POLICY
     PERF_SET = args.perf
+    if why := features_only_refusal(args.features_only, args.dataset, workloads.FEATURES):
+        print(f"--features-only: {why}", file=sys.stderr)
+        return 2
+    FEATURES_ONLY = args.features_only
+    if FEATURES_ONLY and "conformance" not in args.skip:
+        # The differ licenses the corpus rows, which this run does not make.
+        print("--features-only: no §8 differ, it licenses rows this run does not make")
+        args.skip.append("conformance")
     if args.qdrant_binary:
         QDRANT_BINARY = Path(args.qdrant_binary).expanduser().resolve()
         if not QDRANT_BINARY.exists():
