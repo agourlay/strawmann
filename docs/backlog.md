@@ -262,6 +262,10 @@ Ranked by what a wrong or missing number costs.
   vector corpus. The 20k smoke had strawmANN ahead on the narrow filter and
   level on the wide one; Qdrant answers the wide one from its index too, so
   that row compares the two indexes' intersection.
+- **Run W26 (sample) on a night.** Built 2026-12-13 (decisions.md, "Random
+  samples, as Qdrant answers them"): `FEATURES=sample` on any corpus. A
+  20k smoke at 64 in flight had strawmANN ahead unfiltered and level on
+  the filtered rows.
 - **Run W25 (rerank) on a night.** Built 2026-12-12 (decisions.md, "MMR
   and formula queries, as Qdrant answers them"): `FEATURES=rerank` on any
   vector corpus. MMR costs `candidates x picks` stored-row comparisons, the

@@ -234,6 +234,98 @@ pub fn scrollFiltered(coll: *Collection, start: ?ExternalId, filter: ?hnsw.Index
     return .{ .ids = out[0..n], .next = next };
 }
 
+/// The empty slot of `sampleRandom`'s seen table.
+pub const sample_empty: u32 = std.math.maxInt(u32);
+
+/// Qdrant's `sample: random` (`read_random_filtered`): up to `out.len`
+/// distinct live points `filter` admits, uniformly at random, in no order.
+///
+/// As Qdrant's `iter_random_visible`, offsets are drawn uniformly and a
+/// repeat, a tombstone or a point the filter rejects is drawn again. Under a
+/// selective filter that rarely lands, so once the misses outnumber
+/// `8 * out.len + 64` the remaining slots are filled by one reservoir pass
+/// over every offset, as Qdrant's index path samples its filtered ids: still
+/// uniform over what is left, at the cost of one scan.
+///
+/// `seen` is the caller's scratch: a power of two of at least `2 * out.len`
+/// slots, all `sample_empty` on entry, and left so on return.
+pub fn sampleRandom(coll: *Collection, rng: std.Random, filter: ?hnsw.Index.Filter, seen: []u32, out: []u32) []u32 {
+    std.debug.assert(std.math.isPowerOfTwo(seen.len) and seen.len >= 2 * out.len);
+    const n = coll.id_space.count();
+    if (n == 0 or out.len == 0) return out[0..0];
+    const want = out.len;
+    var k: usize = 0;
+    var misses: usize = 0;
+    const patience = 8 * want + 64;
+    while (k < want and misses < patience) {
+        const off: u32 = @intCast(rng.uintLessThan(usize, n));
+        if (!admitted(coll, filter, off) or !insertSeen(seen, off)) {
+            misses += 1;
+            continue;
+        }
+        out[k] = off;
+        k += 1;
+    }
+    if (k < want) {
+        // Reservoir over the admitted offsets not yet picked: the i-th of
+        // them replaces a random slot with probability `slots / i`.
+        const slots = out[k..want];
+        var filled: usize = 0;
+        var i: usize = 0;
+        for (0..n) |o| {
+            const off: u32 = @intCast(o);
+            if (!admitted(coll, filter, off) or containsSeen(seen, off)) continue;
+            i += 1;
+            if (filled < slots.len) {
+                slots[filled] = off;
+                filled += 1;
+            } else {
+                const j = rng.uintLessThan(usize, i);
+                if (j < slots.len) slots[j] = off;
+            }
+        }
+        k += filled;
+    }
+    for (out[0..k]) |off| clearSeen(seen, off);
+    return out[0..k];
+}
+
+fn admitted(coll: *Collection, filter: ?hnsw.Index.Filter, off: u32) bool {
+    if (coll.deleted.isSet(off)) return false;
+    return if (filter) |f| f.admits(off) else true;
+}
+
+fn seenSlot(seen: []const u32, off: u32) usize {
+    // Fibonacci hashing spreads the dense offsets over the table.
+    return @intCast((@as(u64, off) *% 0x9E3779B97F4A7C15) >> 32 & (seen.len - 1));
+}
+
+/// False when `off` was already there.
+fn insertSeen(seen: []u32, off: u32) bool {
+    var i = seenSlot(seen, off);
+    while (seen[i] != sample_empty) : (i = (i + 1) & (seen.len - 1)) {
+        if (seen[i] == off) return false;
+    }
+    seen[i] = off;
+    return true;
+}
+
+fn containsSeen(seen: []const u32, off: u32) bool {
+    var i = seenSlot(seen, off);
+    while (seen[i] != sample_empty) : (i = (i + 1) & (seen.len - 1)) {
+        if (seen[i] == off) return true;
+    }
+    return false;
+}
+
+/// Empties the table one key at a time. Linear probing cannot delete a key
+/// alone, but every key is cleared before the table is used again, so the
+/// whole run each sat in is emptied too.
+fn clearSeen(seen: []u32, off: u32) void {
+    var i = seenSlot(seen, off);
+    while (seen[i] != sample_empty) : (i = (i + 1) & (seen.len - 1)) seen[i] = sample_empty;
+}
+
 // =========================================================================
 // Tests
 // =========================================================================
@@ -270,4 +362,102 @@ test "a scroll order is retired, not freed, while a page is being read" {
     var page_buf: [16]ExternalId = undefined;
     const page = try scroll(&c, null, &page_buf);
     try testing.expectEqual(@as(usize, 12), page.ids.len);
+}
+
+fn sampleTable() [128]u32 {
+    return @splat(sample_empty);
+}
+
+const EveryTenth = struct {
+    fn pred(_: *const anyopaque, node: u32) bool {
+        return node % 10 == 0;
+    }
+};
+
+const OnlyThree = struct {
+    fn pred(_: *const anyopaque, node: u32) bool {
+        return node == 3 or node == 400 or node == 777;
+    }
+};
+
+test "a random sample is distinct live points, as many as asked, and leaves its table empty" {
+    var c = try makeCollection(4, .dot, 1024);
+    defer c.deinit();
+    var v = [_]f32{ 1, 0, 0, 0 };
+    for (0..1000) |i| _ = try c.upsert(.{ .num = i }, &v);
+    for (0..1000) |i| if (i % 2 == 1) {
+        _ = c.delete(.{ .num = i });
+    };
+    var prng = std.Random.DefaultPrng.init(1);
+    var seen = sampleTable();
+    var out: [64]u32 = undefined;
+    for (0..50) |_| {
+        const got = sampleRandom(&c, prng.random(), null, &seen, &out);
+        try testing.expectEqual(@as(usize, 64), got.len);
+        for (got, 0..) |off, i| {
+            try testing.expect(!c.deleted.isSet(off));
+            for (got[0..i]) |prev| try testing.expect(prev != off);
+        }
+        for (seen) |slot| try testing.expectEqual(sample_empty, slot);
+    }
+}
+
+test "a random sample under a filter takes only what it admits, and all of it when that is fewer than asked" {
+    var c = try makeCollection(4, .dot, 1024);
+    defer c.deinit();
+    var v = [_]f32{ 1, 0, 0, 0 };
+    for (0..1000) |i| _ = try c.upsert(.{ .num = i }, &v);
+    var prng = std.Random.DefaultPrng.init(2);
+    var seen = sampleTable();
+    var out: [32]u32 = undefined;
+
+    const tenth = hnsw.Index.Filter{ .pred = EveryTenth.pred, .ctx = undefined };
+    const got = sampleRandom(&c, prng.random(), tenth, &seen, &out);
+    try testing.expectEqual(@as(usize, 32), got.len);
+    for (got) |off| try testing.expectEqual(@as(u32, 0), off % 10);
+
+    // Three of a thousand: rejection gives up and the reservoir pass finds them.
+    const three = hnsw.Index.Filter{ .pred = OnlyThree.pred, .ctx = undefined };
+    const few = sampleRandom(&c, prng.random(), three, &seen, &out);
+    try testing.expectEqual(@as(usize, 3), few.len);
+    var sorted: [3]u32 = few[0..3].*;
+    std.mem.sort(u32, &sorted, {}, std.sort.asc(u32));
+    try testing.expectEqualSlices(u32, &.{ 3, 400, 777 }, &sorted);
+    for (seen) |slot| try testing.expectEqual(sample_empty, slot);
+
+    // Nothing admitted, or an empty collection: an empty sample.
+    _ = c.delete(.{ .num = 3 });
+    _ = c.delete(.{ .num = 400 });
+    _ = c.delete(.{ .num = 777 });
+    try testing.expectEqual(@as(usize, 0), sampleRandom(&c, prng.random(), three, &seen, &out).len);
+}
+
+test "a random sample is uniform, through rejection and through the reservoir alike" {
+    var c = try makeCollection(4, .dot, 64);
+    defer c.deinit();
+    var v = [_]f32{ 1, 0, 0, 0 };
+    for (0..40) |i| _ = try c.upsert(.{ .num = i }, &v);
+    var prng = std.Random.DefaultPrng.init(3);
+    var seen = sampleTable();
+    var out: [2]u32 = undefined;
+
+    // Unfiltered, two of 40: each point is picked 1/20 of the time.
+    var hits: [40]u32 = @splat(0);
+    const draws = 40_000;
+    for (0..draws) |_| for (sampleRandom(&c, prng.random(), null, &seen, &out)) |off| {
+        hits[off] += 1;
+    };
+    for (hits) |h| try testing.expect(h > 1700 and h < 2300);
+
+    // Three of a thousand admitted, two asked: rejection gives up every
+    // time and the reservoir picks each of the three 2/3 of the time.
+    var big = try makeCollection(4, .dot, 1024);
+    defer big.deinit();
+    for (0..1000) |i| _ = try big.upsert(.{ .num = i }, &v);
+    const three = hnsw.Index.Filter{ .pred = OnlyThree.pred, .ctx = undefined };
+    var picked: [3]u32 = @splat(0);
+    for (0..3000) |_| for (sampleRandom(&big, prng.random(), three, &seen, &out)) |off| {
+        picked[if (off == 3) 0 else if (off == 400) 1 else 2] += 1;
+    };
+    for (picked) |p| try testing.expect(p > 1850 and p < 2150);
 }

@@ -3133,3 +3133,39 @@ The tenth of the ten features put in scope on 2026-12-11.
   formula (score, price, a Gaussian decay, one color), each picking 10 of
   the 100 nearest, at one client and saturating. bfb sends both through
   qdrant/bfb#198.
+
+## Random samples, as Qdrant answers them, decided 2026-12-13
+
+Beyond the ten features of 2026-12-11: the first of three that bfb's
+scroll subcommand and Qdrant's query API reach (sample, then groups, then
+`order_by`).
+
+- **What Qdrant does.** `sample: random` scrolls each segment at random:
+  uniform draws over its visible points, or, under a selective filter,
+  the points the payload index admits and a reservoir sample of them; the
+  segments' picks are merged weighted by their sizes. Every point is
+  scored 1.0, an offset is taken as `limit + offset` picks, and
+  `score_threshold` is ignored (the collection applies it only to fusion).
+  Over prefetch stages, it samples the points the stages returned. A
+  sample type other than `RANDOM` is "invalid sample type value N".
+- **What strawmANN did.** Refused `sample` by name, and answered the
+  `/qdrant.Points/Query` RPC, which bfb's `sample` and `sequential`
+  scroll modes send, as a legacy alias.
+- **What strawmANN does.** `scroll.sampleRandom`: uniform draws over the
+  offsets, kept when live and admitted by the filter, distinct through an
+  open-addressed table in the worker's workspace; after `8 x want + 64`
+  misses (a selective filter) a reservoir pass over every offset fills
+  what is left, so a rare filter still returns all its points. Over
+  prefetch stages, a partial Fisher-Yates draw over the stages' distinct
+  ids. `/qdrant.Points/Query` is answered as a `QueryBatch` of one.
+- **Checked against Qdrant.** At the pin, through qdrant-client, on 2,000
+  points: 68 checks (unfiltered limits 1 to 100, a 10% filter, a filter
+  admitting two points, threshold, offset, payload, prefetch of 5 and 50)
+  hold on both engines, with the same refusal for an unknown sample type.
+  4,000 draws of 5 cover every point on both, at most 22 (strawmANN) and
+  23 (Qdrant) times each.
+- **The harness.** `FEATURES=sample` adds W26: a collection with a keyword
+  `color` of ten, then bfb's scroll subcommand at `mode: sample`
+  unfiltered and filtered on one color, and `mode: sequential` (each walk
+  opened at a sampled point, then paged by id) filtered, all saturating.
+  No recall: a random page has no truth.

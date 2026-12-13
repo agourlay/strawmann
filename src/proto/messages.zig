@@ -1494,6 +1494,8 @@ pub const Query = union(enum) {
     mmr: Mmr,
     /// `formula = 8`, the `Formula` message's bytes (`decodeFormula`).
     formula: []const u8,
+    /// `sample = 7`, `enum Sample { Random = 0; }`: random points, all scored 1.
+    sample,
 
     pub fn decode(r: *Reader) DecodeError!Query {
         // A oneof: the last variant on the wire wins, as protobuf has it.
@@ -1514,7 +1516,11 @@ pub const Query = union(enum) {
                     1 => .dbsf,
                     else => return invalidArgument("unknown fusion"),
                 } } },
-                7 => return unimplemented("sample queries"),
+                // Qdrant: "invalid sample type value {n}".
+                7 => out = switch (try r.varint()) {
+                    0 => .sample,
+                    else => return invalidArgument("invalid sample type value"),
+                },
                 8 => out = .{ .formula = try r.bytes() },
                 9 => {
                     var sub = try r.nested();
@@ -2145,6 +2151,8 @@ pub const ScoredPoint = struct {
 /// RPC boundary."
 pub const QueryBatchResponseWriter = struct {
     w: *Writer,
+    /// `QueryResponse`'s shape: the points at field 1 with no `BatchResult`.
+    flat: bool = false,
 
     pub fn init(w: *Writer) QueryBatchResponseWriter {
         return .{ .w = w };
@@ -2600,24 +2608,31 @@ test "every rejected Query variant names itself" {
         .{ 3, "discover queries" },
         .{ 4, "context queries" },
         .{ 5, "order_by queries" },
-        .{ 7, "sample queries" },
         .{ 11, "relevance feedback queries" },
     };
     var buf: [64]u8 = undefined;
     for (cases) |c| {
         var w = Writer.init(&buf);
-        if (c[0] == 7) {
-            // `sample` is a uint32, not a message.
-            try w.writeVarintFieldAlways(c[0], 3);
-        } else {
-            const n = try w.beginNested(c[0], 2);
-            try w.writeVarintField(1, 1);
-            try w.endNested(n);
-        }
+        const n = try w.beginNested(c[0], 2);
+        try w.writeVarintField(1, 1);
+        try w.endNested(n);
         var r = Reader.init(w.written());
         try testing.expectError(DecodeError.Unimplemented, Query.decode(&r));
         try testing.expectEqualStrings(c[1], unimplemented_detail);
     }
+}
+
+test "sample random decodes, and an unknown sample is refused" {
+    var buf: [16]u8 = undefined;
+    var w = Writer.init(&buf);
+    try w.writeVarintFieldAlways(7, 0);
+    var r = Reader.init(w.written());
+    try testing.expect((try Query.decode(&r)) == .sample);
+
+    var w2 = Writer.init(&buf);
+    try w2.writeVarintFieldAlways(7, 3);
+    var r2 = Reader.init(w2.written());
+    try testing.expectError(DecodeError.InvalidArgument, Query.decode(&r2));
 }
 
 test "a text query decodes its query, and k and b from its BM25 params" {

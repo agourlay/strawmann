@@ -5878,6 +5878,31 @@ class FeatureTableTests(unittest.TestCase):
             self.assertIn("match: keyword_0", cfg)
             self.assertNotIn("mmr", cfg)
 
+    def test_sample_rows_run_bfbs_scroll_subcommand_in_its_sample_and_sequential_modes(self):
+        out = Path(self.tmp.name)
+        with self.features("sample"):
+            t = self.w.by_id()
+            ids = ["W26-upload", "W26", "W26-filtered", "W26-walk"]
+            self.assertEqual(self.w.feature_groups(), [(ids, "bench26")])
+            for wid in ids[1:]:
+                self.assertEqual(t[wid].ratio_policy, self.w.SAMPLE_RATIO_POLICY)
+                # A scroll row is a closed loop, not an upload.
+                self.assertEqual(self.w.load_mode_of(t[wid]), self.w.LoadMode.closed_loop)
+            cmd = [str(a) for a in self.w.command_for(t["W26-upload"], "http://h:6334", out, [])]
+            self.assertEqual(cmd[cmd.index("--file") - 1], "upload")
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn("    - name: color\n      type: keyword\n      source: { type: random, cardinality: 10 }\n", cfg)
+            expected = {
+                "W26": "mode: sample\nrequests:\n  - filters: []\n",
+                "W26-filtered": "mode: sample\nrequests:\n  - filters:\n      - name: color\n",
+                "W26-walk": "mode: sequential\nrequests:\n  - filters:\n      - name: color\n",
+            }
+            for wid, body in expected.items():
+                cmd = [str(a) for a in self.w.command_for(t[wid], "http://h:6334", out, [])]
+                self.assertEqual(cmd[cmd.index("--file") - 1], "scroll")
+                cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+                self.assertTrue(cfg.startswith("collection:\n  name: bench26\n" + body), cfg)
+
     def test_a_feature_the_pinned_bfb_lacks_is_refused_by_name(self):
         with self.features("deletes"), \
                 mock.patch.object(self.w, "BFB_LACKS", {"deletes": "--delete (qdrant/bfb#197)"}), \

@@ -487,7 +487,7 @@ test "e2e: §1 non-goals return UNIMPLEMENTED naming the construct" {
 
     // The legacy single-query spellings are aliases of QueryBatch, not §1
     // non-goals, and the message has to point a client at the right endpoint.
-    for ([_][]const u8{ "/qdrant.Points/Search", "/qdrant.Points/SearchBatch", "/qdrant.Points/Query" }) |path| {
+    for ([_][]const u8{ "/qdrant.Points/Search", "/qdrant.Points/SearchBatch" }) |path| {
         const resp = try c.call(path, &.{}, &out);
         try testing.expectEqual(grpc.Status.unimplemented, resp.status);
         try testing.expect(std.mem.indexOf(u8, resp.message, path[1..]) != null);
@@ -6621,5 +6621,138 @@ test "e2e: multivectors scored by MaxSim, a dense query as a set of one, with Qd
     for ([_]u64{ 2, 4 }) |distance| { // euclid, manhattan
         const resp = try c.call("/qdrant.Collections/Create", try buildCreateMulti(&req_buf, "mv_far", 2, distance), &out);
         try testing.expectEqual(grpc.Status.unimplemented, resp.status);
+    }
+}
+
+fn buildSampleQuery(buf: []u8, name: []const u8, opts: struct {
+    limit: u64,
+    keyword: ?[]const u8 = null,
+    score_threshold: ?f32 = null,
+    /// A nearest-`stage_limit` prefetch stage around this vector.
+    prefetch: ?[]const f32 = null,
+    stage_limit: u64 = 3,
+    sample: u64 = 0,
+    /// A bare `QueryPoints`, for `/qdrant.Points/Query`, not a batch of one.
+    single: bool = false,
+}) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    if (!opts.single) try w.writeStringField(1, name);
+    const qp = if (opts.single) null else try w.beginNested(2, 3);
+    try w.writeStringField(1, name);
+    if (opts.prefetch) |q| {
+        const pf = try w.beginNested(2, 3);
+        const pq = try w.beginNested(2, 3);
+        const nearest = try w.beginNested(1, 3);
+        const dv = try w.beginNested(2, 3);
+        try w.writePackedFloats(1, q);
+        try w.endNested(dv);
+        try w.endNested(nearest);
+        try w.endNested(pq);
+        try w.writeVarintField(7, opts.stage_limit);
+        try w.endNested(pf);
+    }
+    const query = try w.beginNested(3, 2);
+    try w.writeVarintFieldAlways(7, opts.sample);
+    try w.endNested(query);
+    if (opts.keyword) |kw| {
+        const fl = try w.beginNested(5, 2);
+        try writeKeywordCondition(&w, 2, "a", kw);
+        try w.endNested(fl);
+    }
+    if (opts.score_threshold) |th| try w.writeFloatFieldAlways(7, th);
+    try w.writeVarintFieldAlways(8, opts.limit);
+    if (qp) |n| try w.endNested(n);
+    return w.written();
+}
+
+/// A `QueryResponse`'s points: its `result = 1` read as one `BatchResult`,
+/// whose points sit at the same field number.
+fn readQueryResponse(body: []const u8, ids: []u64, scores: []f32) !usize {
+    var buf: [1 << 14]u8 = undefined;
+    var w = wire.Writer.init(&buf);
+    const n = try w.beginNested(1, 3);
+    try w.raw(body);
+    try w.endNested(n);
+    return readFirstBatch(w.written(), ids, scores);
+}
+
+test "e2e: sample random returns distinct points the filter admits, each scored 1, as Qdrant answers it" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+
+    // Euclid, so a score passed through the metric's postprocessing would
+    // not come back as 1.
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "sm", 2, 2), &out);
+    var point_ids: [40]u64 = undefined;
+    var vec_store: [40][2]f32 = undefined;
+    var vecs: [40][]const f32 = undefined;
+    var kws: [40][]const u8 = undefined;
+    var ints: [40]i64 = undefined;
+    for (0..40) |i| {
+        point_ids[i] = i + 1;
+        vec_store[i] = .{ @floatFromInt(i), 0 };
+        vecs[i] = &vec_store[i];
+        kws[i] = if (i % 4 == 0) "red" else "blue";
+        ints[i] = @intCast(i);
+    }
+    {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertWithPayload(&req_buf, "sm", &point_ids, &vecs, &kws, &ints), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    var ids: [64]u64 = undefined;
+    var scores: [64]f32 = undefined;
+    // Unfiltered: as many as asked, distinct, each scored 1 whatever the
+    // threshold says.
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildSampleQuery(&req_buf, "sm", .{ .limit = 15, .score_threshold = 5 }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const n = try readFirstBatch(resp.body, &ids, &scores);
+        try testing.expectEqual(@as(usize, 15), n);
+        for (ids[0..n], scores[0..n], 0..) |id, s, i| {
+            try testing.expectEqual(@as(f32, 1), s);
+            try testing.expect(id >= 1 and id <= 40);
+            for (ids[0..i]) |prev| try testing.expect(prev != id);
+        }
+    }
+    // Filtered to the ten red points, asking for more: all ten.
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildSampleQuery(&req_buf, "sm", .{ .limit = 30, .keyword = "red" }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const n = try readFirstBatch(resp.body, &ids, &scores);
+        try testing.expectEqual(@as(usize, 10), n);
+        std.mem.sort(u64, ids[0..n], {}, std.sort.asc(u64));
+        for (ids[0..n], 0..) |id, i| try testing.expectEqual(@as(u64, 4 * i + 1), id);
+    }
+    // Over a prefetch: two of the three nearest to the origin, ids 1 to 3.
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildSampleQuery(&req_buf, "sm", .{ .limit = 2, .prefetch = &.{ 0, 0 } }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const n = try readFirstBatch(resp.body, &ids, &scores);
+        try testing.expectEqual(@as(usize, 2), n);
+        for (ids[0..n], scores[0..n]) |id, s| {
+            try testing.expect(id >= 1 and id <= 3);
+            try testing.expectEqual(@as(f32, 1), s);
+        }
+        try testing.expect(ids[0] != ids[1]);
+    }
+    // The same through `/qdrant.Points/Query`, bfb's route for a sample.
+    {
+        const resp = try c.call("/qdrant.Points/Query", try buildSampleQuery(&req_buf, "sm", .{ .limit = 30, .keyword = "red", .single = true }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const n = try readQueryResponse(resp.body, &ids, &scores);
+        try testing.expectEqual(@as(usize, 10), n);
+        for (ids[0..n], scores[0..n]) |id, s| {
+            try testing.expectEqual(@as(u64, 1), id % 4);
+            try testing.expectEqual(@as(f32, 1), s);
+        }
+    }
+    // An unknown sample is refused.
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildSampleQuery(&req_buf, "sm", .{ .limit = 2, .sample = 1 }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
     }
 }

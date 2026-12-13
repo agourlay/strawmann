@@ -2105,7 +2105,8 @@ class FeatureSpec:
 
     #: The `FEATURES` name the row belongs to.
     name: str
-    #: `upload` (creates and fills `collection`) or `search`.
+    #: `upload` (creates and fills `collection`), `search`, or `scroll` (bfb's
+    #: scroll subcommand: `body` is its `mode:` line and requests).
     kind: str
     collection: str
     #: The upload config's lines after the dense vector, indented under
@@ -2159,6 +2160,10 @@ def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
 
 def feature_search_config(spec: FeatureSpec) -> str:
     return f"collection:\n  name: {spec.collection}\nrequests:\n{spec.body}"
+
+
+def feature_scroll_config(spec: FeatureSpec) -> str:
+    return f"collection:\n  name: {spec.collection}\n{spec.body}"
 
 
 #: W17's collection and its sparse vector: bfb's zipf generator over a
@@ -2631,6 +2636,45 @@ def rerank_table() -> list[Workload]:
     ]
 
 
+#: W26: random samples (decisions.md, 2026-12-13). Each point carries a
+#: keyword `color` of ten, so a filtered sample keeps about a tenth.
+W26_COLLECTION = "bench26"
+SAMPLE_RATIO_POLICY = "random points (sample: random); no ground truth, no recall join"
+
+
+def sample_table() -> list[Workload]:
+    """W26: `sample: random` pages unfiltered and filtered, and bfb's
+    sequential walk, which opens each walk at a sampled point, all saturating."""
+    coll = W26_COLLECTION
+    upload = FeatureSpec("sample", "upload", coll, (
+        "  fields:\n"
+        "    - name: color\n"
+        "      type: keyword\n"
+        "      source: { type: random, cardinality: 10 }\n"))
+    def scroll(mode: str, filtered: bool) -> FeatureSpec:
+        filters = ("  - filters:\n"
+                   "      - name: color\n"
+                   "        type: keyword\n"
+                   "        source: { type: random, cardinality: 10 }\n") if filtered else "  - filters: []\n"
+        return FeatureSpec("sample", "scroll", coll, f"mode: {mode}\nrequests:\n{filters}")
+
+    def row(wid: str, what: str, spec: FeatureSpec) -> Workload:
+        return Workload(wid, f"sample: {what}",
+                        flags("-n", QUERIES, "--search-limit", 10, *SATURATING_CLIENT),
+                        query_collection=coll, ratio_policy=SAMPLE_RATIO_POLICY,
+                        needs_payload_index=True, feature=spec)
+
+    return [
+        Workload("W26-upload", f"sample: {feature_n():,} points with a keyword of ten, indexed",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        row("W26", "10 random points, saturating", scroll("sample", False)),
+        row("W26-filtered", "10 random points of one color (about 10%), saturating", scroll("sample", True)),
+        row("W26-walk", "sequential pages of one color from a sampled start, saturating",
+            scroll("sequential", True)),
+    ]
+
+
 FEATURE_TABLES = {
     "sparse": sparse_table,
     "tenants": tenants_table,
@@ -2641,6 +2685,7 @@ FEATURE_TABLES = {
     "deletes": deletes_table,
     "text": text_match_table,
     "rerank": rerank_table,
+    "sample": sample_table,
 }
 
 
@@ -3347,7 +3392,7 @@ def load_mode_of(w: Workload) -> LoadMode:
     # does W15: every BM25 search row was filed as an upload.
     if ("--search" in w.args or "--scroll" in w.args or w.dataset_tests == "search"
             or (w.text is not None and w.text.kind == "search")
-            or (w.feature is not None and w.feature.kind == "search")):
+            or (w.feature is not None and w.feature.kind in ("search", "scroll"))):
         return LoadMode.closed_loop
     return LoadMode.upload
 
@@ -3475,6 +3520,7 @@ def command_for(w: Workload, uri: str, results: Path, common: list[str]) -> list
         memory, args = _placement_of(w.args)
         cfg = results / f"{w.id}.{w.feature.kind}.yaml"
         cfg.write_text(feature_upload_config(w.feature, memory) if w.feature.kind == "upload"
+                       else feature_scroll_config(w.feature) if w.feature.kind == "scroll"
                        else feature_search_config(w.feature))
         return [*base, w.feature.kind, "--file", str(cfg), *args]
     if w.query_collection is None:

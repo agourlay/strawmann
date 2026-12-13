@@ -31,6 +31,7 @@ const collections = @import("collections.zig");
 const lock = @import("../lock.zig");
 const index = @import("../index/index.zig");
 const dist = @import("../dist/dist.zig");
+const sysinfo = @import("../sysinfo.zig");
 
 const wire = proto.wire;
 const msg = proto.messages;
@@ -422,6 +423,11 @@ pub const Workspace = struct {
     /// The text query's scoring scratch, created on a worker's first text
     /// query and grown with the collections it serves (`ensureText`).
     text_scratch: ?text_mod.index.SearchScratch = null,
+    /// `ensureSample`'s picks, its seen table (`core.scroll.sampleRandom`)
+    /// and the generator behind both.
+    sample_out: []u32 = &.{},
+    sample_seen: []u32 = &.{},
+    sample_prng: std.Random.DefaultPrng = .init(0),
 
     pub const max_limit = 4096;
     pub const max_ef = 4096;
@@ -500,6 +506,19 @@ pub const Workspace = struct {
         return self.fusion;
     }
 
+    /// A random sample's picks, up to `max_limit`, and its seen table, empty
+    /// between queries. The generator is seeded once per worker.
+    pub fn ensureSample(self: *Workspace, alloc: std.mem.Allocator) !void {
+        if (self.sample_out.len > 0) return;
+        const picks = try alloc.alloc(u32, max_limit);
+        errdefer alloc.free(picks);
+        const seen = try alloc.alloc(u32, 2 * max_limit);
+        @memset(seen, core.scroll.sample_empty);
+        self.sample_out = picks;
+        self.sample_seen = seen;
+        self.sample_prng = std.Random.DefaultPrng.init(sysinfo.monotonicNs() ^ @intFromPtr(self));
+    }
+
     /// The most dimensions one sparse vector may hold here.
     pub const max_sparse_nnz = 1 << 16;
 
@@ -573,6 +592,8 @@ pub const Workspace = struct {
         if (self.sparse_scratch) |*s| s.deinit(alloc);
         alloc.free(self.fusion);
         alloc.free(self.multi);
+        alloc.free(self.sample_out);
+        alloc.free(self.sample_seen);
     }
 };
 
@@ -614,6 +635,7 @@ pub fn handle(ctx_ptr: *anyopaque, req: *const server.Request, out: *server.Resp
         .collections_get => collections.getCollectionInfo(ctx, req, body, out),
         .points_upsert => upsert(ctx, req, body, out),
         .points_query_batch => queryBatch(ctx, req, body, out),
+        .points_query => querySingle(ctx, req, body, out),
         .points_scroll => scroll(ctx, req, body, out),
         .points_set_payload => setPayload(ctx, req, body, out),
         .points_delete => deletePoints(ctx, req, body, out),
@@ -624,7 +646,6 @@ pub fn handle(ctx_ptr: *anyopaque, req: *const server.Request, out: *server.Resp
         .points_get,
         .points_search,
         .points_search_batch,
-        .points_query,
         .unknown,
         => unimplementedRpc(req, path, out),
     };
@@ -725,6 +746,7 @@ pub const Rpc = enum {
             .collections_get,
             .points_upsert,
             .points_query_batch,
+            .points_query,
             .points_scroll,
             .points_set_payload,
             .points_delete,
@@ -738,7 +760,6 @@ pub const Rpc = enum {
 
             .points_search,
             .points_search_batch,
-            .points_query,
             => .legacy_alias,
 
             .unknown => .unlisted,
@@ -1403,6 +1424,31 @@ fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     return ok(req, out.commit(w.pos));
 }
 
+/// `Query`: one `QueryPoints`, answered as a `QueryBatch` of one is, its
+/// points straight in `QueryResponse.result = 1` with no `BatchResult`
+/// around them. bfb sends it for `sample: random` (its scroll's `sample`
+/// mode, and the start of each `sequential` walk).
+fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
+    var r = wire.Reader.init(body);
+    const q = msg.QueryPoints.decode(&r) catch |e| return decodeErr(req, e);
+    const held = ctx.engine.acquire(q.collection_name) orelse
+        return err(req, .not_found, "collection not found");
+    defer held.release();
+    const coll = held.coll;
+    ctx.workspace.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
+        return err(req, .internal, "workspace allocation failed");
+    const want = pageWant(q.limit, q.offset) orelse
+        return err(req, .invalid_argument, "limit + offset exceeds this server's maximum of " ++ max_limit_text);
+    const results = switch (searchOne(ctx, coll, q, want)) {
+        .hits => |hits| hits,
+        .refused => |f| return err(req, f.status, f.message),
+    };
+    var w = wire.Writer.init(out.available());
+    var resp = msg.QueryBatchResponseWriter{ .w = &w, .flat = true };
+    if (encodeOne(coll, q, results, &w, &resp)) |f| return err(req, f.status, f.message);
+    return ok(req, out.commit(w.pos));
+}
+
 /// Why one query of a batch was refused. Qdrant fails a `QueryBatch` as a
 /// whole, so the first refusal is the batch's answer whichever query it was.
 const QueryFailure = struct {
@@ -1459,7 +1505,7 @@ fn runGatheredExact(
                 .dense => |d| d,
                 .none, .id, .sparse, .multi => return null,
             },
-            .text, .fusion, .mmr, .formula => return null,
+            .text, .fusion, .mmr, .formula, .sample => return null,
         };
         if (dense.dim() != coll.config.dim) return null;
         n += 1;
@@ -1555,6 +1601,7 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
         .fusion => return refuse(.invalid_argument, "a fusion query needs prefetch stages to fuse"),
         .mmr => |m| return mmrSearchOne(ctx, coll, q, m, want),
         .formula => return refuse(.invalid_argument, "Validation failed: cannot apply Formula without prefetches"),
+        .sample => return sampleSearchOne(ctx, coll, filter_opt, want),
     };
     if (nearest == .sparse) return sparseSearchOne(ctx, coll, q, nearest.sparse, filter_opt, want);
     // The dense space by its name, or unnamed; Qdrant's message otherwise.
@@ -1810,6 +1857,7 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
     const fusion = switch (query) {
         .fusion => |f| f,
         .formula => |bytes| return formulaSearchOne(ctx, coll, q, bytes, want),
+        .sample => return sampleOverStages(ctx, coll, q, want),
         else => return refuse(.unimplemented, "rescoring prefetched candidates with a vector or text query"),
     };
     const n = q.prefetch_len;
@@ -1889,6 +1937,61 @@ fn runStage(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, i: usize)
         .hits => |h| .{ .hits = .{ .stage = stage, .hits = h } },
         .refused => |r| .{ .refused = r },
     };
+}
+
+/// Qdrant's `sample: random` (`scroll_randomly`): up to `limit + offset`
+/// random live points the filter admits, each scored 1, uniformly
+/// (`core.scroll.sampleRandom`). Qdrant applies no `score_threshold` to it.
+fn sampleSearchOne(ctx: *Context, coll: *core.Collection, filter_opt: ?core.payload.Filter, want: usize) Searched {
+    const ws = &ctx.workspace;
+    ws.ensureSample(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
+    var pred_state: PredicateState = undefined;
+    var pred: ?index.hnsw.Index.Filter = null;
+    if (filter_opt) |*f| pred = preparePredicate(ctx, coll, f, &pred_state).filter;
+    const picks = core.scroll.sampleRandom(coll, ws.sample_prng.random(), pred, ws.sample_seen, ws.sample_out[0..want]);
+    for (picks, ws.results[0..picks.len]) |off, *c| c.* = .{ .id = off, .score = 1 };
+    return .{ .hits = ws.results[0..picks.len] };
+}
+
+/// `sample: random` over prefetch stages: Qdrant samples the points the
+/// stages returned (a scroll filtered to their ids), each once, scored 1.
+fn sampleOverStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) Searched {
+    const ws = &ctx.workspace;
+    ws.ensureSample(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    const buf = ws.ensureFusion(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    var total: usize = 0;
+    for (0..q.prefetch_len) |i| {
+        const run = switch (runStage(ctx, coll, q, i)) {
+            .hits => |h| h,
+            .refused => |r| return .{ .refused = r },
+        };
+        for (run.hits) |c| {
+            buf[total] = c;
+            total += 1;
+        }
+    }
+    const all = buf[0..total];
+    std.mem.sort(index.Candidate, all, {}, struct {
+        fn lt(_: void, a: index.Candidate, b: index.Candidate) bool {
+            return a.id < b.id;
+        }
+    }.lt);
+    var distinct: usize = 0;
+    for (all, 0..) |c, i| {
+        if (i > 0 and c.id == all[i - 1].id) continue;
+        all[distinct] = c;
+        distinct += 1;
+    }
+    // A partial Fisher-Yates shuffle: the first `n` are a uniform sample.
+    const rng = ws.sample_prng.random();
+    const n = @min(want, distinct);
+    for (0..n) |i| {
+        const j = i + rng.uintLessThan(usize, distinct - i);
+        std.mem.swap(index.Candidate, &all[i], &all[j]);
+        ws.results[i] = .{ .id = all[i].id, .score = 1 };
+    }
+    return .{ .hits = ws.results[0..n] };
 }
 
 /// A formula over the points its prefetch stages return
@@ -2111,6 +2214,10 @@ fn isTextQuery(q: msg.QueryPoints) bool {
     return if (q.query) |query| query == .text else false;
 }
 
+fn isSampleQuery(q: msg.QueryPoints) bool {
+    return if (q.query) |query| query == .sample else false;
+}
+
 fn isFusionQuery(q: msg.QueryPoints) bool {
     return if (q.query) |query| query == .fusion or query == .formula else false;
 }
@@ -2124,7 +2231,7 @@ fn isSparseQuery(q: msg.QueryPoints) bool {
 /// The score a client sees: a BM25 sum as computed, larger better, or the
 /// vector metric's postprocessed similarity.
 fn reportedScore(coll: *const core.Collection, q: msg.QueryPoints, internal: f32) f32 {
-    return if (isTextQuery(q) or isSparseQuery(q) or isFusionQuery(q)) internal else coll.config.metric.postprocess(internal);
+    return if (isTextQuery(q) or isSparseQuery(q) or isFusionQuery(q) or isSampleQuery(q)) internal else coll.config.metric.postprocess(internal);
 }
 
 pub fn refuse(status: Status, message: []const u8) Searched {
@@ -2160,13 +2267,14 @@ fn encodeOne(
     }
 
     const overflow = QueryFailure{ .status = .internal, .message = "response buffer overflow" };
-    const batch = resp.beginBatch() catch return overflow;
+    const batch = if (resp.flat) null else resp.beginBatch() catch return overflow;
     // Hoisted out of the loop: `ScoredPoint.encode` copies the text into
     // the response buffer, but the slice must still be live at the moment
     // it is read, so it cannot be scoped to the expression that builds it.
     var uuid_buf: [36]u8 = undefined;
     for (results[start..]) |c| {
-        if (q.score_threshold) |th| {
+        // Qdrant applies none to a sample: every point scores 1.
+        if (q.score_threshold) |th| if (!isSampleQuery(q)) {
             // Threshold applies to the *returned* score, which for Euclid
             // and Manhattan is order-reversed relative to the internal
             // similarity (§8.3). Comparing the wrong one would silently
@@ -2186,7 +2294,7 @@ fn encodeOne(
             else
                 returned > th;
             if (!passes) continue;
-        }
+        };
         const ext = coll.id_space.external(c.id);
         resp.point(.{
             .id = switch (ext) {
@@ -2203,7 +2311,7 @@ fn encodeOne(
             return overflow;
         };
     }
-    resp.endBatch(batch) catch return overflow;
+    if (batch) |b| resp.endBatch(b) catch return overflow;
     return null;
 }
 
