@@ -5903,6 +5903,30 @@ class FeatureTableTests(unittest.TestCase):
                 cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
                 self.assertTrue(cfg.startswith("collection:\n  name: bench26\n" + body), cfg)
 
+    def test_group_rows_send_the_corpus_queries_grouped_by_a_key(self):
+        out = Path(self.tmp.name)
+        with self.features("groups"), mock.patch.object(self.w, "BFB_LACKS", {}):
+            t = self.w.by_id()
+            ids = ["W27-upload", "W27", "W27-sat", "W27-wide"]
+            self.assertEqual(self.w.feature_groups(), [(ids, "bench27")])
+            for wid in ids[1:]:
+                self.assertEqual(t[wid].ratio_policy, self.w.GROUPS_RATIO_POLICY)
+                self.assertTrue(t[wid].needs_payload_index)
+            cmd = [str(a) for a in self.w.command_for(t["W27-upload"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn("    - name: doc\n      type: keyword\n      source: { type: random, cardinality: 1000 }\n", cfg)
+            for wid, groups, line in (("W27-sat", "10", "    group_by: { key: doc, group_size: 3 }\n"),
+                                      ("W27-wide", "5", "    group_by: { key: color, group_size: 10 }\n")):
+                cmd = [str(a) for a in self.w.command_for(t[wid], "http://h:6334", out, [])]
+                self.assertEqual(cmd[cmd.index("--search-limit") + 1], groups)
+                self.assertNotIn("--search-batch-size", cmd)
+                cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+                self.assertIn(f"path: {self.w.corpus_queries()}, strategy: from-start", cfg)
+                self.assertIn(line, cfg)
+        # The pinned bfb has no group_by yet: refused by name.
+        with self.features("groups"), self.assertRaisesRegex(ValueError, "groups needs .*group_by"):
+            self.w.feature_table()
+
     def test_a_feature_the_pinned_bfb_lacks_is_refused_by_name(self):
         with self.features("deletes"), \
                 mock.patch.object(self.w, "BFB_LACKS", {"deletes": "--delete (qdrant/bfb#197)"}), \

@@ -2517,7 +2517,9 @@ def deletes_table() -> list[Workload]:
 
 #: Features whose rows the pinned bfb cannot send, and what it lacks.
 #: Refused by name rather than run into bfb's usage error.
-BFB_LACKS: dict[str, str] = {}
+BFB_LACKS: dict[str, str] = {
+    "groups": "a search config's group_by (bfb branch feat/query-groups, 347ba46)",
+}
 
 
 #: Each feature's rows, by its `FEATURES` name.
@@ -2675,6 +2677,51 @@ def sample_table() -> list[Workload]:
     ]
 
 
+#: W27: groups (decisions.md, 2026-12-13). Each corpus vector carries a
+#: `doc` of a thousand, about a hundred points a document at 100k points as
+#: chunks of documents are, and a `color` of ten.
+W27_COLLECTION = "bench27"
+GROUPS_RATIO_POLICY = "grouped results (QueryGroups); no ground truth, no recall join"
+
+
+def groups_table() -> list[Workload]:
+    """W27: the corpus's queries grouped by a key of a thousand values (10
+    groups of 3) at one client and saturating, and by one of ten (5 groups of
+    10) saturating. bfb sends one `QueryGroups` per query."""
+    coll = W27_COLLECTION
+    upload = FeatureSpec("groups", "upload", coll, (
+        "  fields:\n"
+        "    - name: doc\n"
+        "      type: keyword\n"
+        "      source: { type: random, cardinality: 1000 }\n"
+        "    - name: color\n"
+        "      type: keyword\n"
+        "      source: { type: random, cardinality: 10 }\n"), corpus_vectors=True)
+
+    def search(key: str, size: int) -> FeatureSpec:
+        return FeatureSpec("groups", "search", coll, (
+            "  - kind: dense\n"
+            f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
+            f"    group_by: {{ key: {key}, group_size: {size} }}\n"))
+
+    def row(wid: str, what: str, spec: FeatureSpec, groups: int, client: tuple) -> Workload:
+        return Workload(wid, f"groups: {what}", flags("-n", QUERIES, "--search-limit", groups, *client),
+                        query_collection=coll, ratio_policy=GROUPS_RATIO_POLICY,
+                        needs_payload_index=True, feature=spec)
+
+    by_doc = search("doc", 3)
+    return [
+        Workload("W27-upload", f"groups: {feature_n():,} corpus vectors with a keyword of a "
+                               "thousand and one of ten, indexed",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        row("W27", "10 groups of 3 by a key of 1,000, single client", by_doc, 10, ("-p", 1)),
+        row("W27-sat", "10 groups of 3 by a key of 1,000, saturating", by_doc, 10, SATURATING_CLIENT),
+        row("W27-wide", "5 groups of 10 by a key of 10, saturating", search("color", 10), 5,
+            SATURATING_CLIENT),
+    ]
+
+
 FEATURE_TABLES = {
     "sparse": sparse_table,
     "tenants": tenants_table,
@@ -2686,6 +2733,7 @@ FEATURE_TABLES = {
     "text": text_match_table,
     "rerank": rerank_table,
     "sample": sample_table,
+    "groups": groups_table,
 }
 
 

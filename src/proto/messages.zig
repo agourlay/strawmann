@@ -1589,6 +1589,10 @@ pub const QueryPoints = struct {
     /// Each `PrefetchQuery`'s bytes, borrowed; `prefetchStage` decodes one.
     prefetch: [max_prefetch][]const u8 = @splat(&.{}),
     prefetch_len: usize = 0,
+    /// Each prefetch stage's limit is multiplied by this: a group query
+    /// scales its stages by `group_size` (`increase_limit_for_group`,
+    /// lib/shard/src/grouping/mod.rs), so enough candidates survive.
+    prefetch_limit_scale: u64 = 1,
 
     // VERIFIED against the generated client. The numbers are not contiguous
     // and not in the order the message reads: `filter` is 5 (not 2),
@@ -1687,6 +1691,7 @@ pub const QueryPoints = struct {
             }
         }
         if (out.limit == 0) return invalidArgument("prefetch limit must be at least 1");
+        out.limit *|= self.prefetch_limit_scale;
         return out;
     }
 
@@ -1729,6 +1734,63 @@ fn decodeWithVectorsSelector(r: *Reader) DecodeError!bool {
     }
     return enable;
 }
+
+/// `QueryPointGroups { string collection_name = 1; repeated PrefetchQuery
+/// prefetch = 2; Query query = 3; string using = 4; Filter filter = 5;
+/// SearchParams params = 6; float score_threshold = 7; WithPayloadSelector
+/// with_payload = 8; WithVectorsSelector with_vectors = 9; LookupLocation
+/// lookup_from = 10; uint64 limit = 11; uint64 group_size = 12; string
+/// group_by = 13; ReadConsistency read_consistency = 14; WithLookup
+/// with_lookup = 15; uint64 timeout = 16; ShardKeySelector
+/// shard_key_selector = 17; }` (VERIFIED, points.proto at dee95af44). The
+/// first seven fields are `QueryPoints`'s and land in `query`; its `limit`
+/// is the number of groups.
+pub const QueryPointGroups = struct {
+    query: QueryPoints = .{},
+    group_by: []const u8 = &.{},
+    group_size: u64 = 10,
+
+    pub fn decode(r: *Reader) DecodeError!QueryPointGroups {
+        var out: QueryPointGroups = .{ .query = .{ .limit = 3 } };
+        const q = &out.query;
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => q.collection_name = try r.bytes(),
+                2 => {
+                    if (q.prefetch_len == max_prefetch) return unimplemented("more than 8 prefetch stages");
+                    q.prefetch[q.prefetch_len] = try r.bytes();
+                    q.prefetch_len += 1;
+                },
+                3 => {
+                    var sub = try r.nested();
+                    q.query = try Query.decode(&sub);
+                },
+                4 => q.using = try r.bytes(),
+                5 => q.filter_raw = try r.bytes(),
+                6 => {
+                    var sub = try r.nested();
+                    q.params = try SearchParams.decode(&sub);
+                },
+                7 => q.score_threshold = try r.float(),
+                8 => q.with_payload = try decodeWithPayloadSelector(r),
+                9 => q.with_vectors = try decodeWithVectorsSelector(r),
+                10 => return unimplemented("lookup_from"),
+                11 => q.limit = try r.varint(),
+                12 => out.group_size = try r.varint(),
+                13 => out.group_by = try r.bytes(),
+                15 => return unimplemented("with_lookup"),
+                17 => return unimplemented("sharding (§1 non-goal)"),
+                else => try r.skip(t.wire_type),
+            }
+        }
+        // Qdrant's validation (lib/api/build.rs), in its order.
+        if (out.group_by.len == 0) return invalidArgument("Validation error in body: [group_by: value must have at least 1 character]");
+        if (out.group_size == 0) return invalidArgument("Validation error in body: [group_size: value 0 invalid, must be 1 or larger]");
+        if (q.limit == 0) return invalidArgument("Validation error in body: [limit: value 0 invalid, must be 1 or larger]");
+        return out;
+    }
+};
 
 /// `QueryBatchPoints { string collection_name = 1; repeated QueryPoints query_points = 2;
 ///                     ReadConsistency read_consistency = 3; uint64 timeout = 4; }`

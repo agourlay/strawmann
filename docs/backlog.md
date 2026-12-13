@@ -262,6 +262,15 @@ Ranked by what a wrong or missing number costs.
   vector corpus. The 20k smoke had strawmANN ahead on the narrow filter and
   level on the wide one; Qdrant answers the wide one from its index too, so
   that row compares the two indexes' intersection.
+- **Land bfb's `group_by`, then run W27 (groups).** Built 2026-12-13
+  (decisions.md, "Groups, as Qdrant answers them"): bfb branch
+  `feat/query-groups` (347ba46, on #198) awaits its PR; then repin bfb,
+  drop `groups` from `BFB_LACKS` and run `FEATURES=groups`.
+- **Qdrant: a keyword index on a mixed key changes group results.** Found
+  2026-12-13 by the groups parity check: grouping by a key holding strings
+  and integers, with a keyword index on it, skips nearer points of integer
+  groups that the unindexed collection returns. Reduce to a reproduction
+  and report it.
 - **Run W26 (sample) on a night.** Built 2026-12-13 (decisions.md, "Random
   samples, as Qdrant answers them"): `FEATURES=sample` on any corpus. A
   20k smoke at 64 in flight had strawmANN ahead unfiltered and level on

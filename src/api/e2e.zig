@@ -6624,6 +6624,107 @@ test "e2e: multivectors scored by MaxSim, a dense query as a set of one, with Qd
     }
 }
 
+/// A `QueryPointGroups` for the nearest to `query`.
+fn buildGroupsQuery(buf: []u8, name: []const u8, query: []const f32, opts: struct {
+    group_by: []const u8,
+    limit: u64,
+    group_size: u64,
+    score_threshold: ?f32 = null,
+}) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    const q = try w.beginNested(3, 2);
+    const nearest = try w.beginNested(1, 2);
+    const dv = try w.beginNested(2, 2);
+    try w.writePackedFloats(1, query);
+    try w.endNested(dv);
+    try w.endNested(nearest);
+    try w.endNested(q);
+    if (opts.score_threshold) |th| try w.writeFloatFieldAlways(7, th);
+    try w.writeVarintFieldAlways(11, opts.limit);
+    try w.writeVarintFieldAlways(12, opts.group_size);
+    try w.tag(13, .length_delimited);
+    try w.varint(opts.group_by.len);
+    try w.raw(opts.group_by);
+    return w.written();
+}
+
+/// One group of a `QueryGroupsResponse`: its key as text (`u<n>`, `i<n>`
+/// or `s:<string>`) and its hits' ids.
+const ReadGroup = struct {
+    key: [32]u8 = @splat(0),
+    key_len: usize = 0,
+    ids: [8]u64 = @splat(0),
+    scores: [8]f32 = @splat(0),
+    n: usize = 0,
+
+    fn keyText(self: *const ReadGroup) []const u8 {
+        return self.key[0..self.key_len];
+    }
+};
+
+fn readGroups(body: []const u8, out: []ReadGroup) !usize {
+    var r = wire.Reader.init(body);
+    var n: usize = 0;
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        if (t.field != 1) {
+            try r.skip(t.wire_type);
+            continue;
+        }
+        var result = try r.nested();
+        while (!result.atEnd()) {
+            const gt = try result.tag();
+            if (gt.field != 1) {
+                try result.skip(gt.wire_type);
+                continue;
+            }
+            var group = try result.nested();
+            var g = ReadGroup{};
+            while (!group.atEnd()) {
+                const ft = try group.tag();
+                switch (ft.field) {
+                    1 => {
+                        var id = try group.nested();
+                        while (!id.atEnd()) {
+                            const it = try id.tag();
+                            const text = switch (it.field) {
+                                1 => try std.fmt.bufPrint(&g.key, "u{d}", .{try id.varint()}),
+                                2 => try std.fmt.bufPrint(&g.key, "i{d}", .{@as(i64, @bitCast(try id.varint()))}),
+                                3 => try std.fmt.bufPrint(&g.key, "s:{s}", .{try id.bytes()}),
+                                else => blk: {
+                                    try id.skip(it.wire_type);
+                                    break :blk g.key[0..0];
+                                },
+                            };
+                            g.key_len = text.len;
+                        }
+                    },
+                    2 => {
+                        var sp = try group.nested();
+                        while (!sp.atEnd()) {
+                            const st = try sp.tag();
+                            switch (st.field) {
+                                1 => {
+                                    var idr = try sp.nested();
+                                    g.ids[g.n] = (try msg.PointId.decode(&idr)).num;
+                                },
+                                3 => g.scores[g.n] = try sp.float(),
+                                else => try sp.skip(st.wire_type),
+                            }
+                        }
+                        g.n += 1;
+                    },
+                    else => try group.skip(ft.wire_type),
+                }
+            }
+            out[n] = g;
+            n += 1;
+        }
+    }
+    return n;
+}
+
 fn buildSampleQuery(buf: []u8, name: []const u8, opts: struct {
     limit: u64,
     keyword: ?[]const u8 = null,
@@ -6674,6 +6775,64 @@ fn readQueryResponse(body: []const u8, ids: []u64, scores: []f32) !usize {
     try w.raw(body);
     try w.endNested(n);
     return readFirstBatch(w.written(), ids, scores);
+}
+
+test "e2e: QueryGroups returns the best groups by their nearest point, each its nearest points, as Qdrant answers it" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+
+    // Euclid, point i + 1 at (i, 0): its distance to the origin is i.
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "gr", 2, 2), &out);
+    var point_ids: [40]u64 = undefined;
+    var vec_store: [40][2]f32 = undefined;
+    var vecs: [40][]const f32 = undefined;
+    var kws: [40][]const u8 = undefined;
+    var ints: [40]i64 = undefined;
+    for (0..40) |i| {
+        point_ids[i] = i + 1;
+        vec_store[i] = .{ @floatFromInt(i), 0 };
+        vecs[i] = &vec_store[i];
+        kws[i] = if (i % 4 == 0) "red" else "blue";
+        ints[i] = @as(i64, @intCast(i % 5)) - 2;
+    }
+    {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertWithPayload(&req_buf, "gr", &point_ids, &vecs, &kws, &ints), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    var groups: [8]ReadGroup = undefined;
+    const origin = [_]f32{ 0, 0 };
+    // By keyword: red holds 1, 5, 9; blue 2, 3, 4. Red leads, at distance 0.
+    {
+        const resp = try c.call("/qdrant.Points/QueryGroups", try buildGroupsQuery(&req_buf, "gr", &origin, .{ .group_by = "a", .limit = 2, .group_size = 3 }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(@as(usize, 2), try readGroups(resp.body, &groups));
+        try testing.expectEqualStrings("s:red", groups[0].keyText());
+        try testing.expectEqualSlices(u64, &.{ 1, 5, 9 }, groups[0].ids[0..groups[0].n]);
+        try testing.expectEqualSlices(f32, &.{ 0, 4, 8 }, groups[0].scores[0..groups[0].n]);
+        try testing.expectEqualStrings("s:blue", groups[1].keyText());
+        try testing.expectEqualSlices(u64, &.{ 2, 3, 4 }, groups[1].ids[0..groups[1].n]);
+    }
+    // By integer: i % 5 - 2, negative keys as `integer_value`, the others
+    // as `unsigned_value`; and a threshold under distance 2.5 keeps three
+    // points, so three groups of one.
+    {
+        const resp = try c.call("/qdrant.Points/QueryGroups", try buildGroupsQuery(&req_buf, "gr", &origin, .{ .group_by = "n", .limit = 5, .group_size = 2, .score_threshold = 2.5 }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(@as(usize, 3), try readGroups(resp.body, &groups));
+        for ([_][]const u8{ "i-2", "i-1", "u0" }, 0..) |key, i| {
+            try testing.expectEqualStrings(key, groups[i].keyText());
+            try testing.expectEqualSlices(u64, &.{i + 1}, groups[i].ids[0..groups[i].n]);
+        }
+    }
+    // Qdrant's validation.
+    {
+        const resp = try c.call("/qdrant.Points/QueryGroups", try buildGroupsQuery(&req_buf, "gr", &origin, .{ .group_by = "a", .limit = 2, .group_size = 0 }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+    }
 }
 
 test "e2e: sample random returns distinct points the filter admits, each scored 1, as Qdrant answers it" {

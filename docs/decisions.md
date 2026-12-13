@@ -3169,3 +3169,52 @@ scroll subcommand and Qdrant's query API reach (sample, then groups, then
   unfiltered and filtered on one color, and `mode: sequential` (each walk
   opened at a sampled point, then paged by id) filtered, all saturating.
   No recall: a random page has no truth.
+
+## Groups, as Qdrant answers them, decided 2026-12-13
+
+The second of the three features of 2026-12-13.
+
+- **What Qdrant does.** `QueryGroups` runs the query in rounds
+  (`GroupByDriver`, lib/shard/src/grouping). Each round asks for
+  `limit x group_size` points that carry the key and were not fetched
+  before, every prefetch stage's limit multiplied by `group_size`. At most
+  five rounds collect, skipping points of groups already full (a
+  `Match::Except` per key kind), until the best `limit` groups are full;
+  then at most five fill, asking only for the best groups not yet full (a
+  `Match::Any` per kind, ANDed). A point joins a group for each distinct
+  string or integer key it holds; one with any other key joins none but
+  counts as fetched. The best groups are those whose best hit scores
+  highest, each with its `group_size` best hits. A non-negative integer key
+  is `unsigned_value`, a negative one `integer_value`. `group_by` must not
+  be empty, `limit` and `group_size` at least 1.
+- **What strawmANN did.** Answered `/qdrant.Points/QueryGroups` as
+  unimplemented.
+- **What strawmANN does.** `core/groups.zig` keeps the driver's state and
+  is the round's extra filter, ANDed into every search of the round
+  (`requestPredicate`), stages included. A fill round on a key with a
+  payload index lists its points from the postings of the groups it fills,
+  verified, and hands them to the planner as a selection: evaluating the
+  key at every point a walk visits cost 150 ms a query on a key of a
+  thousand values at 20,000 points, the planner's scan of the listed points
+  under 6 ms. `limit x group_size` is bounded by the page bound (4,096).
+  `lookup_from` and `with_lookup` are refused by name.
+- **Checked against Qdrant.** At the pin, through qdrant-client, on 2,000
+  points per metric (cosine, Euclid, dot) whose key mixes integers,
+  negative integers, strings, lists, doubles, nulls, empty lists and
+  absent keys: 210 exact queries (1 to 30 groups of 1 to 10, a filter, a
+  threshold, payload, a key of 200 values that fills) return the same
+  groups, hits and scores, groups tied on one shared best hit compared as
+  ties; RRF over two stages and a sample have the same shape (each round
+  re-ranks, so many groups lead at the same fused score and Qdrant picks in
+  hash order); the three validation refusals match. The same holds with a
+  keyword index on the 200-value key. With a keyword index on the mixed key
+  Qdrant's own answers change (19 of 225 differ from its unindexed ones,
+  skipping nearer points of integer groups); strawmANN keeps the unindexed
+  answer, since an index should not change a result.
+- **The harness.** `FEATURES=groups` adds W27: the corpus uploaded with a
+  keyword `doc` of a thousand and a `color` of ten, then the corpus's
+  queries as 10 groups of 3 by `doc` at one client and saturating, and 5
+  groups of 10 by `color` saturating. bfb sends `group_by` from a search
+  config through its branch `feat/query-groups` (347ba46), so the rows are
+  refused by name (`BFB_LACKS`) until that lands and the pin moves. A 20k
+  smoke had strawmANN at 1.7x (one client), 2.0x and 1.65x (saturating).

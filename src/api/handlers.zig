@@ -428,6 +428,10 @@ pub const Workspace = struct {
     sample_out: []u32 = &.{},
     sample_seen: []u32 = &.{},
     sample_prng: std.Random.DefaultPrng = .init(0),
+    /// A `QueryGroups` request's state, and its round filter while it runs,
+    /// which every search of the round ANDs in (`requestPredicate`).
+    groups: core.groups.Scratch = .{},
+    group_run: ?*const core.groups.Run = null,
 
     pub const max_limit = 4096;
     pub const max_ef = 4096;
@@ -577,6 +581,7 @@ pub const Workspace = struct {
     }
 
     pub fn deinit(self: *Workspace, alloc: std.mem.Allocator) void {
+        self.groups.deinit(alloc);
         alloc.free(self.query);
         alloc.free(self.results);
         alloc.free(self.scroll_ids);
@@ -636,6 +641,7 @@ pub fn handle(ctx_ptr: *anyopaque, req: *const server.Request, out: *server.Resp
         .points_upsert => upsert(ctx, req, body, out),
         .points_query_batch => queryBatch(ctx, req, body, out),
         .points_query => querySingle(ctx, req, body, out),
+        .points_query_groups => queryGroups(ctx, req, body, out),
         .points_scroll => scroll(ctx, req, body, out),
         .points_set_payload => setPayload(ctx, req, body, out),
         .points_delete => deletePoints(ctx, req, body, out),
@@ -670,6 +676,8 @@ pub const Rpc = enum {
     collections_get,
     points_upsert,
     points_query_batch,
+    /// `QueryPointGroups`: one query's points grouped by a payload key.
+    points_query_groups,
     points_scroll,
     /// §2 phase 2, `--set-payload`.
     points_set_payload,
@@ -723,6 +731,7 @@ pub const Rpc = enum {
             .points_search => .{ .service = "qdrant.Points", .method = "Search" },
             .points_search_batch => .{ .service = "qdrant.Points", .method = "SearchBatch" },
             .points_query => .{ .service = "qdrant.Points", .method = "Query" },
+            .points_query_groups => .{ .service = "qdrant.Points", .method = "QueryGroups" },
             // Not a path; it is what `parse` returns when none matched.
             .unknown => null,
         };
@@ -747,6 +756,7 @@ pub const Rpc = enum {
             .points_upsert,
             .points_query_batch,
             .points_query,
+            .points_query_groups,
             .points_scroll,
             .points_set_payload,
             .points_delete,
@@ -1449,6 +1459,133 @@ fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, out:
     return ok(req, out.commit(w.pos));
 }
 
+/// `QueryGroups`: the query run in rounds by `core.groups.Run`, as Qdrant's
+/// `GroupByDriver` runs it, each round's search with the round's filter
+/// ANDed in, then the best groups encoded as `QueryGroupsResponse {
+/// GroupsResult result = 1; }`, `GroupsResult { repeated PointGroup groups
+/// = 1; }`, `PointGroup { GroupId id = 1; repeated ScoredPoint hits = 2; }`.
+fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
+    var r = wire.Reader.init(body);
+    const qg = msg.QueryPointGroups.decode(&r) catch |e| return decodeErr(req, e);
+    const held = ctx.engine.acquire(qg.query.collection_name) orelse
+        return err(req, .not_found, "collection not found");
+    defer held.release();
+    const coll = held.coll;
+    const ws = &ctx.workspace;
+    ws.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
+        return err(req, .internal, "workspace allocation failed");
+
+    // Each round asks for `groups x group_size` points, which this
+    // engine's result buffers bound as they bound a page.
+    const per_round = qg.query.limit *| qg.group_size;
+    if (per_round > Workspace.max_limit)
+        return err(req, .invalid_argument, "limit x group_size exceeds this server's maximum of " ++ max_limit_text);
+    var steps: [core.payload.max_path_steps]core.payload.PathStep = undefined;
+    const path = core.payload.parsePath(qg.group_by, &steps) catch
+        return err(req, .invalid_argument, "group_by is not a valid JSON path");
+    ws.groups.reset(ctx.engine.alloc, coll.config.capacity) catch
+        return err(req, .internal, "workspace allocation failed");
+
+    var q = qg.query;
+    q.limit = per_round;
+    q.offset = 0;
+    q.prefetch_limit_scale = qg.group_size;
+    const with_payload = q.with_payload;
+    q.with_payload = false;
+    var run = core.groups.Run.init(
+        &ws.groups,
+        ctx.engine.alloc,
+        &coll.payload,
+        .{ .key = path.first, .match = .all_empty },
+        steps[0..path.steps],
+        @intCast(qg.query.limit),
+        @intCast(qg.group_size),
+        if (isSampleQuery(q)) .none else .by_score,
+    );
+    ws.group_run = &run;
+    defer ws.group_run = null;
+    while (run.next() catch return err(req, .internal, "group allocation failed")) {
+        const results = switch (searchOne(ctx, coll, q, per_round)) {
+            .hits => |hits| hits,
+            .refused => |f| return err(req, f.status, f.message),
+        };
+        var returned: usize = 0;
+        for (results) |c| {
+            if (!passesThreshold(coll, q, c.score)) continue;
+            run.add(c.id, c.score) catch return err(req, .internal, "group allocation failed");
+            returned += 1;
+        }
+        run.roundDone(returned);
+    }
+    run.distill();
+
+    var points: usize = 0;
+    var extra: usize = 0;
+    for (0..run.bestCount()) |i| {
+        const hits = run.groupHits(i);
+        points += hits.len;
+        extra += 32 + switch (run.groupKey(i)) {
+            .string => |str| str.len,
+            .integer => 0,
+        };
+        if (with_payload) for (hits) |h| {
+            extra += msg.payloadEncodedBound(coll.payload.get(h.offset));
+        };
+    }
+    var w = wire.Writer.init(out.available());
+    if (!queryBatchFits(w.buf.len, points, extra))
+        return err(req, .resource_exhausted, "QueryGroups response would exceed the response buffer; lower limit or group_size, or raise the server's response_buffer");
+    encodeGroups(coll, q, &run, with_payload, &w) catch
+        return err(req, .internal, "response buffer overflow");
+    return ok(req, out.commit(w.pos));
+}
+
+fn encodeGroups(coll: *core.Collection, q: msg.QueryPoints, run: *const core.groups.Run, with_payload: bool, w: *wire.Writer) wire.Writer.Error!void {
+    const result = try w.beginNested(1, 4);
+    var uuid_buf: [36]u8 = undefined;
+    for (0..run.bestCount()) |i| {
+        const group = try w.beginNested(1, 4);
+        const key = run.groupKey(i);
+        const id = try w.beginNested(1, if (key == .string and key.string.len > 100) 3 else 1);
+        switch (key) {
+            // `GroupId { uint64 unsigned_value = 1; int64 integer_value = 2;
+            // string string_value = 3; }`: a non-negative integer is
+            // Qdrant's `NumberU64`, a negative one `NumberI64`.
+            .integer => |n| if (n >= 0)
+                try w.writeVarintFieldAlways(1, @intCast(n))
+            else
+                try w.writeVarintFieldAlways(2, @bitCast(n)),
+            // Written even when empty: a oneof member set to "" is set.
+            .string => |str| {
+                try w.tag(3, .length_delimited);
+                try w.varint(str.len);
+                try w.raw(str);
+            },
+        }
+        try w.endNested(id);
+        for (run.groupHits(i)) |h| {
+            const ext = coll.id_space.external(h.offset);
+            const p: msg.ScoredPoint = .{
+                .id = switch (ext) {
+                    .num => |v| .{ .num = v },
+                    .uuid => blk: {
+                        ext.formatUuid(&uuid_buf);
+                        break :blk .{ .uuid = &uuid_buf };
+                    },
+                },
+                .score = reportedScore(coll, q, h.score),
+                .version = 0,
+                .payload = if (with_payload) coll.payload.get(h.offset) else &.{},
+            };
+            const n = try w.beginNested(2, if (p.payload.len > 8000) 3 else 2);
+            try p.encode(w);
+            try w.endNested(n);
+        }
+        try w.endNested(group);
+    }
+    try w.endNested(result);
+}
+
 /// Why one query of a batch was refused. Qdrant fails a `QueryBatch` as a
 /// whole, so the first refusal is the batch's answer whichever query it was.
 const QueryFailure = struct {
@@ -1707,8 +1844,7 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
     // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     var pred: ?index.hnsw.Index.Filter = null;
-    if (filter_opt) |*f| {
-        const prepared = preparePredicate(ctx, coll, f, &pred_state);
+    if (requestPredicate(ctx, coll, &filter_opt, &pred_state)) |prepared| {
         pred = prepared.filter;
         if (no_main_graph and prepared.selected == null) exact = true;
         if (prepared.selected) |n| {
@@ -1736,7 +1872,7 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
     // findings 10: concurrent exact scans of a 6 GB arena share no cache
     // lines, so separate requests' queries share one pass instead. Unfiltered
     // only; a filtered exact query scans the ordinary way.
-    if (exact and filter_opt == null and ctx.engine.exact_gather and
+    if (exact and pred == null and ctx.engine.exact_gather and
         core.collection.exact_gather.applies(coll))
     {
         ctx.workspace.ensureGather(ctx.engine.alloc, coll) catch
@@ -1798,7 +1934,7 @@ fn textSearchOne(
     // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     var pred: ?index.hnsw.Index.Filter = null;
-    if (filter_opt) |*f| pred = preparePredicate(ctx, coll, f, &pred_state).filter;
+    if (requestPredicate(ctx, coll, &filter_opt, &pred_state)) |prepared| pred = prepared.filter;
 
     const scratch = ctx.workspace.ensureText(ctx.engine.alloc) catch
         return refuse(.internal, "workspace allocation failed");
@@ -1948,7 +2084,7 @@ fn sampleSearchOne(ctx: *Context, coll: *core.Collection, filter_opt: ?core.payl
     // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     var pred: ?index.hnsw.Index.Filter = null;
-    if (filter_opt) |*f| pred = preparePredicate(ctx, coll, f, &pred_state).filter;
+    if (requestPredicate(ctx, coll, &filter_opt, &pred_state)) |prepared| pred = prepared.filter;
     const picks = core.scroll.sampleRandom(coll, ws.sample_prng.random(), pred, ws.sample_seen, ws.sample_out[0..want]);
     for (picks, ws.results[0..picks.len]) |off, *c| c.* = .{ .id = off, .score = 1 };
     return .{ .hits = ws.results[0..picks.len] };
@@ -2142,7 +2278,7 @@ fn sparseSearchOne(
     // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     var pred: ?index.hnsw.Index.Filter = null;
-    if (filter_opt) |*f| pred = preparePredicate(ctx, coll, f, &pred_state).filter;
+    if (requestPredicate(ctx, coll, &filter_opt, &pred_state)) |prepared| pred = prepared.filter;
 
     ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
     const scratch = ctx.workspace.ensureSparseScratch(ctx.engine.alloc, coll.config.capacity) catch
@@ -2172,7 +2308,58 @@ const PredicateState = struct {
     /// The request's filter with its full-text matches bound to their
     /// fields' tokenizers (`Store.bindText`), when it has any.
     bound: core.payload.Filter,
+    gated: GatedCtx,
 };
+
+/// The request's predicate ANDed with a group query's round filter
+/// (`core.groups.Run.admits`), which `Workspace.group_gate` holds while a
+/// `QueryGroups` runs.
+const GatedCtx = struct {
+    inner: ?index.hnsw.Index.Filter,
+    gate: index.hnsw.Index.Filter,
+
+    fn pred(ctx: *const anyopaque, node: u32) bool {
+        const self: *const GatedCtx = @ptrCast(@alignCast(ctx));
+        if (self.inner) |f| if (!f.admits(node)) return false;
+        return self.gate.admits(node);
+    }
+};
+
+/// The predicate a query's search takes: its filter's, and a group round's
+/// when one is running. Null for neither. Gated, the selection is unknown,
+/// so the planner evaluates rather than scans a bitset.
+fn requestPredicate(ctx: *Context, coll: *core.Collection, filter_opt: *const ?core.payload.Filter, state: *PredicateState) ?Prepared {
+    const base: ?Prepared = if (filter_opt.*) |*f| preparePredicate(ctx, coll, f, state) else null;
+    const run = ctx.workspace.group_run orelse return base;
+    if (run.round_cands) |cands| {
+        // The round's points are listed: those the request's filter admits
+        // become the selection, so the planner sees how few they are.
+        const ws = &ctx.workspace;
+        const bound = coll.id_space.count();
+        const kept = &ws.groups.kept;
+        kept.clearRetainingCapacity();
+        for (cands) |off| {
+            if (off >= bound) continue;
+            if (base) |b| if (!b.filter.admits(off)) continue;
+            kept.appendAssumeCapacity(off);
+        }
+        const words = (bound + 63) / 64;
+        @memset(ws.filter_bits[0..words], 0);
+        for (kept.items) |off| ws.filter_bits[off / 64] |= @as(u64, 1) << @intCast(off % 64);
+        state.bits = .{ .bits = ws.filter_bits, .bound = bound };
+        return .{
+            .filter = .{ .pred = core.payload.BitsCtx.pred, .ctx = &state.bits },
+            .selected = kept.items.len,
+            .bound = bound,
+        };
+    }
+    state.gated = .{ .inner = if (base) |b| b.filter else null, .gate = run.filter() };
+    return .{
+        .filter = .{ .pred = GatedCtx.pred, .ctx = &state.gated },
+        .selected = null,
+        .bound = coll.id_space.count(),
+    };
+}
 
 const Prepared = struct {
     filter: index.hnsw.Index.Filter,
@@ -2234,6 +2421,30 @@ fn reportedScore(coll: *const core.Collection, q: msg.QueryPoints, internal: f32
     return if (isTextQuery(q) or isSparseQuery(q) or isFusionQuery(q) or isSampleQuery(q)) internal else coll.config.metric.postprocess(internal);
 }
 
+/// Whether a candidate passes the query's `score_threshold`. Qdrant
+/// applies none to a sample: every point scores 1.
+///
+/// The threshold applies to the *returned* score, which for Euclid and
+/// Manhattan is order-reversed relative to the internal similarity (§8.3).
+/// Comparing the wrong one would silently invert the filter.
+///
+/// Strict, as Qdrant's is: `Distance::check_threshold` is `score >
+/// threshold` for LargeBetter and `score < threshold` for SmallBetter
+/// (VERIFIED, `lib/segment/src/types.rs`). A point scoring exactly the
+/// threshold is dropped there, and it used to be kept here, so the two
+/// engines disagreed on result count for the same request whenever a score
+/// landed on the threshold, which for `score_threshold: 0` with
+/// integer-valued uint8 dot products is not rare.
+fn passesThreshold(coll: *const core.Collection, q: msg.QueryPoints, internal: f32) bool {
+    const th = q.score_threshold orelse return true;
+    if (isSampleQuery(q)) return true;
+    const returned = reportedScore(coll, q, internal);
+    return if (!isTextQuery(q) and coll.config.metric.postprocessReversesOrder())
+        returned < th
+    else
+        returned > th;
+}
+
 pub fn refuse(status: Status, message: []const u8) Searched {
     return .{ .refused = .{ .status = status, .message = message } };
 }
@@ -2274,27 +2485,7 @@ fn encodeOne(
     var uuid_buf: [36]u8 = undefined;
     for (results[start..]) |c| {
         // Qdrant applies none to a sample: every point scores 1.
-        if (q.score_threshold) |th| if (!isSampleQuery(q)) {
-            // Threshold applies to the *returned* score, which for Euclid
-            // and Manhattan is order-reversed relative to the internal
-            // similarity (§8.3). Comparing the wrong one would silently
-            // invert the filter.
-            //
-            // Strict, as Qdrant's is: `Distance::check_threshold` is
-            // `score > threshold` for LargeBetter and `score < threshold`
-            // for SmallBetter (VERIFIED, `lib/segment/src/types.rs`). A
-            // point scoring exactly the threshold is dropped there, and
-            // it used to be kept here, so the two engines disagreed on
-            // result count for the same request whenever a score landed
-            // on the threshold, which for `score_threshold: 0` with
-            // integer-valued uint8 dot products is not rare.
-            const returned = reportedScore(coll, q, c.score);
-            const passes = if (!isTextQuery(q) and coll.config.metric.postprocessReversesOrder())
-                returned < th
-            else
-                returned > th;
-            if (!passes) continue;
-        };
+        if (!passesThreshold(coll, q, c.score)) continue;
         const ext = coll.id_space.external(c.id);
         resp.point(.{
             .id = switch (ext) {

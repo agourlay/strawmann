@@ -967,6 +967,75 @@ pub fn numberAt(blob: []const u8, c: Condition, rest: []const PathStep) NumberAt
     };
 }
 
+/// One element a group-by path reaches, as Qdrant's `GroupsAggregator`
+/// (lib/shard/src/grouping/aggregator.rs) reads it: each value at the path,
+/// a list's elements each one. A string or an integer is a group key; a
+/// null, and anything else (a double, a bool, a struct, a list in a list),
+/// is not, and the candidate filters' except and any arms tell the two
+/// apart (`check_match`, condition_checker.rs).
+pub const KeyElem = union(enum) { string: []const u8, integer: i64, null, other };
+
+/// Which key kinds a payload index holds (`Store.keyIndexKinds`).
+pub const KeyKinds = struct { strings: bool = false, integers: bool = false };
+
+/// Call `visitor.elem(e)` for every element `c`'s path reaches in `blob`,
+/// until it returns true; true when it did.
+pub fn forEachKeyElem(blob: []const u8, c: Condition, rest: []const PathStep, visitor: anytype) bool {
+    const Visitor = struct {
+        inner: @TypeOf(visitor),
+
+        fn visit(self: *@This(), value: []const u8) bool {
+            const k = valueKind(value) orelse return self.inner.elem(.other);
+            if (k.kind != value_list) return self.inner.elem(keyElem(value));
+            var r = wire.Reader.init(k.body);
+            while (!r.atEnd()) {
+                const t = r.tag() catch return false;
+                if (t.field != 1 or t.wire_type != .length_delimited) {
+                    r.skip(t.wire_type) catch return false;
+                    continue;
+                }
+                const elem = r.bytes() catch return false;
+                const ek = valueKind(elem) orelse return self.inner.elem(.other);
+                if (self.inner.elem(if (ek.kind == value_list) .other else keyElem(elem))) return true;
+            }
+            return false;
+        }
+    };
+    var v = Visitor{ .inner = visitor };
+    return visitPath(blob, c.key, rest, &v);
+}
+
+/// A scalar `Value` as a `KeyElem`; the last kind on the wire wins.
+fn keyElem(value: []const u8) KeyElem {
+    var r = wire.Reader.init(value);
+    var out: KeyElem = .null;
+    while (!r.atEnd()) {
+        const t = r.tag() catch return .other;
+        switch (t.field) {
+            value_integer => out = .{ .integer = @bitCast(r.varint() catch return .other) },
+            value_string => out = .{ .string = r.bytes() catch return .other },
+            value_null => {
+                r.skip(t.wire_type) catch return .other;
+                out = .null;
+            },
+            value_double, value_bool, value_struct, value_list => {
+                r.skip(t.wire_type) catch return .other;
+                out = .other;
+            },
+            else => r.skip(t.wire_type) catch return .other,
+        }
+    }
+    return out;
+}
+
+/// `Condition.is_empty` on `c`'s path: every value it reaches is empty,
+/// none included. Group candidates are the points where it does not hold.
+pub fn allEmptyAt(blob: []const u8, c: Condition, rest: []const PathStep) bool {
+    var empty = c;
+    empty.match = .all_empty;
+    return conditionMatches(blob, empty, rest);
+}
+
 /// A `Value`'s number, an integer read as `f64` (`as_f64`); null for any
 /// other kind.
 pub fn valueNumber(value: []const u8) ?f64 {
@@ -2056,6 +2125,40 @@ pub const Store = struct {
         return null;
     }
 
+    /// Which key kinds an index on the path `first` then `rest` holds: a
+    /// keyword index the strings, an integer index the integers.
+    pub fn keyIndexKinds(self: *const Store, first: []const u8, rest: []const PathStep) KeyKinds {
+        const rw: *RwLock = @constCast(&self.index_lock);
+        rw.lockShared();
+        defer rw.unlockShared();
+        const f = self.fieldAt(first, rest) orelse return .{ .strings = false, .integers = false };
+        return .{ .strings = f.index == .keyword, .integers = f.index == .integer };
+    }
+
+    /// Call `visitor.posting(offset)` for each offset the index on the path
+    /// holds under key `e`. Postings are hints (an overwrite leaves the old
+    /// value's), so the visitor verifies. False when no index of that
+    /// key's kind is on the path.
+    pub fn keyPostings(self: *const Store, first: []const u8, rest: []const PathStep, e: KeyElem, visitor: anytype) bool {
+        const rw: *RwLock = @constCast(&self.index_lock);
+        rw.lockShared();
+        defer rw.unlockShared();
+        const f = self.fieldAt(first, rest) orelse return false;
+        const postings = switch (e) {
+            .string => |str| switch (f.index) {
+                .keyword => |*m| m.getPtr(str),
+                else => return false,
+            },
+            .integer => |n| switch (f.index) {
+                .integer => |*m| m.getPtr(n),
+                else => return false,
+            },
+            .null, .other => return false,
+        } orelse return true;
+        for (postings.list.items) |off| visitor.posting(off);
+        return true;
+    }
+
     /// `CreateFieldIndex`: index `name` as `kind` over the `count` points
     /// stored so far, and every point written from now on. Idempotent for the
     /// same kind; a different kind on an existing name is refused.
@@ -2786,6 +2889,83 @@ test "match_any over a RepeatedStrings and a list-valued field" {
     try testing.expectEqual(@as(usize, 1), sel.count);
     try testing.expect(testBit(&bits, 0));
     try testing.expectEqual(@as(usize, 1), store.select(&f, &bits, 1).?.count);
+}
+
+test "group keys: strings and integers each a key, a list's elements each one, the rest not" {
+    // `{ g: ["x", 7, -3, null, 1.5, ["n"]] }` and `{ e: [] }`.
+    var ebuf: [256]u8 = undefined;
+    var w = wire.Writer.init(&ebuf);
+    try w.writeStringField(entry_key, "g");
+    const val = try w.beginNested(entry_value, 2);
+    const list = try w.beginNested(value_list, 2);
+    {
+        const v = try w.beginNested(1, 1);
+        try w.writeStringField(value_string, "x");
+        try w.endNested(v);
+    }
+    for ([_]i64{ 7, -3 }) |n| {
+        const v = try w.beginNested(1, 1);
+        try w.writeVarintFieldAlways(value_integer, @bitCast(n));
+        try w.endNested(v);
+    }
+    {
+        const v = try w.beginNested(1, 1);
+        try w.writeVarintFieldAlways(value_null, 0);
+        try w.endNested(v);
+    }
+    {
+        const v = try w.beginNested(1, 1);
+        try w.writeDoubleField(value_double, 1.5);
+        try w.endNested(v);
+    }
+    {
+        const v = try w.beginNested(1, 1);
+        const inner = try w.beginNested(value_list, 1);
+        const iv = try w.beginNested(1, 1);
+        try w.writeStringField(value_string, "n");
+        try w.endNested(iv);
+        try w.endNested(inner);
+        try w.endNested(v);
+    }
+    try w.endNested(list);
+    try w.endNested(val);
+    const g = w.written();
+    var ebuf2: [32]u8 = undefined;
+    var w2 = wire.Writer.init(&ebuf2);
+    try w2.writeStringField(entry_key, "e");
+    const val2 = try w2.beginNested(entry_value, 1);
+    const empty = try w2.beginNested(value_list, 1);
+    try w2.endNested(empty);
+    try w2.endNested(val2);
+    var m: [512]u8 = undefined;
+    var store = try Store.init(testing.allocator, 2);
+    defer store.deinit(testing.allocator);
+    try store.set(testing.allocator, 0, mapBytes(&m, &.{ g, w2.written() }), 3);
+    const blob = store.get(0);
+
+    const Collect = struct {
+        got: [8]KeyElem = @splat(.null),
+        n: usize = 0,
+        pub fn elem(self: *@This(), e: KeyElem) bool {
+            self.got[self.n] = e;
+            self.n += 1;
+            return false;
+        }
+    };
+    var c = Collect{};
+    try testing.expect(!forEachKeyElem(blob, .{ .key = "g", .match = .all_empty }, &.{}, &c));
+    try testing.expectEqual(@as(usize, 6), c.n);
+    try testing.expectEqualStrings("x", c.got[0].string);
+    try testing.expectEqual(@as(i64, 7), c.got[1].integer);
+    try testing.expectEqual(@as(i64, -3), c.got[2].integer);
+    try testing.expect(c.got[3] == .null);
+    try testing.expect(c.got[4] == .other);
+    try testing.expect(c.got[5] == .other);
+
+    // An empty list and an absent key are empty; a list with elements is not.
+    try testing.expect(!allEmptyAt(blob, .{ .key = "g", .match = .all_empty }, &.{}));
+    try testing.expect(allEmptyAt(blob, .{ .key = "e", .match = .all_empty }, &.{}));
+    try testing.expect(allEmptyAt(blob, .{ .key = "zzz", .match = .all_empty }, &.{}));
 }
 
 test "the index selects exactly the matching points, whether built before or after the writes" {
