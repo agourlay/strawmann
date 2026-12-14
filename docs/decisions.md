@@ -3215,6 +3215,6 @@ The second of the three features of 2026-12-13.
   keyword `doc` of a thousand and a `color` of ten, then the corpus's
   queries as 10 groups of 3 by `doc` at one client and saturating, and 5
   groups of 10 by `color` saturating. bfb sends `group_by` from a search
-  config through its branch `feat/query-groups` (347ba46), so the rows are
+  config through qdrant/bfb#199 (347ba46, stacked on #198), so the rows are
   refused by name (`BFB_LACKS`) until that lands and the pin moves. A 20k
   smoke had strawmANN at 1.7x (one client), 2.0x and 1.65x (saturating).

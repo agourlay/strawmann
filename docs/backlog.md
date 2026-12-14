@@ -264,7 +264,7 @@ Ranked by what a wrong or missing number costs.
   that row compares the two indexes' intersection.
 - **Land bfb's `group_by`, then run W27 (groups).** Built 2026-12-13
   (decisions.md, "Groups, as Qdrant answers them"): bfb branch
-  `feat/query-groups` (347ba46, on #198) awaits its PR; then repin bfb,
+  qdrant/bfb#199 (347ba46, stacked on #198) awaits review; then repin bfb,
   drop `groups` from `BFB_LACKS` and run `FEATURES=groups`.
 - **Qdrant: a keyword index on a mixed key changes group results.** Found
   2026-12-13 by the groups parity check: grouping by a key holding strings

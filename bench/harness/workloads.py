@@ -2518,7 +2518,7 @@ def deletes_table() -> list[Workload]:
 #: Features whose rows the pinned bfb cannot send, and what it lacks.
 #: Refused by name rather than run into bfb's usage error.
 BFB_LACKS: dict[str, str] = {
-    "groups": "a search config's group_by (bfb branch feat/query-groups, 347ba46)",
+    "groups": "a search config's group_by (qdrant/bfb#199)",
 }
 
 
