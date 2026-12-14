@@ -5577,10 +5577,11 @@ class RunIntoTimeoutTests(unittest.TestCase):
                 # A killed grandchild is reparented and reaped by init; until
                 # then it is a zombie, which counts as gone.
                 # Read once: init can reap it between an `exists` and the
-                # read, which failed CI on 177e176 with FileNotFoundError.
+                # read, which failed CI on 177e176 with FileNotFoundError, or
+                # mid-read, which raises ProcessLookupError.
                 try:
                     state = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     break
                 if state == "Z":
                     break
