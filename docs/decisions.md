@@ -3218,3 +3218,56 @@ The second of the three features of 2026-12-13.
   config through qdrant/bfb#199 (347ba46, stacked on #198), so the rows are
   refused by name (`BFB_LACKS`) until that lands and the pin moves. A 20k
   smoke had strawmANN at 1.7x (one client), 2.0x and 1.65x (saturating).
+
+## Order by, as Qdrant answers it, decided 2026-12-14
+
+The third of the three features of 2026-12-13.
+
+- **What Qdrant does.** An `order_by` (a Scroll's, or a query's) pages the
+  points by a payload field's values (`read_ordered_filtered`,
+  lib/segment/src/segment/read_view/order_by.rs). Only an index that orders
+  serves it: an integer one with its range index, a float or a datetime one
+  (`numeric_view`); any other key is a bad request naming it. Each of a
+  point's values is a row of its own, so a point with two values comes back
+  twice, and equal rows of one point once. Rows run from `start_from`,
+  inclusive, in the direction asked, an integer value reported as `int`, a
+  float one as `float`, a datetime as its microseconds. A filtered order
+  either streams the index checking each point, or reads every point the
+  filter admits and sorts them, whichever its estimate says checks fewer
+  points (`should_pre_filter`). Every point scores 1; a Scroll's `offset`
+  is refused with an order, and its page has no next offset.
+- **What strawmANN did.** Refused both by name as unimplemented.
+- **What strawmANN does.** `core/order.zig`, with the same two plans chosen
+  the same way. The index's entries are hints, so each is checked against
+  the point's payload, which also gives the exact integer the `f64` key
+  stands for. Rows of equal value go by point id in the direction asked:
+  Qdrant orders them by internal offsets no client can see, and its
+  cross-segment merge by `(value, id)`. An order sorts the index's unsorted
+  tail on every read (a range only scans it), which held W28 at 0.6x of
+  Qdrant with 3,600 entries in it; the first order to find a tail of 64
+  merges it under the index's exclusive lock, and the next ones stream the
+  sorted part alone. An order over prefetch stages orders the points they
+  returned. An order in a groups query is refused by name: every point
+  scores 1, so its groups would rank in no order a client could rely on.
+- **Checked against Qdrant.** At the pin, through qdrant-client, on 2,000
+  points with an integer field (lists with repeats, negatives, doubles and
+  strings the integer index skips), a float one (integers, lists) and a
+  datetime one (offsets, fractions, lists, non-dates), all indexed, then
+  overwritten in part (to the same payload and to another) and deleted in
+  part: 288 Scroll and Query pages (both directions, six starts including
+  datetimes, four filters from none to one point in a hundred, limits 1 to
+  300, offsets) give the same rows and values, rows of equal value compared
+  as ties; 12 orders over a prefetch match; the four refusals (no index, a
+  keyword index, an offset, a bad path) match. The check also found a
+  Scroll that does not set `with_payload` answered without payloads, where
+  Qdrant's default is to return them (fixed, a31eea7).
+- **The harness.** `FEATURES=order` adds W28: points with an integer `price`
+  of a million values and a `color` of ten, then Scroll pages of 10 by price
+  ascending and, among one color, descending, both saturating. bfb sends
+  `order_by` from a scroll config through its branch `feat/scroll-order-by`
+  (34fd4cd, on qdrant/bfb#199), so the rows are refused by name
+  (`BFB_LACKS`) until that lands and the pin moves. A 20k smoke had
+  strawmANN level with Qdrant (1.0x to 1.06x).
+- **Not done.** An integer index created with `range: false` still serves
+  an order here, where Qdrant refuses it: the flag is accepted and ignored,
+  and persisting it is not worth an index format change for an error path.

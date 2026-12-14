@@ -266,6 +266,13 @@ Ranked by what a wrong or missing number costs.
   (decisions.md, "Groups, as Qdrant answers them"): bfb branch
   qdrant/bfb#199 (347ba46, stacked on #198) awaits review; then repin bfb,
   drop `groups` from `BFB_LACKS` and run `FEATURES=groups`.
+- **Land bfb's `order_by`, then run W28 (order).** Built 2026-12-14
+  (decisions.md, "Order by, as Qdrant answers it"): bfb branch
+  `feat/scroll-order-by` (34fd4cd, on qdrant/bfb#199) awaits its PR; then
+  repin bfb, drop `order` from `BFB_LACKS` and run `FEATURES=order`.
+- **The scan gate test is flaky.** `the scan gate admits in ticket order
+  and never more than its cap at once` (core/collection.zig) fails about
+  one run in seven on main (6 of 40 at 4c1fb44), `out_of_order` 1.
 - **Qdrant: a keyword index on a mixed key changes group results.** Found
   2026-12-13 by the groups parity check: grouping by a key holding strings
   and integers, with a keyword index on it, skips nearer points of integer

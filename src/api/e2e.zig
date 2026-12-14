@@ -6915,3 +6915,220 @@ test "e2e: sample random returns distinct points the filter admits, each scored 
         try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
     }
 }
+
+fn writeOrderBy(w: *wire.Writer, field: u32, key: []const u8, desc: bool, start: ?i64) !void {
+    const ob = try w.beginNested(field, 2);
+    try w.writeStringField(1, key);
+    if (desc) try w.writeVarintFieldAlways(2, 1);
+    if (start) |s| {
+        const sf = try w.beginNested(3, 2);
+        try w.writeVarintFieldAlways(2, @bitCast(s));
+        try w.endNested(sf);
+    }
+    try w.endNested(ob);
+}
+
+const OrderOpts = struct {
+    key: []const u8 = "n",
+    desc: bool = false,
+    start: ?i64 = null,
+    limit: u64,
+    keyword: ?[]const u8 = null,
+    offset: ?u64 = null,
+    /// Query only: a nearest-`stage_limit` prefetch stage around this vector.
+    prefetch: ?[]const f32 = null,
+    stage_limit: u64 = 3,
+    /// Query only: a bare `QueryPoints`, for `/qdrant.Points/Query`.
+    single: bool = false,
+};
+
+/// `ScrollPoints { collection_name = 1; filter = 2; offset = 3; limit = 4;
+/// order_by = 10; }`.
+fn buildOrderScroll(buf: []u8, name: []const u8, opts: OrderOpts) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, name);
+    if (opts.keyword) |kw| {
+        const fl = try w.beginNested(2, 2);
+        try writeKeywordCondition(&w, 2, "a", kw);
+        try w.endNested(fl);
+    }
+    if (opts.offset) |o| {
+        const pid = try w.beginNested(3, 1);
+        try w.writeVarintFieldAlways(1, o);
+        try w.endNested(pid);
+    }
+    try w.writeVarintField(4, opts.limit);
+    try writeOrderBy(&w, 10, opts.key, opts.desc, opts.start);
+    return w.written();
+}
+
+/// A `QueryPoints` with `query = Query { order_by = 5 }`, batched unless
+/// `single`.
+fn buildOrderQuery(buf: []u8, name: []const u8, opts: OrderOpts) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    if (!opts.single) try w.writeStringField(1, name);
+    const qp = if (opts.single) null else try w.beginNested(2, 3);
+    try w.writeStringField(1, name);
+    if (opts.prefetch) |q| {
+        const pf = try w.beginNested(2, 3);
+        const pq = try w.beginNested(2, 3);
+        const nearest = try w.beginNested(1, 3);
+        const dv = try w.beginNested(2, 3);
+        try w.writePackedFloats(1, q);
+        try w.endNested(dv);
+        try w.endNested(nearest);
+        try w.endNested(pq);
+        try w.writeVarintField(7, opts.stage_limit);
+        try w.endNested(pf);
+    }
+    const query = try w.beginNested(3, 2);
+    try writeOrderBy(&w, 5, opts.key, opts.desc, opts.start);
+    try w.endNested(query);
+    if (opts.keyword) |kw| {
+        const fl = try w.beginNested(5, 2);
+        try writeKeywordCondition(&w, 2, "a", kw);
+        try w.endNested(fl);
+    }
+    try w.writeVarintFieldAlways(8, opts.limit);
+    if (opts.offset) |o| try w.writeVarintField(9, o);
+    if (qp) |n| try w.endNested(n);
+    return w.written();
+}
+
+const OrderedPoint = struct { id: u64 = 0, score: f32 = 0, value: ?i64 = null };
+
+/// The points at `point_field` of `body`, each its id, score and integer
+/// order value at `value_field`: a `ScrollResponse` (2, 6) or a
+/// `QueryResponse` (1, 8). `batched` reads a `QueryBatchResponse`'s first
+/// `BatchResult` instead.
+fn readOrdered(body: []const u8, point_field: u32, value_field: u32, batched: bool, out: []OrderedPoint) !usize {
+    var r = wire.Reader.init(body);
+    if (batched) {
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            if (t.field == 1) {
+                r = try r.nested();
+                break;
+            }
+            try r.skip(t.wire_type);
+        }
+    }
+    var n: usize = 0;
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        if (t.field != point_field or t.wire_type != .length_delimited) {
+            try r.skip(t.wire_type);
+            continue;
+        }
+        var p = try r.nested();
+        var got = OrderedPoint{};
+        while (!p.atEnd()) {
+            const pt = try p.tag();
+            if (pt.field == 1) {
+                var id = try p.nested();
+                while (!id.atEnd()) {
+                    const it = try id.tag();
+                    if (it.field == 1) got.id = try id.varint() else try id.skip(it.wire_type);
+                }
+            } else if (pt.field == 3 and point_field == 1 and pt.wire_type == .fixed32) {
+                got.score = try p.float();
+            } else if (pt.field == value_field) {
+                var v = try p.nested();
+                while (!v.atEnd()) {
+                    const vt = try v.tag();
+                    if (vt.field == 1) got.value = @bitCast(try v.varint()) else try v.skip(vt.wire_type);
+                }
+            } else try p.skip(pt.wire_type);
+        }
+        if (n < out.len) out[n] = got;
+        n += 1;
+    }
+    return n;
+}
+
+fn expectOrdered(got: []const OrderedPoint, want: []const [2]i64) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try testing.expectEqual(@as(u64, @intCast(w[0])), g.id);
+        try testing.expectEqual(@as(?i64, w[1]), g.value);
+    }
+}
+
+test "e2e: order_by pages a field's values through Scroll and Query, as Qdrant answers it" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+
+    // Euclid; point i + 1 at (i, 0), `n` = i % 7, red every fourth.
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "ob", 2, 2), &out);
+    var point_ids: [40]u64 = undefined;
+    var vec_store: [40][2]f32 = undefined;
+    var vecs: [40][]const f32 = undefined;
+    var kws: [40][]const u8 = undefined;
+    var ints: [40]i64 = undefined;
+    for (0..40) |i| {
+        point_ids[i] = i + 1;
+        vec_store[i] = .{ @floatFromInt(i), 0 };
+        vecs[i] = &vec_store[i];
+        kws[i] = if (i % 4 == 0) "red" else "blue";
+        ints[i] = @intCast(i % 7);
+    }
+    {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertWithPayload(&req_buf, "ob", &point_ids, &vecs, &kws, &ints), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    // No index that orders on `n` yet: Qdrant's bad request.
+    {
+        const resp = try c.call("/qdrant.Points/Scroll", try buildOrderScroll(&req_buf, "ob", .{ .limit = 3 }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        try testing.expect(std.mem.startsWith(u8, resp.message, "No range index for `order_by` key: `n`."));
+    }
+    // `FieldType` Integer = 1 on `n`, and Keyword = 0 on `a`, which orders nothing.
+    _ = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "ob", "n", 1), &out);
+    _ = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "ob", "a", 0), &out);
+    var pts: [64]OrderedPoint = undefined;
+    // Ascending: the zeros (ids 1, 8, 15, 22, 29, 36) by id, then a one.
+    {
+        const resp = try c.call("/qdrant.Points/Scroll", try buildOrderScroll(&req_buf, "ob", .{ .limit = 7 }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const n = try readOrdered(resp.body, 2, 6, false, &pts);
+        try expectOrdered(pts[0..n], &.{ .{ 1, 0 }, .{ 8, 0 }, .{ 15, 0 }, .{ 22, 0 }, .{ 29, 0 }, .{ 36, 0 }, .{ 2, 1 } });
+    }
+    // Descending from 5, red only: red ids are 4k + 1, n = 4k % 7, so 13
+    // (5), 33 and 5 (4, descending by id), 25 (3).
+    {
+        const resp = try c.call("/qdrant.Points/Scroll", try buildOrderScroll(&req_buf, "ob", .{ .limit = 4, .desc = true, .start = 5, .keyword = "red" }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const n = try readOrdered(resp.body, 2, 6, false, &pts);
+        try expectOrdered(pts[0..n], &.{ .{ 13, 5 }, .{ 33, 4 }, .{ 5, 4 }, .{ 25, 3 } });
+    }
+    // An offset with an order is Qdrant's bad request; a keyword field orders nothing.
+    {
+        const resp = try c.call("/qdrant.Points/Scroll", try buildOrderScroll(&req_buf, "ob", .{ .limit = 3, .offset = 4 }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        try testing.expect(std.mem.startsWith(u8, resp.message, "Cannot use an `offset` when using `order_by`."));
+        const kw = try c.call("/qdrant.Points/Scroll", try buildOrderScroll(&req_buf, "ob", .{ .limit = 3, .key = "a" }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, kw.status);
+    }
+    // QueryBatch: each point scored 1 with its order value, the offset skipped.
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildOrderQuery(&req_buf, "ob", .{ .limit = 3, .offset = 5, .desc = true }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const n = try readOrdered(resp.body, 1, 8, true, &pts);
+        // Sixes are ids 35, 28, 21, 14, 7 descending, then the fives 34, 27, 20.
+        try expectOrdered(pts[0..n], &.{ .{ 34, 5 }, .{ 27, 5 }, .{ 20, 5 } });
+        for (pts[0..n]) |p| try testing.expectEqual(@as(f32, 1), p.score);
+    }
+    // Over a prefetch, through `/qdrant.Points/Query`: the five nearest the
+    // origin (ids 1 to 5, n 0 to 4) by n descending.
+    {
+        const origin = [_]f32{ 0, 0 };
+        const resp = try c.call("/qdrant.Points/Query", try buildOrderQuery(&req_buf, "ob", .{ .limit = 2, .desc = true, .prefetch = &origin, .stage_limit = 5, .single = true }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const n = try readOrdered(resp.body, 1, 8, false, &pts);
+        try expectOrdered(pts[0..n], &.{ .{ 5, 4 }, .{ 4, 3 } });
+    }
+}

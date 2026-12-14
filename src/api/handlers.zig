@@ -432,6 +432,10 @@ pub const Workspace = struct {
     /// which every search of the round ANDs in (`requestPredicate`).
     groups: core.groups.Scratch = .{},
     group_run: ?*const core.groups.Run = null,
+    /// An `order_by`'s rows, and the value of each result it answered
+    /// (`ensureOrder`), read by `encodeOne` beside `results`.
+    order: core.order.Scratch = .{},
+    order_values: []core.payload.OrderValue = &.{},
 
     pub const max_limit = 4096;
     pub const max_ef = 4096;
@@ -523,6 +527,11 @@ pub const Workspace = struct {
         self.sample_prng = std.Random.DefaultPrng.init(sysinfo.monotonicNs() ^ @intFromPtr(self));
     }
 
+    /// The order value of each of `results`, for an `order_by` query.
+    pub fn ensureOrder(self: *Workspace, alloc: std.mem.Allocator) !void {
+        if (self.order_values.len == 0) self.order_values = try alloc.alloc(core.payload.OrderValue, max_limit);
+    }
+
     /// The most dimensions one sparse vector may hold here.
     pub const max_sparse_nnz = 1 << 16;
 
@@ -599,6 +608,8 @@ pub const Workspace = struct {
         alloc.free(self.multi);
         alloc.free(self.sample_out);
         alloc.free(self.sample_seen);
+        self.order.deinit(alloc);
+        alloc.free(self.order_values);
     }
 };
 
@@ -1241,8 +1252,8 @@ fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: *ser
     // page with the vectors field simply absent would read as "these points
     // have no vectors", which is a different and wrong answer.
     if (sp.with_vectors) return err(req, .unimplemented, "vector retrieval in results (phase 2)");
-    if (sp.has_order_by) return err(req, .unimplemented, "order_by over payload values");
     if (sp.has_shard_key) return err(req, .unimplemented, "sharding (§1 non-goal)");
+    if (sp.order_by) |ob| return scrollOrdered(ctx, req, coll, sp, ob, out);
 
     const start: ?core.ExternalId = if (sp.offset) |o| toExternalId(o) orelse
         return err(req, .invalid_argument, "malformed point id in offset") else null;
@@ -1291,6 +1302,184 @@ fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: *ser
     var completion = ok(req, out.commit(w.pos));
     completion.time_field = 3;
     return completion;
+}
+
+/// A scroll page by `order_by`: the rows `orderedRows` answers, each with
+/// its order value, and no next page (Qdrant pages an order by its
+/// `start_from` and a filter instead).
+fn scrollOrdered(ctx: *Context, req: *const server.Request, coll: *core.Collection, sp: msg.ScrollPoints, ob: msg.OrderBy, out: *server.ResponseBuf) server.Completion {
+    // Qdrant's check comes first (`LocalShard::scroll_by`).
+    if (sp.offset != null) return err(req, .invalid_argument, "Cannot use an `offset` when using `order_by`. The alternative for paging is to use `order_by.start_from` and a filter to exclude the IDs that you've already seen for the `order_by.start_from` value");
+    if (sp.limit > Workspace.max_limit)
+        return err(req, .invalid_argument, "limit exceeds this server's maximum of " ++ max_limit_text);
+    const filter_opt = sp.filter() catch |e| return decodeErr(req, e);
+    var steps: [core.payload.max_path_steps]core.payload.PathStep = undefined;
+    const plan = switch (orderPlan(coll, ob, &steps)) {
+        .plan => |p| p,
+        .refused => |f| return err(req, f.status, f.message),
+    };
+    ctx.workspace.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
+        return err(req, .internal, "workspace allocation failed");
+    const rows = switch (orderedRows(ctx, coll, &plan, &filter_opt, sp.limit)) {
+        .rows => |r| r,
+        .refused => |f| return err(req, f.status, f.message),
+    };
+    var w = wire.Writer.init(out.available());
+    var uuid_buf: [36]u8 = undefined;
+    for (rows) |row| {
+        const blob: []const u8 = if (sp.with_payload) coll.payload.get(row.off) else &.{};
+        const need = 64 + msg.order_value_max + msg.payloadEncodedBound(blob);
+        if (w.buf.len - w.pos < need) return err(req, .resource_exhausted, "Scroll page with payloads would exceed the response buffer; lower limit, or raise the server's response_buffer");
+        const nested = w.beginNested(2, if (blob.len > 8000) 3 else 2) catch return err(req, .internal, "response buffer overflow");
+        (msg.RetrievedPoint{ .id = toPointId(coll.id_space.external(row.off), &uuid_buf), .payload = blob, .order_value = row.value }).encode(&w) catch
+            return err(req, .internal, "response buffer overflow");
+        w.endNested(nested) catch return err(req, .internal, "response buffer overflow");
+    }
+    var completion = ok(req, out.commit(w.pos));
+    completion.time_field = 3;
+    return completion;
+}
+
+/// What an `order_by` orders: its key's path, and what the index there
+/// holds.
+const OrderPlan = struct { order: core.order.Order, kind: core.order.Kind };
+
+threadlocal var order_detail: [400]u8 = undefined;
+
+/// The plan for `ob`, its path's steps written to `steps`, or Qdrant's
+/// refusal: a key that is not a path, or one with no index that orders
+/// (`MissingRangeIndexForOrderBy`, a bad request).
+fn orderPlan(coll: *const core.Collection, ob: msg.OrderBy, steps: *[core.payload.max_path_steps]core.payload.PathStep) union(enum) { plan: OrderPlan, refused: QueryFailure } {
+    const path = core.payload.parsePath(ob.key, steps) catch |e| return .{ .refused = switch (e) {
+        error.InvalidPath => blk: {
+            std.debug.assert(msg.invalidJsonPath(ob.key) == error.InvalidArgument);
+            break :blk .{ .status = .invalid_argument, .message = msg.takeInvalidDetail() };
+        },
+        error.PathTooLong => .{ .status = .unimplemented, .message = "an order_by path of more than 32 steps" },
+    } };
+    const order: core.order.Order = .{
+        .first = path.first,
+        .steps = steps[0..path.steps],
+        .dir = if (ob.desc) .desc else .asc,
+        .start = ob.start,
+    };
+    const kind = coll.payload.orderKind(order.first, order.steps) orelse {
+        const shown = ob.key[0..@min(ob.key.len, 120)];
+        const message = std.fmt.bufPrint(&order_detail, "No range index for `order_by` key: `{s}`. Please create one to use `order_by`. Check https://qdrant.tech/documentation/concepts/indexing/#payload-index to see which payload schemas support Range conditions", .{shown}) catch "No range index for `order_by` key";
+        return .{ .refused = .{ .status = .invalid_argument, .message = message } };
+    };
+    return .{ .plan = .{ .order = order, .kind = kind } };
+}
+
+/// The first `want` rows of `plan` among the points `filter_opt` admits, by
+/// Qdrant's choice between its two plans (`read_ordered_filtered`): a
+/// filter its index selects is read point by point and sorted when
+/// streaming the order would check more points than it holds
+/// (`should_pre_filter`); anything else streams. `ensureHnsw` must have run.
+fn orderedRows(ctx: *Context, coll: *core.Collection, plan: *const OrderPlan, filter_opt: *const ?core.payload.Filter, want: usize) union(enum) { rows: []const core.order.Row, refused: QueryFailure } {
+    const ws = &ctx.workspace;
+    const oom: QueryFailure = .{ .status = .internal, .message = "workspace allocation failed" };
+    // SAFETY: `requestPredicate` fills it whenever the filter it returns points into it.
+    var pred_state: PredicateState = undefined;
+    const prepared = requestPredicate(ctx, coll, filter_opt, &pred_state);
+    if (prepared) |p| if (p.selected) |sel| if (preFilterOrder(sel, coll.id_space.count(), want)) {
+        ws.order.reset();
+        const bits = ws.filter_bits;
+        for (bits[0 .. (p.bound + 63) / 64], 0..) |word, wi| {
+            var m = word;
+            while (m != 0) : (m &= m - 1) {
+                const off: u32 = @intCast(wi * 64 + @ctz(m));
+                if (off >= p.bound) break;
+                core.order.collect(coll, &ws.order, ctx.engine.alloc, &plan.order, plan.kind, null, off) catch return .{ .refused = oom };
+            }
+        }
+        return .{ .rows = core.order.finish(coll, &ws.order, &plan.order, want) };
+    };
+    const filter: ?index.hnsw.Index.Filter = if (prepared) |p| p.filter else null;
+    const rows = core.order.byIndex(coll, &ws.order, ctx.engine.alloc, &plan.order, filter, want) catch |e| return .{
+        .refused = switch (e) {
+            error.OutOfMemory => oom,
+            // An index dropped since `orderPlan` looked.
+            error.NoIndex => .{ .status = .invalid_argument, .message = "No range index for `order_by` key" },
+        },
+    };
+    return .{ .rows = rows };
+}
+
+/// Qdrant's `should_pre_filter`: reading the `selected` points beats
+/// streaming when the stream would check more points than that to find
+/// `want` of them.
+fn preFilterOrder(selected: usize, points: usize, want: usize) bool {
+    const p = (@as(f64, @floatFromInt(selected)) + 1.0) / (@as(f64, @floatFromInt(points)) + 1.0);
+    return @as(f64, @floatFromInt(want)) / p > @as(f64, @floatFromInt(selected));
+}
+
+/// An `order_by` query (Qdrant's `query_scroll` by field): the first `want`
+/// rows, each scored 1, their order values beside them.
+fn orderSearchOne(ctx: *Context, coll: *core.Collection, ob: msg.OrderBy, filter_opt: ?core.payload.Filter, want: usize) Searched {
+    var steps: [core.payload.max_path_steps]core.payload.PathStep = undefined;
+    const plan = switch (orderPlan(coll, ob, &steps)) {
+        .plan => |p| p,
+        .refused => |f| return .{ .refused = f },
+    };
+    ctx.workspace.ensureOrder(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    const rows = switch (orderedRows(ctx, coll, &plan, &filter_opt, want)) {
+        .rows => |r| r,
+        .refused => |f| return .{ .refused = f },
+    };
+    return orderHits(ctx, rows);
+}
+
+/// `order_by` over prefetch stages: Qdrant orders the points the stages
+/// returned (a scroll by field filtered to their ids).
+fn orderOverStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, ob: msg.OrderBy, want: usize) Searched {
+    var steps: [core.payload.max_path_steps]core.payload.PathStep = undefined;
+    const plan = switch (orderPlan(coll, ob, &steps)) {
+        .plan => |p| p,
+        .refused => |f| return .{ .refused = f },
+    };
+    const ws = &ctx.workspace;
+    ws.ensureOrder(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    const buf = ws.ensureFusion(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+    var total: usize = 0;
+    for (0..q.prefetch_len) |i| {
+        const run = switch (runStage(ctx, coll, q, i)) {
+            .hits => |h| h,
+            .refused => |r| return .{ .refused = r },
+        };
+        for (run.hits) |c| {
+            buf[total] = c;
+            total += 1;
+        }
+    }
+    const all = buf[0..total];
+    std.mem.sort(index.Candidate, all, {}, struct {
+        fn lt(_: void, a: index.Candidate, b: index.Candidate) bool {
+            return a.id < b.id;
+        }
+    }.lt);
+    ws.order.reset();
+    for (all, 0..) |c, i| {
+        if (i > 0 and c.id == all[i - 1].id) continue;
+        core.order.collect(coll, &ws.order, ctx.engine.alloc, &plan.order, plan.kind, null, c.id) catch
+            return refuse(.internal, "workspace allocation failed");
+    }
+    return orderHits(ctx, core.order.finish(coll, &ws.order, &plan.order, want));
+}
+
+fn orderHits(ctx: *Context, rows: []const core.order.Row) Searched {
+    const ws = &ctx.workspace;
+    for (rows, ws.results[0..rows.len], ws.order_values[0..rows.len]) |row, *c, *v| {
+        c.* = .{ .id = row.off, .score = 1 };
+        v.* = row.value;
+    }
+    return .{ .hits = ws.results[0..rows.len] };
+}
+
+/// The order values `encodeOne` writes beside `results`: an `order_by`
+/// query's, from this worker's last search, else none.
+fn orderValuesOf(ctx: *const Context, q: msg.QueryPoints, results: []const index.Candidate) []const core.payload.OrderValue {
+    return if (isOrderQuery(q)) ctx.workspace.order_values[0..results.len] else &.{};
 }
 
 /// `ExternalId` -> wire `PointId`.
@@ -1425,7 +1614,7 @@ fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, out: 
             .hits => |hits| hits,
             .refused => |f| return err(req, f.status, f.message),
         };
-        if (encodeOne(coll, q, results, &w, &resp)) |f| return err(req, f.status, f.message);
+        if (encodeOne(coll, q, results, orderValuesOf(ctx, q, results), &w, &resp)) |f| return err(req, f.status, f.message);
     }
 
     // `time` is filled in by the I/O thread from the measured elapsed time
@@ -1455,7 +1644,7 @@ fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, out:
     };
     var w = wire.Writer.init(out.available());
     var resp = msg.QueryBatchResponseWriter{ .w = &w, .flat = true };
-    if (encodeOne(coll, q, results, &w, &resp)) |f| return err(req, f.status, f.message);
+    if (encodeOne(coll, q, results, orderValuesOf(ctx, q, results), &w, &resp)) |f| return err(req, f.status, f.message);
     return ok(req, out.commit(w.pos));
 }
 
@@ -1467,6 +1656,9 @@ fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, out:
 fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     var r = wire.Reader.init(body);
     const qg = msg.QueryPointGroups.decode(&r) catch |e| return decodeErr(req, e);
+    // Every point scores 1 there, so its groups would rank in no order a
+    // client could rely on.
+    if (isOrderQuery(qg.query)) return err(req, .unimplemented, "order_by in a groups query");
     const held = ctx.engine.acquire(qg.query.collection_name) orelse
         return err(req, .not_found, "collection not found");
     defer held.release();
@@ -1642,7 +1834,7 @@ fn runGatheredExact(
                 .dense => |d| d,
                 .none, .id, .sparse, .multi => return null,
             },
-            .text, .fusion, .mmr, .formula, .sample => return null,
+            .text, .fusion, .mmr, .formula, .sample, .order_by => return null,
         };
         if (dense.dim() != coll.config.dim) return null;
         n += 1;
@@ -1699,7 +1891,7 @@ fn runGatheredExact(
     i = 0;
     it = qb.queryIterator();
     while (it.next() catch |e| return decodeErr(req, e)) |q| {
-        if (encodeOne(coll, q, tops[i].finish(), &w, &resp)) |f| return err(req, f.status, f.message);
+        if (encodeOne(coll, q, tops[i].finish(), &.{}, &w, &resp)) |f| return err(req, f.status, f.message);
         i += 1;
     }
     return ok(req, out.commit(w.pos));
@@ -1739,6 +1931,7 @@ fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: us
         .mmr => |m| return mmrSearchOne(ctx, coll, q, m, want),
         .formula => return refuse(.invalid_argument, "Validation failed: cannot apply Formula without prefetches"),
         .sample => return sampleSearchOne(ctx, coll, filter_opt, want),
+        .order_by => |ob| return orderSearchOne(ctx, coll, ob, filter_opt, want),
     };
     if (nearest == .sparse) return sparseSearchOne(ctx, coll, q, nearest.sparse, filter_opt, want);
     // The dense space by its name, or unnamed; Qdrant's message otherwise.
@@ -1994,6 +2187,7 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
         .fusion => |f| f,
         .formula => |bytes| return formulaSearchOne(ctx, coll, q, bytes, want),
         .sample => return sampleOverStages(ctx, coll, q, want),
+        .order_by => |ob| return orderOverStages(ctx, coll, q, ob, want),
         else => return refuse(.unimplemented, "rescoring prefetched candidates with a vector or text query"),
     };
     const n = q.prefetch_len;
@@ -2405,6 +2599,10 @@ fn isSampleQuery(q: msg.QueryPoints) bool {
     return if (q.query) |query| query == .sample else false;
 }
 
+fn isOrderQuery(q: msg.QueryPoints) bool {
+    return if (q.query) |query| query == .order_by else false;
+}
+
 fn isFusionQuery(q: msg.QueryPoints) bool {
     return if (q.query) |query| query == .fusion or query == .formula else false;
 }
@@ -2418,7 +2616,7 @@ fn isSparseQuery(q: msg.QueryPoints) bool {
 /// The score a client sees: a BM25 sum as computed, larger better, or the
 /// vector metric's postprocessed similarity.
 fn reportedScore(coll: *const core.Collection, q: msg.QueryPoints, internal: f32) f32 {
-    return if (isTextQuery(q) or isSparseQuery(q) or isFusionQuery(q) or isSampleQuery(q)) internal else coll.config.metric.postprocess(internal);
+    return if (isTextQuery(q) or isSparseQuery(q) or isFusionQuery(q) or isSampleQuery(q) or isOrderQuery(q)) internal else coll.config.metric.postprocess(internal);
 }
 
 /// Whether a candidate passes the query's `score_threshold`. Qdrant
@@ -2437,7 +2635,8 @@ fn reportedScore(coll: *const core.Collection, q: msg.QueryPoints, internal: f32
 /// integer-valued uint8 dot products is not rare.
 fn passesThreshold(coll: *const core.Collection, q: msg.QueryPoints, internal: f32) bool {
     const th = q.score_threshold orelse return true;
-    if (isSampleQuery(q)) return true;
+    // Every point scores 1 (`query_scroll`), and neither applies one.
+    if (isSampleQuery(q) or isOrderQuery(q)) return true;
     const returned = reportedScore(coll, q, internal);
     return if (!isTextQuery(q) and coll.config.metric.postprocessReversesOrder())
         returned < th
@@ -2456,6 +2655,7 @@ fn encodeOne(
     coll: *core.Collection,
     q: msg.QueryPoints,
     results: []const index.Candidate,
+    order_values: []const core.payload.OrderValue,
     w: *wire.Writer,
     resp: *msg.QueryBatchResponseWriter,
 ) ?QueryFailure {
@@ -2473,6 +2673,8 @@ fn encodeOne(
     if (q.with_payload) {
         for (results[start..]) |c| payload_bytes += msg.payloadEncodedBound(coll.payload.get(c.id));
     }
+    // Order values are priced as payloads are, by the query that has them.
+    if (order_values.len > 0) payload_bytes += (results.len - start) * msg.order_value_max;
     if (!queryBatchFits(w.buf.len - w.pos, results.len - start, payload_bytes)) {
         return .{ .status = .resource_exhausted, .message = "QueryBatch response would exceed the response buffer; lower limit or batch size, or raise the server's response_buffer" };
     }
@@ -2483,7 +2685,7 @@ fn encodeOne(
     // the response buffer, but the slice must still be live at the moment
     // it is read, so it cannot be scoped to the expression that builds it.
     var uuid_buf: [36]u8 = undefined;
-    for (results[start..]) |c| {
+    for (results[start..], start..) |c, i| {
         // Qdrant applies none to a sample: every point scores 1.
         if (!passesThreshold(coll, q, c.score)) continue;
         const ext = coll.id_space.external(c.id);
@@ -2498,6 +2700,7 @@ fn encodeOne(
             .score = reportedScore(coll, q, c.score),
             .version = 0,
             .payload = if (q.with_payload) coll.payload.get(c.id) else &.{},
+            .order_value = if (order_values.len > 0) order_values[i] else null,
         }) catch {
             return overflow;
         };
@@ -2584,6 +2787,9 @@ const BatchJob = struct {
         var off: usize = 0;
         while (it.next() catch return null) |q| {
             if (n == max_queries) return null;
+            // Its order values live in the searching worker's workspace,
+            // which `finishBatchJob` cannot read: sequential.
+            if (isOrderQuery(q)) return null;
             const want = pageWant(q.limit, q.offset) orelse return null;
             if (off + want > cands.len) return null;
             job.slots[n] = .{ .off = @intCast(off), .want = @intCast(want) };
@@ -2717,7 +2923,7 @@ fn finishBatchJob(req: *const server.Request, job: *BatchJob) void {
             std.debug.assert(i < job.n);
             const slot = job.slots[i];
             const results = job.candidates[slot.off..][0..slot.len];
-            if (encodeOne(coll, q, results, &w, &resp)) |f| break :blk err(&parent, f.status, f.message);
+            if (encodeOne(coll, q, results, &.{}, &w, &resp)) |f| break :blk err(&parent, f.status, f.message);
         }
         break :blk ok(&parent, rb.commit(w.pos));
     };

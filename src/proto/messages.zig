@@ -1123,7 +1123,7 @@ pub const ScrollPoints = struct {
     /// scroll.rs at dee95af44), where a query's is none.
     with_payload: bool = true,
     with_vectors: bool = false,
-    has_order_by: bool = false,
+    order_by: ?OrderBy = null,
     has_shard_key: bool = false,
 
     pub fn decode(r: *Reader) DecodeError!ScrollPoints {
@@ -1156,8 +1156,8 @@ pub const ScrollPoints = struct {
                     out.has_shard_key = true;
                 },
                 10 => {
-                    _ = try r.bytes();
-                    out.has_order_by = true;
+                    var sub = try r.nested();
+                    out.order_by = try OrderBy.decode(&sub);
                 },
                 // 8 read_consistency, 11 timeout: accepted and ignored.
                 else => try r.skip(t.wire_type),
@@ -1176,17 +1176,88 @@ pub const ScrollPoints = struct {
 };
 
 /// §12 phase 2: `ScrollResponse{next_page_offset=1, result=2, time=3}`.
+/// `OrderBy { string key = 1; optional Direction direction = 2; optional
+/// StartFrom start_from = 3; }`, `enum Direction { Asc = 0; Desc = 1; }` and
+/// `StartFrom { oneof value { double float = 1; int64 integer = 2;
+/// google.protobuf.Timestamp timestamp = 3; string datetime = 4; } }`
+/// (VERIFIED, points.proto at dee95af44). An unknown direction is ascending,
+/// as Qdrant's conversion has it ("Invalid values silently converted to
+/// None"). A datetime start is its microseconds, the key Qdrant's datetime
+/// index orders by (`DateTimeWrapper::timestamp`). The key is a path, checked
+/// where it is used.
+pub const OrderBy = struct {
+    key: []const u8 = &.{},
+    desc: bool = false,
+    start: ?payload.OrderValue = null,
+
+    pub fn decode(r: *Reader) DecodeError!OrderBy {
+        var out: OrderBy = .{};
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => out.key = try r.bytes(),
+                2 => out.desc = (try r.varint()) == 1,
+                3 => {
+                    var sub = try r.nested();
+                    while (!sub.atEnd()) {
+                        const st = try sub.tag();
+                        switch (st.field) {
+                            1 => out.start = .{ .float = try sub.double() },
+                            2 => out.start = .{ .int = @bitCast(try sub.varint()) },
+                            3 => out.start = .{ .int = micros(try readTimestampBound(&sub, st.wire_type)) },
+                            4 => {
+                                const at = payload.parseDatetime(try sub.bytes()) orelse
+                                    return invalidArgument("Malformed datetime");
+                                out.start = .{ .int = micros(at) };
+                            },
+                            else => try sub.skip(st.wire_type),
+                        }
+                    }
+                },
+                else => try r.skip(t.wire_type),
+            }
+        }
+        return out;
+    }
+
+    fn micros(at: payload.Instant) i64 {
+        return at.secs *% 1_000_000 +% at.micros;
+    }
+};
+
+/// `OrderValue { oneof variant { int64 int = 1; double float = 2; } }` as
+/// field `field`. Always written, zero included: it is a oneof.
+pub fn writeOrderValue(w: *Writer, field: u32, v: payload.OrderValue) Writer.Error!void {
+    const n = try w.beginNested(field, 1);
+    switch (v) {
+        .int => |x| try w.writeVarintFieldAlways(1, @bitCast(x)),
+        .float => |x| {
+            try w.tag(2, .fixed64);
+            try w.fixed64(@bitCast(x));
+        },
+    }
+    try w.endNested(n);
+}
+
+/// What `writeOrderValue` writes at most: tag and length, then a tag and a
+/// ten-byte varint.
+pub const order_value_max = 2 + 11;
+
 pub const RetrievedPoint = struct {
     id: PointId,
     /// The point's framed payload blob (`payload.Store.get`), re-tagged as
     /// `map<string, Value> payload = 2`. Empty for none.
     payload: []const u8 = &.{},
+    /// `optional OrderValue order_value = 6`: the value an `order_by` page
+    /// ordered the point by.
+    order_value: ?payload.OrderValue = null,
 
     pub fn encode(self: RetrievedPoint, w: *Writer) Writer.Error!void {
         const n = try w.beginNested(1, 2);
         try self.id.encode(w);
         try w.endNested(n);
         try writePayloadEntries(w, 2, self.payload);
+        if (self.order_value) |v| try writeOrderValue(w, 6, v);
     }
 };
 
@@ -1499,6 +1570,8 @@ pub const Query = union(enum) {
     formula: []const u8,
     /// `sample = 7`, `enum Sample { Random = 0; }`: random points, all scored 1.
     sample,
+    /// `order_by = 5`: points by a payload field's values, all scored 1.
+    order_by: OrderBy,
 
     pub fn decode(r: *Reader) DecodeError!Query {
         // A oneof: the last variant on the wire wins, as protobuf has it.
@@ -1513,7 +1586,10 @@ pub const Query = union(enum) {
                 2 => return unimplemented("recommend queries"),
                 3 => return unimplemented("discover queries"),
                 4 => return unimplemented("context queries"),
-                5 => return unimplemented("order_by queries"),
+                5 => {
+                    var sub = try r.nested();
+                    out = .{ .order_by = try OrderBy.decode(&sub) };
+                },
                 6 => out = .{ .fusion = .{ .kind = switch (try r.varint()) {
                     0 => .rrf,
                     1 => .dbsf,
@@ -2174,6 +2250,8 @@ pub const ScoredPoint = struct {
     version: u64 = 0,
     /// As `RetrievedPoint.payload`; `with_payload` fills it.
     payload: []const u8 = &.{},
+    /// `optional OrderValue order_value = 8`, an `order_by` query's.
+    order_value: ?payload.OrderValue = null,
 
     pub fn encode(self: ScoredPoint, w: *Writer) Writer.Error!void {
         // `maxEncodedSize` is a *promise* the batch sizer in `handlers.zig`
@@ -2185,7 +2263,7 @@ pub const ScoredPoint = struct {
         // are hand-kept in different scopes, so the relation is stated here
         // rather than trusted.
         const start = w.pos;
-        defer std.debug.assert(w.pos - start <= maxEncodedSize() + payloadEncodedBound(self.payload));
+        defer std.debug.assert(w.pos - start <= maxEncodedSize() + payloadEncodedBound(self.payload) + @as(usize, if (self.order_value != null) order_value_max else 0));
         {
             const n = try w.beginNested(1, 2);
             try self.id.encode(w);
@@ -2197,9 +2275,12 @@ pub const ScoredPoint = struct {
         // would make the client read it as a missing field.
         try w.writeFloatFieldAlways(3, self.score);
         try w.writeVarintField(5, self.version);
+        if (self.order_value) |v| try writeOrderValue(w, 8, v);
     }
 
-    /// Upper bound on encoded size, for response buffer sizing.
+    /// Upper bound on encoded size, for response buffer sizing. An order
+    /// value adds `order_value_max`, which the sizer charges only to a query
+    /// that has them, like a payload.
     pub fn maxEncodedSize() usize {
         // tag+len for the nested id (2+2), id payload (1 tag + 10 varint, or a
         // UUID string up to 36 bytes + 2), score (1+4), version (1+10).
@@ -2672,7 +2753,6 @@ test "every rejected Query variant names itself" {
         .{ 2, "recommend queries" },
         .{ 3, "discover queries" },
         .{ 4, "context queries" },
-        .{ 5, "order_by queries" },
         .{ 11, "relevance feedback queries" },
     };
     var buf: [64]u8 = undefined;
@@ -2685,6 +2765,64 @@ test "every rejected Query variant names itself" {
         try testing.expectError(DecodeError.Unimplemented, Query.decode(&r));
         try testing.expectEqualStrings(c[1], unimplemented_detail);
     }
+}
+
+test "order_by decodes its key, direction and each kind of start" {
+    var buf: [128]u8 = undefined;
+    const Case = struct { field: u32, want: ?payload.OrderValue };
+    const cases = [_]Case{
+        .{ .field = 0, .want = null },
+        .{ .field = 1, .want = .{ .float = 2.5 } },
+        .{ .field = 2, .want = .{ .int = -7 } },
+        .{ .field = 3, .want = .{ .int = 1_000_000 * 86400 + 5 } },
+        .{ .field = 4, .want = .{ .int = 1_000_000 * 86400 + 5 } },
+    };
+    for (cases) |c| {
+        var w = Writer.init(&buf);
+        const q = try w.beginNested(5, 1);
+        try w.writeStringField(1, "a.b");
+        try w.writeVarintFieldAlways(2, 1);
+        if (c.field != 0) {
+            const st = try w.beginNested(3, 1);
+            switch (c.field) {
+                1 => try w.writeDoubleField(1, 2.5),
+                2 => try w.writeVarintFieldAlways(2, @bitCast(@as(i64, -7))),
+                3 => {
+                    const ts = try w.beginNested(3, 1);
+                    try w.writeVarintField(1, 86400);
+                    try w.writeVarintField(2, 5000);
+                    try w.endNested(ts);
+                },
+                else => try w.writeStringField(4, "1970-01-02T00:00:00.000005Z"),
+            }
+            try w.endNested(st);
+        }
+        try w.endNested(q);
+        var r = Reader.init(w.written());
+        const got = (try Query.decode(&r)).order_by;
+        try testing.expectEqualStrings("a.b", got.key);
+        try testing.expect(got.desc);
+        try testing.expectEqual(c.want, got.start);
+    }
+    // An unknown direction is ascending; a malformed datetime is refused.
+    var w = Writer.init(&buf);
+    try w.writeVarintFieldAlways(2, 7);
+    var r = Reader.init(w.written());
+    try testing.expect(!(try OrderBy.decode(&r)).desc);
+    var w2 = Writer.init(&buf);
+    const st = try w2.beginNested(3, 1);
+    try w2.writeStringField(4, "yesterday");
+    try w2.endNested(st);
+    var r2 = Reader.init(w2.written());
+    try testing.expectError(DecodeError.InvalidArgument, OrderBy.decode(&r2));
+}
+
+test "an order value is written even when zero" {
+    var buf: [32]u8 = undefined;
+    var w = Writer.init(&buf);
+    try writeOrderValue(&w, 8, .{ .int = 0 });
+    try writeOrderValue(&w, 8, .{ .float = 0 });
+    try testing.expectEqualSlices(u8, &.{ 0x42, 2, 0x08, 0, 0x42, 9, 0x11, 0, 0, 0, 0, 0, 0, 0, 0 }, w.written());
 }
 
 test "sample random decodes, and an unknown sample is refused" {

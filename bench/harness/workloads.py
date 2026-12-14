@@ -2519,6 +2519,7 @@ def deletes_table() -> list[Workload]:
 #: Refused by name rather than run into bfb's usage error.
 BFB_LACKS: dict[str, str] = {
     "groups": "a search config's group_by (qdrant/bfb#199)",
+    "order": "a scroll config's order_by (bfb branch feat/scroll-order-by, 34fd4cd)",
 }
 
 
@@ -2722,6 +2723,54 @@ def groups_table() -> list[Workload]:
     ]
 
 
+#: W28: pages by a payload field's values (decisions.md, 2026-12-14). Each
+#: point carries an integer `price` of a million values, range-indexed as bfb
+#: indexes an integer, and a keyword `color` of ten.
+W28_COLLECTION = "bench28"
+ORDER_RATIO_POLICY = "pages ordered by a payload field (order_by); no ground truth, no recall join"
+ORDER_PRICE_MAX = 1_000_000
+
+
+def order_table() -> list[Workload]:
+    """W28: Scroll pages of 10 by `price` ascending over every point, and
+    descending over one color (about a tenth), both saturating."""
+    coll = W28_COLLECTION
+    upload = FeatureSpec("order", "upload", coll, (
+        "  fields:\n"
+        "    - name: price\n"
+        "      type: integer\n"
+        f"      source: {{ type: random, min: 0, max: {ORDER_PRICE_MAX} }}\n"
+        "    - name: color\n"
+        "      type: keyword\n"
+        "      source: { type: random, cardinality: 10 }\n"))
+
+    def scroll(direction: str, filtered: bool) -> FeatureSpec:
+        filters = ("  - filters:\n"
+                   "      - name: color\n"
+                   "        type: keyword\n"
+                   "        source: { type: random, cardinality: 10 }\n") if filtered else "  - filters: []\n"
+        return FeatureSpec("order", "scroll", coll, (
+            "mode: scroll\n"
+            f"order_by: {{ key: price, direction: {direction} }}\n"
+            f"requests:\n{filters}"))
+
+    def row(wid: str, what: str, spec: FeatureSpec) -> Workload:
+        return Workload(wid, f"order: {what}",
+                        flags("-n", QUERIES, "--search-limit", 10, *SATURATING_CLIENT),
+                        query_collection=coll, ratio_policy=ORDER_RATIO_POLICY,
+                        needs_payload_index=True, feature=spec)
+
+    return [
+        Workload("W28-upload", f"order: {feature_n():,} points with an integer of a million and "
+                               "a keyword of ten, indexed",
+                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                 upload_only=True, feature=upload),
+        row("W28", "the 10 lowest prices, saturating", scroll("asc", False)),
+        row("W28-filtered", "the 10 highest prices of one color (about 10%), saturating",
+            scroll("desc", True)),
+    ]
+
+
 FEATURE_TABLES = {
     "sparse": sparse_table,
     "tenants": tenants_table,
@@ -2734,6 +2783,7 @@ FEATURE_TABLES = {
     "rerank": rerank_table,
     "sample": sample_table,
     "groups": groups_table,
+    "order": order_table,
 }
 
 

@@ -5928,6 +5928,29 @@ class FeatureTableTests(unittest.TestCase):
         with self.features("groups"), self.assertRaisesRegex(ValueError, "groups needs .*group_by"):
             self.w.feature_table()
 
+    def test_order_rows_scroll_pages_ordered_by_an_indexed_integer(self):
+        out = Path(self.tmp.name)
+        with self.features("order"), mock.patch.object(self.w, "BFB_LACKS", {}):
+            t = self.w.by_id()
+            ids = ["W28-upload", "W28", "W28-filtered"]
+            self.assertEqual(self.w.feature_groups(), [(ids, "bench28")])
+            cmd = [str(a) for a in self.w.command_for(t["W28-upload"], "http://h:6334", out, [])]
+            cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            self.assertIn("    - name: price\n      type: integer\n"
+                          "      source: { type: random, min: 0, max: 1000000 }\n", cfg)
+            for wid, direction, filtered in (("W28", "asc", False), ("W28-filtered", "desc", True)):
+                self.assertEqual(t[wid].ratio_policy, self.w.ORDER_RATIO_POLICY)
+                self.assertTrue(t[wid].needs_payload_index)
+                cmd = [str(a) for a in self.w.command_for(t[wid], "http://h:6334", out, [])]
+                self.assertEqual(cmd[cmd.index("--search-limit") + 1], "10")
+                cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+                self.assertIn("mode: scroll\n", cfg)
+                self.assertIn(f"order_by: {{ key: price, direction: {direction} }}\n", cfg)
+                self.assertEqual("name: color" in cfg, filtered)
+        # The pinned bfb has no order_by yet: refused by name.
+        with self.features("order"), self.assertRaisesRegex(ValueError, "order needs .*order_by"):
+            self.w.feature_table()
+
     def test_a_feature_the_pinned_bfb_lacks_is_refused_by_name(self):
         with self.features("deletes"), \
                 mock.patch.object(self.w, "BFB_LACKS", {"deletes": "--delete (qdrant/bfb#197)"}), \

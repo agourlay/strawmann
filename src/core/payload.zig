@@ -1036,6 +1036,113 @@ pub fn allEmptyAt(blob: []const u8, c: Condition, rest: []const PathStep) bool {
     return conditionMatches(blob, empty, rest);
 }
 
+/// What an `order_by` reads, by the index on its key (Qdrant's
+/// `numeric_view`, field_index_read_impl.rs): an integer field's integers, a
+/// float field's numbers, a datetime field's instants. A keyword or text
+/// index orders nothing.
+pub const OrderKind = enum { integer, float, datetime };
+
+/// An order value as Qdrant reports it (`OrderValue`): an integer field's
+/// and a datetime field's (microseconds) are integers, a float field's
+/// doubles.
+pub const OrderValue = union(enum) { int: i64, float: f64 };
+
+/// A value's key in the index an order reads: `f64` for an integer or a
+/// float field, `microsKey` for a datetime one.
+pub const OrderKey = union(enum) { float: f64, micros: i64 };
+
+/// Call `visitor.value(v, key)` for every value an index of `kind` on the
+/// path `first` then `rest` takes from `blob`, read as `Field.add` reads
+/// them: what an order may report for the point, and the keys its entries
+/// are verified against.
+pub fn forEachOrderValue(blob: []const u8, first: []const u8, rest: []const PathStep, kind: OrderKind, visitor: anytype) void {
+    const Visitor = struct {
+        inner: @TypeOf(visitor),
+        kind: OrderKind,
+
+        fn visit(self: *@This(), value: []const u8) bool {
+            // A malformed value gives what it held before the fault, as
+            // `Field.add` indexed it; the path's other values still count.
+            self.scalars(value) catch return false;
+            return false;
+        }
+
+        fn scalars(self: *@This(), value: []const u8) wire.Error!void {
+            var r = wire.Reader.init(value);
+            while (!r.atEnd()) {
+                const t = try r.tag();
+                if (t.field != value_list) {
+                    try self.scalar(&r, t);
+                    continue;
+                }
+                // One level, like `Field.add`.
+                var list = try r.nested();
+                while (!list.atEnd()) {
+                    const lt = try list.tag();
+                    if (lt.field != 1) {
+                        try list.skip(lt.wire_type);
+                        continue;
+                    }
+                    var inner = wire.Reader.init(try list.bytes());
+                    while (!inner.atEnd()) {
+                        const it = try inner.tag();
+                        if (it.field == value_list) try inner.skip(it.wire_type) else try self.scalar(&inner, it);
+                    }
+                }
+            }
+        }
+
+        fn scalar(self: *@This(), r: *wire.Reader, t: wire.Tag) wire.Error!void {
+            switch (t.field) {
+                value_integer => {
+                    const v: i64 = @bitCast(try r.varint());
+                    switch (self.kind) {
+                        .integer => self.inner.value(.{ .int = v }, .{ .float = @floatFromInt(v) }),
+                        .float => self.inner.value(.{ .float = @floatFromInt(v) }, .{ .float = @floatFromInt(v) }),
+                        .datetime => {},
+                    }
+                },
+                value_double => {
+                    if (t.wire_type != .fixed64) return r.skip(t.wire_type);
+                    const v = try r.double();
+                    if (self.kind == .float and !std.math.isNan(v)) self.inner.value(.{ .float = v }, .{ .float = v });
+                },
+                value_string => {
+                    const str = try r.bytes();
+                    if (self.kind != .datetime) return;
+                    const at = parseDatetime(str) orelse return;
+                    // chrono's `timestamp_micros`, which a leap second
+                    // carries past its second.
+                    self.inner.value(.{ .int = at.secs *% 1_000_000 +% at.micros }, .{ .micros = microsKey(at) });
+                },
+                else => try r.skip(t.wire_type),
+            }
+        }
+    };
+    var v = Visitor{ .inner = visitor, .kind = kind };
+    _ = visitPath(blob, first, rest, &v);
+}
+
+/// The entries of the index an order reads, for `Store.orderEntries`:
+/// sorted by key, plus the unsorted tail of the writes since the last merge.
+/// Hints, as every posting is: an overwrite leaves its old value's entry.
+pub const MicrosEntry = SortedIndex(i64, MicrosRange).Item;
+
+/// A tail at least this long is merged by the order that reads it
+/// (`Store.settleOrder`).
+pub const order_settle_min = 64;
+
+fn settle(index: anytype, alloc: std.mem.Allocator) void {
+    if (index.tail.items.len < order_settle_min) return;
+    // A failed merge leaves both parts as they were, still correct.
+    index.merge(alloc) catch return;
+}
+
+pub const OrderEntries = union(enum) {
+    float: struct { sorted: []const FloatEntry, tail: []const FloatEntry },
+    micros: struct { sorted: []const MicrosEntry, tail: []const MicrosEntry },
+};
+
 /// A `Value`'s number, an integer read as `f64` (`as_f64`); null for any
 /// other kind.
 pub fn valueNumber(value: []const u8) ?f64 {
@@ -1365,7 +1472,7 @@ const Postings = struct {
 /// the old value's entry, and `select` verifies what it admits by the same
 /// rules. A NaN value is not stored, since no range admits it.
 const FloatIndex = SortedIndex(f64, Range);
-const FloatEntry = FloatIndex.Item;
+pub const FloatEntry = FloatIndex.Item;
 
 /// A datetime field's index: `FloatIndex`'s design over each parsed instant
 /// as `i64` microseconds since the epoch, Qdrant's own key for it
@@ -2157,6 +2264,58 @@ pub const Store = struct {
         } orelse return true;
         for (postings.list.items) |off| visitor.posting(off);
         return true;
+    }
+
+    /// What an order on the path `first` then `rest` reads, null when no
+    /// index there orders (`OrderKind`).
+    pub fn orderKind(self: *const Store, first: []const u8, rest: []const PathStep) ?OrderKind {
+        const rw: *RwLock = @constCast(&self.index_lock);
+        rw.lockShared();
+        defer rw.unlockShared();
+        const f = self.fieldAt(first, rest) orelse return null;
+        return switch (f.index) {
+            .integer => .integer,
+            .float => .float,
+            .datetime => .datetime,
+            .keyword, .text => null,
+        };
+    }
+
+    /// Call `visitor.entries(kind, entries)` with the entries of the index an
+    /// order on the path reads, under the shared index lock, so writes wait
+    /// until it returns. False when no index there orders.
+    pub fn orderEntries(self: *const Store, first: []const u8, rest: []const PathStep, visitor: anytype) bool {
+        const rw: *RwLock = @constCast(&self.index_lock);
+        rw.lockShared();
+        defer rw.unlockShared();
+        const f = self.fieldAt(first, rest) orelse return false;
+        switch (f.index) {
+            .integer => visitor.entries(.integer, .{ .float = .{ .sorted = f.int_sorted.sorted.items, .tail = f.int_sorted.tail.items } }),
+            .float => |*fi| visitor.entries(.float, .{ .float = .{ .sorted = fi.sorted.items, .tail = fi.tail.items } }),
+            .datetime => |*di| visitor.entries(.datetime, .{ .micros = .{ .sorted = di.sorted.sorted.items, .tail = di.sorted.tail.items } }),
+            .keyword, .text => return false,
+        }
+        return true;
+    }
+
+    /// Merge the tail of the index an order on the path reads, once it holds
+    /// `order_settle_min` entries, under the exclusive lock as a write does.
+    /// An order sorts the tail on every read where a range only scans it, so
+    /// the first order to find it long merges it and the next ones stream
+    /// the sorted part alone. `alloc` is the one the index was built with.
+    pub fn settleOrder(self: *Store, alloc: std.mem.Allocator, first: []const u8, rest: []const PathStep) void {
+        self.index_lock.lock();
+        defer self.index_lock.unlock();
+        for (self.fields.items) |*f| {
+            if (!f.hasPath(first, rest)) continue;
+            switch (f.index) {
+                .integer => settle(&f.int_sorted, alloc),
+                .float => |*fi| settle(fi, alloc),
+                .datetime => |*di| settle(&di.sorted, alloc),
+                .keyword, .text => {},
+            }
+            return;
+        }
     }
 
     /// `CreateFieldIndex`: index `name` as `kind` over the `count` points

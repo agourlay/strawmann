@@ -6,6 +6,7 @@ pub const ids = @import("ids.zig");
 pub const collection = @import("collection.zig");
 pub const scroll = @import("scroll.zig");
 pub const groups = @import("groups.zig");
+pub const order = @import("order.zig");
 pub const quantized_search = @import("quantized_search.zig");
 pub const persist = @import("persist.zig");
 pub const quantized = @import("quantized.zig");
