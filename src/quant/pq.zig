@@ -61,16 +61,14 @@ pub fn effectiveSubquantizerCount(dim: usize, ratio: usize) usize {
     return m;
 }
 
-/// Dimensions covered by each subquantizer.
-pub fn subDim(dim: usize, m: usize) usize {
-    return dim / m;
-}
-
 pub const Error = error{
     /// `dim` is not divisible by the subquantizer count. PQ requires equal
     /// subvectors; an uneven split is a configuration error rather than
     /// something to paper over with a ragged last block.
     UnevenSplit,
+    /// No centroids, or more than a one-byte code can name: `encode` writes
+    /// each code as a `u8`.
+    CentroidsOutOfRange,
     OutOfMemory,
 };
 
@@ -97,6 +95,7 @@ pub const Geometry = struct {
     /// rather than something to paper over with a ragged last block.
     pub fn validate(self: Geometry) Error!void {
         if (self.m == 0 or self.dim % self.m != 0) return Error.UnevenSplit;
+        if (self.centroids == 0 or self.centroids > centroids_8bit) return Error.CentroidsOutOfRange;
     }
 };
 
@@ -127,10 +126,6 @@ pub const Codebook = struct {
             return Error.OutOfMemory;
         @memset(data, 0);
         return .{ .dim = geom.dim, .m = geom.m, .sub_dim = sd, .centroids = geom.centroids, .data = data };
-    }
-
-    pub fn geometry(self: *const Codebook) Geometry {
-        return .{ .dim = self.dim, .m = self.m, .centroids = self.centroids };
     }
 
     pub fn deinit(self: *Codebook, alloc: std.mem.Allocator) void {
@@ -220,12 +215,7 @@ fn kmeansSubspace(
             var best: u32 = 0;
             var best_d: f32 = std.math.inf(f32);
             for (0..k) |c| {
-                const cent = out[c * sub_dim ..][0..sub_dim];
-                var d: f32 = 0;
-                for (v, cent) |x, y| {
-                    const t = x - y;
-                    d += t * t;
-                }
+                const d = squaredL2(v, out[c * sub_dim ..][0..sub_dim]);
                 // Strict `<` makes the lowest index win ties, which is what
                 // keeps the assignment reproducible.
                 if (d < best_d) {
@@ -369,6 +359,17 @@ const SubspaceWorker = struct {
 };
 
 /// Encode one vector to `m` byte codes.
+/// `Σ(xᵢ−yᵢ)²` in index order, the one sum k-means and `encode` both rank
+/// by, so a vector encodes to the centroid training assigned it.
+fn squaredL2(a: []const f32, b: []const f32) f32 {
+    var d: f32 = 0;
+    for (a, b) |x, y| {
+        const t = x - y;
+        d += t * t;
+    }
+    return d;
+}
+
 pub fn encode(cb: *const Codebook, dst: []u8, v: []const f32) void {
     std.debug.assert(dst.len == cb.m);
     std.debug.assert(v.len == cb.dim);
@@ -377,12 +378,7 @@ pub fn encode(cb: *const Codebook, dst: []u8, v: []const f32) void {
         var best: u8 = 0;
         var best_d: f32 = std.math.inf(f32);
         for (0..cb.centroids) |c| {
-            const cent = cb.centroidConst(s, c);
-            var d: f32 = 0;
-            for (sv, cent) |x, y| {
-                const t = x - y;
-                d += t * t;
-            }
+            const d = squaredL2(sv, cb.centroidConst(s, c));
             if (d < best_d) {
                 best_d = d;
                 best = @intCast(c);
@@ -481,6 +477,13 @@ test "codebook geometry and its bytes per code" {
 test "an uneven split is refused rather than silently truncated" {
     try testing.expectError(Error.UnevenSplit, Codebook.init(testing.allocator, .{ .dim = 100, .m = 7, .centroids = 16 }));
     try testing.expectError(Error.UnevenSplit, Codebook.init(testing.allocator, .{ .dim = 100, .m = 0, .centroids = 16 }));
+}
+
+test "more centroids than a byte code names, or none, is refused" {
+    try testing.expectError(Error.CentroidsOutOfRange, Codebook.init(testing.allocator, .{ .dim = 8, .m = 2, .centroids = 257 }));
+    try testing.expectError(Error.CentroidsOutOfRange, Codebook.init(testing.allocator, .{ .dim = 8, .m = 2, .centroids = 0 }));
+    var cb = try Codebook.init(testing.allocator, .{ .dim = 8, .m = 2, .centroids = centroids_8bit });
+    cb.deinit(testing.allocator);
 }
 
 test "training is deterministic" {

@@ -1,0 +1,615 @@
+//! One dense vector space, and the queries and builder scorers that read it
+//! (split out of `collection.zig`, which re-exports these names).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const dist = @import("../dist/dist.zig");
+const storage = @import("storage.zig");
+const build_hnsw = @import("../index/build.zig");
+const quantized = @import("quantized.zig");
+const quant_mod = @import("../quant/quant.zig");
+const collection = @import("collection.zig");
+
+const Collection = collection.Collection;
+const max_converted_dim = collection.max_converted_dim;
+
+/// §6.4: row stride padded to a cache line.
+pub const row_align = 64;
+
+pub fn strideFor(dim: usize, dt: dist.Datatype) usize {
+    return std.mem.alignForward(usize, dim * dt.elemSize(), row_align);
+}
+
+/// One dense vector space.
+pub const VectorSpace = struct {
+    dim: usize,
+    stride: usize,
+    /// What each element is stored as. The arena is bytes either way; this is
+    /// how to read them.
+    datatype: dist.Datatype,
+    /// Row-major arena, `capacity * stride` bytes, 64-byte aligned.
+    arena: []align(row_align) u8,
+    /// Where the arena's bytes live. `pinned` is the historical and default
+    /// case: the arena is heap memory this process allocated. The other two are
+    /// a mapping of `backing`, and `region` owns it.
+    placement: storage.Placement = .pinned,
+    /// Set exactly when `placement.isMapped()`. `deinit` unmaps rather than
+    /// frees, and a `Region` that outlived its fd would be a segfault on first
+    /// touch, so the fd is held for the arena's whole life.
+    region: ?storage.Region = null,
+    backing: ?std.os.linux.fd_t = null,
+
+    pub fn init(alloc: std.mem.Allocator, dim: usize, dt: dist.Datatype, capacity: usize, huge_pages: bool) !VectorSpace {
+        const stride = strideFor(dim, dt);
+        const bytes = try alloc.alignedAlloc(u8, .@"64", stride * capacity);
+        if (huge_pages) adviseHugePages(bytes);
+        // Zero the whole arena once so that padding bytes are correct even for
+        // rows never written, which matters for a brute-force scan over a
+        // partially-filled collection.
+        //
+        // This must run *after* the madvise: it is the first touch, so it is
+        // where the pages are faulted in, and the kernel decides page size at
+        // fault time. Zeroing first gives 4 KiB pages that khugepaged may or may
+        // not collapse later.
+        @memset(bytes, 0);
+        return .{ .dim = dim, .stride = stride, .datatype = dt, .arena = bytes };
+    }
+
+    /// An arena backed by a file, under `cached` or `cold`.
+    ///
+    /// The file is created at full capacity with `fallocate` (§6.4: "The arena
+    /// is preallocated with `fallocate` at collection creation"), so no write
+    /// during the run triggers block allocation. That preallocation is what
+    /// keeps this inside §1: the non-goal is *disk-resident (larger-than-RAM)
+    /// operation*, meaning an engine that works when the data does not fit.
+    /// Here it always fits; the placement decides where the pages live and who
+    /// may evict them, not whether the collection is bounded by RAM.
+    ///
+    /// Deliberately *not* zeroed. `fallocate` mode 0 already gives zeroed
+    /// extents, and touching every page here would prefault the whole arena,
+    /// which is precisely what `cold` exists not to do — a `@memset` would turn
+    /// the cold arm into the cached arm and nothing would fail.
+    pub fn initMapped(
+        dim: usize,
+        dt: dist.Datatype,
+        capacity: usize,
+        metric: dist.Metric,
+        path: []const u8,
+        placement: storage.Placement,
+    ) !VectorSpace {
+        std.debug.assert(placement.isMapped());
+        const stride = strideFor(dim, dt);
+        const size = stride * capacity;
+
+        // Unlink first, so the arena is guaranteed to start zeroed.
+        //
+        // `openSized` opens with O_CREAT and no O_TRUNC, and `fallocate` mode 0
+        // allocates without zeroing what is already there. Re-creating a
+        // collection of the same name in the same `--data-dir` — which is
+        // exactly what bfb's Delete-then-Create setup does on every run — would
+        // otherwise map the previous run's bytes. The rows themselves are
+        // written before they are read, so that would not show up as obvious
+        // garbage; the *padding* between `dim * elemSize` and `stride` would be
+        // stale, and the padding is what the SIMD kernels read to the end of
+        // their vector width. Wrong distances, from a file, on the second run
+        // only. `VectorSpace.init` zeroes for the same reason.
+        storage.removeFile(path);
+
+        const fd = try storage.openSized(path, storage.header_size + size, true);
+        errdefer storage.closeFd(fd);
+
+        var h = storage.Header.init(.vectors, 0, capacity, stride);
+        h.dim = dim;
+        // The metric, because for a `.vectors` file that is what
+        // `kind_field` means (`storage.Header.metricField`). Writing 0 here
+        // produced a header that passed every structural check and named a
+        // metric that does not exist, which is precisely the "plausible
+        // garbage" the kind discriminator exists to prevent.
+        h.kind_field = @intCast(metric.toProto());
+        h.flags = if (dt.normalisesAtIngest(metric)) storage.Header.Flags.normalised else 0;
+        h.datatype = @backingInt(dt);
+        try storage.writeHeader(fd, &h);
+
+        const region = try storage.mapRegion(fd, storage.header_size, size, placement);
+        // `mapRegion` returns 4 KiB alignment; the arena's contract is 64, and
+        // a page boundary satisfies it. The cast is checked here rather than
+        // assumed, because every `rowBytes` offset is computed from this base.
+        std.debug.assert(@intFromPtr(region.bytes.ptr) % row_align == 0);
+        const arena: []align(row_align) u8 = @alignCast(region.bytes[0..size]);
+
+        return .{
+            .dim = dim,
+            .stride = stride,
+            .datatype = dt,
+            .arena = arena,
+            .placement = placement,
+            .region = region,
+            .backing = fd,
+        };
+    }
+
+    /// Ask for 2 MiB pages behind the vector arena (§5.5).
+    ///
+    /// The arena is the single largest and most randomly-accessed allocation in
+    /// the process, which makes it exactly the case transparent huge pages
+    /// exist for. At the headline tier it is 6.8 GB, **1.7 million 4 KiB
+    /// pages** against an L2 dTLB holding a few thousand entries, so in the
+    /// steady state essentially every vector fetch also costs a page walk.
+    ///
+    /// `storage.zig` already does this for the mmap path; the resident arena
+    /// did not, and the resident arena is what every benchmark so far has
+    /// actually used. Measured on the running headline collection before the
+    /// fix: `AnonHugePages: 0 kB` against 6.9 GB of anonymous memory.
+    ///
+    /// §5.5's own microbenchmark puts the win at ~16% of access latency for a
+    /// ~1000x reduction in dTLB misses. That is a smaller effect than the
+    /// page-walk count suggests, because Zen 5 overlaps walks well, which is
+    /// why this is advisory and unchecked rather than something to depend on.
+    ///
+    /// Advisory in the strict sense too: with `/sys/kernel/mm/
+    /// transparent_hugepage/enabled` set to `never` this does nothing, and on a
+    /// fragmented system the kernel may decline. Nothing here is load-bearing
+    /// for correctness, so the return value is deliberately ignored.
+    fn adviseHugePages(bytes: []u8) void {
+        if (builtin.target.os.tag != .linux) return;
+        const two_mib = 2 * 1024 * 1024;
+        if (bytes.len < two_mib) return;
+
+        // Advise only the 2 MiB-aligned interior. The kernel can only back
+        // naturally-aligned 2 MiB regions with a huge page, so advising the
+        // ragged ends achieves nothing and asking about memory the allocator
+        // may share with other objects is impolite.
+        const start = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), two_mib);
+        const end = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, two_mib);
+        if (end <= start) return;
+        _ = std.os.linux.madvise(@ptrFromInt(start), end - start, std.os.linux.MADV.HUGEPAGE);
+    }
+
+    pub fn deinit(self: *VectorSpace, alloc: std.mem.Allocator) void {
+        if (self.region) |*r| {
+            r.deinit();
+            if (self.backing) |fd| storage.closeFd(fd);
+            self.region = null;
+            self.backing = null;
+            self.arena = &.{};
+            return;
+        }
+        alloc.free(self.arena);
+    }
+
+    /// The raw bytes of one row, without interpreting them.
+    ///
+    /// §6.4: "Point *n* lives at `base + n × stride`, computed, never looked
+    /// up." An out-of-range offset is a silent read of a neighbouring row in
+    /// ReleaseFast: plausible data, wrong answer, no crash.
+    pub fn rowBytes(self: *const VectorSpace, offset: u32) []const u8 {
+        std.debug.assert(@as(usize, offset) * self.stride + self.stride <= self.arena.len);
+        const start = @as(usize, offset) * self.stride;
+        return self.arena[start..][0 .. self.dim * self.datatype.elemSize()];
+    }
+
+    /// §6.4: "Point *n* lives at `base + n × stride`, computed, never looked up."
+    ///
+    /// fp32 only, and asserted rather than checked: a caller that reaches for
+    /// f32 rows on a f16 collection has a type confusion, not a runtime
+    /// condition to handle.
+    pub fn row(self: *const VectorSpace, offset: u32) []f32 {
+        std.debug.assert(self.datatype == .float32);
+        std.debug.assert(@as(usize, offset) * self.stride + self.stride <= self.arena.len);
+        const start = @as(usize, offset) * self.stride;
+        const bytes = self.arena[start..][0 .. self.dim * @sizeOf(f32)];
+        return @alignCast(std.mem.bytesAsSlice(f32, bytes));
+    }
+
+    pub fn rowF16(self: *const VectorSpace, offset: u32) []const f16 {
+        std.debug.assert(self.datatype == .float16);
+        return @alignCast(std.mem.bytesAsSlice(f16, self.rowBytes(offset)));
+    }
+
+    pub fn rowU8(self: *const VectorSpace, offset: u32) []const u8 {
+        std.debug.assert(self.datatype == .uint8);
+        return self.rowBytes(offset);
+    }
+
+    /// Widen a row into `dst`, whatever it is stored as.
+    ///
+    /// For the paths that genuinely need fp32 and are not the search path:
+    /// persistence, codebook training, and the tests that compare storage
+    /// types against each other. It is a conversion, so it is never on the
+    /// hot path, and callers that reach for it there are making a mistake this
+    /// comment cannot prevent.
+    ///
+    /// Not covered by `beginInPlace`'s drain: the callers are the build
+    /// thread (`buildQuantStore`), which holds no `SearchGuard`, so the first
+    /// overwrite can land while this is mid-row with the flag unobserved.
+    /// That torn row is harmless here, and only here: it went on
+    /// `overwrite_log`, and `buildIndex` re-encodes every logged row from
+    /// the arena, under the write lock, before the store is served.
+    pub fn readIntoGuarded(self: *const VectorSpace, coll: *const Collection, offset: u32, dst: []f32) []const f32 {
+        const Read = struct {
+            space: *const VectorSpace,
+            offset: u32,
+            dst: []f32,
+            pub inline fn read(r: @This()) []const f32 {
+                return r.space.readInto(r.offset, r.dst);
+            }
+        };
+        return coll.versions.readConsistent(.acquire, .{offset}, Read{ .space = self, .offset = offset, .dst = dst });
+    }
+
+    pub fn readInto(self: *const VectorSpace, offset: u32, dst: []f32) []const f32 {
+        std.debug.assert(dst.len >= self.dim);
+        const out = dst[0..self.dim];
+        switch (self.datatype) {
+            .float32 => @memcpy(out, self.row(offset)),
+            .float16 => for (self.rowF16(offset), out) |x, *d| {
+                d.* = @floatCast(x);
+            },
+            .uint8 => for (self.rowU8(offset), out) |x, *d| {
+                d.* = @floatFromInt(x);
+            },
+        }
+        return out;
+    }
+
+    /// Copy a vector into its row, converting to the storage type and zeroing
+    /// any stride padding.
+    ///
+    /// The conversions are Qdrant's, verified against their source: f16 is a
+    /// round-to-nearest cast, and u8 is a *saturating truncation* rather than
+    /// a validated range, so out-of-range components are silently clamped
+    /// exactly as the real server clamps them (`dist/datatype.zig`).
+    pub fn write(self: *VectorSpace, offset: u32, v: []const f32) void {
+        std.debug.assert(v.len == self.dim);
+        const start = @as(usize, offset) * self.stride;
+        const dst = self.arena[start..][0..self.stride];
+        const used = self.dim * self.datatype.elemSize();
+        switch (self.datatype) {
+            .float32 => @memcpy(dst[0..used], std.mem.sliceAsBytes(v)),
+            .float16 => dist.datatype.convertToF16(
+                @alignCast(std.mem.bytesAsSlice(f16, dst[0..used])),
+                v,
+            ),
+            .uint8 => dist.datatype.convertToU8(dst[0..used], v),
+        }
+        // §6.4: padding bytes are zeroed so they contribute nothing to dot/L2.
+        // Required on every write, not just the first: an update-in-place lands
+        // on a row that may already hold a different point's bytes.
+        @memset(dst[used..], 0);
+    }
+};
+
+/// A query, converted once into the collection's storage type.
+///
+/// The same shape as `quantized.Query` and for the same reason: a comparison
+/// must not convert per candidate. Qdrant converts the query the same way
+/// (`metric_query_scorer.rs` calls `slice_from_float_cow` on the preprocessed
+/// query), so a f16 collection compares f16 against f16 and a uint8 collection
+/// compares bytes against bytes, including the saturating cast. Matching that
+/// is what §8.5's T1 tier measures.
+///
+/// `buf` is caller-owned and lives for the whole search; `Probe` never
+/// allocates, per §6.3.
+pub const Probe = struct {
+    coll: *const Collection,
+    kernel: dist.Kernel,
+    /// Set for `.uint8` + cosine only: Σq², the query half of the divisor
+    /// Qdrant applies at query time. Computed once here rather than per
+    /// candidate.
+    query_norm2: f32 = 0,
+    stored: union(enum) {
+        f32: []const f32,
+        f16: []const f16,
+        u8: []const u8,
+        /// A multivector query's sub-vectors, scored by MaxSim against the
+        /// collection's (`core/multivector.zig`).
+        multi: []const f32,
+    },
+
+    /// The stack buffer every search entry point declares.
+    ///
+    /// `max_converted_dim` elements at the widest converted element (f16), so
+    /// one constant covers every datatype and `Collection.init` refuses the
+    /// dimensions it would not cover.
+    pub const max_buffer = max_converted_dim * @sizeOf(f16);
+    /// What `init`'s `@alignCast` to `[]f16` needs of `buf`. Declared on the
+    /// buffers rather than trusted: a `[N]u8` local is only guaranteed
+    /// byte-aligned, and the cast asserts in Debug and is UB in ReleaseFast.
+    /// 64 rather than `@alignOf(f16)` so the converted query starts on a
+    /// cache line, the same reason the arena stride is 64 (§6.4).
+    pub const buffer_align = 64;
+
+    pub fn init(coll: *const Collection, query: []const f32, buf: []u8) Probe {
+        std.debug.assert(@intFromPtr(buf.ptr) % @alignOf(f16) == 0);
+        const kernel = coll.config.metric.kernel();
+        if (coll.multi != null) {
+            std.debug.assert(query.len > 0 and query.len % coll.config.dim == 0);
+            return .{ .coll = coll, .kernel = kernel, .stored = .{ .multi = query } };
+        }
+        std.debug.assert(query.len == coll.config.dim);
+        return switch (coll.config.datatype) {
+            .float32 => .{ .coll = coll, .kernel = kernel, .stored = .{ .f32 = query } },
+            .float16 => blk: {
+                const out: []f16 = @alignCast(std.mem.bytesAsSlice(f16, buf[0 .. query.len * 2]));
+                dist.datatype.convertToF16(out, query);
+                break :blk .{ .coll = coll, .kernel = kernel, .stored = .{ .f16 = out } };
+            },
+            .uint8 => blk: {
+                const out = buf[0..query.len];
+                dist.datatype.convertToU8(out, query);
+                var n2: u32 = 0;
+                if (coll.config.metric == .cosine) {
+                    n2 = dist.dot_i8.u8u8_native.call(out, out);
+                }
+                break :blk .{
+                    .coll = coll,
+                    .kernel = kernel,
+                    .query_norm2 = @floatFromInt(n2),
+                    .stored = .{ .u8 = out },
+                };
+            },
+        };
+    }
+
+    /// The internal similarity for one candidate. Higher is better, on every
+    /// path, which is what lets the result heap stay metric-agnostic.
+    ///
+    /// Reads the row consistently even while it is being overwritten: see
+    /// `Collection.readRow`. On an append-only collection, which is every
+    /// workload except a mixed read/write one, that costs a single predictable
+    /// load of a flag that is in L1 by the second candidate.
+    pub fn scoreNode(self: *const Probe, node: u32) f32 {
+        // seq_cst pairs with `SearchGuard.begin`'s increment against
+        // `beginInPlace`'s publish-then-drain; the same instruction as an
+        // acquire load on x86 and AArch64, so the hot path pays nothing.
+        const Read = struct {
+            probe: *const Probe,
+            node: u32,
+            pub inline fn read(r: @This()) f32 {
+                return r.probe.scoreRow(r.node);
+            }
+        };
+        return self.coll.versions.readConsistent(.seq_cst, .{node}, Read{ .probe = self, .node = node });
+    }
+
+    fn scoreRow(self: *const Probe, node: u32) f32 {
+        const space = &self.coll.space;
+        return switch (self.stored) {
+            .f32 => |q| dist.similarity(self.kernel, q, space.row(node)),
+            .f16 => |q| switch (self.kernel) {
+                .dot => dist.dot_f16.dot_native.call(q, space.rowF16(node)),
+                .euclid => dist.dot_f16.euclid_native.call(q, space.rowF16(node)),
+                .manhattan => dist.dot_f16.manhattan_native.call(q, space.rowF16(node)),
+            },
+            .u8 => |q| self.scoreU8(q, space.rowU8(node)),
+            .multi => |q| self.coll.multi.?.maxSim(self.kernel, q, node),
+        };
+    }
+
+    fn scoreU8(self: *const Probe, q: []const u8, row: []const u8) f32 {
+        // Cosine is the only metric that does not collapse to a kernel here:
+        // with no ingest normalisation the divisor has to be computed, so this
+        // is Qdrant's `cosine_similarity_bytes` including its zero-norm case,
+        // which returns 0 rather than a NaN.
+        if (self.kernel == .dot and self.coll.config.metric == .cosine) {
+            const d: f32 = @floatFromInt(dist.dot_i8.u8u8_native.call(q, row));
+            // `Σ row²` is a dot product with itself, so it uses the same vector
+            // kernel. It was a scalar loop, on the per-candidate path,
+            // immediately below a call that was not.
+            const row_norm2: f32 = @floatFromInt(dist.dot_i8.u8u8_native.call(row, row));
+            if (self.query_norm2 == 0 or row_norm2 == 0) return 0;
+            return d / @sqrt(self.query_norm2 * row_norm2);
+        }
+        return switch (self.kernel) {
+            .dot => @floatFromInt(dist.dot_i8.u8u8_native.call(q, row)),
+            .euclid => @floatFromInt(dist.dot_i8.euclid_u8_native.call(q, row)),
+            .manhattan => @floatFromInt(dist.dot_i8.manhattan_u8_native.call(q, row)),
+        };
+    }
+
+    /// What `hnsw.Scorer.of` binds to. Named `score` on every prepared query
+    /// so one constructor serves them all.
+    pub fn score(ctx: *const anyopaque, node: u32) f32 {
+        const self: *const Probe = @ptrCast(@alignCast(ctx));
+        return self.scoreNode(node);
+    }
+
+    /// `node`'s row, so the traversal can ask for it before it scores
+    /// (`hnsw.Scorer.prefetch`): whole up to `whole_row_bytes`, its first line
+    /// past it. At d=1536 a row is 96 lines and a 32-neighbour list would be
+    /// 3,000 prefetches for 32 that matter first; the hardware prefetcher
+    /// follows the rest of a row once the kernel starts streaming it.
+    ///
+    /// At d=128 a row is 8 lines, and one of them left the other seven to
+    /// demand misses the next hop waited on (findings 67). Whole, on sift1m
+    /// through the server (2026-09-30, three runs each, the quiet two quoted):
+    /// W3 1,538 and 1,950 to 2,231 and 2,302 q/s with cycles per query down
+    /// about 19%, where Qdrant reads 2,008; W4 22,440 and 22,904 to 25,696
+    /// and 25,717; demand fills about 12,400 to 3,000 per query. The SQ8 rule
+    /// (`quantized.sq8_whole_row_bytes`), measured to the same width.
+    pub fn prefetch(ctx: *const anyopaque, node: u32) void {
+        const self: *const Probe = @ptrCast(@alignCast(ctx));
+        prefetchStored(self.coll, node);
+    }
+
+    /// The widest row `prefetch` asks for whole: eight lines, d=128 in fp32.
+    pub const whole_row_bytes: usize = 512;
+
+    // A wider prefetch past 512 bytes was swept on 2026-11-11 (ab-1112,
+    // `--probe-prefetch-bytes`, since removed) and lost everywhere: laion W4
+    // -2.1% at 512 bytes and -10.6% at its whole 2 KiB row, although demand
+    // DRAM per query fell 56%; dbpedia W4 -0.9% at 512. The extra hints cost
+    // more than the misses they saved, as on h-and-m (decisions.md,
+    // 2026-09-29). The rule above stands for every width.
+
+    /// A node's whole stored row, for a reader that will read all of it next:
+    /// quantized search's stage 2 (`--rescore-prefetch whole`), not a
+    /// traversal, whose neighbours mostly lose after their first lines.
+    pub fn prefetchWhole(ctx: *const anyopaque, node: u32) void {
+        const self: *const Probe = @ptrCast(@alignCast(ctx));
+        const row = self.coll.space.rowBytes(node);
+        dist.common.prefetchRow(row.ptr, row.len);
+    }
+};
+
+/// Compare two stored rows, without converting either.
+///
+/// The index builder's question, and it never involves an fp32 query: both
+/// operands are already in the storage type, so the comparison happens there.
+pub fn scoreStored(coll: *const Collection, a: u32, b: u32) f32 {
+    // The build runs on its own thread while ingest continues, so both rows can
+    // be overwritten underneath it. A torn read here is not a wrong score for
+    // one query, it is a wrong edge baked into the graph until the next
+    // rebuild, which is the more expensive kind of wrong.
+    //
+    // Builder threads hold no `SearchGuard`, so `beginInPlace`'s drain does
+    // not wait for them: the very first overwrite can tear a row under a
+    // builder that read the flag as clear. That is tolerated rather than
+    // guarded because the row is on `overwrite_log`, so the graph is
+    // published counting it as pending (`overwritten_since_build`) and the
+    // codes are re-encoded from the arena at publish; the wrong edge is
+    // exactly the one a post-publish overwrite would have left, and the
+    // rebuild rule already covers that.
+    const Read = struct {
+        coll: *const Collection,
+        a: u32,
+        b: u32,
+        pub inline fn read(r: @This()) f32 {
+            return scoreStoredRaw(r.coll, r.a, r.b);
+        }
+    };
+    return coll.versions.readConsistent(.acquire, .{ a, b }, Read{ .coll = coll, .a = a, .b = b });
+}
+
+pub fn scoreStoredRaw(coll: *const Collection, a: u32, b: u32) f32 {
+    const space = &coll.space;
+    const kernel = coll.config.metric.kernel();
+    if (coll.multi) |*m| return m.maxSimStored(kernel, a, b);
+    return switch (coll.config.datatype) {
+        .float32 => dist.similarity(kernel, space.row(a), space.row(b)),
+        .float16 => switch (kernel) {
+            .dot => dist.dot_f16.dot_native.call(space.rowF16(a), space.rowF16(b)),
+            .euclid => dist.dot_f16.euclid_native.call(space.rowF16(a), space.rowF16(b)),
+            .manhattan => dist.dot_f16.manhattan_native.call(space.rowF16(a), space.rowF16(b)),
+        },
+        .uint8 => blk: {
+            const ra = space.rowU8(a);
+            const rb = space.rowU8(b);
+            if (kernel == .dot and coll.config.metric == .cosine) {
+                // The build's inner loop, so the same rule applies with more
+                // force: two vector calls, not two scalar loops.
+                const na = dist.dot_i8.u8u8_native.call(ra, ra);
+                const nb = dist.dot_i8.u8u8_native.call(rb, rb);
+                if (na == 0 or nb == 0) break :blk 0;
+                const d: f32 = @floatFromInt(dist.dot_i8.u8u8_native.call(ra, rb));
+                break :blk d / @sqrt(@as(f32, @floatFromInt(na)) * @as(f32, @floatFromInt(nb)));
+            }
+            break :blk switch (kernel) {
+                .dot => @as(f32, @floatFromInt(dist.dot_i8.u8u8_native.call(ra, rb))),
+                .euclid => @as(f32, @floatFromInt(dist.dot_i8.euclid_u8_native.call(ra, rb))),
+                .manhattan => @as(f32, @floatFromInt(dist.dot_i8.manhattan_u8_native.call(ra, rb))),
+            };
+        },
+    };
+}
+
+/// `Probe.prefetch`'s rule, for any reader of a stored row in a traversal:
+/// whole up to `Probe.whole_row_bytes`, its first line past it. `inline`
+/// because `Probe.prefetch` is the query path's per-neighbour hook, where one
+/// extra load and branch read as +3% instructions per query (laion 1111), so
+/// it must compile to what it was before the rule was shared.
+inline fn prefetchStored(coll: *const Collection, node: u32) void {
+    const row = coll.space.rowBytes(node);
+    if (row.len <= Probe.whole_row_bytes)
+        dist.common.prefetchRow(row.ptr, row.len)
+    else
+        @prefetch(row.ptr, .{ .rw = .read, .locality = 3, .cache = .data });
+}
+
+pub fn scorerFor(coll: *const Collection) build_hnsw.Scorer {
+    const S = struct {
+        fn between(ctx: *const anyopaque, a: u32, b: u32) f32 {
+            const c: *const Collection = @ptrCast(@alignCast(ctx));
+            return scoreStored(c, a, b);
+        }
+        fn prefetch(ctx: *const anyopaque, node: u32) void {
+            prefetchStored(@ptrCast(@alignCast(ctx)), node);
+        }
+    };
+    return .{
+        .ctx = @ptrCast(coll),
+        .between = S.between,
+        .prefetch = if (coll.build_prefetch) S.prefetch else null,
+    };
+}
+
+/// The build's `between` over a quantized store's codes: binary (dot,
+/// cosine) with the sign dot the traversal uses (`quant.binary.signDot`),
+/// and SQ8 (dot, cosine, euclid) searched on its codes with its stored edges
+/// chosen on fp32 (`Scorer.select`). Null otherwise, and the build scores
+/// fp32 (`scorerFor`).
+///
+/// Measured through the server on dbpedia-100K (d=1536, two builds each,
+/// 2026-09-30), recall@10 at `ef` 128:
+///
+/// | store  | graph      | build           | recall            |
+/// |--------|------------|-----------------|-------------------|
+/// | binary | fp32       | 16.4 s          | 0.9655, 0.9678    |
+/// | binary | codes      | 3.4 s           | 0.9655, 0.9654    |
+/// | SQ8    | fp32       | 16.0, 15.7 s    | 0.9794 to 0.9801  |
+/// | SQ8    | codes      | 8.6 s           | 0.9781, 0.9783    |
+/// | SQ8    | hybrid     | 9.5, 9.6 s      | 0.9816, 0.9794    |
+///
+/// SQ8 on codes alone lost 0.0018 beyond a 0.0001 spread, and choosing the
+/// edges on fp32 took it back. Binary's selection stays on codes: its
+/// recall already sits inside the fp32 graphs' spread.
+///
+/// SQ8 is reconstructed from the row sums the store keeps (`RowStats`), with
+/// `x = lo + α·c` per component: `Σxy = d·lo² + lo·α·(Σa + Σb) + α²·Σab` and
+/// `Σ(x − y)² = α²·(Σa² − 2Σab + Σb²)`, `Σab` one `u8 × u8` kernel call.
+pub const CodeScorer = struct {
+    fn fp32Between(ctx: *const anyopaque, a: u32, b: u32) f32 {
+        const c: *const Collection = @ptrCast(@alignCast(ctx));
+        return scoreStored(c, a, b);
+    }
+
+    store: *const quantized.Store,
+    euclid: bool,
+
+    pub fn bind(self: *CodeScorer, coll: *const Collection, store: *const quantized.Store) ?build_hnsw.Scorer {
+        const kernel = coll.config.metric.kernel();
+        if (kernel == .manhattan) return null;
+        self.* = .{ .store = store, .euclid = kernel == .euclid };
+        return switch (store.*) {
+            // Searched on codes, edges chosen on fp32 (`Scorer.select`).
+            .scalar => .{ .ctx = @ptrCast(self), .between = sq8, .select_ctx = @ptrCast(coll), .select = fp32Between },
+            .binary => if (kernel == .dot) .{ .ctx = @ptrCast(self), .between = binary } else null,
+            // TurboQuant builds on fp32 until it has a code-to-code score
+            // (Qdrant's symmetric TQ+ form).
+            .none, .product, .turbo => null,
+        };
+    }
+
+    pub fn sq8(ctx: *const anyopaque, a: u32, b: u32) f32 {
+        const self: *const CodeScorer = @ptrCast(@alignCast(ctx));
+        const s = &self.store.scalar;
+        const ab: f32 = @floatFromInt(dist.dot_i8.u8u8_native.call(s.row(a), s.row(b)));
+        const sa = s.stats[a];
+        const sb = s.stats[b];
+        const alpha = s.params.alpha;
+        if (self.euclid) {
+            const sq: f32 = @as(f32, @floatFromInt(sa.sq)) + @as(f32, @floatFromInt(sb.sq)) - 2 * ab;
+            return -(alpha * alpha * sq);
+        }
+        const lo = s.params.lo;
+        const d: f32 = @floatFromInt(s.dim);
+        const sums: f32 = @as(f32, @floatFromInt(sa.sum)) + @as(f32, @floatFromInt(sb.sum));
+        return d * lo * lo + lo * alpha * sums + alpha * alpha * ab;
+    }
+
+    fn binary(ctx: *const anyopaque, a: u32, b: u32) f32 {
+        const self: *const CodeScorer = @ptrCast(@alignCast(ctx));
+        const bin = &self.store.binary;
+        return quant_mod.binary.signDot(bin.dim, bin.codes.rowConst(a), bin.codes.rowConst(b));
+    }
+};

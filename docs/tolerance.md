@@ -50,3 +50,21 @@ about the general case: on a corpus whose distances are exact integers it
 does not hold, which is what the euclid/128 row above measures. What *is*
 achievable is value equality within a tolerance derived from how much each
 engine already disagrees with itself, which is what this table records.
+
+## The text query (BM25): fixed, not calibrated
+
+`text-differ` and `text-relevance` do not read the table above. Their two
+tolerances are flags with a fixed default of `1e-5`, both relative to the
+oracle's score:
+
+- `--value-epsilon` (T1 score value): the largest
+  `|engine score - oracle score| / oracle score` a returned point may show.
+- `--tie-epsilon` (T2 tie-aware rank, and the tie at the cut in recall):
+  two scores this close are a tie, free to come back in either order.
+
+A BM25 score is an `f32` sum of a handful of per-term weights (one per query
+term the point holds), so its summation error sits near `1e-7` relative, two
+orders under the default, and there is no kernel dispatch to disagree across
+ISAs. The value is a ceiling on that arithmetic rather than a measured spread,
+and each text row records both (`value_epsilon`, `tie_epsilon`) beside the
+delta it measured, which is bound into its hash.

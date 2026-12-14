@@ -9,10 +9,11 @@
 //! two engine-specific adapters. `Engine` holds a `Qdrant` client and a label;
 //! nothing else differs between the two arms. If a future change adds a
 //! conditional on `label`, it has broken the property the tier results depend
-//! on.
+//! on. The one exception is `EngineKind`, which the server states itself and
+//! only collection setup strawmANN has no counterpart for reads.
 
 use crate::oracle::Metric;
-use crate::relevance::Returned;
+use crate::score::Returned;
 use qdrant_client::qdrant::point_id::PointIdOptions;
 use qdrant_client::qdrant::{
     CreateCollectionBuilder, DeleteCollectionBuilder, Distance, Filter,
@@ -93,19 +94,39 @@ pub fn upload_indexing_threshold_kb(points: u64, dim: u64) -> u64 {
         .max(QDRANT_INDEXING_THRESHOLD_KB)
 }
 
-/// Whether a gRPC `url` is Qdrant's: the differ starts strawmANN on another
-/// port, and strawmANN has no optimizer to configure.
-pub fn is_qdrant_url(url: &str) -> bool {
-    let rest = url.split("://").nth(1).unwrap_or(url);
-    rest.trim_end_matches('/')
-        .rsplit_once(':')
-        .is_some_and(|(_, port)| port == QDRANT_GRPC.to_string())
+/// Which server answers on a URL, from its own `HealthCheck` title rather
+/// than its port: strawmANN and Qdrant both serve on 6334 in `fullrun.py`, and
+/// a Qdrant elsewhere is still Qdrant.
+///
+/// Nothing on the query path branches on this. It decides only the collection
+/// setup strawmANN has no counterpart for (the optimizer threshold
+/// `finish_index` lowers, the REST telemetry `populated_segments` reads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineKind {
+    Qdrant,
+    Strawmann,
+}
+
+impl EngineKind {
+    /// strawmANN answers `strawmann`; Qdrant `qdrant - vector search engine`.
+    /// Any other title is refused rather than guessed at.
+    pub fn from_title(title: &str) -> anyhow::Result<EngineKind> {
+        let t = title.trim().to_ascii_lowercase();
+        if t.starts_with("strawmann") {
+            Ok(EngineKind::Strawmann)
+        } else if t.starts_with("qdrant") {
+            Ok(EngineKind::Qdrant)
+        } else {
+            anyhow::bail!("HealthCheck title {title:?} is neither strawmANN's nor Qdrant's")
+        }
+    }
 }
 
 pub struct Engine {
     pub label: String,
     pub client: Qdrant,
     url: String,
+    kind: std::sync::OnceLock<EngineKind>,
 }
 
 const QDRANT_GRPC: u16 = 6334;
@@ -198,10 +219,8 @@ pub struct SearchOpts<'a> {
     /// `query(limit=L, offset=O) == query(limit=L+O)[O..]` and needs a
     /// request that actually carries an offset. Zero sends none.
     pub offset: u64,
-    /// §8.5 T4: `Some((ignore, rescore))`. `ignore: true` forces the fp32
-    /// path on a quantized collection, which is what makes a quantized and an
-    /// fp32 run differ *only* in the encoding rather than in the collection.
-    pub quant: Option<(bool, bool)>,
+    /// §8.5 T4: the quantization params a query sends, none when `None`.
+    pub quant: Option<QuantSearch>,
     /// `quantization.oversampling`, sent only with `quant`: §8.6's
     /// quantization-dominance property is a statement about how recall moves
     /// with oversampling.
@@ -214,6 +233,27 @@ pub struct SearchOpts<'a> {
     pub filter: Option<Filters<'a>>,
     /// ACORN, sent only on the queries that carry a filter.
     pub acorn: bool,
+}
+
+/// Which vectors of a quantized collection a query searches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantSearch {
+    /// `ignore: true`: the fp32 path on the quantized collection, which is
+    /// what makes a quantized and an fp32 run differ *only* in the encoding
+    /// rather than in the collection.
+    Fp32,
+    /// The quantized vectors, their candidates rescored in fp32 or not.
+    Quantized { rescore: bool },
+}
+
+impl QuantSearch {
+    /// `QuantizationSearchParams`' `(ignore, rescore)`.
+    pub fn wire(self) -> (bool, bool) {
+        match self {
+            QuantSearch::Fp32 => (true, false),
+            QuantSearch::Quantized { rescore } => (false, rescore),
+        }
+    }
 }
 
 impl SearchOpts<'_> {
@@ -266,7 +306,18 @@ impl Engine {
             label: label.to_string(),
             client,
             url: url.to_string(),
+            kind: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The server behind this client, asked once (`EngineKind`).
+    pub async fn kind(&self) -> anyhow::Result<EngineKind> {
+        if let Some(k) = self.kind.get() {
+            return Ok(*k);
+        }
+        let reply = self.client.health_check().await?;
+        let k = EngineKind::from_title(&reply.title)?;
+        Ok(*self.kind.get_or_init(|| k))
     }
 }
 
@@ -704,7 +755,7 @@ impl Engine {
     /// `upload_indexing_threshold_kb` to Qdrant's default, which starts the
     /// one build. A caller waits for green after it. Nothing on strawmANN.
     pub async fn finish_index(&self, name: &str) -> anyhow::Result<()> {
-        if !is_qdrant_url(&self.url) {
+        if self.kind().await? != EngineKind::Qdrant {
             return Ok(());
         }
         self.client
@@ -772,9 +823,13 @@ impl Engine {
     /// gRPC's `CollectionInfo` has no per-segment counts, so every run warned
     /// "2 segments after load" about one graph and the empty appendable beside
     /// it. `/telemetry` lists each segment's points; this is
-    /// `fullrun.qdrant_segments`'s reading. `None` when the engine is not on
-    /// Qdrant's gRPC port or the REST one does not answer.
-    pub fn populated_segments(&self, name: &str) -> Option<usize> {
+    /// `fullrun.qdrant_segments`'s reading. `None` when the engine is not
+    /// Qdrant, is not on its default gRPC port (the REST port beside another
+    /// is unknown), or the REST one does not answer.
+    pub async fn populated_segments(&self, name: &str) -> Option<usize> {
+        if self.kind().await.ok()? != EngineKind::Qdrant {
+            return None;
+        }
         let doc = rest_get(&self.url, "/telemetry?details_level=10").ok()?;
         populated_segments(&doc, name)
     }
@@ -915,7 +970,7 @@ impl Engine {
                 if let Some(ef) = hnsw_ef {
                     params = params.hnsw_ef(ef);
                 }
-                if let Some((ignore, rescore)) = quant {
+                if let Some((ignore, rescore)) = quant.map(QuantSearch::wire) {
                     let mut qp = qdrant_client::qdrant::QuantizationSearchParamsBuilder::default();
                     qp = qp.ignore(ignore).rescore(rescore);
                     if let Some(ov) = oversampling {
@@ -959,6 +1014,27 @@ impl Engine {
         Ok(out)
     }
 
+    /// §8.5 T0's probes, in `differ::T0_PROBES` order: `query` against
+    /// `name`, then two requests each engine must refuse, so the status-code
+    /// half of the tier compares something other than two `OK`s: `query` one
+    /// component too long, and `query` against a collection that does not
+    /// exist.
+    pub async fn wire_probes(
+        &self,
+        name: &str,
+        query: &[f32],
+        limit: u64,
+    ) -> anyhow::Result<Vec<WireShape>> {
+        let mut longer = query.to_vec();
+        longer.push(0.0);
+        Ok(vec![
+            self.wire_shape(name, query, limit).await?,
+            self.wire_shape(name, &longer, limit).await?,
+            self.wire_shape(&format!("{name}-absent"), query, limit)
+                .await?,
+        ])
+    }
+
     /// §8.5 T0: capture the response *shape*, for structural comparison.
     ///
     /// A gRPC error is a shape too. §8.5 T0: "unsupported operations must
@@ -972,7 +1048,7 @@ impl Engine {
         name: &str,
         query: &[f32],
         limit: u64,
-    ) -> anyhow::Result<crate::differ::WireShape> {
+    ) -> anyhow::Result<WireShape> {
         let resp = match self
             .client
             .query_batch(QueryBatchPointsBuilder::new(
@@ -992,12 +1068,11 @@ impl Engine {
             Ok(r) => r,
             Err(e) => {
                 return match grpc_status_code(&e) {
-                    Some(code) => Ok(crate::differ::WireShape {
+                    Some(code) => Ok(WireShape {
                         result_count: 0,
-                        id_variant: crate::differ::IdVariant::Absent,
+                        id_variant: IdVariant::Absent,
                         has_time: false,
                         has_payload: false,
-                        has_vectors: false,
                         status_code: code,
                     }),
                     // Not a server verdict — a transport or client fault —
@@ -1010,41 +1085,65 @@ impl Engine {
         let first = resp.result.first();
         let points = first.map(|b| b.result.as_slice()).unwrap_or(&[]);
 
-        let mut variant = crate::differ::IdVariant::Absent;
+        let mut variant = IdVariant::Absent;
         for p in points {
             let v = match p.id.as_ref().and_then(|i| i.point_id_options.as_ref()) {
-                Some(qdrant_client::qdrant::point_id::PointIdOptions::Num(_)) => {
-                    crate::differ::IdVariant::Num
-                }
-                Some(qdrant_client::qdrant::point_id::PointIdOptions::Uuid(_)) => {
-                    crate::differ::IdVariant::Uuid
-                }
-                None => crate::differ::IdVariant::Absent,
+                Some(qdrant_client::qdrant::point_id::PointIdOptions::Num(_)) => IdVariant::Num,
+                Some(qdrant_client::qdrant::point_id::PointIdOptions::Uuid(_)) => IdVariant::Uuid,
+                None => IdVariant::Absent,
             };
             variant = match variant {
-                crate::differ::IdVariant::Absent => v,
+                IdVariant::Absent => v,
                 existing if existing == v => existing,
                 // Spelled out rather than `_`: this is our own enum, and a
                 // variant added later must be decided here rather than
                 // silently folded into `Mixed`.
-                crate::differ::IdVariant::Num
-                | crate::differ::IdVariant::Uuid
-                | crate::differ::IdVariant::Mixed => crate::differ::IdVariant::Mixed,
+                IdVariant::Num | IdVariant::Uuid | IdVariant::Mixed => IdVariant::Mixed,
             };
         }
 
-        Ok(crate::differ::WireShape {
+        Ok(WireShape {
             result_count: points.len(),
             id_variant: variant,
             // §8.5 T0 checks *presence*; the value is on the ignore-list
             // because it differs by construction on every call.
             has_time: resp.time > 0.0,
             has_payload: points.iter().any(|p| !p.payload.is_empty()),
-            has_vectors: points.iter().any(|p| p.vectors.is_some()),
             // A successful reply carries `OK`, which is 0 in the gRPC numbering.
             status_code: GRPC_OK,
         })
     }
+}
+
+/// A response's *shape*, independent of its values.
+///
+/// §8.5 T0: "Structural comparison of response messages: field presence, ID
+/// variant (`num` vs `uuid`), payload round-trip fidelity, `version`/
+/// `operation_id` semantics, presence of `time`, and — importantly — **error
+/// behaviour**: unsupported operations must produce the same gRPC status code
+/// as Qdrant, not a hang or a wrong-shaped success."
+///
+/// `version` is not here. The tier's own verdict text says versions are on
+/// the ignore-list, and they are: strawmann answers `version = 0` on every
+/// point (a documented gap, `handlers.encodeOne`) where Qdrant counts
+/// updates, so comparing presence would fail every run on a value §8.5 lists
+/// beside timings as ignorable. The struct used to carry a `has_version` the
+/// comparison never read, which described a check that was not made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireShape {
+    pub result_count: usize,
+    pub id_variant: IdVariant,
+    pub has_time: bool,
+    pub has_payload: bool,
+    pub status_code: i32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IdVariant {
+    Num,
+    Uuid,
+    Absent,
+    Mixed,
 }
 
 /// `tonic::Code::Ok as i32`.
@@ -1188,11 +1287,32 @@ mod tests {
     }
 
     #[test]
-    fn only_qdrant_has_a_threshold_to_lower() {
-        assert!(is_qdrant_url("http://localhost:6334"));
-        assert!(is_qdrant_url("http://localhost:6334/"));
-        assert!(!is_qdrant_url("http://localhost:6344"));
-        assert!(!is_qdrant_url("localhost"));
+    fn quant_search_sends_qdrants_ignore_and_rescore() {
+        assert_eq!(QuantSearch::Fp32.wire(), (true, false));
+        assert_eq!(
+            QuantSearch::Quantized { rescore: true }.wire(),
+            (false, true)
+        );
+        assert_eq!(
+            QuantSearch::Quantized { rescore: false }.wire(),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn the_engine_is_named_by_its_health_check_title_not_its_port() {
+        // strawmANN's `healthCheck` (src/api/handlers.zig) and Qdrant's
+        // `VersionInfo` title.
+        assert_eq!(
+            EngineKind::from_title("strawmann").unwrap(),
+            EngineKind::Strawmann
+        );
+        assert_eq!(
+            EngineKind::from_title("qdrant - vector search engine").unwrap(),
+            EngineKind::Qdrant
+        );
+        assert!(EngineKind::from_title("").is_err());
+        assert!(EngineKind::from_title("milvus").is_err());
     }
 
     #[test]

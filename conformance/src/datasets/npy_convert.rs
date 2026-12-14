@@ -291,12 +291,12 @@ pub fn convert(in_dir: &Path, out_base: &Path, out_queries: &Path) -> anyhow::Re
     let tests = in_dir.join("tests.jsonl");
     anyhow::ensure!(
         vectors.exists(),
-        "{}: no vectors.npy — is this the extracted bundle directory? (`datasets.py extract`)",
+        "{}: no vectors.npy. Is this the extracted bundle directory? (`datasets.py extract`)",
         in_dir.display()
     );
     anyhow::ensure!(
         tests.exists(),
-        "{}: no tests.jsonl — the queries live there, and without them the corpus cannot be scored",
+        "{}: no tests.jsonl: the queries live there, and without them the corpus cannot be scored",
         tests.display()
     );
 

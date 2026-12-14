@@ -238,7 +238,7 @@ Ranked by what a wrong or missing number costs.
   W16 read 0.18x to 0.38x on 1201: its filters match a median 1,712 of
   105,100 points and do not follow the query, and the two-hop walk cost 11.7M
   instructions a query at ef 32 against Qdrant's 0.94M. The planner
-  (`handlers.filteredPlan`) was fitted without the blocks, so a `planner_ab`
+  (`plan.filteredPlan`) was fitted without the blocks, so a `planner_ab`
   ladder on h-and-m W16, with `PAYLOAD_M=0` as the control arm, comes first.
 - **Run W17 (sparse) on a night.** Built 2026-12-11 (decisions.md, "Sparse
   vectors are served"), unmeasured: `FEATURES=sparse` on any vector corpus.

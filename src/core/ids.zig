@@ -163,7 +163,9 @@ pub const IdMap = struct {
     pub fn get(self: *const IdMap, id: ExternalId) ?u32 {
         var i = id.hash() & self.mask;
         while (true) {
-            const slot = self.slots[i];
+            // Acquire, pairing with the writers' release: a slot seen full
+            // has its key written (`put`, `getOrInsert`).
+            const slot = @atomicLoad(u32, &self.slots[i], .acquire);
             if (slot == empty_slot) return null;
             if (self.keys[i].eql(id)) return slot;
             i = (i + 1) & self.mask;
@@ -192,8 +194,10 @@ pub const IdMap = struct {
         while (true) {
             const slot = self.slots[i];
             if (slot == empty_slot) {
-                self.slots[i] = next_offset;
+                // The key before the slot, with release, as `put` does: a
+                // lock-free `get` that sees the slot full reads this key.
                 self.keys[i] = id;
+                @atomicStore(u32, &self.slots[i], next_offset, .release);
                 self.count += 1;
                 return .{ .offset = next_offset, .is_new = true };
             }
@@ -246,10 +250,6 @@ pub const IdTable = struct {
     pub fn get(self: *const IdTable, offset: u32) ExternalId {
         return self.ids[offset];
     }
-
-    pub fn clear(self: *IdTable) void {
-        self.len = 0;
-    }
 };
 
 /// Both directions together, which is how callers always use them.
@@ -273,12 +273,6 @@ pub const IdSpace = struct {
     pub fn deinit(self: *IdSpace, alloc: std.mem.Allocator) void {
         self.map.deinit(alloc);
         self.table.deinit(alloc);
-    }
-
-    pub fn clear(self: *IdSpace) void {
-        self.map.clear();
-        self.table.clear();
-        self.next.store(0, .release);
     }
 
     pub const Error = error{ MapFull, CapacityExceeded };
@@ -531,18 +525,6 @@ test "capacityFor keeps the load factor under 0.7" {
         const load = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(cap));
         try testing.expect(load <= 0.7);
     }
-}
-
-test "clear resets both directions" {
-    var sp = try IdSpace.init(testing.allocator, 100);
-    defer sp.deinit(testing.allocator);
-    for (0..10) |i| _ = try upsertBoth(&sp, .{ .num = i });
-    sp.clear();
-    try testing.expectEqual(@as(usize, 0), sp.count());
-    try testing.expectEqual(@as(?u32, null), sp.lookup(.{ .num = 5 }));
-    // And offsets restart from zero.
-    const r = try upsertBoth(&sp, .{ .num = 77 });
-    try testing.expectEqual(@as(u32, 0), r.offset);
 }
 
 test "put inserts a new id and rebinds a known one" {

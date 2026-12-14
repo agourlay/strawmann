@@ -130,6 +130,22 @@ STRAWMANN_STORAGE = _root("strawmann_storage", "STRAWMANN_STORAGE",
                           CACHE / "strawmann-storage")
 
 
+#: The cores the engine and the load generator get when a driver is not told:
+#: this host's measured split, one definition for every driver that defaults
+#: them (it was written out in six places). `$SERVER_CPUS` and `$CLIENT_CPUS`
+#: override, read at the call so a night unit's `--setenv` reaches them.
+DEFAULT_SERVER_CPUS = "4-11"
+DEFAULT_CLIENT_CPUS = "0-3"
+
+
+def server_cpus() -> str:
+    return os.environ.get("SERVER_CPUS") or DEFAULT_SERVER_CPUS
+
+
+def client_cpus() -> str:
+    return os.environ.get("CLIENT_CPUS") or DEFAULT_CLIENT_CPUS
+
+
 def use_data_dir(path: str | Path | None) -> Path:
     """Adopt `path` as the dataset root for this process *and its children*.
 

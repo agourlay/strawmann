@@ -28,6 +28,7 @@ from pathlib import Path
 import ab_common
 import commit_ab
 import fullrun
+import gate
 
 import procstat
 import workloads
@@ -61,22 +62,16 @@ def run_sessions(args, out: Path, arms: dict[str, Path], rows: list[dict]) -> in
     uri = f"http://localhost:{fullrun.QDRANT_GRPC}"
     for rep, arm in commit_ab.plan(list(arms), args.reps):
         fullrun.say(f"{arm} rep {rep}")
-        fullrun.QDRANT_BINARY = arms[arm]
         results = out / f"{arm}-r{rep}"
-
-        def start(results=results):
-            engine = fullrun.start_qdrant_binary(args.server_cpus, fullrun.QDRANT_GRPC,
-                                                 fullrun.QDRANT_REST)
-            results.mkdir(parents=True, exist_ok=True)
-            return engine
+        results.mkdir(parents=True, exist_ok=True)
+        engine = fullrun.qdrant_engine(args.server_cpus, arms[arm])
 
         def body(arm=arm, rep=rep):
             for wid in args.rows:
                 fullrun.settle(f"{arm} rep {rep} {wid}")
                 rows.append(commit_ab.measure(table[wid], uri, out, arm, rep))
 
-        if ab_common.session(start, lambda _e: fullrun.stop_qdrant(), table[args.upload], uri,
-                             results, body):
+        if ab_common.session(engine, table[args.upload], uri, results, body):
             return 1
     return 0
 
@@ -89,7 +84,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--arm", action="append", required=True, metavar="NAME=PATH")
     ap.add_argument("--dataset", default="sift1m")
     ap.add_argument("--rows", nargs="+", default=list(ROWS))
-    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--reps", type=int, default=ab_common.AB_REPS)
     ap.add_argument("--upload", default="W2",
                     help="the upload row each session starts with (W12-upload for W12)")
     ap.add_argument("--tag", default=f"qdrant-ab-{time.strftime('%m%d')}")
@@ -98,7 +93,9 @@ def main(argv: list[str]) -> int:
                          "behind, and the load average only lags the CPU")
     args = ap.parse_args(argv[1:])
     if args.settle_timeout is not None:
-        fullrun.SETTLE_TIMEOUT_S = args.settle_timeout
+        # On `gate`, which `settle` reads it from: `fullrun` re-exports the
+        # function, not the setting.
+        gate.SETTLE_TIMEOUT_S = args.settle_timeout
 
     arms = parse_arms(args.arm)
     if unnamed := unrecognised_engines(arms):

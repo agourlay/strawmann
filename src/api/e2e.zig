@@ -5998,7 +5998,7 @@ fn buildRerankQuery(buf: []u8, name: []const u8, q: []const f32, opts: struct {
             try w.endNested(dv);
             try w.endNested(nearest);
             try w.endNested(pq);
-            try w.writeVarintField(7, opts.stage_limit);
+            try w.writeVarintFieldAlways(7, opts.stage_limit);
             try w.endNested(pf);
         }
         const query = try w.beginNested(3, 3);
@@ -6104,6 +6104,70 @@ test "e2e: MMR spreads the picks and a formula rescores a prefetch, as Qdrant an
         try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
         try testing.expect(std.mem.indexOf(u8, resp.message, "Expected number value for price") != null);
     }
+    // A stage's own refusal is reported (and taken, so it cannot attach
+    // itself to a later request on the worker).
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildRerankQuery(&req_buf, "rr", &q, .{ .limit = 2, .formula = ew.written(), .stage_limit = 0 }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        try testing.expectEqualStrings("prefetch limit must be at least 1", resp.message);
+    }
+}
+
+test "e2e: an MMR prefetch stage leaves the stages before it to the fusion" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "rm", 2, 1), &out);
+    const vecs = [_][]const f32{ &.{ 1, 0 }, &.{ 0.99, 0.14 }, &.{ 0.7, 0.7 }, &.{ 0, 1 } };
+    {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertWithPayload(&req_buf, "rm", &.{ 1, 2, 3, 4 }, &vecs, &.{ "a", "a", "a", "a" }, &.{ 0, 1, 2, 30 }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    const q = [_]f32{ 1, 0.05 };
+    // RRF (k 2) over the nearest 4 (1, 2, 3, 4) and MMR's 2 at diversity
+    // 0.8 (1, 4): 1 scores 1/2 + 1/2, 4 1/5 + 1/3, 2 1/3, 3 1/4. The MMR
+    // stage once wrote its candidates over the first stage's hits.
+    var w = wire.Writer.init(&req_buf);
+    try w.writeStringField(1, "rm");
+    const qp = try w.beginNested(2, 3);
+    try w.writeStringField(1, "rm");
+    for (0..2) |stage| {
+        const pf = try w.beginNested(2, 3);
+        const pq = try w.beginNested(2, 3);
+        const wrap = if (stage == 1) try w.beginNested(9, 3) else null;
+        const nearest = try w.beginNested(1, 3);
+        const dv = try w.beginNested(2, 3);
+        try w.writePackedFloats(1, &q);
+        try w.endNested(dv);
+        try w.endNested(nearest);
+        if (wrap) |m| {
+            const params = try w.beginNested(2, 2);
+            try w.writeFloatFieldAlways(2, 0.8);
+            try w.writeVarintField(3, 4);
+            try w.endNested(params);
+            try w.endNested(m);
+        }
+        try w.endNested(pq);
+        try w.writeVarintField(7, if (stage == 1) 2 else 4);
+        try w.endNested(pf);
+    }
+    const query = try w.beginNested(3, 3);
+    try w.writeVarintFieldAlways(6, 0); // Query.fusion = RRF
+    try w.endNested(query);
+    try w.writeVarintFieldAlways(8, 4);
+    try w.endNested(qp);
+    const resp = try c.call("/qdrant.Points/QueryBatch", w.written(), &out);
+    try testing.expectEqual(grpc.Status.ok, resp.status);
+    var ids: [8]u64 = undefined;
+    var scores: [8]f32 = undefined;
+    try testing.expectEqual(@as(usize, 4), try readFirstBatch(resp.body, &ids, &scores));
+    try testing.expectEqualSlices(u64, &.{ 1, 4, 2, 3 }, ids[0..4]);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), scores[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 5.0 + 1.0 / 3.0), scores[1], 1e-6);
 }
 
 fn buildUpsertNamedSparse(buf: []u8, name: []const u8, dense_name: []const u8, id: u64, kw: []const u8, dense: []const f32, indices: []const u32, values: []const f32) ![]const u8 {
@@ -6832,6 +6896,11 @@ test "e2e: QueryGroups returns the best groups by their nearest point, each its 
     {
         const resp = try c.call("/qdrant.Points/QueryGroups", try buildGroupsQuery(&req_buf, "gr", &origin, .{ .group_by = "a", .limit = 2, .group_size = 0 }), &out);
         try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+    }
+    {
+        const resp = try c.call("/qdrant.Points/QueryGroups", try buildGroupsQuery(&req_buf, "gr", &origin, .{ .group_by = "a.", .limit = 2, .group_size = 1 }), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        try testing.expectEqualStrings("Invalid json path: 'a.'", resp.message);
     }
 }
 

@@ -23,7 +23,7 @@
 const std = @import("std");
 const dist = @import("../dist/dist.zig");
 const quant = @import("../quant/quant.zig");
-const heap = @import("../index/heap.zig");
+const heap = @import("../heap.zig");
 const parallel = @import("../parallel.zig");
 const storage = @import("storage.zig");
 
@@ -337,36 +337,41 @@ fn sampleStride(count: usize) usize {
     return @max(1, count / train_sample);
 }
 
+/// Every `sampleStride`-th row of `src`, flat: strided rather than the first
+/// N points, because ingest order is often correlated with content and the
+/// first N would train on one region of the space. One zero row when `src`
+/// has none, so training always has something to fit. The caller frees
+/// `data`.
+fn stridedSample(alloc: std.mem.Allocator, src: Source) Error!struct { data: []f32, rows: usize } {
+    const stride = sampleStride(src.count);
+    const rows = @max(1, (src.count + stride - 1) / stride);
+    const data = alloc.alloc(f32, rows * src.dim) catch return Error.OutOfMemory;
+    if (src.count == 0) {
+        @memset(data, 0);
+        return .{ .data = data, .rows = rows };
+    }
+    var i: usize = 0;
+    var k: usize = 0;
+    while (i < src.count) : (i += stride) {
+        @memcpy(data[k * src.dim ..][0..src.dim], src.row(src.ctx, @intCast(i)));
+        k += 1;
+    }
+    std.debug.assert(k == rows);
+    return .{ .data = data, .rows = rows };
+}
+
 fn buildScalar(alloc: std.mem.Allocator, src: Source, capacity: usize, opts: BuildOptions) Error!Store {
     const quantile = opts.quantile;
-    // Gather a strided sample of components for the quantile bounds. Strided
-    // rather than the first N points, because ingest order is often correlated
-    // with content and the first N would train on one region of the space.
-    const stride = sampleStride(src.count);
-    var sample_len: usize = 0;
-    var i: usize = 0;
-    while (i < src.count) : (i += stride) sample_len += src.dim;
-    if (sample_len == 0) sample_len = 1;
+    // The quantile bounds come from a strided sample of components.
+    const sample = try stridedSample(alloc, src);
+    defer alloc.free(sample.data);
 
-    const sample = alloc.alloc(f32, sample_len) catch return Error.OutOfMemory;
-    defer alloc.free(sample);
-    var w: usize = 0;
-    i = 0;
-    while (i < src.count and w + src.dim <= sample.len) : (i += stride) {
-        @memcpy(sample[w..][0..src.dim], src.row(src.ctx, @intCast(i)));
-        w += src.dim;
-    }
-    if (w == 0) {
-        sample[0] = 0;
-        w = 1;
-    }
-
-    const scratch = alloc.alloc(f32, w) catch return Error.OutOfMemory;
+    const scratch = alloc.alloc(f32, sample.data.len) catch return Error.OutOfMemory;
     defer alloc.free(scratch);
     // The requested quantile, not the constant: `ScalarQuantization.quantile`
     // used to be read off the wire and then ignored here, so a client asking
     // for 0.9 or 1.0 got 0.99 and a store whose bounds it did not choose.
-    const params = quant.scalar.train(sample[0..w], quantile, src.dim, scratch);
+    const params = quant.scalar.train(sample.data, quantile, src.dim, scratch);
 
     const codes = try allocCodes(alloc, u8, capacity * src.dim, opts);
     errdefer freeCodes(alloc, u8, codes.data, codes.map);
@@ -429,26 +434,14 @@ fn buildProduct(alloc: std.mem.Allocator, src: Source, capacity: usize, cr: quan
     const m = quant.pq.effectiveSubquantizerCount(src.dim, cr.ratio());
     if (src.dim % m != 0) return Error.UnevenSplit;
 
-    const stride = sampleStride(src.count);
-    var n_sample: usize = 0;
-    var i: usize = 0;
-    while (i < src.count) : (i += stride) n_sample += 1;
-    if (n_sample == 0) n_sample = 1;
+    const sample = try stridedSample(alloc, src);
+    defer alloc.free(sample.data);
 
-    const sample = alloc.alloc(f32, n_sample * src.dim) catch return Error.OutOfMemory;
-    defer alloc.free(sample);
-    var w: usize = 0;
-    i = 0;
-    while (i < src.count and w < n_sample) : (i += stride) {
-        @memcpy(sample[w * src.dim ..][0..src.dim], src.row(src.ctx, @intCast(i)));
-        w += 1;
-    }
-    if (w == 0) {
-        @memset(sample, 0);
-        w = 1;
-    }
-
-    var cb = try quant.pq.train(alloc, sample[0 .. w * src.dim], .{ .dim = src.dim, .m = m, .centroids = quant.pq.centroids_8bit }, .{ .samples = w, .iterations = quant.pq.default_iterations, .threads = threads });
+    var cb = quant.pq.train(alloc, sample.data, .{ .dim = src.dim, .m = m, .centroids = quant.pq.centroids_8bit }, .{ .samples = sample.rows, .iterations = quant.pq.default_iterations, .threads = threads }) catch |e| return switch (e) {
+        error.OutOfMemory => Error.OutOfMemory,
+        error.UnevenSplit => Error.UnevenSplit,
+        error.CentroidsOutOfRange => Error.Unsupported,
+    };
     errdefer cb.deinit(alloc);
 
     const codes = try allocCodes(alloc, u8, capacity * cb.m, opts);

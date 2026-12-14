@@ -17,6 +17,7 @@
 //! T0–T4 against the pinned Qdrant container nightly on the full dataset; the
 //! fuzz corpus continuously."
 
+mod build;
 mod collections;
 mod common;
 mod dataset_tests;
@@ -25,10 +26,12 @@ mod differ;
 mod engine;
 #[cfg(test)]
 mod fixtures;
+mod hash;
 mod metamorphic;
 mod oracle;
 mod relevance;
 mod report;
+mod score;
 mod text;
 
 use clap::{Parser, Subcommand};
@@ -342,10 +345,12 @@ mod tests {
             panic!("parsed as another command")
         };
         assert_eq!((r.limit, r.text.params()), (10, want));
-        let Command::TextDiffer(d) = parse("text-differ", &[]) else {
+        let Command::TextDiffer(d) = parse("text-differ", &["--dataset", "scifact"]) else {
             panic!("parsed as another command")
         };
         assert_eq!((d.limit, d.text.k1, d.text.b), (10, 0.9, 0.4));
+        // A text row is bound to its corpus by name, and nothing infers it.
+        assert!(Cli::try_parse_from(["conformance", "text-differ"].iter().chain(&text)).is_err());
     }
 
     /// `relevance` on the file path (`--base`, `--queries`, `--ground-truth`)
@@ -446,5 +451,63 @@ mod tests {
         // the request must state both, or the sweep's record names a search
         // the engine's default may or may not have run.
         assert!(parse_relevance(&["--quantization-oversampling", "4"]).is_err());
+    }
+
+    #[test]
+    fn the_comparisons_default_to_two_engines_on_two_ports() {
+        let req = ["--corpus", "c", "--queries", "q", "--dataset", "scifact"];
+        let Command::TextDiffer(t) =
+            Cli::try_parse_from(["conformance", "text-differ"].iter().chain(&req))
+                .unwrap()
+                .command
+        else {
+            panic!("parsed as another command")
+        };
+        let files = ["--base", "b", "--queries", "q", "--ground-truth", "g"];
+        let Command::Differ(d) =
+            Cli::try_parse_from(["conformance", "differ"].iter().chain(&files))
+                .unwrap()
+                .command
+        else {
+            panic!("parsed as another command")
+        };
+        assert_ne!(d.strawmann, d.qdrant);
+        assert_eq!((&d.strawmann, &d.qdrant), (&t.strawmann, &t.qdrant));
+    }
+
+    #[test]
+    fn metric_and_max_tier_are_closed_sets_checked_by_the_parser() {
+        let differ = |extra: &[&str]| {
+            let files = ["--base", "b", "--queries", "q", "--ground-truth", "g"];
+            Cli::try_parse_from(["conformance", "differ"].iter().chain(&files).chain(extra))
+        };
+        let Command::Differ(d) = differ(&[]).unwrap().command else {
+            panic!("parsed as another command")
+        };
+        // No --metric: the ground truth's. T4 unless told otherwise.
+        assert_eq!((d.metric, d.max_tier), (None, differ::MaxTier::T4));
+        let Command::Differ(d) = differ(&["--metric", "l2", "--max-tier", "T2"])
+            .unwrap()
+            .command
+        else {
+            panic!("parsed as another command")
+        };
+        assert_eq!(d.metric, Some(oracle::Metric::Euclid));
+        assert!(d.max_tier < differ::MaxTier::T3);
+        // Unknown names used to run every tier but T4, silently.
+        for bad in [
+            ["--max-tier", "T9"],
+            ["--max-tier", "t1"],
+            ["--metric", "hamming"],
+        ] {
+            assert!(differ(&bad).is_err(), "{bad:?}");
+        }
+        // The descriptor reads the same table.
+        assert_eq!(
+            oracle::Metric::parse("euclidean"),
+            Some(oracle::Metric::Euclid)
+        );
+        assert_eq!(oracle::Metric::parse("l1"), Some(oracle::Metric::Manhattan));
+        assert_eq!(oracle::Metric::parse("Euclid"), None);
     }
 }

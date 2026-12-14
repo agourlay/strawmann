@@ -1,10 +1,11 @@
 //! `differ`: §8.5's tiers, both engines through the same operations.
 
-use crate::common::{parse_max_tier, parse_metric, read_vectors, write_json};
-use crate::engine::{self, SearchOpts};
+use crate::common::{dataset_name, read_vectors, resolve_metric, write_json};
+use crate::differ::MaxTier;
+use crate::engine::{self, QuantSearch, SearchOpts};
 use crate::report::{connect_both, differ_row_json, differ_verdict_lines, query_first, report};
 use crate::{differ, metamorphic, oracle, relevance};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// `differ`'s arguments.
 ///
@@ -15,7 +16,9 @@ use std::path::{Path, PathBuf};
 /// any adjacent pair of which could be swapped without the compiler noticing.
 #[derive(clap::Args)]
 pub struct DifferRun {
-    #[arg(long, default_value = "http://localhost:6334")]
+    /// strawmANN's port in a comparison, `fullrun.STRAWMANN_CONF_PORT`, beside
+    /// Qdrant's default: both on 6334 diffed one engine against itself.
+    #[arg(long, default_value = "http://localhost:6344")]
     pub strawmann: String,
     /// Qdrant's **gRPC** port, not its REST one.
     ///
@@ -32,8 +35,9 @@ pub struct DifferRun {
     pub queries: PathBuf,
     #[arg(long)]
     pub ground_truth: PathBuf,
-    #[arg(long, default_value = "euclid")]
-    pub metric: String,
+    /// The ground truth's metric when absent; when given, it must agree.
+    #[arg(long, value_enum)]
+    pub metric: Option<oracle::Metric>,
     /// §4.3: the corpus this row is about, by name.
     ///
     /// Defaulted empty and inferred from the base file's stem, which is
@@ -46,8 +50,8 @@ pub struct DifferRun {
     #[arg(long, default_value_t = 10)]
     pub limit: usize,
     /// §8.5's tiers are cumulative; this is the highest to attempt.
-    #[arg(long, default_value = "T4")]
-    pub max_tier: String,
+    #[arg(long, value_enum, default_value_t = MaxTier::T4)]
+    pub max_tier: MaxTier,
     /// ε from a `calibrate` run (§8.4). Without it the differ falls back to
     /// the derived floor, which is tighter than the physical noise at high
     /// dimension and reports a divergence the hardware guarantees. The value
@@ -66,27 +70,6 @@ pub struct DifferRun {
     pub json: Option<PathBuf>,
 }
 
-/// The corpus name for a conformance row: what the caller said, or the base
-/// file's stem when it said nothing.
-///
-/// The stem alone was the rule until a dataset arrived whose fbin is not named
-/// after it. §4.3 binds a conformance row to a corpus, and `base.fbin` names
-/// two different ones — `dbpedia-openai-1m` and `dbpedia-openai-100K-1536-angular`
-/// both convert to it — so a row identified by stem could not tell them apart.
-/// The checksums still could, which is why this was wrong without being unsafe.
-///
-/// The fallback stays, because `differ` is runnable by hand and a name inferred
-/// from the file is better than an empty one.
-fn dataset_name(explicit: &str, base_path: &Path) -> String {
-    if !explicit.is_empty() {
-        return explicit.to_string();
-    }
-    base_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| base_path.display().to_string())
-}
-
 /// §8.5 — drive both engines through identical operation sequences.
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
@@ -99,7 +82,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
         base: base_path,
         queries: query_path,
         ground_truth: gt_path,
-        metric: metric_name,
+        metric,
         dataset,
         limit,
         max_tier,
@@ -109,20 +92,18 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     let (strawmann_url, qdrant_url) = (strawmann_url.as_str(), qdrant_url.as_str());
     let (base_path, query_path, gt_path) =
         (base_path.as_path(), query_path.as_path(), gt_path.as_path());
-    let (metric_name, max_tier) = (metric_name.as_str(), max_tier.as_str());
     let dataset = dataset.as_str();
     let json_out = json_out.as_deref();
-    let m = parse_metric(metric_name)?;
-    let max_tier = parse_max_tier(max_tier)?;
     let base = read_vectors(base_path, None)?;
     let queries = read_vectors(query_path, None)?;
     let gt = oracle::load(gt_path)?;
+    let m = resolve_metric(metric, gt.metric)?;
 
     // §4.3: a stale ground truth is caught here, before it can quietly
     // produce meaningless recall.
     gt.check_inputs(&base.data, &queries.data, m)?;
 
-    let engines = connect_both(strawmann_url, qdrant_url)?;
+    let engines = connect_both(strawmann_url, qdrant_url).await?;
 
     let collection = "conformance";
     for e in &engines {
@@ -138,7 +119,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
         // graph, so the populated count decides where telemetry gives one.
         match e.segments_count(collection).await {
             Ok(1) => {}
-            Ok(n) => match e.populated_segments(collection) {
+            Ok(n) => match e.populated_segments(collection).await {
                 Some(p) if p <= 1 => {}
                 Some(p) => eprintln!(
                     "[{}] WARNING: {} segments after load, {} of them populated, not 1; \
@@ -162,12 +143,12 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // --- T0: wire conformance ---
     {
         let a = engines[0]
-            .wire_shape(collection, &queries.data[..queries.dim], limit as u64)
+            .wire_probes(collection, &queries.data[..queries.dim], limit as u64)
             .await?;
         let b = engines[1]
-            .wire_shape(collection, &queries.data[..queries.dim], limit as u64)
+            .wire_probes(collection, &queries.data[..queries.dim], limit as u64)
             .await?;
-        report(&mut tiers, differ::compare_shape(&a, &b));
+        report(&mut tiers, differ::compare_probes(&a, &b));
     }
 
     // --- T1: exact-search value equality ---
@@ -175,7 +156,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // Only when T1 is asked for: `--max-tier T0` used to run T1 anyway and
     // emit a row whose tier set (T0+T1, no metamorphic) was a combination
     // nothing else produces, bound into the hash as a distinct identity.
-    let (ours_exact, theirs_exact) = if max_tier >= 1 {
+    let (ours_exact, theirs_exact) = if max_tier >= MaxTier::T1 {
         (
             query_first(
                 &engines[0],
@@ -208,31 +189,26 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // floor from the expected summation error, and the run says so rather
     // than a round number being invented.
     let (eps, eps_source) = differ::tolerance::resolve_epsilon(m, base.dim, epsilon_override);
-    match eps_source {
-        differ::tolerance::EpsilonSource::Flag => {
-            eprintln!("using epsilon from --epsilon: {:.3e} (§8.4)", eps.value);
-        }
-        differ::tolerance::EpsilonSource::Calibrated => eprintln!(
-            "using the calibrated epsilon from docs/tolerance.md: {} (§8.4)",
-            eps.describe()
-        ),
-        differ::tolerance::EpsilonSource::Floor => eprintln!(
-            "NOTE: using the §8.4 floor for epsilon ({}); run `calibrate` with per-ISA score dumps to derive it properly",
-            eps.describe()
-        ),
-    }
+    eprintln!("{}", eps_source.line(&eps));
     // §4.3's tie clause judged on the oracle's own fp64 score for each
     // returned point (T3 and T4 go through `relevance::evaluate`).
     let rescorer = oracle::Rescorer::new(m, &base.data, base.n, &queries.data, queries.n, base.dim);
 
-    if max_tier >= 1 {
+    if max_tier >= MaxTier::T1 {
         report(
             &mut tiers,
-            differ::compare_exact(&ours_exact, &theirs_exact, &gt, &eps, limit),
+            differ::compare_exact(
+                &ours_exact,
+                &theirs_exact,
+                &gt,
+                &eps,
+                limit,
+                Some(&rescorer),
+            ),
         );
     }
 
-    if max_tier >= 2 {
+    if max_tier >= MaxTier::T2 {
         // --- T2: rank agreement under ties ---
         report(
             &mut tiers,
@@ -240,7 +216,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
         );
     }
 
-    if max_tier >= 3 {
+    if max_tier >= MaxTier::T3 {
         // --- T3: ANN statistical equivalence ---
         let ours_ann = query_first(
             &engines[0],
@@ -310,7 +286,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // After T3 rather than before it: the idempotent-upsert check re-sends
     // points, and re-optimising the collection under T3's ANN queries would
     // measure a different index than the one that went green.
-    if max_tier >= 1 {
+    if max_tier >= MaxTier::T1 {
         let r = metamorphic::run::run_metamorphic(
             &engines, collection, &base, &queries, limit, m, &eps,
         )
@@ -327,7 +303,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     //
     // It needs its own collection: the same points with SQ8 configured, so the
     // *only* difference between the two score sets is the encoding.
-    if max_tier >= 4 {
+    if max_tier >= MaxTier::T4 {
         let qcoll = format!("{collection}_sq8");
         let spec = engine::CollectionSpec {
             sq8: true,
@@ -347,7 +323,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
                 queries.n,
                 limit,
                 SearchOpts {
-                    quant: Some((false, false)),
+                    quant: Some(QuantSearch::Quantized { rescore: false }),
                     ..SearchOpts::ann(128)
                 },
             )
@@ -359,12 +335,12 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
                 queries.n,
                 limit,
                 SearchOpts {
-                    quant: Some((true, false)),
+                    quant: Some(QuantSearch::Fp32),
                     ..SearchOpts::ann(128)
                 },
             )
             .await?;
-            let label = if i == 0 { "strawmann" } else { "qdrant" };
+            let label = e.label.as_str();
 
             // §8.6: "Quantization dominance: with `rescore = true` and
             // oversampling `n`, recall is monotonically non-decreasing in `n`."
@@ -384,7 +360,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
                     queries.n,
                     limit,
                     SearchOpts {
-                        quant: Some((false, true)),
+                        quant: Some(QuantSearch::Quantized { rescore: true }),
                         oversampling: Some(ov),
                         ..SearchOpts::ann(128)
                     },
@@ -397,7 +373,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
             }
             let p = metamorphic::quantization_dominance(&curve);
             println!(
-                "  §8.6 quantization_dominance/{label}: {} — recall@10 {}",
+                "  §8.6 quantization_dominance/{label}: {}, recall@10 {}",
                 if p.held { "holds" } else { "VIOLATED" },
                 curve
                     .iter()
@@ -425,7 +401,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // host decisions.md item 7 records being OOM-killed.
     for e in &engines {
         e.delete_collection(collection).await;
-        if max_tier >= 4 {
+        if max_tier >= MaxTier::T4 {
             e.delete_collection(&format!("{collection}_sq8")).await;
         }
     }
@@ -436,14 +412,14 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // one thing "the same build, on the same data" names first. `fullrun.py`
     // sets all three; a run that does not is warned about rather than left to
     // produce a confidently anonymous row.
-    let differ::BuildIdentity {
+    let crate::build::BuildIdentity {
         qdrant_version,
         strawmann_commit,
         isa_build,
-    } = differ::BuildIdentity::from_env();
+    } = crate::build::BuildIdentity::from_env();
     // The same rule the licence bit uses, so the warning and the bit cannot
     // disagree. It used to test two of the three variables it asks for.
-    if !differ::identity_known(&strawmann_commit, &qdrant_version, &isa_build) {
+    if !crate::build::identity_known(&strawmann_commit, &qdrant_version, &isa_build) {
         eprintln!(
             "WARNING: this row identifies its builds as strawmann={strawmann_commit} \
 qdrant={qdrant_version} isa={isa_build}. §8 binds a perf row to 'the same build'; set STRAWMANN_COMMIT, \
@@ -479,34 +455,4 @@ the row licenses no claim (`ConformanceRow::build_identity_known`)."
         println!("{line}");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod dataset_name_tests {
-    use super::*;
-
-    #[test]
-    fn an_explicit_name_wins_over_the_filename() {
-        let p = Path::new("/d/dbpedia-openai-100K-1536-angular/base.fbin");
-        assert_eq!(
-            dataset_name("dbpedia-openai-100K-1536-angular", p),
-            "dbpedia-openai-100K-1536-angular"
-        );
-    }
-
-    #[test]
-    fn the_stem_is_the_fallback_and_is_why_this_exists() {
-        let p = Path::new("/d/dbpedia-openai-100K-1536-angular/base.fbin");
-        assert_eq!(
-            dataset_name("", p),
-            "base",
-            "the old behaviour, kept for hand runs"
-        );
-        // SIFT1M is the case where the two agree, which is why the stem rule
-        // survived as long as it did.
-        assert_eq!(
-            dataset_name("", Path::new("/d/sift1m/sift1m.fbin")),
-            "sift1m"
-        );
-    }
 }

@@ -87,7 +87,10 @@ pub fn shard_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 
 /// The leaf column index for `<column>.list.item`.
 fn leaf_index(path: &Path, column: &str) -> anyhow::Result<usize> {
-    let r = SerializedFileReader::new(File::open(path)?)?;
+    let r = SerializedFileReader::new(
+        File::open(path).with_context(|| format!("opening {}", path.display()))?,
+    )
+    .with_context(|| format!("{}: not parquet", path.display()))?;
     let d = r.metadata().file_metadata().schema_descr();
     let want = format!("{column}.list.item");
     for i in 0..d.num_columns() {
@@ -120,7 +123,7 @@ fn row_counts(paths: &[PathBuf]) -> anyhow::Result<Vec<usize>> {
         .map(|p| {
             let r = SerializedFileReader::new(File::open(p)?).with_context(|| {
                 format!(
-                    "reading the parquet footer of {} ({} bytes on disk) — if a download is \
+                    "reading the parquet footer of {} ({} bytes on disk). If a download is \
 still running or was interrupted, this shard is incomplete; \
 `conformance/datasets/datasets.py verify` checks every shard against its \
 upstream digest",
@@ -174,7 +177,7 @@ pub fn convert(
         if row_idx >= rows_total {
             break;
         }
-        let file = File::open(path)?;
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let builder = ParquetRecordBatchReaderBuilder::try_new(file)
             .with_context(|| format!("opening {}", path.display()))?;
         // Project to the embedding column alone. The shards also carry `text`,

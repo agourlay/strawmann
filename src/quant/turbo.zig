@@ -117,6 +117,26 @@ pub const Bits = enum {
             .b4 => 0.0031381,
         };
     }
+
+    /// The x86 integer kernel's shape (`prepareInt`, `dotInt`) for the two
+    /// widths it serves, or null: one and one-and-a-half bits score by
+    /// `dot1`.
+    fn intKernel(self: Bits) ?IntKernel {
+        return switch (self) {
+            .b1, .b1_5 => null,
+            .b2 => .{ .block_coords = 256, .streams = 4, .scale = int2_scale },
+            .b4 => .{ .block_coords = 128, .streams = 2, .scale = int4_scale },
+        };
+    }
+};
+
+const IntKernel = struct {
+    /// Coordinates per block of the kernel: 64 code bytes.
+    block_coords: usize,
+    /// Code streams a block interleaves.
+    streams: usize,
+    /// The integer codebook's scale, `128 / max|C|`.
+    scale: f32,
 };
 
 const c1 = [_]f32{ -0.7978846, 0.7978846 };
@@ -367,14 +387,10 @@ const int2_scale: f32 = 128.0 / 1.510;
 /// Qdrant's x86 query range for the 2- and 4-bit kernels.
 const qmax: f32 = 8127;
 
-/// Coordinates per block of the integer kernel: 64 code bytes.
-fn blockCoords(bits: Bits) usize {
-    return if (bits == .b4) 128 else 256;
-}
-
 /// Plane bytes `prepareInt` needs for a model's `padded` width.
 pub fn planeBytes(bits: Bits, padded: usize) usize {
-    return if (bits == .b4 or bits == .b2) 2 * std.mem.alignForward(usize, padded, blockCoords(bits)) else 0;
+    const k = bits.intKernel() orelse return 0;
+    return 2 * std.mem.alignForward(usize, padded, k.block_coords);
 }
 
 pub fn hasIntKernel() bool {
@@ -386,13 +402,14 @@ pub fn hasIntKernel() bool {
 /// and `lo` in [0, 127], both bytes, laid out block by block in the order the
 /// code stream is unpacked (`dotInt`). Zero past `padded`.
 pub fn prepareInt(pq: *PreparedQuery, bits: Bits, planes: []i8) void {
-    if (!(bits == .b4 or bits == .b2) or !comptime hasIntKernel()) return;
+    if (!comptime hasIntKernel()) return;
+    const k = bits.intKernel() orelse return;
     const q = pq.q;
     var amax: f32 = std.math.floatEps(f32);
     for (q) |x| amax = @max(amax, @abs(x));
     const q_scale = qmax / amax;
-    const bc = blockCoords(bits);
-    const streams: usize = if (bits == .b4) 2 else 4;
+    const bc = k.block_coords;
+    const streams = k.streams;
     const per = bc / streams; // coordinates per stream per block: 64
     const out = planes[0..planeBytes(bits, q.len)];
     @memset(out, 0);
@@ -413,7 +430,7 @@ pub fn prepareInt(pq: *PreparedQuery, bits: Bits, planes: []i8) void {
     }
     pq.planes = out;
     pq.sum_i = sum;
-    pq.post = 1.0 / (q_scale * (if (bits == .b4) int4_scale else int2_scale));
+    pq.post = 1.0 / (q_scale * k.scale);
 }
 
 /// Train a model: the rotation, then the TQ+ shift and scale from the exact
@@ -743,7 +760,7 @@ test "the kernels agree with the scalar reference and the score tracks the dot p
         };
         try testing.expect(@as(f64, @floatFromInt(agree)) / @as(f64, @floatFromInt(pairs)) > want);
         // The SIMD kernel and the scalar tail agree on a width with both.
-        if (bits == .b4 or bits == .b2) {
+        if (bits.intKernel() != null) {
             const cb = bits.codeBits();
             var ref: f32 = 0;
             const row = codes[3 * bits.codeBytes(dim) ..][0..bits.codeBytes(dim)];

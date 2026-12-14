@@ -1,6 +1,6 @@
 //! The ground-truth commands: `oracle`, `gt-diff` and `filtered-truth`.
 
-use crate::common::{create_parent, parse_metric, read_pair};
+use crate::common::{dataset_name, read_pair};
 use crate::{datasets, engine, oracle};
 use std::path::PathBuf;
 
@@ -15,8 +15,8 @@ pub struct OracleRun {
     pub base: PathBuf,
     #[arg(long)]
     pub queries: PathBuf,
-    #[arg(long, default_value = "euclid")]
-    pub metric: String,
+    #[arg(long, value_enum, default_value_t = oracle::Metric::Euclid)]
+    pub metric: oracle::Metric,
     #[arg(long, default_value_t = 100)]
     pub k: usize,
     /// §4.3: GT is cached per (dataset, subset size, metric).
@@ -24,7 +24,9 @@ pub struct OracleRun {
     pub limit: Option<usize>,
     #[arg(long)]
     pub out: PathBuf,
-    #[arg(long, default_value = "unnamed")]
+    /// The corpus's name for the cache key; the base file's stem when empty,
+    /// as `differ` infers it (`common::dataset_name`).
+    #[arg(long, default_value = "")]
     pub dataset: String,
 }
 
@@ -64,8 +66,8 @@ pub struct FilteredTruthRun {
     pub base: PathBuf,
     #[arg(long)]
     pub queries: PathBuf,
-    #[arg(long, default_value = "euclid")]
-    pub metric: String,
+    #[arg(long, value_enum, default_value_t = oracle::Metric::Euclid)]
+    pub metric: oracle::Metric,
     #[arg(long, default_value_t = 10)]
     pub k: usize,
     /// Cap base vectors, to match a collection holding a prefix of the corpus.
@@ -101,7 +103,7 @@ pub fn run_oracle(a: OracleRun) -> anyhow::Result<()> {
         dataset,
     } = a;
 
-    let m = parse_metric(&metric)?;
+    let m = metric;
     let (b, q) = read_pair(&base, limit, &queries, None)?;
 
     eprintln!(
@@ -118,7 +120,7 @@ pub fn run_oracle(a: OracleRun) -> anyhow::Result<()> {
     println!(
         "wrote {} ({}), base checksum {:016x}, query checksum {:016x}",
         out.display(),
-        oracle::cache_key(&dataset, b.n, m, k),
+        oracle::cache_key(&dataset_name(&dataset, &base), b.n, m, k),
         gt.base_checksum,
         gt.query_checksum
     );
@@ -133,7 +135,7 @@ pub fn run_gt_diff(a: GtDiffRun) -> anyhow::Result<()> {
     let (n, k, ids) = datasets::read_ivecs(&published)?;
     anyhow::ensure!(
         n >= gt.n_queries && k >= gt.k,
-        "published GT is {n}x{k}, ours is {}x{} — cannot compare",
+        "published GT is {n}x{k}, ours is {}x{}: cannot compare",
         gt.n_queries,
         gt.k
     );
@@ -190,7 +192,7 @@ fn payload_matches(
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_filtered_truth(a: FilteredTruthRun) -> anyhow::Result<()> {
     anyhow::ensure!(!a.values.is_empty(), "--values needs at least one value");
-    let m = parse_metric(&a.metric)?;
+    let m = a.metric;
     let wanted: std::collections::HashSet<String> = a.values.iter().cloned().collect();
     let condition = format!("{} in {{{}}}", a.field, {
         let mut v = a.values.clone();
@@ -294,7 +296,6 @@ pub async fn run_filtered_truth(a: FilteredTruthRun) -> anyhow::Result<()> {
     );
     oracle::save(&gt, &a.out)?;
     if let Some(p) = &cached {
-        create_parent(p)?;
         oracle::save(&gt, p)?;
     }
     println!(

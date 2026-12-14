@@ -194,6 +194,10 @@ def steps() -> list[Step]:
         Step("datasets-self-test", "the fetcher's checksum scaffolding reads the final hop only",
              [str(ROOT / "conformance/datasets/datasets.py"), "self-test"]),
 
+        Step("scripts-unit", "the snowball translator keeps its rules and refuses what it cannot translate",
+             [sys.executable, "-m", "unittest", "discover", "-q", "-s", str(ROOT / "scripts"),
+              "-p", "test_*.py"]),
+
         Step("report-tooling", "the uv-managed report path must import and render",
              [sys.executable, str(Path(__file__).resolve()), "--check-report"]),
 
@@ -597,36 +601,29 @@ def check_ci() -> int:
     return 0
 
 
+def internal_checks() -> dict[str, object]:
+    """The checks a step runs as `check.py --<name>`, by flag. Hidden from
+    `--help`: a person runs them through `--only <step>`."""
+    return {"canary": canary, "check-paths": check_paths, "check-ci": check_ci,
+            "check-report": check_report, "check-regression": check_regression,
+            "check-syntax": check_syntax, "check-harness-unit": check_harness_unit,
+            "check-kernel-align": check_kernel_align}
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(add_help=True)
-    ap.add_argument("--list", action="store_true")
-    ap.add_argument("--only", metavar="REGEX")
-    ap.add_argument("--canary", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--check-paths", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--check-ci", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--check-report", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--check-regression", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--check-syntax", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--check-harness-unit", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--check-kernel-align", action="store_true", help=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(
+        description="The verification gate: every step, or those --only names.")
+    ap.add_argument("--list", action="store_true", help="show the steps and what each checks")
+    ap.add_argument("--only", metavar="REGEX",
+                    help="run the steps whose label matches REGEX (see --list)")
+    checks = internal_checks()
+    for flag in checks:
+        ap.add_argument(f"--{flag}", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
-    if args.canary:
-        return canary()
-    if args.check_syntax:
-        return check_syntax()
-    if args.check_harness_unit:
-        return check_harness_unit()
-    if args.check_paths:
-        return check_paths()
-    if args.check_ci:
-        return check_ci()
-    if args.check_report:
-        return check_report()
-    if args.check_regression:
-        return check_regression()
-    if args.check_kernel_align:
-        return check_kernel_align()
+    for flag, check in checks.items():
+        if getattr(args, flag.replace("-", "_")):
+            return check()
 
     todo = steps()
     if args.only:

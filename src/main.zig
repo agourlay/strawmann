@@ -38,6 +38,7 @@ const Flag = enum {
     max_dim,
     streams,
     connections,
+    idle_timeout,
     data_dir,
     default_placement,
     cpus,
@@ -71,6 +72,7 @@ const Flag = enum {
             .max_dim => "--max-dim",
             .streams => "--streams",
             .connections => "--connections",
+            .idle_timeout => "--idle-timeout",
             .data_dir => "--data-dir",
             .default_placement => "--default-placement",
             .cpus => "--cpus",
@@ -171,10 +173,35 @@ test "the banner's build mode keeps the pre-0.17 names" {
     try std.testing.expectEqualStrings(want, build_options.optimize_mode);
 }
 
-/// Parse a required numeric argument, turning a missing value into the same
-/// error every flag reports.
-fn parse(comptime T: type, value: ?[]const u8) !T {
-    return std.fmt.parseInt(T, value orelse return error.MissingValue, 10);
+/// A flag's value, or an error naming the flag when there is none.
+fn flagValue(flag: Flag, value: ?[]const u8, w: *Io.Writer) ![]const u8 {
+    return value orelse {
+        try w.print("error: {s} needs a value\n", .{flag.text()});
+        try w.flush();
+        return error.MissingValue;
+    };
+}
+
+/// A flag's numeric value, or an error naming the flag and what it was
+/// given, rather than a bare `InvalidCharacter` trace naming neither.
+fn parse(comptime T: type, flag: Flag, value: ?[]const u8, w: *Io.Writer) !T {
+    const v = try flagValue(flag, value, w);
+    return std.fmt.parseInt(T, v, 10) catch {
+        try w.print("error: {s} expects a whole number from 0 to {d}, got '{s}'\n", .{ flag.text(), std.math.maxInt(T), v });
+        try w.flush();
+        return error.BadArgument;
+    };
+}
+
+test "a bad or missing numeric value names its flag" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectEqual(@as(u16, 6334), try parse(u16, .port, "6334", &w));
+    try std.testing.expectError(error.BadArgument, parse(u16, .port, "70000", &w));
+    try std.testing.expectEqualStrings("error: --port expects a whole number from 0 to 65535, got '70000'\n", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.MissingValue, parse(usize, .workers, null, &w));
+    try std.testing.expectEqualStrings("error: --workers needs a value\n", w.buffered());
 }
 
 /// A `net.Config` field's default. `Config` needs an address, so it cannot be
@@ -206,11 +233,11 @@ const Options = struct {
     workers: usize = 8,
     /// §3: "Capacity is preallocated: the collection is created with a max
     /// point count derived from the first upsert rate or a config knob."
-    capacity: usize = 1_100_000,
-    max_dim: usize = 4096,
+    capacity: usize = engineDefault(.default_capacity),
+    max_dim: usize = engineDefault(.max_dim),
     /// Where a `cached` or `cold` collection's arena file goes. Without it,
     /// those placements are refused rather than silently served from pinned
-    /// memory (`handlers.createCollection`).
+    /// memory (`collections.createCollection`).
     data_dir: ?[]const u8 = null,
     /// What a collection that states no placement gets. §5.5's default is
     /// `pinned`; Qdrant's is `cached`, so this is the knob that lets one run
@@ -236,6 +263,9 @@ const Options = struct {
     /// plus its handshake connection refused the ninth) was defeated by the
     /// binary every run actually starts.
     connections_per_io: usize = serverDefault(.connections_per_io),
+    /// Seconds a connection with nothing open may stay quiet before it is
+    /// closed (`net.Config.idle_timeout_ms`); 0 keeps it open, as Qdrant does.
+    idle_timeout_s: u64 = serverDefault(.idle_timeout_ms) / 1000,
     /// Threads the bulk build runs on, and which of §8.7's options it uses.
     ///
     /// Both were fields on `api.Engine` that nothing outside a unit test ever
@@ -271,17 +301,19 @@ fn usage(w: *Io.Writer) !void {
     try w.print(
         \\strawmann, a Qdrant-wire-compatible vector search engine
         \\
-        \\  --host <ip>          bind address           (default 127.0.0.1)
-        \\  --port <n>           bind port              (default 6334)
-        \\  --io-threads <n>     I/O threads            (default 1, at least 1)
-        \\  --workers <n>        query workers          (default 8, at least 1)
-        \\  --capacity <n>       preallocated points    (default 1100000)
-        \\  --max-dim <n>        largest accepted dim   (default 4096, at most 33025)
-        \\  --streams <n>        concurrent streams/conn(default {d}, at most {d})
+        \\  --host <ip>          bind address           (default {s})
+        \\  --port <n>           bind port              (default {d})
+        \\  --io-threads <n>     I/O threads            (default {d}, at least 1)
+        \\  --workers <n>        query workers          (default {d}, at least 1)
+        \\  --capacity <n>       preallocated points    (default {d}, at least 1)
+        \\  --max-dim <n>        largest accepted dim   (default {d}, at most {d})
+        \\  --streams <n>        streams per connection (default {d}, at most {d})
         \\  --connections <n>    connections per io thr (default {d})
+        \\  --idle-timeout <s>   close a connection quiet this long with no
+        \\                       stream open (default {d}, 0 never closes)
         \\  --data-dir <path>    where cached/cold arenas are mapped from
         \\  --default-placement  pinned|cached|cold for collections that ask for
-        \\                       none (default pinned; qdrant's default is cached)
+        \\                       none (default {s}; qdrant's default is cached)
         \\  --build-threads <n>  threads the bulk build uses
         \\                       (default {d}, at least 1)
         \\  --build-mode         serial|parallel graph build (§8.7; default {s}.
@@ -302,9 +334,9 @@ fn usage(w: *Io.Writer) !void {
         \\                       (default auto, the cost model; the others are
         \\                       calibration arms)
         \\  --rescore-prefetch   off|first|whole: how quantized search asks
-        \\                       for the fp32 rows it rescores (default whole;
+        \\                       for the fp32 rows it rescores (default {s};
         \\                       the others are A/B arms)
-        \\  --pin               pin threads to cores   (§6.3, §7.1)
+        \\  --pin                pin threads to cores   (§6.3, §7.1)
         \\  --cpus <list>        which cpus --pin may use, e.g. 4-11 or 0,2,4-6
         \\                       (default 0..; name them on a heterogeneous part)
         \\  --no-huge-pages      disable 2 MiB arena pages (§5.5 A/B arm)
@@ -312,7 +344,34 @@ fn usage(w: *Io.Writer) !void {
         \\  --probe              report host capability and exit, binding no port
         \\  --help
         \\
-    , .{ d.streams_per_conn, max_streams_limit, d.connections_per_io, d.build_threads, @tagName(d.build_mode) });
+    , .{
+        d.host,               d.port,                 d.io_threads,
+        d.workers,            d.capacity,             d.max_dim,
+        max_dim_limit,        d.streams_per_conn,     max_streams_limit,
+        d.connections_per_io, d.idle_timeout_s,       @tagName(d.default_placement),
+        d.build_threads,      @tagName(d.build_mode), @tagName(d.rescore_prefetch),
+    });
+}
+
+test "--help states the defaults the server runs with, in aligned columns" {
+    const d: Options = .{};
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try usage(&w);
+    const help = w.buffered();
+    var num: [64]u8 = undefined;
+    for ([_][]const u8{
+        try std.fmt.bufPrint(num[0..32], "(default {d}, at least 1)", .{d.capacity}),
+        try std.fmt.bufPrint(num[32..], "(default {d}, at most", .{d.max_dim}),
+    }) |want| try std.testing.expect(std.mem.indexOf(u8, help, want) != null);
+    try std.testing.expectEqual(api.Engine.init(std.testing.allocator).default_capacity, d.capacity);
+    try std.testing.expectEqual(api.Engine.init(std.testing.allocator).max_dim, d.max_dim);
+    // Every flag's description starts in the same column, 23.
+    var lines = std.mem.splitScalar(u8, help, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "  --") or line.len <= 23) continue;
+        try std.testing.expect(line[22] == ' ' and line[23] != ' ');
+    }
 }
 
 test "the CLI's connection default is the server's" {
@@ -338,7 +397,7 @@ pub const max_streams_limit: usize = net.h2.max_streams;
 /// The three thread and stream counts a value of zero (or, for streams, an
 /// excess) turns into a hang rather than an error: no I/O thread means
 /// nothing to `join`, no worker means every request queues forever.
-fn validateCounts(io_threads: usize, workers: usize, streams: usize, build_threads: usize) error{ NoIoThreads, NoWorkers, TooManyStreams, NoBuildThreads }!void {
+fn validateCounts(io_threads: usize, workers: usize, streams: usize, build_threads: usize, capacity: usize) error{ NoIoThreads, NoWorkers, TooManyStreams, NoBuildThreads, NoCapacity }!void {
     if (io_threads == 0) return error.NoIoThreads;
     if (workers == 0) return error.NoWorkers;
     if (streams == 0 or streams > max_streams_limit) return error.TooManyStreams;
@@ -348,19 +407,22 @@ fn validateCounts(io_threads: usize, workers: usize, streams: usize, build_threa
     // printed beside a build that ran on one thread is a declared value that
     // did not happen.
     if (build_threads == 0) return error.NoBuildThreads;
+    // A collection with room for no point: every upsert would be refused.
+    if (capacity == 0) return error.NoCapacity;
 }
 
 test "--io-threads, --workers and --streams refuse the values that hang or overflow" {
     const d: Options = .{};
-    try validateCounts(d.io_threads, d.workers, d.streams_per_conn, d.build_threads);
-    try validateCounts(1, 1, 1, 1);
-    try validateCounts(1, 1, max_streams_limit, 1);
-    try std.testing.expectError(error.NoIoThreads, validateCounts(0, 8, 32, 8));
-    try std.testing.expectError(error.NoWorkers, validateCounts(1, 0, 32, 8));
-    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 0, 8));
-    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, max_streams_limit + 1, 8));
-    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 4096, 8));
-    try std.testing.expectError(error.NoBuildThreads, validateCounts(1, 8, 32, 0));
+    try validateCounts(d.io_threads, d.workers, d.streams_per_conn, d.build_threads, d.capacity);
+    try validateCounts(1, 1, 1, 1, 1);
+    try validateCounts(1, 1, max_streams_limit, 1, 1);
+    try std.testing.expectError(error.NoIoThreads, validateCounts(0, 8, 32, 8, 1));
+    try std.testing.expectError(error.NoWorkers, validateCounts(1, 0, 32, 8, 1));
+    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 0, 8, 1));
+    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, max_streams_limit + 1, 8, 1));
+    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 4096, 8, 1));
+    try std.testing.expectError(error.NoBuildThreads, validateCounts(1, 8, 32, 0, 1));
+    try std.testing.expectError(error.NoCapacity, validateCounts(1, 8, 32, 8, 0));
     // The --help text states the same bound.
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
@@ -411,34 +473,35 @@ pub fn main(init: std.process.Init) !void {
             .build_prefetch => opts.build_prefetch = true,
             .no_bandwidth_probe => opts.bandwidth_probe = false,
             .probe => opts.probe_only = true,
-            .host => opts.host = next(args, &i) orelse return error.MissingValue,
-            .port => opts.port = try parse(u16, next(args, &i)),
-            .io_threads => opts.io_threads = try parse(usize, next(args, &i)),
-            .workers => opts.workers = try parse(usize, next(args, &i)),
-            .capacity => opts.capacity = try parse(usize, next(args, &i)),
+            .host => opts.host = try flagValue(.host, next(args, &i), w),
+            .port => opts.port = try parse(u16, .port, next(args, &i), w),
+            .io_threads => opts.io_threads = try parse(usize, .io_threads, next(args, &i), w),
+            .workers => opts.workers = try parse(usize, .workers, next(args, &i), w),
+            .capacity => opts.capacity = try parse(usize, .capacity, next(args, &i), w),
             .max_dim => {
-                opts.max_dim = try parse(usize, next(args, &i));
+                opts.max_dim = try parse(usize, .max_dim, next(args, &i), w);
                 validateMaxDim(opts.max_dim) catch {
                     try w.print("error: --max-dim {d} exceeds {d}, the largest dimension the integer (SQ8 / uint8) kernels are overflow-free at; above it a score can wrap silently\n", .{ opts.max_dim, max_dim_limit });
                     try w.flush();
                     return error.BadArgument;
                 };
             },
-            .streams => opts.streams_per_conn = try parse(usize, next(args, &i)),
-            .connections => opts.connections_per_io = try parse(usize, next(args, &i)),
-            .data_dir => opts.data_dir = next(args, &i) orelse return error.MissingValue,
-            .cpus => opts.cpus = next(args, &i) orelse return error.MissingValue,
+            .streams => opts.streams_per_conn = try parse(usize, .streams, next(args, &i), w),
+            .connections => opts.connections_per_io = try parse(usize, .connections, next(args, &i), w),
+            .idle_timeout => opts.idle_timeout_s = try parse(u32, .idle_timeout, next(args, &i), w),
+            .data_dir => opts.data_dir = try flagValue(.data_dir, next(args, &i), w),
+            .cpus => opts.cpus = try flagValue(.cpus, next(args, &i), w),
             .default_placement => {
-                const v = next(args, &i) orelse return error.MissingValue;
+                const v = try flagValue(.default_placement, next(args, &i), w);
                 opts.default_placement = std.meta.stringToEnum(core.storage.Placement, v) orelse {
                     try w.print("error: --default-placement must be one of pinned, cached, cold\n", .{});
                     try w.flush();
                     return error.BadArgument;
                 };
             },
-            .build_threads => opts.build_threads = try parse(usize, next(args, &i)),
+            .build_threads => opts.build_threads = try parse(usize, .build_threads, next(args, &i), w),
             .filtered_plan => {
-                const v = next(args, &i) orelse return error.MissingValue;
+                const v = try flagValue(.filtered_plan, next(args, &i), w);
                 opts.filtered_plan = parseFilteredPlan(v) catch {
                     try w.print("error: --filtered-plan must be one of auto, scan, two_hop, walk\n", .{});
                     try w.flush();
@@ -446,7 +509,7 @@ pub fn main(init: std.process.Init) !void {
                 };
             },
             .rescore_prefetch => {
-                const v = next(args, &i) orelse return error.MissingValue;
+                const v = try flagValue(.rescore_prefetch, next(args, &i), w);
                 opts.rescore_prefetch = std.meta.stringToEnum(core.quantized_search.RescorePrefetch, v) orelse {
                     try w.print("error: --rescore-prefetch must be one of off, first, whole\n", .{});
                     try w.flush();
@@ -454,7 +517,7 @@ pub fn main(init: std.process.Init) !void {
                 };
             },
             .build_mode => {
-                const v = next(args, &i) orelse return error.MissingValue;
+                const v = try flagValue(.build_mode, next(args, &i), w);
                 opts.build_mode = std.meta.stringToEnum(core.collection.BuildMode, v) orelse {
                     try w.print("error: --build-mode must be one of serial, parallel\n", .{});
                     try w.flush();
@@ -464,12 +527,13 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    validateCounts(opts.io_threads, opts.workers, opts.streams_per_conn, opts.build_threads) catch |e| {
+    validateCounts(opts.io_threads, opts.workers, opts.streams_per_conn, opts.build_threads, opts.capacity) catch |e| {
         switch (e) {
             error.NoIoThreads => try w.print("error: --io-threads must be at least 1\n", .{}),
             error.NoWorkers => try w.print("error: --workers must be at least 1, or no request is ever served\n", .{}),
             error.TooManyStreams => try w.print("error: --streams must be between 1 and {d}, the h2 stream pool size\n", .{max_streams_limit}),
             error.NoBuildThreads => try w.print("error: --build-threads must be at least 1; the build clamps to 1 anyway and the banner would name a thread count that did not run\n", .{}),
+            error.NoCapacity => try w.print("error: --capacity must be at least 1, or every upsert is refused\n", .{}),
         }
         try w.flush();
         return error.BadArgument;
@@ -620,6 +684,7 @@ pub fn main(init: std.process.Init) !void {
         .worker_threads = opts.workers,
         .streams_per_conn = opts.streams_per_conn,
         .connections_per_io = opts.connections_per_io,
+        .idle_timeout_ms = opts.idle_timeout_s * 1000,
         .pin_io = if (opts.pin) io_cpus else null,
         .pin_workers = if (opts.pin) worker_cpus else null,
     }, dispatchToWorker, @ptrCast(contexts.ptr));
@@ -738,12 +803,20 @@ pub fn main(init: std.process.Init) !void {
     }
     try w.flush();
 
-    try srv.start();
+    // Blocked before `start`, so the server's threads inherit the mask and
+    // the signal reaches only the read below. Run until SIGTERM or SIGINT,
+    // then stop: the queue drains, each client gets a GOAWAY, and the stats
+    // line above is printed on the way out (the harness's `terminate`).
+    const signals = try net.server.StopSignals.block();
+    defer signals.deinit();
 
-    // Run until interrupted. The server owns its threads; joining them here
-    // would need a signal handler, which M1 does not need, the benchmark
-    // harness stops the process.
-    srv.io_threads[0].join();
+    try srv.start();
+    const sig = signals.wait() catch |e| blk: {
+        std.log.err("reading the stop signal failed ({t}); stopping", .{e});
+        break :blk 0;
+    };
+    w.print("\nstopping on signal {d}\n", .{sig}) catch {};
+    srv.stop();
 }
 
 /// Route a request to the worker's own context.

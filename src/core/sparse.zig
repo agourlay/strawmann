@@ -21,7 +21,7 @@
 //!   the lower offset (`heap.Candidate`).
 
 const std = @import("std");
-const heap = @import("../index/heap.zig");
+const heap = @import("../heap.zig");
 const payload = @import("payload.zig");
 
 pub const Modifier = enum(u8) { none = 0, idf = 1 };
@@ -92,11 +92,13 @@ pub const Space = struct {
         self.lock.lock();
         defer self.lock.unlock();
         // Room for every posting first, so a failure leaves the old vector.
+        // The df map needs a slot per new dimension, reserved at once: a
+        // per-pair reserve of one only ever holds one spare slot.
+        try self.df.ensureUnusedCapacity(self.alloc, @intCast(pairs.len));
         for (pairs) |p| {
             const gop = try self.postings.getOrPut(self.alloc, p.dim);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             try gop.value_ptr.ensureUnusedCapacity(self.alloc, 1);
-            try self.df.ensureUnusedCapacity(self.alloc, 1);
         }
         const old = self.vectors[point];
         for (old) |p| {
@@ -162,14 +164,12 @@ pub const Space = struct {
     /// `admit` null admits every point.
     pub fn search(
         self: *Space,
-        alloc: std.mem.Allocator,
         indices: []const u32,
         values: []const f32,
         admit: ?struct { pred: *const fn (ctx: *const anyopaque, node: u32) bool, ctx: *const anyopaque },
         scratch: *Scratch,
         out: *heap.TopK,
     ) Error!void {
-        _ = alloc;
         if (indices.len != values.len) return error.LengthMismatch;
         self.lock.lockShared();
         defer self.lock.unlockShared();
@@ -220,7 +220,7 @@ test "a sparse query scores the dot product over shared dimensions, exactly" {
     defer sc.deinit(testing.allocator);
     var buf: [8]heap.Candidate = undefined;
     var out = heap.TopK.init(&buf, 8);
-    try s.search(testing.allocator, &.{ 5, 1 }, &.{ 1.0, 10.0 }, null, &sc, &out);
+    try s.search(&.{ 5, 1 }, &.{ 1.0, 10.0 }, null, &sc, &out);
     const got = out.finish();
     // 0: 10*1 + 1*2 = 12; 1: 1*3 = 3; 2 shares nothing and is not returned.
     try testing.expectEqual(@as(usize, 2), got.len);
@@ -230,6 +230,20 @@ test "a sparse query scores the dot product over shared dimensions, exactly" {
     try testing.expectEqual(@as(f32, 3), got[1].score);
     // The scratch is clean for the next query.
     for (sc.scores) |x| try testing.expectEqual(@as(f32, 0), x);
+}
+
+test "a first vector with many new dimensions fits the df map" {
+    var s = try Space.init(testing.allocator, "sp", .idf, 4);
+    defer s.deinit();
+    var dims: [64]u32 = undefined;
+    var vals: [64]f32 = undefined;
+    for (&dims, &vals, 0..) |*d, *v, i| {
+        d.* = @intCast(i * 7);
+        v.* = 1.0;
+    }
+    try s.set(0, &dims, &vals);
+    try testing.expectEqual(@as(u32, 64), s.df.count());
+    for (dims) |d| try testing.expectEqual(@as(u32, 1), s.df.get(d).?);
 }
 
 test "an overwrite retires the old postings, a clear drops the point" {
@@ -244,14 +258,14 @@ test "an overwrite retires the old postings, a clear drops the point" {
     defer sc.deinit(testing.allocator);
     var buf: [4]heap.Candidate = undefined;
     var out = heap.TopK.init(&buf, 4);
-    try s.search(testing.allocator, &.{1}, &.{1.0}, null, &sc, &out);
+    try s.search(&.{1}, &.{1.0}, null, &sc, &out);
     try testing.expectEqual(@as(usize, 0), out.finish().len);
     out = heap.TopK.init(&buf, 4);
-    try s.search(testing.allocator, &.{2}, &.{1.0}, null, &sc, &out);
+    try s.search(&.{2}, &.{1.0}, null, &sc, &out);
     try testing.expectEqual(@as(usize, 1), out.finish().len);
     s.clear(0);
     out = heap.TopK.init(&buf, 4);
-    try s.search(testing.allocator, &.{2}, &.{1.0}, null, &sc, &out);
+    try s.search(&.{2}, &.{1.0}, null, &sc, &out);
     try testing.expectEqual(@as(usize, 0), out.finish().len);
     try testing.expectEqual(@as(usize, 0), s.holders);
     try testing.expectEqual(@as(u32, 0), s.df.get(2).?);
@@ -274,7 +288,7 @@ test "the IDF modifier weighs a rare dimension over a common one, as Qdrant's fa
     defer sc.deinit(testing.allocator);
     var buf: [4]heap.Candidate = undefined;
     var out = heap.TopK.init(&buf, 4);
-    try s.search(testing.allocator, &.{ 1, 2 }, &.{ 1.0, 1.0 }, null, &sc, &out);
+    try s.search(&.{ 1, 2 }, &.{ 1.0, 1.0 }, null, &sc, &out);
     const got = out.finish();
     try testing.expectEqual(@as(u32, 3), got[0].id);
     try testing.expectApproxEqAbs(Space.idf(4, 4) + Space.idf(4, 1), got[0].score, 1e-6);
@@ -298,7 +312,7 @@ test "a filter admits, a duplicate index and unequal lengths are refused" {
     var buf: [4]heap.Candidate = undefined;
     var out = heap.TopK.init(&buf, 4);
     const ctx: u8 = 0;
-    try s.search(testing.allocator, &.{3}, &.{1.0}, .{ .pred = Odd.pred, .ctx = @ptrCast(&ctx) }, &sc, &out);
+    try s.search(&.{3}, &.{1.0}, .{ .pred = Odd.pred, .ctx = @ptrCast(&ctx) }, &sc, &out);
     const got = out.finish();
     try testing.expectEqual(@as(usize, 1), got.len);
     try testing.expectEqual(@as(u32, 0), got[0].id);

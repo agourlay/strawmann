@@ -65,6 +65,10 @@ class Kernel:
     def count(self, needle: str) -> int:
         return sum(1 for ln in self.lines if needle in ln)
 
+    def insns(self) -> int:
+        """Instructions, not the blank and `<name>:` lines a tail call adds."""
+        return sum(1 for ln in self.lines if ln and not ln.startswith("<"))
+
 
 def disassemble(binary: Path, objdump: str) -> str:
     """--no-show-raw-insn drops encoded bytes; -M intel because the spec names
@@ -76,24 +80,49 @@ def disassemble(binary: Path, objdump: str) -> str:
     return r.stdout
 
 
+#: An unconditional jump to the start of another symbol: a tail call.
+#: `jmp    10037c0 <dist.dot_f32.Dot(16,8).call>`, with no `+0x..` offset.
+TAIL_CALL = re.compile(r"^jmp\s+[0-9a-f]+ <(?P<target>[^+>]+)>$")
+
+
 def split_symbols(text: str, arm: str) -> list[Kernel]:
-    """One disassembly pass per binary, split per symbol of interest."""
-    want = set(KERNELS)
-    out: list[Kernel] = []
-    cur: Kernel | None = None
+    """One disassembly pass per binary, split per symbol of interest.
+
+    A kernel that tail-calls another function carries that function's body
+    after its own, under a `<name>:` line. Since `Dot.call` and `Euclid.call`
+    are `noinline` (ef271d1), `sm_dot_f32` and `sm_euclid_f32` are a bare
+    `jmp` to them, and counting the wrapper alone read 0 zmm and 0 fma on
+    every arm: the gate was blind to exactly the kernels it exists for.
+    """
+    bodies: dict[str, list[str]] = {}
+    cur: list[str] | None = None
     for raw in text.splitlines():
         m = SYMBOL.match(raw.strip())
         if m:
-            name = m.group("name")
-            cur = Kernel(arm, name, []) if name in want else None
-            if cur:
-                out.append(cur)
+            cur = bodies.setdefault(m.group("name"), [])
             continue
         if cur is None:
             continue
         line = ADDRESS.sub("", raw).rstrip()
         if line:
-            cur.lines.append(line)
+            cur.append(line)
+
+    out: list[Kernel] = []
+    for name in KERNELS:
+        if name not in bodies:
+            continue
+        lines = list(bodies[name])
+        seen = {name}
+        i = 0
+        while i < len(lines):
+            t = TAIL_CALL.match(lines[i].strip())
+            i += 1
+            if not t or t.group("target") in seen or t.group("target") not in bodies:
+                continue
+            target = t.group("target")
+            seen.add(target)
+            lines.extend(["", f"<{target}>:", *bodies[target]])
+        out.append(Kernel(arm, name, lines))
     return out
 
 
@@ -133,7 +162,7 @@ def summary(kernels: list[Kernel]) -> str:
             "|---|---|--:|" + "--:|" * len(COUNTS)]
     for k in sorted(kernels, key=lambda k: (k.arm, KERNELS.index(k.name))):
         cells = [str(k.count(c)) for c in COUNTS]
-        head.append(f"| {k.arm} | {k.name} | {len(k.lines)} | " + " | ".join(cells) + " |")
+        head.append(f"| {k.arm} | {k.name} | {k.insns()} | " + " | ".join(cells) + " |")
     return "\n".join(head) + "\n"
 
 

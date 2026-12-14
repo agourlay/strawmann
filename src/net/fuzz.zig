@@ -25,6 +25,7 @@ const h2 = @import("h2.zig");
 const hpack = @import("hpack.zig");
 const grpc = @import("grpc.zig");
 const proto = @import("../proto/proto.zig");
+const formula = @import("../core/formula.zig");
 
 /// Feed arbitrary bytes to the HPACK decoder.
 ///
@@ -162,7 +163,6 @@ pub fn fuzzProtoMessages(input: []const u8) void {
     {
         var r = proto.Reader.init(input);
         if (msg.QueryBatchPoints.decode(&r)) |qb| {
-            _ = qb.countQueries() catch null; // decode errors are the expected outcome
             var it = qb.queryIterator();
             var n: usize = 0;
             while (it.next() catch null) |_| {
@@ -182,6 +182,12 @@ pub fn fuzzProtoMessages(input: []const u8) void {
     {
         var r = proto.Reader.init(input);
         _ = msg.PointId.decode(&r) catch null; // decode errors are the expected outcome
+    }
+    {
+        // A formula recurses once per nested expression, the one decoder here
+        // that is not bounded by the reader's depth counter.
+        var f: formula.Formula = .{};
+        if (msg.decodeFormula(input, &f)) |_| {} else |_| {} // decode errors are the expected outcome
     }
 }
 

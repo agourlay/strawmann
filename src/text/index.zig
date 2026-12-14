@@ -31,7 +31,7 @@
 
 const std = @import("std");
 const tokenizer = @import("tokenizer.zig");
-const heap = @import("../index/heap.zig");
+const heap = @import("../heap.zig");
 
 pub const default_k1: f32 = 1.2;
 pub const default_b: f32 = 0.75;

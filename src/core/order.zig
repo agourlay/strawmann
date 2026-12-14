@@ -157,8 +157,7 @@ const Gather = struct {
 };
 
 fn live(coll: *const Collection, filter: ?hnsw.Index.Filter, off: u32, bound: usize) bool {
-    if (off >= bound or coll.deleted.isSet(off)) return false;
-    return if (filter) |f| f.admits(off) else true;
+    return off < bound and coll.admitted(filter, off);
 }
 
 /// The pre-filter plan, a point at a time: add `off`'s rows when it is live
@@ -301,7 +300,7 @@ const Stream = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
-const wire = @import("../proto/wire.zig");
+const wire = @import("../wire.zig");
 
 const TestValue = union(enum) { s: []const u8, i: i64, list: []const TestValue, dbl: f64 };
 
@@ -448,7 +447,7 @@ test "order: a long tail is merged by the order that reads it, and answers the s
     defer c.deinit();
     for (0..200) |i| try put(&c, i, .{ .i = @intCast((i * 37) % 50) });
     try c.createPayloadIndex("k", .integer);
-    const tail = &c.payload.fields.items[0].int_sorted.tail;
+    const tail = &c.payload.fields.items[0].index.integer.sorted.tail;
     try testing.expectEqual(@as(usize, 200), tail.items.len);
     var s = Scratch{};
     defer s.deinit(testing.allocator);

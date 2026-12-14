@@ -83,6 +83,14 @@ Each maps to a spec section by name.
 | `dump-scores` | 8.4 | dump one build's exact-search scores, the input to calibration |
 | `calibrate` | 8.4 | derive ε from measured cross-ISA spread, write `docs/tolerance.md` |
 | `relevance` | 4.4 | recall@k and MRDE over an `ef` sweep, against **one** engine |
+| `filtered-truth` | 8.4, W12 | fp64 ground truth over the points a payload condition keeps, cached per condition |
+| `dataset-truth-check` | 4.3 | judge a vector-db-benchmark bundle's shipped `closest_ids` against our filtered fp64 top-k |
+| `bm25-truth` | 4.3 | exact BM25 top-k over a text corpus, in `f64` |
+| `text-relevance` | 4.4 | the `text` query on **one** engine against `bm25-truth`: recall, order, score deltas |
+| `text-differ` | 8.5 | both engines against the BM25 oracle and each other; `--json` writes the text row |
+| `stem-vocabulary` | | every word of a corpus with its English stem, what strawmANN's stemmer port is checked against |
+| `unicode-tables` | | strawmANN's `word` tokenizer tables, as Zig source, from this Rust standard library |
+| `token-sample` | | text values with the oracle's tokens, what strawmANN's tokenizer is checked against |
 | `convert-vecs`, `convert-parquet`, `convert-npy` | 9 | dataset conversion; §4.3 makes `fbin` canonical |
 | `drop-collections` | 8.5 | delete the scratch collections a differ run leaves on both engines |
 | `scroll-check` | 12 | page a collection with `Scroll` through the real client, checking `prost` decodes what we emit |
@@ -192,7 +200,7 @@ dataset scale with no Qdrant instance to compare against.
 
 ```bash
 cargo build --release
-cargo test --release          # 167 tests: oracle, differ tiers, tolerance, metrics
+cargo test --release          # unit tests: oracle, differ tiers, tolerance, metrics, text
 
 datasets/datasets.py list     # §4.2's datasets
 datasets/datasets.py fetch    # fetch and verify checksums
@@ -210,7 +218,7 @@ cargo run --release -- oracle \
   --out $STRAWMANN_DATA/sift1m/gt/sift1m.euclid.k100.gt.json
 
 cargo run --release -- differ \
-  --strawmann http://localhost:6344 --qdrant http://localhost:6333 \
+  --strawmann http://localhost:6344 --qdrant http://localhost:6334 \
   --base .../sift1m.fbin --queries .../sift1m_query.fbin \
   --ground-truth .../sift1m.euclid.k100.gt.json \
   --json ../bench/results/strawmann/conformance.json
@@ -234,13 +242,24 @@ measurement and is fine for a correctness one: it compares answers, not speeds.
 ```
 src/
   main.rs            the subcommands above
-  engine.rs          one client, both engines (deliberately thin
-  oracle/            fp64 exhaustive reference + ground-truth cache (§8.2)
-  differ/            T0-T4 tiers (§8.5)
-  differ/tolerance   ε calibration from cross-ISA spread (§8.4)
+  engine.rs          one client, both engines (deliberately thin)
+  oracle/            fp64 exhaustive reference + ground-truth cache (§8.2):
+                     metric, scan, truth, gtdiff
+  hash.rs            FNV-1a, behind every checksum, cache key and row hash
+  score/             what every comparison scores with: returned lists, the
+                     tie rules, and ε calibration from cross-ISA spread (§8.4)
+  build.rs           which builds a row judged (its identity)
+  differ/            T0-T4 tiers (§8.5): claims, t0..t4, row
   metamorphic/       oracle-free invariants (§8.6)
   relevance/         recall@k, MRDE, nDCG@10 (§4.4)
+  text/              the BM25 oracle and the text differ
+  dataset_tests/     vector-db-benchmark filtered tests against our truth
   datasets/          fbin conversion, parquet shards (§9)
+  report.rs          console lines and the JSON rows the harness reads
+
+Library modules form a DAG: oracle and datasets, then score and build,
+then relevance, metamorphic, dataset_tests, text, engine and the differ,
+then report; each `run.rs` is a driver on top.
 datasets/
   datasets.json      the one definition of every dataset, with checksums
   datasets.py        fetch and verify

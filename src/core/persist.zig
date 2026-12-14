@@ -13,7 +13,7 @@ const Collection = collection.Collection;
 const Status = collection.Status;
 const storage = @import("storage.zig");
 const ids = @import("ids.zig");
-const heap = @import("../index/heap.zig");
+const heap = @import("../heap.zig");
 const hnsw = @import("../index/hnsw.zig");
 const dist = @import("../dist/dist.zig");
 const Candidate = heap.Candidate;
@@ -26,7 +26,7 @@ const makeCollection = collection.makeCollection;
 const buildIndex = collection.buildIndex;
 const scroll_mod = @import("scroll.zig");
 const payload_mod = @import("payload.zig");
-const wire = @import("../proto/wire.zig");
+const wire = @import("../wire.zig");
 const text = @import("../text/text.zig");
 const tu = @import("../testing_util.zig");
 const scroll = scroll_mod.scroll;
@@ -111,8 +111,13 @@ fn decodeId(in: *const [id_record_size]u8) !ids.ExternalId {
 /// quantized would answer every query from a store it no longer had.
 /// `persist` is exercised by its own tests and by nothing else, so refusing
 /// costs no caller anything and keeps the round-trip honest.
+///
+/// The same rule for everything else nothing here writes: a sparse space,
+/// multivectors, the payload-block links, and the configuration the header
+/// does not carry. Each would reload as its absence or its default.
 pub fn save(coll: *const Collection, dir: []const u8) !void {
     if (coll.quant_mode != .none or coll.quant.load(.acquire) != null) return error.QuantizedNotPersisted;
+    try refuseUnpersisted(coll);
     try Persistence.ensureDir(dir);
     // The files below are written only when there is something to put in
     // them, and `load` reads whichever exist. One left by an earlier save
@@ -287,6 +292,21 @@ pub fn save(coll: *const Collection, dir: []const u8) !void {
         std.debug.assert(w + levels.len == total);
         try writeSideFile(dir, "graph.bin", h, buf);
     }
+}
+
+/// What `save` would drop: refused, as a quantized collection is.
+fn refuseUnpersisted(coll: *const Collection) !void {
+    if (coll.sparse != null) return error.SparseNotPersisted;
+    if (coll.multi != null) return error.MultivectorNotPersisted;
+    if (coll.graph) |g| if (g.payload_links.len > 0) return error.PayloadLinksNotPersisted;
+    const c = coll.config;
+    const d: collection.Config = .{ .dim = c.dim, .metric = c.metric, .capacity = c.capacity };
+    if (c.dense_name.len > 0 or
+        c.hnsw_payload_m != d.hnsw_payload_m or
+        c.hnsw_full_scan_threshold_kb != d.hnsw_full_scan_threshold_kb or
+        c.deleted_threshold != d.deleted_threshold or
+        c.vacuum_min_vector_number != d.vacuum_min_vector_number)
+        return error.ConfigNotPersisted;
 }
 
 /// One file written by `save` other than `vectors.bin` (whose size is the
@@ -484,10 +504,6 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, dir: []const u8, placeme
                     if (i >= n) return error.Mismatch;
                     coll.deleted.set(i);
                     coll.deleted_count += 1;
-                    // Whether the reloaded graph links it is not recorded,
-                    // and moving a tombstone's point on its next upsert is
-                    // correct either way.
-                    coll.unlinked.set(i);
                 }
             }
         } else |_| {}
@@ -621,9 +637,28 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, dir: []const u8, placeme
 
             coll.graph = g;
             coll.graph_count.store(@intCast(gh.count), .release);
-            coll.indexed_count = @intCast(gh.count);
             coll.index_state.store(.ready, .release);
         } else |_| {}
+    }
+
+    // --- which tombstones the graph links ---
+    //
+    // Not recorded, but readable: a point a vacuum left out has an empty
+    // level-0 row (`hnsw.Graph.left_out`), and any other node of a graph of
+    // two or more has a neighbour. A linked tombstone is what the next vacuum
+    // drops (`deleted_since_build`) and revives in place on an upsert; every
+    // other one is `unlinked`, as the build that left it out recorded.
+    {
+        var linked_dead: usize = 0;
+        var it = coll.deleted.iterator(.{});
+        while (it.next()) |off| {
+            const linked = if (coll.graph) |g|
+                off < g.count and g.params.m0 > 0 and g.level0Slice(@intCast(off))[0] != hnsw.empty_neighbour
+            else
+                false;
+            if (linked) linked_dead += 1 else coll.unlinked.set(off);
+        }
+        coll.deleted_since_build.store(linked_dead, .release);
     }
 
     return coll;
@@ -669,13 +704,38 @@ test "§6.4: a point moved by a vacuum reloads at its new offset" {
 
     var dir_buf: [128]u8 = undefined;
     const dir = storage.testPath(&dir_buf, "vacuum-moved");
+    // The lowered vacuum minimum is not persisted, so `save` refuses it.
+    try testing.expectError(error.ConfigNotPersisted, save(&c, dir));
+    c.config.vacuum_min_vector_number = (collection.Config{ .dim = 8, .metric = .euclid, .capacity = 1 }).vacuum_min_vector_number;
     try save(&c, dir);
     var reloaded = try load(testing.allocator, "test", dir, .pinned);
     defer reloaded.deinit();
     try testing.expectEqual(@as(?u32, 100), reloaded.id_space.lookup(.{ .num = 3 }));
     try testing.expectEqual(c.count(), reloaded.count());
-    // Every tombstone is treated as left out after a reload.
+    // A tombstone the vacuum left out is still left out after a reload.
     try testing.expect(reloaded.unlinked.isSet(10));
+    try testing.expectEqual(@as(usize, 0), reloaded.deleted_since_build.load(.acquire));
+}
+
+test "§6.4: a tombstone the reloaded graph links counts toward the next vacuum" {
+    var c = try makeCollection(8, .euclid, 1024);
+    defer c.deinit();
+    var prng = std.Random.DefaultPrng.init(0x7af);
+    try tu.upsertRandom(&c, prng.random(), 8, 0, 100);
+    try buildIndex(&c, .serial, 1);
+    for (0..10) |i| _ = c.delete(.{ .num = i });
+    try testing.expectEqual(@as(usize, 10), c.deleted_since_build.load(.acquire));
+
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "linked-dead");
+    try save(&c, dir);
+    var reloaded = try load(testing.allocator, "test", dir, .pinned);
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(usize, 10), reloaded.deleted_since_build.load(.acquire));
+    // Linked, so an upsert revives it in place, as before the save.
+    try testing.expect(!reloaded.unlinked.isSet(3));
+    var v = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    try testing.expectEqual(@as(u32, 3), try reloaded.upsert(.{ .num = 3 }, &v));
 }
 
 test "§6.4: a collection round-trips through save and load" {
@@ -709,7 +769,7 @@ test "§6.4: a collection round-trips through save and load" {
 
     // Vectors identical, bit for bit.
     for (0..n) |i| {
-        try testing.expectEqualSlices(f32, c.space.rowConst(@intCast(i)), reloaded.space.rowConst(@intCast(i)));
+        try testing.expectEqualSlices(f32, c.space.row(@intCast(i)), reloaded.space.row(@intCast(i)));
     }
     // External ids resolve to the same offsets.
     for (0..n) |i| {
@@ -1128,6 +1188,26 @@ test "a quantized collection is refused by save rather than reloaded as fp32" {
     try testing.expectError(error.QuantizedNotPersisted, save(&c, q_dir));
 }
 
+test "save refuses what it would drop: a sparse space, multivectors, unpersisted config" {
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "unpersisted-refused");
+    {
+        var c = try Collection.init(testing.allocator, "t", .{ .dim = 4, .metric = .dot, .capacity = 8, .sparse_name = "sp" });
+        defer c.deinit();
+        try testing.expectError(error.SparseNotPersisted, save(&c, dir));
+    }
+    {
+        var c = try Collection.init(testing.allocator, "t", .{ .dim = 4, .metric = .dot, .capacity = 8, .multivector = true });
+        defer c.deinit();
+        try testing.expectError(error.MultivectorNotPersisted, save(&c, dir));
+    }
+    {
+        var c = try Collection.init(testing.allocator, "t", .{ .dim = 4, .metric = .dot, .capacity = 8, .hnsw_payload_m = 0 });
+        defer c.deinit();
+        try testing.expectError(error.ConfigNotPersisted, save(&c, dir));
+    }
+}
+
 test "§6.4: a cosine collection records that it stored normalised vectors" {
     const dim = 16;
     var c = try makeCollection(dim, .cosine, 64);
@@ -1152,7 +1232,7 @@ test "§6.4: a cosine collection records that it stored normalised vectors" {
 
     var reloaded = try load(testing.allocator, "c", dir, .pinned);
     defer reloaded.deinit();
-    try testing.expectApproxEqAbs(@as(f32, 0.6), reloaded.space.rowConst(0)[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.6), reloaded.space.row(0)[0], 1e-6);
 }
 
 test "§8.7: a corrupted graph file is refused rather than silently degrading recall" {
@@ -1316,7 +1396,7 @@ test "a rebuild retires the old graph rather than freeing it under a search" {
     defer scratch.deinit(testing.allocator);
     var buf: [10]Candidate = undefined;
     var out = heap.TopK.init(&buf, 10);
-    search(&c, c.space.rowConst(3), 64, .approximate, &scratch, &out);
+    search(&c, c.space.row(3), 64, .approximate, &scratch, &out);
     try testing.expectEqual(@as(usize, 10), out.finish().len);
 }
 

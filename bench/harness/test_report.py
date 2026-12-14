@@ -11,7 +11,7 @@ import io
 import json
 import os
 import re
-import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -39,6 +39,94 @@ class ReportCase(unittest.TestCase):
             raise unittest.SkipTest(
                 "report.py needs the uv project (jinja2/pandas/plotly)") from e
         cls.report = importlib.import_module("report")
+
+
+class TemplateLinkTests(unittest.TestCase):
+    def test_every_doc_the_template_cites_exists(self):
+        """The page cited docs/bugs.md for months after b524324 deleted it."""
+        root = Path(__file__).resolve().parents[2]
+        text = (root / "bench/harness/templates/report.html.j2").read_text()
+        for doc in set(re.findall(r"docs/[\w./-]+\.md", text)):
+            self.assertTrue((root / doc).exists(), doc)
+
+
+class LogAxisTests(unittest.TestCase):
+    def test_every_log_axis_says_so_and_ef_is_named_once(self):
+        """The appendix promises every log axis says so on its title; the ef
+        sweep's two log axes and the quantization chart's did not, and ef was
+        "candidate list size" on one chart and "search breadth" on another."""
+        src = (Path(__file__).resolve().parent / "report_charts.py").read_text()
+        self.assertNotIn("search breadth", src)
+        self.assertNotIn('"ef (candidate list size)"', src)
+        self.assertNotIn("(log)", src)
+        for fn in re.split(r"\ndef ", src)[1:]:
+            if 'type="log"' in fn and "_dumbbell" not in fn.split("(", 1)[0]:
+                self.assertRegex(fn, r"log scale|EF_AXIS", fn.split("(", 1)[0])
+
+
+class TableWrapTests(unittest.TestCase):
+    def test_every_table_the_report_builds_scrolls_in_a_tablewrap(self):
+        """`relevance_table` was the one built bare, so it overflowed the page."""
+        here = Path(__file__).resolve().parent
+        for mod in ("report.py", "report_charts.py", "report_counters.py"):
+            src = (here / mod).read_text()
+            for m in re.finditer(r"<table[ >]", src):
+                before = src[max(0, m.start() - 40):m.start()]
+                self.assertIn("tablewrap", before, f"{mod}: {src[m.start():m.start() + 60]}")
+
+
+class CodeSpanTests(ReportCase):
+    def test_backticks_in_text_become_code_and_nowhere_else(self):
+        """18 raw markdown backticks reached the sift1m page."""
+        cs = self.report.code_spans
+        self.assertEqual(cs("<p>the `pool` policy</p>"), "<p>the <code>pool</code> policy</p>")
+        self.assertEqual(cs('<td title="a `b` c">x</td>'), '<td title="a `b` c">x</td>')
+        self.assertEqual(cs("<pre>`a` b</pre><p>`c`</p>"), "<pre>`a` b</pre><p><code>c</code></p>")
+        self.assertEqual(cs("<style>/* `x` */</style>"), "<style>/* `x` */</style>")
+
+
+class VerdictKindTests(ReportCase):
+    def test_a_verdict_carries_its_kind(self):
+        """Callers matched the verdict's wording by prefix."""
+        v, K = self.report.ratio_verdict, self.report.VerdictKind
+        self.assertEqual(v("W3", None, {}).kind, K.none)
+        self.assertEqual(v("W3", 1.5, {}).kind, K.no_floor)
+        self.assertEqual(v("W3", 2.0, {"W3": 0.01}, 3).kind, K.clears)
+        self.assertEqual(v("W3", 1.01, {"W3": 0.03}, 3).kind, K.inconclusive)
+        self.assertTrue(v("W3", 1.01, {"W3": 0.03}, 3).undecided)
+        self.assertTrue(v("W3", 1.01, {"W3": 0.03}, 3).startswith("inconclusive"))
+
+
+class ContrastTests(unittest.TestCase):
+    """The page's text colours against its cards, in both themes."""
+
+    @staticmethod
+    def _contrast(a: str, b: str) -> float:
+        def lum(h: str) -> float:
+            h = h.lstrip("#")
+            if len(h) == 3:
+                h = "".join(c * 2 for c in h)
+            def ch(c: float) -> float:
+                return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+            r, g, b_ = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+            return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b_)
+        x, y = sorted((lum(a), lum(b)), reverse=True)
+        return (x + 0.05) / (y + 0.05)
+
+    def test_text_colours_meet_wcag_aa_in_both_themes(self):
+        """--ok was 3.2:1 on white on every win, the amber 2.0:1, and dark
+        mode never overrode --ok or --bad."""
+        css = (Path(__file__).resolve().parent / "templates/report.css").read_text()
+        light = dict(re.findall(r"--([a-z]+):(#[0-9A-Fa-f]{3,6})", css.split("@media", 1)[0]))
+        dark_block = css.split(":root[data-theme=dark]{", 1)[1].split("}", 1)[0]
+        dark = {**light, **dict(re.findall(r"--([a-z]+):(#[0-9A-Fa-f]{3,6})", dark_block))}
+        for theme in (light, dark):
+            for fg in ("ink", "muted", "ok", "bad", "warn", "link"):
+                for bg in ("bg", "card"):
+                    self.assertGreaterEqual(self._contrast(theme[fg], theme[bg]), 4.5,
+                                            (fg, bg, theme[fg], theme[bg]))
+        self.assertIn(".up::before{content:", css)
+        self.assertIn(".down::before{content:", css)
 
 
 class ReportHostTests(ReportCase):
@@ -155,6 +243,99 @@ class ReportHostTests(ReportCase):
             self.assertIsNone(ratio.search(cpu_row("cpu", self._section(html, "W3"))))
             self.assertIsNotNone(ratio.search(cpu_row("cpu", self._section(html, "W5"))))
             self.assertIsNone(ratio.search(cpu_row("time to Green", self._section(html, "W2"))))
+
+    def test_each_engines_contamination_note_is_kept(self):
+        """Notes were deduplicated on the text after the label, so the second
+        engine's contamination note, worded the same, was dropped."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(
+                Path(tmp), [_row("W3", 4000, foreign="rustc(100%)")],
+                [_row("W3", 2000, foreign="rustc(100%)")])
+            sec = self._section(report.workload_sections(runs, df), "W3")
+            self.assertIn("a contaminated: rustc(100%)", sec)
+            self.assertIn("b contaminated: rustc(100%)", sec)
+
+    def test_a_foreign_process_name_is_escaped(self):
+        """`foreign` is `ps` output and went into the page unescaped."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(
+                Path(tmp), [_row("W3", 4000, foreign="<b>x</b>(100%)")],
+                [_row("W3", 2000)])
+            one = report.throughput_table(runs[:1], df[df["engine"] == "a"])
+            self.assertIn("&lt;b&gt;x&lt;/b&gt;", one)
+            self.assertNotIn("<b>x</b>", one)
+
+    def test_an_inconclusive_ratio_is_grey_in_every_cell_of_its_section(self):
+        """The lead cell coloured by its own 0.98-1.02 band and printed a green
+        1.05x under a grey "inconclusive" heading."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(Path(tmp), [_row("W3", 4200)], [_row("W3", 4000)])
+            with mock.patch.object(importlib.import_module("report_workloads"), "load_noise", return_value={"W3": 0.05}):
+                sec = self._section(report.workload_sections(runs, df), "W3")
+            self.assertIn("1.05x", sec)
+            self.assertNotIn('class="up"', sec)
+
+    def test_a_matched_ratio_whose_range_crosses_one_is_grey(self):
+        from report_charts import _matched_class
+        self.assertEqual(_matched_class({"ratio": 1.1, "band": (0.95, 1.2)}), "muted")
+        self.assertEqual(_matched_class({"ratio": 1.1, "band": (1.05, 1.2)}), "up")
+        self.assertEqual(_matched_class({"ratio": 0.9, "band": None}), "down")
+
+    def test_an_unrecorded_byte_figure_is_no_row_and_a_bare_row_has_a_cell(self):
+        """"peak RSS unknown unknown" printed for a row neither engine
+        recorded, and `_duration_cell` raised on a row with no seconds."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(Path(tmp), [_row("W3", 4000)], [_row("W3", 2000)])
+            sec = self._section(report.workload_sections(runs, df), "W3")
+        self.assertNotIn("unknown", sec)
+        text, floored = report._duration_cell({"seconds": None})
+        self.assertIn("-", text)
+        self.assertFalse(floored)
+
+    def test_the_open_loop_gap_pill_names_each_engine(self):
+        """The pill said "N ms not server time" for whichever arm came first."""
+        lat_a = {"client_p50_us": 6000.0, "server_p50_us": 100.0}
+        lat_b = {"client_p50_us": 9000.0, "server_p50_us": 200.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, _df = self._pair(
+                Path(tmp), [_row("W4-sat50", 100, load_mode="open-loop", latency=lat_a)],
+                [_row("W4-sat50", 100, load_mode="open-loop", latency=lat_b)])
+            html = report.latency_table(runs)
+        self.assertIn("a: 5.9 ms not server time", html)
+        self.assertIn("b: 8.8 ms not server time", html)
+
+    def test_the_borrowed_floor_sentence_names_no_second_engine(self):
+        """An A/B of two strawmANN commits read "assumes Qdrant is no noisier"."""
+        root = Path(__file__).resolve().parent
+        text = (root / "templates/report.html.j2").read_text()
+        self.assertNotIn("assumes Qdrant", " ".join(text.split()))
+
+    def test_a_one_run_lede_has_no_dangling_ratio(self):
+        """One run's page read "The ratio is a over : green is faster"."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, _df = self._pair(Path(tmp), [_row("W3", 4000)], [_row("W3", 2000)])
+            page = report.build(runs[:1], "t")
+        lede = page.split('id="throughput"', 1)[1].split("</p>", 1)[0]
+        self.assertNotIn("The ratio is", lede)
+
+    def test_the_rendered_page_has_no_em_or_en_dash(self):
+        """House rule: about 44 em dashes reached every rendered report."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, _df = self._pair(
+                Path(tmp), [_row("W3", 4000), _row("W1", None, upload_s=2.0)],
+                [_row("W3", 2000), _row("W1", None, upload_s=5.0)])
+            page = re.sub(r"<script>.*?</script>", "", report.build(runs, "t"), flags=re.DOTALL)
+        for dash in ("\u2013", "\u2014", "&mdash;", "&ndash;"):
+            self.assertNotIn(dash, page)
+
+    def test_one_render_builds_the_join_once(self):
+        """Seven sites rebuilt `compare.joined` per render."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, _df = self._pair(Path(tmp), [_row("W3", 4000)], [_row("W3", 2000)])
+            cmp = sys.modules["compare"]
+            with mock.patch.object(cmp, "joined", wraps=cmp.joined) as spy:
+                report.build(runs, "t")
+        self.assertLessEqual(spy.call_count, 2, "once per (pair, stale) variant")
 
     def test_sections_and_headline_refuse_what_compare_refuses(self):
         import re
@@ -446,6 +627,23 @@ class ReportHostTests(ReportCase):
             # W3 is comparable and must not be marked.
             self.assertNotIn("W3  search, fp32, single query  \u2014 not compared", c["html"])
 
+    def test_summary_notes_are_read_by_kind_not_by_wording(self):
+        """`short_notes` parsed the joined row's sentences back by substring
+        and regex, so a harness row note that said "payload index" or "FAILED"
+        was drawn as the refusal it merely mentioned. It reads the kind now."""
+        from types import SimpleNamespace as NS
+        notes = importlib.import_module("compare_notes")
+        jr = NS(refusal="", notes=[
+            notes.note(notes.NoteKind.row_note, "a", note="no payload index was FAILED here"),
+            notes.note(notes.NoteKind.recall_unequal, a=0.95, b=0.90,
+                       rescore=notes.RESCORE_DIFFER),
+            notes.note(notes.NoteKind.unaccounted, "b", client_us=1000.0, server_us=100.0)])
+        out, rescore = importlib.import_module("report_throughput").short_notes(jr)
+        self.assertTrue(rescore)
+        self.assertEqual(out, [
+            '<span class="caveat">recall differs: 0.9500 vs 0.9000<sup>1</sup></span>',
+            '<span class="caveat">b: 90% is client and socket, not server</span>'])
+
     def test_parity_is_a_verdict_not_a_refusal(self):
         """laion 0927 read "2 of 5 points not compared" on a sweep whose two
         points the full table printed as parity, and hatched them as refused."""
@@ -460,7 +658,7 @@ class ReportHostTests(ReportCase):
               "W10-ef128": NS(ratio="-", refusal="recall unequal", notes=["recall unequal"])}
         df = pd.DataFrame([{"id": w, "engine": e, "qps": 1000.0}
                            for w in members for e in ("a", "b")])
-        with mock.patch.object(report, "short_notes", lambda j: (["recall unequal"], False)):
+        with mock.patch.object(importlib.import_module("report_throughput"), "short_notes", lambda j: (["recall unequal"], False)):
             html, _ = report._sweep_row("W10", members, "a", "b", df, jr, {}, None)
         self.assertIn("1 of 3 points not compared", html)
         self.assertIn("1 of 3 points at parity", html)
@@ -472,10 +670,10 @@ class ReportHostTests(ReportCase):
         self.assertNotIn("not compared", html)
         # And the charts do not hatch a parity row.
         charts = importlib.import_module("report_charts")
-        runs = [NS(label="a", by_id=dict), NS(label="b", by_id=dict)]
+        runs = [NS(label="a", by_id=dict, _pairs={}), NS(label="b", by_id=dict, _pairs={})]
         rows = [NS(id="W4", ratio="parity", refusal="", notes=[]),
                 NS(id="W11", ratio="-", refusal="search-during-write", notes=[])]
-        with mock.patch.object(charts.compare, "joined", lambda *a, **k: rows):
+        with mock.patch.object(sys.modules["compare_row"], "joined", lambda *a, **k: rows):
             self.assertEqual(set(charts.refused_ids(runs)), {"W11"})
 
     def test_a_folded_matched_count_reads_as_its_range(self):
@@ -619,8 +817,26 @@ class ReportHostTests(ReportCase):
             self.assertIn("10.0 s", html)
             self.assertIn("25.0 s", html)
             self.assertIn("2.50x", html)
+            # The column says which way the ratio reads.
+            self.assertIn("b / a time</th>", html)
+            self.assertIn("above 1, a finished sooner", html)
             # And it says the ratio has nothing to be judged against.
             self.assertIn("no noise floor", html)
+
+    def test_a_floored_ingest_total_has_no_ratio_and_no_kpi(self):
+        """The footnote says the ratio does not survive bfb's polling floor,
+        and the total row and the KPI tile printed one over a floored W2."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(
+                Path(tmp),
+                [_row("W1", None, upload_s=2.0),
+                 _row("W2", None, index_wait_s=3.0, time_to_green_floored=True)],
+                [_row("W1", None, upload_s=5.0), _row("W2", None, index_wait_s=20.0)])
+            html = report.ingest_table(runs, df)
+            self.assertIn("5.0 s", html)
+            self.assertNotIn("5.00x", html)
+            labels = [k["label"] for k in report.kpis(runs, df, report.summary(runs, df))]
+            self.assertNotIn("upload and index build", labels)
 
     def test_an_epsilon_from_the_floor_is_not_called_calibrated(self):
         """`conformance.json` said `epsilon_source: floor` and the banner said
@@ -684,6 +900,27 @@ class ReportHostTests(ReportCase):
             self.assertIsNotNone(chart)
             self.assertIn('"pattern":{"shape"', chart["html"])
             self.assertNotIn('"fgcolor"', chart["html"])
+
+    def test_every_upload_only_row_is_an_upload_row(self):
+        """A hand list stopped at W16-upload, so W17 to W28's upload rows
+        printed as throughput rows and missed the ingest table."""
+        import workloads
+        for t in workloads.FEATURE_TABLES.values():
+            for w in t():
+                self.assertEqual(w.id in self.report.UPLOAD_ROWS, w.upload_only, w.id)
+
+    def test_upload_rows_build_under_a_text_corpus(self):
+        """Derived from the tables, it raised under a BM25 corpus, whose feature
+        tables have no vector file to name, and `--write-readme` exited."""
+        import workloads
+        was = workloads.DATASET
+        try:
+            workloads.use_dataset("arguana")
+            ids = sys.modules["report_data"]._upload_rows()
+        finally:
+            workloads.use_dataset(was)
+        self.assertIn("W15-upload", ids)
+        self.assertIn("W1", ids)
 
     def test_the_bm25_upload_has_a_load_time_chart(self):
         """`BUILD_ROWS` was a hand copy of `UPLOAD_ROWS` without `W15-upload`,
@@ -1520,7 +1757,7 @@ class ReportHostTests(ReportCase):
             fx.label("b", [arm(6373, 7490)], good_stamp(), CONF_T3, [])
             r = m.joined("a", "b", m.load("a"), m.load("b"))[0]
             self.assertEqual(r.ratio, "short of offer")
-            note = " ".join(r.notes)
+            note = r.note_text
             self.assertIn("offered rate not served", note)
             self.assertIn("6,972 of 7,490 (93%)", note)
             self.assertIn("6,373 of 7,490 (85%)", note)
@@ -1529,7 +1766,7 @@ class ReportHostTests(ReportCase):
             fx.label("d", [arm(7450, 7490)], good_stamp(), CONF_T3, [])
             r = m.joined("c", "d", m.load("c"), m.load("d"))[0]
             self.assertEqual(r.ratio, "offered")
-            self.assertNotIn("not served", " ".join(r.notes))
+            self.assertNotIn("not served", r.note_text)
 
     def test_affinity_cell_distinguishes_per_thread_from_main_only(self):
         """The cores row is the comparison's central fairness fact, and the
@@ -2038,7 +2275,7 @@ class ReportHostTests(ReportCase):
             self.assertNotIn("comparison is licensed", html)
             # One rule: the card and `compare.licence` read the row and the
             # refusal from `compare.conformance_row`, not two copies of it.
-            compare = importlib.import_module("compare")
+            compare = importlib.import_module("compare_licence")
             with mock.patch.object(compare, "conformance_row",
                                    return_value=(CONF_T3, False)):
                 self.assertTrue(report.licence_of(runs)["comparative"])
@@ -2076,6 +2313,14 @@ class ReportHostTests(ReportCase):
             self.assertEqual(report.load_noise(runs), {})
             self.assertIn("does not say which engine",
                           report.noise_engine_mismatch(runs))
+
+            # The page and the README tables ask one gate: what `compare`
+            # refuses, the page refuses, and the other way round.
+            noise.write_text(json.dumps({**floor, "arms": ["a", "b"]}))
+            cmp = sys.modules["compare_licence"]
+            with mock.patch.object(cmp, "floor_covers", return_value=False):
+                self.assertEqual(report.load_noise(runs), {})
+            self.assertEqual(cmp.floor_refused(json.loads(noise.read_text()), "a", "b"), None)
 
     def test_a_native_qdrant_is_identified_by_commit_not_reported_as_unknown(self):
         """A native binary is the best-identified engine this harness runs.
@@ -2528,7 +2773,7 @@ class NetworkPathTests(unittest.TestCase):
     def test_a_native_binary_is_not_behind_a_published_port(self):
         """`--perf` requires the native binary, so this fired on every perf run.
 
-        `start_qdrant_binary` records `network: native`. Only `host` was
+        `engines.QdrantBinary` records `network: native`. Only `host` was
         special-cased, so `native` fell through to the published-port branch
         and the report told the reader a userland proxy relayed every request
         to a process that had no container anywhere near it.
@@ -2888,48 +3133,6 @@ class InstrumentTests(ReportCase):
         self.assertIsNotNone(fig)
         self.assertEqual(fig["section"], "stalls")
 
-    def test_the_load_generator_is_read_from_the_rows_not_the_checkout(self):
-        """§9's pin travels with the measurement, or it pins nothing.
-
-        This read the live bfb checkout's HEAD, so the page attributed its rows
-        to whatever was checked out when the *report* was rendered. On the
-        dbpedia-openai-1m report that meant claiming `dev @ 14d793d` for rows
-        measured under `dev @ 6f216634` — the same fork patch rewritten onto
-        eight newer upstream commits, which is a different generator, which is
-        what the pin exists to notice.
-        """
-        report = self.report
-
-        def run(label, pin):
-            meta = {"harness": {"bfb_pin": pin}} if pin else {}
-            return report.Run(label, [], "", True, "h", meta=meta)
-
-        self.assertEqual(report.bfb_commit([run("a", "dev @ abc"), run("b", "dev @ abc")]),
-                         "dev @ abc")
-        # Two arms driven by different generators is not one comparison.
-        both = report.bfb_commit([run("a", "dev @ abc"), run("b", "dev @ def")])
-        self.assertIn("MISMATCH", both)
-        self.assertIn("abc", both)
-        self.assertIn("def", both)
-        # A run that recorded no pin falls back to a checkout and says so,
-        # rather than presenting today's HEAD as the row's provenance.
-        #
-        # `BFB_REPO` points at a repository this test makes, because the
-        # fallback's other candidates are `../bfb` and `~/Workspace/bfb`:
-        # asserting against those passes on a machine that happens to have a
-        # bfb checkout and fails on one that does not, which is how this test
-        # passed here for weeks and went red the first time CI ran it.
-        with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["git", "init", "-q", tmp], check=True)
-            subprocess.run(["git", "-C", tmp, "-c", "user.email=t@example.invalid",
-                            "-c", "user.name=t", "commit", "-q", "--allow-empty",
-                            "-m", "x"], check=True)
-            from unittest import mock
-            with mock.patch.dict(os.environ, {"BFB_REPO": tmp}):
-                said = report.bfb_commit([run("a", None)])
-        self.assertIn("recorded none", said)
-        self.assertIn("checkout now", said)
-
     def test_the_page_escapes_prose_and_leaves_markup_alone(self):
         """Autoescaping, which was off for the only template there is.
 
@@ -3139,11 +3342,11 @@ class RowConfigAndStorageTests(ReportCase):
                 _row("W11", 200.0, storage_bytes=10_900_000_000, rss_peak_bytes=99,
                      background_pps=3300.0)]
         html = rep.storage_table([rep.Run("a", rows, "", True, "h")])
-        self.assertIn(rep.procstat.human_bytes(3_700_000_000), html)
-        self.assertNotIn(rep.procstat.human_bytes(10_900_000_000), html)
+        self.assertIn(importlib.import_module("procstat").human_bytes(3_700_000_000), html)
+        self.assertNotIn(importlib.import_module("procstat").human_bytes(10_900_000_000), html)
         self.assertIn("before W11", html)
         # The peak is still the peak, so it keeps the mutating row.
-        self.assertIn(rep.procstat.human_bytes(99), html)
+        self.assertIn(importlib.import_module("procstat").human_bytes(99), html)
         # A run with no engine named makes no claim about how it allocates.
         self.assertNotIn("allocated at --capacity", html)
 
@@ -3293,9 +3496,9 @@ class ReportReadabilityTests(ReportCase):
         joined = [row("W12-sel1-ef64", "0.79x", 1.0, 0.99634),
                   row("W9", "0.77x", None, None),
                   row("W6", "0.90x", 0.96391, 0.96389)]      # equal at 4 decimals
-        with mock.patch.object(report.compare, "joined", lambda *a: joined), \
-                mock.patch.object(report, "load_noise", lambda runs: {}), \
-                mock.patch.object(report, "ratio_verdict", lambda *a: "clears the band"):
+        with mock.patch.object(importlib.import_module("compare_row"), "joined", lambda *a, **k: joined), \
+                mock.patch.object(importlib.import_module("report_summary"), "load_noise", lambda runs: {}), \
+                mock.patch.object(importlib.import_module("report_summary"), "ratio_verdict", lambda *a: report.Verdict("clears the band", report.VerdictKind.clears)):
             got = {loss["id"]: loss["recall"] for loss in report.losses(runs)}
         self.assertEqual(got["W12-sel1-ef64"], "sm at recall 1.0000, qd at 0.9963")
         self.assertEqual(got["W9"], "")       # exact search has no recall to state

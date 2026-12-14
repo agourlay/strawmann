@@ -25,6 +25,7 @@ pub mod npy_convert;
 pub mod parquet_convert;
 pub mod run;
 
+use anyhow::Context;
 use std::io::Read;
 use std::path::Path;
 
@@ -109,9 +110,10 @@ mod fbin_header_tests {
 
 /// Read a `.fbin` file: `(u32 n, u32 dim)` then `n × dim` f32.
 pub fn read_fbin(path: &Path, limit: Option<usize>) -> anyhow::Result<Vectors> {
-    let mut f = std::fs::File::open(path)?;
+    let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut header = [0u8; 8];
-    f.read_exact(&mut header)?;
+    f.read_exact(&mut header)
+        .with_context(|| format!("{}: no 8-byte fbin header", path.display()))?;
     let n_file = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
     let dim = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
 
@@ -120,7 +122,7 @@ pub fn read_fbin(path: &Path, limit: Option<usize>) -> anyhow::Result<Vectors> {
     // wrong dataset poisons everything downstream.
     if dim == 0 || dim > 65536 {
         anyhow::bail!(
-            "{}: dim={dim} is implausible — is this an fvecs file being read as fbin? (§4.3)",
+            "{}: dim={dim} is implausible. Is this an fvecs file being read as fbin? (§4.3)",
             path.display()
         );
     }
@@ -164,7 +166,7 @@ fn read_vecs(
     format: &str,
     limit: Option<usize>,
 ) -> anyhow::Result<(usize, usize, Vec<u32>)> {
-    let bytes = std::fs::read(path)?;
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if bytes.len() < 4 {
         anyhow::bail!("{}: too short to be {format}", path.display());
     }
@@ -176,7 +178,7 @@ fn read_vecs(
     let row_bytes = 4 + dim * 4;
     if bytes.len() % row_bytes != 0 {
         anyhow::bail!(
-            "{}: length {} is not a multiple of the {row_bytes}-byte row — ragged or wrong format",
+            "{}: length {} is not a multiple of the {row_bytes}-byte row: ragged or wrong format",
             path.display(),
             bytes.len()
         );

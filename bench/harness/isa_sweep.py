@@ -42,19 +42,24 @@ import argparse
 import json
 import os
 import pathlib
+import re
+import shutil
 import signal
 import socket
 import statistics
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ab_common
+import perfstat
 import results_io
 
+import engines
 import paths
+import workloads
 from host_load import wait_quiet
 
 ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
@@ -206,19 +211,20 @@ def server_argv(arm: Arm, port: int, server_cpus: str | None = None) -> list[str
     ISA. Pinned as `fullrun` pins the published engine: one I/O thread plus
     the workers inside the set.
     """
-    argv = [str(arm.binary), "--port", str(port), "--capacity", "1100000",
+    # The table's own capacity, as `fullrun` sizes the published engine: a
+    # constant here (1,100,000) sat below what W11's appends need.
+    argv = [str(arm.binary), "--port", str(port),
+            "--capacity", str(workloads.required_capacity()),
             "--max-dim", "2048", "--connections", "64", "--streams", "16",
             # The probe would run once per arm start and add nothing: it
             # measures the host, which does not vary across arms.
             "--no-bandwidth-probe"]
     if server_cpus:
-        import fullrun
-
         # The published engine's residency too: without it the arm serves
         # from the pinned huge-page arena, and W3's cycles per query are
         # compared with figures measured on the cached 4 KiB mapping.
-        argv += fullrun.strawmann_pin_args(server_cpus,
-                                           max(1, fullrun.cpu_count(server_cpus) - 1))
+        argv += engines.strawmann_pin_args(server_cpus,
+                                           workloads.provenance.workers_for(server_cpus))
     return argv
 
 
@@ -245,19 +251,18 @@ def run_arm(arm: Arm, rows: list[str], rep: int, port: int,
         raise SystemExit(f"port {port} is still in use; refusing to run, because "
                          f"bfb would measure whatever is listening there and the "
                          f"numbers would be filed under {arm.name!r}")
-    argv = server_argv(arm, port, server_cpus)
-    if "--data-dir" in argv:
-        # The engine does not make it, and a fresh cache root has none.
-        Path(argv[argv.index("--data-dir") + 1]).mkdir(parents=True, exist_ok=True)
-    with (out / "server.log").open("w") as log:
-        srv = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
-    STARTED.add(srv.pid)
+    # No scope and no arena wipe: the sweep's servers are its own processes,
+    # stopped by PID, and the storage directory may hold another driver's arenas.
+    srv = engines.StrawmannNative(server_argv(arm, port, server_cpus), port,
+                                  out / "server.log", wipe=False, scope=None)
     try:
-        time.sleep(3)
-        if srv.poll() is not None:
+        started = srv.start()
+        if srv.proc is not None:
+            STARTED.add(srv.proc.pid)
+        if started is None:
             log = (out / "server.log").read_text().strip().splitlines()[-6:]
             raise SystemExit(f"arm {arm.name}: server exited immediately "
-                             f"(exit {srv.returncode}). Stale binary? Rebuild with "
+                             f"(exit {srv.proc.returncode}). Stale binary? Rebuild with "
                              f"`zig build bench-isa`.\n  " + "\n  ".join(log))
         confirm_arm(out, arm)
         # Upload rows first: each arm gets a fresh server, so the corpus has to
@@ -272,16 +277,21 @@ def run_arm(arm: Arm, rows: list[str], rep: int, port: int,
                             out, ROOT, f"arm {arm.name}", 7200,
                             f"arm {arm.name} wrote no rows.json to {out}")
     finally:
-        srv.terminate()
-        try:
-            srv.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            srv.kill()
-            # Reaped, so the next arm's port check does not race a dying server.
-            srv.wait(timeout=15)
-        if srv.poll() is not None:
-            STARTED.discard(srv.pid)
+        pid = srv.proc.pid if srv.proc is not None else None
+        # Stopped and reaped, so the next arm's port check does not race a
+        # dying server.
+        srv.stop()
+        STARTED.discard(pid)
     return out
+
+
+def clear_reps(names: list[str]) -> None:
+    """Remove the `<arm>-rep<N>` directories a previous sweep left for these
+    arms. `collect` medians over every rep it finds, so `--reps 1` after
+    `--reps 3` reported reps 2 and 3 of the old sweep as this one's."""
+    for d in RESULTS.glob("*-rep*"):
+        if d.is_dir() and any(re.fullmatch(rf"{re.escape(n)}-rep\d+", d.name) for n in names):
+            shutil.rmtree(d)
 
 
 def cmd_run(args) -> int:
@@ -292,14 +302,16 @@ def cmd_run(args) -> int:
     rows = args.rows or DEFAULT_ROWS
     print(f"{len(todo)} arm(s) x {args.reps} rep(s) x {len(rows)} row(s)")
     print(f"rows: {' '.join(rows)}\n")
-    for rep in range(1, args.reps + 1):
-        # Alternate arms within a rep rather than running each arm to
-        # completion. A machine that warms up over an hour would otherwise
-        # charge the whole drift to whichever arm ran last.
-        for a in todo:
-            waited = wait_quiet()
-            print(f"  [rep {rep}] {a.name:<16} (quiet after {waited}s)", flush=True)
-            run_arm(a, rows, rep, args.port, args.server_cpus, args.client_cpus, args.perf)
+    clear_reps([a.name for a in todo])
+    # Alternate arms within a rep rather than running each arm to completion,
+    # and rotate the order each rep: a machine that warms up over an hour
+    # would otherwise charge the whole drift to whichever arm ran last.
+    by_name = {a.name: a for a in todo}
+    for rep, name in ab_common.plan(list(by_name), args.reps):
+        a = by_name[name]
+        waited = wait_quiet()
+        print(f"  [rep {rep}] {a.name:<16} (quiet after {waited}s)", flush=True)
+        run_arm(a, rows, rep, args.port, args.server_cpus, args.client_cpus, args.perf)
     print("\nsweep complete")
     return cmd_table(args)
 
@@ -399,13 +411,14 @@ def main(argv: list[str]) -> int:
         p.add_argument("--results", default=None,
                        help="where the arms' results go (default bench/results/isa)")
         if name == "run":
-            p.add_argument("--reps", type=int, default=1)
+            p.add_argument("--reps", type=int, default=ab_common.AB_REPS)
             p.add_argument("--port", type=int, default=6334)
             p.add_argument("--server-cpus", default=None,
                            help="pin each arm's server to this set, e.g. 4-11")
             p.add_argument("--client-cpus", default=None,
                            help="run the load generator on this set, e.g. 0-3")
             p.add_argument("--perf", nargs="?", const="default", default=None,
+                           choices=tuple(perfstat.EVENT_SETS), metavar="SET",
                            help="the perf stat sidecar's event set, per row")
     paths.add_data_argument(ap)
     args = ap.parse_args(argv[1:])

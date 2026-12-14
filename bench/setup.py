@@ -29,7 +29,14 @@ import time
 from enum import StrEnum
 from pathlib import Path
 
-RED, GREEN, YELLOW, OFF = "\033[31m", "\033[32m", "\033[33m", "\033[0m"
+
+def colours(tty: bool) -> tuple[str, str, str, str]:
+    """RED, GREEN, YELLOW and OFF: ANSI codes on a terminal, empty otherwise,
+    so `env.txt` and a night's logs read as text rather than escapes."""
+    return ("\033[31m", "\033[32m", "\033[33m", "\033[0m") if tty else ("", "", "", "")
+
+
+RED, GREEN, YELLOW, OFF = colours(sys.stderr.isatty() and not os.environ.get("NO_COLOR"))
 
 #: The two experiments this harness can run, decided by `check_isolation` and
 #: carried into every result row. They are not ranks: `isolated` attributes a
@@ -88,6 +95,12 @@ class Env:
 
     def ok(self, msg: str, *hint: str) -> None:
         print(f"  {GREEN}ok{OFF}   {msg}", file=sys.stderr)
+        for h in hint:
+            print(f"       {h}", file=sys.stderr)
+
+    def warn(self, msg: str, *hint: str) -> None:
+        """Said, never counted: a risk to a night run, not to a measurement."""
+        print(f"  {YELLOW}warn{OFF} {msg}", file=sys.stderr)
         for h in hint:
             print(f"       {h}", file=sys.stderr)
 
@@ -459,26 +472,26 @@ def check_toolchain(e: Env) -> None:
 #: a warning nobody reads, so it destroys the signal it exists to carry.
 #: No `ps`: the sampler reads `/proc` and never shells out, and the prefix
 #: match made `psql`, `pserve` and `psi-notify` invisible to the gate.
-_OURS = ("bfb", "strawmann", "qdrant")
+OURS = ("bfb", "strawmann", "qdrant")
 
 #: An interpreter is ours only when it is running one of the harness's own
 #: scripts. `python3` and `uv` used to be exempt by name, so a foreign
 #: `python3 train.py` at 800% CPU was invisible to the very check that exists
 #: to see it. Matched against the full command line (`ps -o args`).
-_OUR_SCRIPTS = ("bench/harness/", "bench/setup.py", "scripts/check.py", "scripts/doctor.py")
+OUR_SCRIPTS = ("bench/harness/", "bench/setup.py", "scripts/check.py", "scripts/doctor.py")
 
 #: ...and by basename, for a script run from its own directory (`./workloads.py`,
 #: `python3 setup.py check` from `bench/`), where no path prefix is visible.
 #: Read from `bench/harness/` rather than kept by hand: the hand-kept list
 #: lacked most drivers (`nightrun.py`, `commit_ab.py`, `w9_ab.py`, ...), so
 #: one run from its directory counted as foreign load on its own rows.
-_OUR_SCRIPT_NAMES = tuple(sorted(
+OUR_SCRIPT_NAMES = tuple(sorted(
     {p.name for p in (Path(__file__).resolve().parent / "harness").glob("*.py")
      if not p.name.startswith("test_")}
     | {"setup.py", "check.py", "doctor.py"}))
 
 
-def _is_ours(cmdline: str, scripts: tuple[str, ...] = _OUR_SCRIPTS) -> bool:
+def is_ours(cmdline: str, scripts: tuple[str, ...] = OUR_SCRIPTS) -> bool:
     """Whether `cmdline` is a process this harness runs. The one copy: the gate
     here and the per-row check in `host_load` once each had their own, and only
     the per-row one knew the `perf stat` sidecar."""
@@ -486,18 +499,18 @@ def _is_ours(cmdline: str, scripts: tuple[str, ...] = _OUR_SCRIPTS) -> bool:
     if not argv:
         return False
     name = os.path.basename(argv[0])
-    if any(name.startswith(p) for p in _OURS) or name in _OUR_SCRIPT_NAMES:
+    if any(name.startswith(p) for p in OURS) or name in OUR_SCRIPT_NAMES:
         return True
     # The sidecar this harness starts for the row it is measuring. Matched on
     # `perf stat -x,` — this harness's invocation and nobody else's — rather
-    # than by adding `perf` to `_OURS`, because an operator's own `perf record`
+    # than by adding `perf` to `OURS`, because an operator's own `perf record`
     # during a row *is* foreign load. Without the exemption the harness condemns
     # its own measurement and re-runs it, naming a process it started itself.
     if name.startswith("perf") and " stat " in cmdline and "-x," in cmdline:
         return True
     if name.startswith(("python", "uv")):
         return (any(p in cmdline for p in scripts)
-                or any(os.path.basename(a) in _OUR_SCRIPT_NAMES for a in argv[1:]))
+                or any(os.path.basename(a) in OUR_SCRIPT_NAMES for a in argv[1:]))
     return False
 
 
@@ -544,7 +557,7 @@ FOREIGN_BUDGET_CORES = float(os.environ.get("FOREIGN_BUDGET_CORES", 1.0))
 LOAD_PER_CORE_MAX_PCT = 10.0
 
 
-def _start_ticks(stat: str) -> int | None:
+def start_ticks(stat: str) -> int | None:
     """`starttime`, proc(5)'s field 22 of `/proc/<pid>/stat`: fixed for the
     life of a process, and different for whatever reuses its pid."""
     rest = stat[stat.rfind(")") + 2:].split()   # field N of proc(5) is rest[N - 3]
@@ -554,7 +567,7 @@ def _start_ticks(stat: str) -> int | None:
         return None
 
 
-def _cpu_before(prev: tuple | None, cur: tuple) -> float:
+def cpu_before(prev: tuple | None, cur: tuple) -> float:
     """The CPU seconds this process already had at the earlier sample, or 0.0
     when the pid belonged to another process then.
 
@@ -571,7 +584,7 @@ def _cpu_before(prev: tuple | None, cur: tuple) -> float:
     return prev[0] if same else 0.0
 
 
-def _cpu_seconds() -> dict[int, tuple]:
+def cpu_seconds() -> dict[int, tuple]:
     """user+system CPU seconds, command line and start time per pid, from `/proc`.
 
     Kernel threads (no command line) are left out: their time is the kernel's
@@ -597,7 +610,7 @@ def _cpu_seconds() -> dict[int, tuple]:
             cpu = (int(rest[11]) + int(rest[12])) / tck
         except ValueError:
             continue
-        start = _start_ticks(st)
+        start = start_ticks(st)
         out[int(name)] = (cpu, cmd) if start is None else (cpu, cmd, start)
     return out
 
@@ -616,8 +629,8 @@ def foreign_cores(before: dict[int, tuple], after: dict[int, tuple],
     total = 0.0
     for pid, cur in after.items():
         cpu1, cmd = cur[0], cur[1]
-        cpu0 = _cpu_before(before.get(pid), cur)
-        if not _is_ours(cmd):
+        cpu0 = cpu_before(before.get(pid), cur)
+        if not is_ours(cmd):
             total += max(0.0, cpu1 - cpu0)
     return total / wall_s
 
@@ -635,9 +648,9 @@ def busy_processes(before: dict[int, tuple], after: dict[int, tuple],
     found = []
     for pid, cur in after.items():
         cpu1, cmd = cur[0], cur[1]
-        cpu0 = _cpu_before(before.get(pid), cur)
+        cpu0 = cpu_before(before.get(pid), cur)
         pct = 100 * max(0.0, cpu1 - cpu0) / wall_s
-        if pct > threshold and not _is_ours(cmd):
+        if pct > threshold and not is_ours(cmd):
             found.append((pct, f"{os.path.basename(cmd.split()[0])}({pct:.0f}%)"))
     found.sort(key=lambda x: -x[0])
     return [s for _, s in found[:8]]
@@ -665,9 +678,9 @@ def check_quiescent(e: Env) -> None:
         # Two `/proc` samples a second apart, not `ps`: its `pcpu` is a lifetime
         # average, which flagged a long-idle process with a busy history and
         # said nothing about one that had just started.
-        before = _cpu_seconds()
+        before = cpu_seconds()
         time.sleep(QUIESCENT_SAMPLE_S)
-        after = _cpu_seconds()
+        after = cpu_seconds()
         busy = busy_processes(before, after, QUIESCENT_SAMPLE_S)
         foreign = foreign_cores(before, after, QUIESCENT_SAMPLE_S)
     except Exception as exc:  # noqa: BLE001  (reported as a failure, see below)
@@ -722,9 +735,63 @@ def check_quiescent(e: Env) -> None:
                "and the difference is invisible in the results.")
 
 
+def unit_enabled(unit: str) -> str | None:
+    """`systemctl is-enabled UNIT` (`enabled`, `masked`, ...), or None when
+    systemctl cannot say."""
+    try:
+        r = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() or None
+
+
+def permanent_io_delegation(dropins: str = "/etc/systemd/system/user@.service.d") -> bool:
+    """Whether a `user@.service` drop-in delegates the io controller, which
+    survives the systemd re-exec that takes a runtime delegation back."""
+    for f in sorted(Path(dropins).glob("*.conf")):
+        for line in (read(str(f)) or "").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "Delegate" and ("io" in value.split() or value.strip() == "yes"):
+                return True
+    return False
+
+
+def lingering(user: str, root: str = "/var/lib/systemd/linger") -> bool:
+    """`loginctl enable-linger` for `user`: its user manager outlives the login."""
+    return (Path(root) / user).exists()
+
+
+def check_night_services(e: Env) -> None:
+    """What ends a night run part way, as warnings: neither changes a number.
+
+    `apt-daily-upgrade.timer` re-executes systemd around 06:00, which takes a
+    runtime io delegation back mid-run unless a drop-in makes it permanent.
+    Without linger, the user manager, and with it a night's transient timer,
+    dies with the login session. Observed, not hashed: the environment hash
+    describes the machine's measurement settings.
+    """
+    timer = unit_enabled("apt-daily-upgrade.timer")
+    if timer in ("enabled", "static") and not permanent_io_delegation():
+        e.warn("apt-daily-upgrade.timer is enabled and io delegation is not permanent",
+               "its 06:00 systemd re-exec takes the delegation back mid-run: mask it",
+               "on run nights, or add `Delegate=cpu cpuset io memory pids` to",
+               "/etc/systemd/system/user@.service.d/delegate.conf")
+    elif timer is not None:
+        e.ok(f"apt-daily-upgrade.timer {timer}")
+    user = os.environ.get("USER") or ""
+    if user and not lingering(user):
+        e.warn(f"linger is off for {user}",
+               "a night's timer dies with the login session; on a server run",
+               f"`loginctl enable-linger {user}`")
+    elif user:
+        e.ok(f"linger on for {user}")
+    e.observe(f"apt_daily_upgrade={timer} linger={bool(user) and lingering(user)}")
+
+
 CHECKS = [check_uarch, check_governor, check_turbo, check_smt, check_isolation,
           check_memory, check_perf, check_instruments, check_toolchain,
-          check_quiescent]
+          check_night_services, check_quiescent]
 
 
 # --------------------------------------------------------------------------
@@ -788,6 +855,7 @@ def apply() -> int:
         # requiring it, offlining half the machine's threads is a change to
         # the operator's box that nothing downstream asked for.
     ]
+    failed = 0
     for path, value in writes:
         p = Path(path)
         if not p.exists():
@@ -796,7 +864,14 @@ def apply() -> int:
             p.write_text(value)
         except OSError as exc:
             print(f"  could not set {path}: {exc}", file=sys.stderr)
-    delegate_cgroup_io()
+            failed += 1
+    failed += delegate_cgroup_io()
+    if failed:
+        # Not "done": a script that exits 0 here reads as a configured host to
+        # whatever ran it.
+        print(f"{failed} setting(s) could not be applied; see above. Re-run "
+              f"`check` to see what still fails.", file=sys.stderr)
+        return 1
     # isolcpus and nohz_full are kernel cmdline and need a reboot, so they are
     # reported by `check` and never silently half-applied here.
     print("done. Everything settable at runtime is set; isolcpus/nohz_full are\n"
@@ -805,7 +880,7 @@ def apply() -> int:
     return 0
 
 
-def delegate_cgroup_io() -> None:
+def delegate_cgroup_io() -> int:
     """Enable the cgroup io controller down to the engines' own cgroup.
 
     A cgroup has `io.stat` when its *parent* enables `io` in
@@ -826,10 +901,11 @@ def delegate_cgroup_io() -> None:
     knob, so this prints it rather than writing it.
 
     Best effort throughout: a kernel without the controller, or a systemd that
-    takes the level back, costs the operation counts and nothing else.
+    takes the level back, costs the operation counts and nothing else. Returns
+    how many levels it could not delegate, for `apply`'s exit code.
     """
     if "io" not in (read(f"{CGROUP_ROOT}/cgroup.controllers") or "").split():
-        return
+        return 0
     # One list, shared with the check above, so the two cannot disagree about
     # which levels matter -- they did, and the check was the optimistic one.
     levels = io_levels()
@@ -856,6 +932,7 @@ def delegate_cgroup_io() -> None:
         print("  `[Service]\\nDelegate=cpu cpuset io memory pids` to "
               "/etc/systemd/system/user@.service.d/delegate.conf,", file=sys.stderr)
         print("  then `systemctl daemon-reload` and log in again.", file=sys.stderr)
+    return len(failed)
 
 
 def main() -> int:

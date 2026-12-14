@@ -25,6 +25,9 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import paths  # noqa: E402
+
 RESULTS = HERE.parent / "results"
 DATASETS = {"sift1m": 128, "laion-small-clip": 512, "dbpedia-openai-100K-1536-angular": 1536}
 #: (W12_KEYWORDS, W12_MATCH_ANY): sel1 is 1/K of the points, sel10 1-(1-1/K)^ANY.
@@ -129,8 +132,8 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", type=Path)
-    ap.add_argument("--server-cpus", default="4-11")
-    ap.add_argument("--client-cpus", default="0-3")
+    ap.add_argument("--server-cpus", default=paths.server_cpus())
+    ap.add_argument("--client-cpus", default=paths.client_cpus())
     ap.add_argument("--fit", action="store_true", help="read the results back and fit")
     args = ap.parse_args(argv[1:])
     if args.fit:

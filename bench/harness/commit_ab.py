@@ -38,12 +38,15 @@ from pathlib import Path
 import ab_common
 import fullrun
 
+import engines
+import paths
 import recall
 import workloads
 
 ROWS = ("W4", "W10-ef128")
 PORT = 6334
-WORKTREES = Path.home() / ".cache/strawmann/ab"
+#: The A/B worktrees, under the configured cache root (`paths.CACHE`).
+WORKTREES = paths.CACHE / "ab"
 
 _DRAIN = re.compile(r"index: drain .*")
 
@@ -90,13 +93,8 @@ def parse_arms(specs: list[str], flags: list[str] = ()) -> list[Arm]:
     return list(arms.values())
 
 
-def plan(commits: list[str], reps: int) -> list[tuple[int, str]]:
-    """`(rep, commit)` in run order, the order rotated by one each rep."""
-    out = []
-    for rep in range(reps):
-        k = rep % len(commits)
-        out += [(rep + 1, c) for c in commits[k:] + commits[:k]]
-    return out
+#: `(rep, commit)` in run order, rotated each rep (`ab_common.plan`).
+plan = ab_common.plan
 
 
 def worktree_dir(commit: str) -> Path:
@@ -153,10 +151,7 @@ def drain_lines(log: Path) -> list[str]:
 
 def summarise(rows: list[dict]) -> list[dict]:
     """Per row and commit, medians over the reps."""
-    by: dict[tuple[str, str], list[dict]] = {}
-    for r in rows:
-        if r.get("qps"):
-            by.setdefault((r["id"], r["commit"]), []).append(r)
+    by = ab_common.measured_by(rows, lambda r: (r["id"], r["commit"]))
     per_q = ab_common.per_q
     out = []
     for (wid, commit), got in by.items():
@@ -169,14 +164,13 @@ def summarise(rows: list[dict]) -> list[dict]:
             "instructions_per_q": med(lambda r: per_q(r, "perf_instructions")),
             "dram_kib_per_q": med(lambda r: (v / 1024 if (v := per_q(r, "dram_bytes"))
                                              is not None else None)),
-            "foreign": sorted({r["foreign"] for r in got if r.get("foreign")}),
+            "foreign": ab_common.foreign_of(got),
         })
     return out
 
 
 def table_text(summary: list[dict], commits: list[str]) -> str:
-    def f(v, fmt):
-        return format(v, fmt) if v is not None else "-"
+    f = ab_common.cell
     lines = [(f"{'row':<10} {'commit':<9} {'reps':>4} {'q/s':>9} {'kcyc/q':>8} "
               f"{'kins/q':>8} {'DRAM KiB/q':>11}  passes")]
     order = {c: i for i, c in enumerate(commits)}
@@ -258,15 +252,15 @@ def run_sessions(args, out: Path, binaries: dict[str, Path], rows: list[dict]) -
     table = workloads.by_id()
     flags = {a.name: list(a.flags) for a in args.arms}
     uri = f"http://localhost:{PORT}"
-    workers = max(1, fullrun.cpu_count(args.server_cpus) - 1)
+    workers = fullrun.provenance.workers_for(args.server_cpus)
+    recall_failed: list[str] = []
     for rep, commit in plan([a.name for a in args.arms], args.reps):
         fullrun.say(f"{commit} rep {rep}")
         log = out / f"{worktree_dir(commit).name}-r{rep}" / "server.log"
 
-        def start(commit=commit, log=log):
-            return fullrun.start_strawmann(args.server_cpus, PORT, log, workers,
-                                           workloads.required_capacity(),
-                                           binary=binaries[commit], extra=flags[commit])
+        engine = engines.StrawmannNative.published(
+            args.server_cpus, PORT, log, workers, workloads.required_capacity(),
+            binary=binaries[commit], extra=flags[commit])
 
         def body(commit=commit, rep=rep, log=log):
             for wid in args.rows:
@@ -276,12 +270,16 @@ def run_sessions(args, out: Path, binaries: dict[str, Path], rows: list[dict]) -
                 rows.append(row)
             # After the rows, so the sweep never sits inside a measurement.
             if args.recall_tests and rep == 1:
-                subprocess.run(recall_argv(args.tag, commit, uri), check=False)
+                rc = subprocess.run(recall_argv(args.tag, commit, uri), check=False).returncode
+                if rc:
+                    # Measuring goes on, but the A/B does not exit 0 on it:
+                    # the summary's recall line for this arm is missing.
+                    print(f"!! {commit}: the W16 recall sweep exited {rc}", file=sys.stderr)
+                    recall_failed.append(commit)
 
-        if ab_common.session(start, fullrun.stop_strawmann, table[args.upload], uri,
-                             log.parent, body):
+        if ab_common.session(engine, table[args.upload], uri, log.parent, body):
             return 1
-    return 0
+    return 1 if recall_failed else 0
 
 
 def write_summary(out: Path, rows: list[dict], commits: list[str],
@@ -313,7 +311,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--upload", default="W2",
                     help="the upload row each session starts with (W12-upload for W12)")
     ap.add_argument("--rows", nargs="+", default=list(ROWS))
-    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--reps", type=int, default=ab_common.AB_REPS)
     ap.add_argument("--tag", default=f"commit-ab-{time.strftime('%m%d')}")
     ap.add_argument("--recall-tests", action="store_true",
                     help="after each arm's first rep, sweep W16's recall over the "

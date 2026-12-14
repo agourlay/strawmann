@@ -36,10 +36,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ab_common
 import results_io
 
+import engines
 import paths
-import provenance
 from host_load import wait_quiet
 
 ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
@@ -53,79 +54,53 @@ DEFAULT_ROWS = ["W3", "W4", "W6", "W9", "W13"]
 SETUP_ROWS = ["W0-upload", "W2", "W6-upload"]
 
 
-def sh(argv: list[str], timeout: int = 300) -> tuple[int, str]:
-    """`provenance.sh`, with this driver's shorter default timeout."""
-    return provenance.sh(argv, timeout)
+def engine(image: str) -> engines.QdrantDocker:
+    """The image in this driver's container, on its own ports.
+
+    `--network host` and the ports set inside the container, rather than
+    `-p`: published ports do not reach the container on every host this runs
+    on, and the failure is a 120s timeout waiting for a server that started
+    fine. `fullrun.py` has always used host networking; this did not, so this
+    script could time out on a box where the full run works.
+
+    DEFAULT_SEGMENT_NUMBER matches `fullrun.py` for the reason `workloads.py`
+    records beside the threshold constants: it set the variable and this did
+    not, so the two drivers measured different Qdrant configurations under the
+    same row ids.
+    """
+    return engines.QdrantDocker(
+        image, CONTAINER, STORAGE, grpc=GRPC_PORT, rest=REST_PORT,
+        env={"QDRANT__STORAGE__OPTIMIZERS__DEFAULT_SEGMENT_NUMBER": "1"}, within_s=120)
 
 
 def stop_container() -> None:
-    sh(["docker", "rm", "-f", CONTAINER], 120)
-
-
-def wipe_storage() -> None:
-    """Empty the storage directory.
-
-    Done from inside a container rather than with `shutil.rmtree`: the Qdrant
-    image runs as root, so everything it writes is root-owned on the host and a
-    user-level delete fails with EACCES partway through, leaving a half-wiped
-    directory that the next arm would inherit. Deleting the *contents* rather
-    than the directory keeps the bind-mount path stable.
-    """
-    STORAGE.mkdir(parents=True, exist_ok=True)
-    code, out = sh(["docker", "run", "--rm", "-v", f"{STORAGE}:/s",
-                    "alpine:3", "sh", "-c", "rm -rf /s/..?* /s/.[!.]* /s/* 2>/dev/null; true"], 180)
-    if code != 0:
-        raise SystemExit(f"could not wipe {STORAGE} via a container:\n{out.strip()}\n"
-                         f"The Qdrant image runs as root, so its files are root-owned; "
-                         f"remove the directory manually and re-run.")
-    leftover = list(STORAGE.iterdir())
-    if leftover:
-        raise SystemExit(f"{STORAGE} still holds {len(leftover)} entr(y|ies) after the wipe: "
-                         f"{[p.name for p in leftover[:5]]}. Refusing to run, because the "
-                         f"next arm would inherit another version's segments.")
+    engine("").stop()
 
 
 def start(image: str) -> str:
-    """Start the image on a clean volume and return the version it reports."""
-    stop_container()
-    wipe_storage()
-    # `--network host` and the ports set inside the container, rather than
-    # `-p`: published ports do not reach the container on every host this runs
-    # on, and the failure is a 120s timeout waiting for a server that started
-    # fine. `fullrun.py` has always used host networking; this did not, so this
-    # script could time out on a box where the full run works.
-    #
-    # DEFAULT_SEGMENT_NUMBER matches `fullrun.py` for the reason `workloads.py`
-    # records beside the threshold constants: it set the variable and this did
-    # not, so the two drivers measured different Qdrant configurations under the
-    # same row ids.
-    code, out = sh(["docker", "run", "-d", "--name", CONTAINER,
-                    "--network", "host",
-                    "-e", f"QDRANT__SERVICE__HTTP_PORT={REST_PORT}",
-                    "-e", f"QDRANT__SERVICE__GRPC_PORT={GRPC_PORT}",
-                    "-e", "QDRANT__STORAGE__OPTIMIZERS__DEFAULT_SEGMENT_NUMBER=1",
-                    "-v", f"{STORAGE}:/qdrant/storage",
-                    image], 300)
-    if code != 0:
-        raise SystemExit(f"could not start {image}:\n{out.strip()}")
+    """Start the image on a clean volume and return the version it reports.
 
-    # Record what the server says it is, not what the tag claims. A tag is
-    # mutable; the reported version is what actually ran, and it is what
-    # belongs beside the numbers.
-    version, last = provenance.wait_qdrant_version(REST_PORT, 120)
-    if version is not None:
-        return version
-    stop_container()
-    raise SystemExit(f"{image} did not answer on :{REST_PORT} within 120s ({last})")
+    The storage is wiped first (`QdrantDocker.wipe_storage`): two Qdrant
+    versions may write incompatible segment formats, and the image's files are
+    root-owned, so the wipe runs inside a container. The version is what the
+    server says it is, not what the tag claims.
+    """
+    version = engine(image).start()
+    if version is None:
+        raise SystemExit(f"could not start {image}; see above")
+    return version
 
 
 def run_rows(label: str, rows: list[str], out_dir: Path,
              extra_env: dict[str, str] | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    # The REST port too: a two-phase upload lowers the threshold over REST,
+    # and on the default port it would reach no Qdrant, or another one.
+    env = {"QDRANT_REST_PORT": str(REST_PORT), **(extra_env or {})}
     results_io.run_into(
         [sys.executable, "-u", str(ROOT / "bench/harness/workloads.py"),
          "run", f"http://localhost:{GRPC_PORT}", label, *SETUP_ROWS, *rows],
-        out_dir, ROOT, label, 10800, f"{label} wrote no rows.json", extra_env)
+        out_dir, ROOT, label, 10800, f"{label} wrote no rows.json", env)
 
 
 def main(argv: list[str]) -> int:
@@ -175,21 +150,22 @@ def main(argv: list[str]) -> int:
     print(f"storage: {STORAGE} (wiped between arms)\n")
 
     versions: dict[str, str] = {}
+    by_label = {label: (image, extra) for label, image, extra in arms}
     try:
-        for rep in range(1, args.reps + 1):
-            # Alternate rather than running each image to completion: a machine
-            # that warms up over an hour would otherwise charge the drift to
-            # whichever image happened to run last.
-            for label, image, extra in arms:
-                waited = wait_quiet()
-                ver = start(image)
-                versions.setdefault(label, ver)
-                cfg = ("  " + " ".join(f"{k}={v}" for k, v in extra.items())) if extra else ""
-                print(f"  [rep {rep}] {label:<12} {image}  reports {ver} "
-                      f"(quiet after {waited}s){cfg}", flush=True)
-                out = ROOT / "bench/results" / (label if args.reps == 1
-                                                else f"{label}-rep{rep}")
-                run_rows(label, rows, out, extra)
+        # Alternate rather than running each image to completion, and rotate
+        # the order each rep: a machine that warms up over an hour would
+        # otherwise charge the drift to whichever image happened to run last.
+        for rep, label in ab_common.plan(list(by_label), args.reps):
+            image, extra = by_label[label]
+            waited = wait_quiet()
+            ver = start(image)
+            versions.setdefault(label, ver)
+            cfg = ("  " + " ".join(f"{k}={v}" for k, v in extra.items())) if extra else ""
+            print(f"  [rep {rep}] {label:<12} {image}  reports {ver} "
+                  f"(quiet after {waited}s){cfg}", flush=True)
+            out = ROOT / "bench/results" / (label if args.reps == 1
+                                            else f"{label}-rep{rep}")
+            run_rows(label, rows, out, extra)
     finally:
         if not args.keep:
             stop_container()

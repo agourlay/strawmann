@@ -4,10 +4,10 @@
 //! with struct update syntax (`GroundTruth { n_base: 1, ..gt(..) }`), so the
 //! difference is the thing the reader sees.
 
-use crate::differ::tolerance::{Distribution, Epsilon, calibrate};
 use crate::differ::{ConformanceRow, Tier, TierResult};
 use crate::oracle::{GroundTruth, Metric};
-use crate::relevance::Returned;
+use crate::score::Returned;
+use crate::score::tolerance::{Distribution, Epsilon, calibrate};
 
 /// An unfiltered truth over `n_base` points: `ids` and `scores` row-major at
 /// `k` per query, so `n_queries` is `ids.len() / k`. Dimension 4 and zero

@@ -57,6 +57,8 @@ from pathlib import Path
 
 from results_io import read_json, rows_of
 
+from identity import stamp_hash
+
 ROOT =Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
 RESULTS = ROOT / "bench/results"
 DEFAULT_NOISE = RESULTS / "noise.json"
@@ -194,7 +196,6 @@ def stamp_hash_of(d: Path) -> str | None:
     stamp = read_json(d / "run.json").get("harness")
     if not stamp:
         return None
-    from workloads import stamp_hash
     return stamp_hash(stamp)
 
 
@@ -321,7 +322,7 @@ def rep_dirs(base: Path) -> list[Path]:
     """The repetition directories a `--measure-noise` argument names.
 
     A glob is expanded as given. A directory is searched for `rep*` (the
-    noise-floor layout `noisefloor.sh` writes) and for `<label>-rep<n>`, which
+    noise-floor layout the retired `noisefloor.sh` wrote) and for `<label>-rep<n>`, which
     is what `qdrant_ab.py --reps` and `isa_sweep.py` write; the second form
     used to be invisible here, so the invocation `qdrant_ab.py` printed at
     the end of its own run exited with "no repetition directories".

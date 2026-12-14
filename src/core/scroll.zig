@@ -17,6 +17,7 @@
 const std = @import("std");
 const ids = @import("ids.zig");
 const collection = @import("collection.zig");
+const scroll_state = @import("scroll_state.zig");
 const hnsw = @import("../index/hnsw.zig");
 
 const Collection = collection.Collection;
@@ -50,70 +51,8 @@ const ScrollCtx = struct {
     }
 };
 
-/// The materialised id order. Heap-allocated so the published order is a
-/// single pointer that can be swapped atomically.
-pub const ScrollOrder = struct {
-    items: []u32,
-};
-
-/// The published id order and the orders waiting to be freed.
-///
-/// One owner because the two are one invariant: an order is retired rather
-/// than freed while a reader may be inside a page, and freed only once
-/// `active_searches` is zero. That rule lived in `dropScrollOrder`, twelve
-/// hundred lines from the two `Collection` fields it governed, and `deinit`
-/// open-coded half of it. Nothing else on `Collection` could tell you the
-/// two fields had to move together.
-pub const Scroll = struct {
-    published: std.atomic.Value(?*ScrollOrder) = .init(null),
-    /// Orders replaced by a mutation. Mutated only under `write_lock`.
-    retired: std.ArrayList(*ScrollOrder) = .empty,
-
-    /// seq_cst, not acquire: a scroll takes `SearchGuard` and *then* calls
-    /// this, while `retire` unpublishes and *then* reads the guard counter.
-    /// See `SearchGuard.begin` for why both halves have to be seq_cst for
-    /// "the reader has it, so do not free it" to hold.
-    pub fn current(self: *const Scroll) ?*ScrollOrder {
-        return self.published.load(.seq_cst);
-    }
-
-    pub fn publish(self: *Scroll, order: *ScrollOrder) void {
-        self.published.store(order, .release);
-    }
-
-    /// Unpublish the current order, and free anything retired that no reader
-    /// can still be inside. `readers` is `active_searches`, read *here*, after
-    /// the swap: it used to arrive as a value sampled before it, and a scroll
-    /// that took its guard and loaded the order in that gap had the order
-    /// freed under its binary search. `reclaimRetired` reads its counter after
-    /// publication for the same reason; this is the same rule.
-    pub fn retire(self: *Scroll, alloc: std.mem.Allocator, readers: *const std.atomic.Value(usize)) void {
-        if (self.published.swap(null, .seq_cst)) |old| {
-            self.retired.append(alloc, old) catch {
-                // Keep it alive rather than free it under a reader; `deinit`
-                // cannot reach it from here, so this is a bounded leak on OOM,
-                // which is the lesser evil.
-                return;
-            };
-        }
-        if (self.retired.items.len == 0) return;
-        if (readers.load(.seq_cst) != 0) return;
-        for (self.retired.items) |o| destroyScrollOrder(alloc, o);
-        self.retired.clearRetainingCapacity();
-    }
-
-    /// Free everything, published included. Only when nothing else runs.
-    pub fn deinit(self: *Scroll, alloc: std.mem.Allocator) void {
-        if (self.published.swap(null, .acq_rel)) |o| destroyScrollOrder(alloc, o);
-        for (self.retired.items) |o| destroyScrollOrder(alloc, o);
-        self.retired.deinit(alloc);
-    }
-};
-
-fn destroyScrollOrder(alloc: std.mem.Allocator, o: *ScrollOrder) void {
-    alloc.free(o.items);
-    alloc.destroy(o);
-}
+pub const ScrollOrder = scroll_state.ScrollOrder;
+pub const Scroll = scroll_state.Scroll;
 
 /// Build (or return) the id-ordered offset list.
 ///
@@ -150,18 +89,6 @@ pub fn scrollOrder(coll: *Collection) ![]const u32 {
     return items;
 }
 
-/// Retire the current order. Called with the write lock held (or from
-/// `deinit`, when nothing else runs).
-///
-/// Never frees the order it unpublishes: a scroll on another worker may be
-/// walking it. It goes on `Scroll.retired`, and everything on that list is
-/// freed here the next time no reader is inside a search or a scroll, the
-/// same quiescence rule `reclaimRetired` applies to graphs. In the common
-/// case, a write with no concurrent scroll, that is immediately.
-pub fn dropScrollOrder(coll: *Collection) void {
-    coll.scroll_state.retire(coll.alloc, &coll.active_searches);
-}
-
 /// One page of `Scroll`.
 pub const Page = struct {
     /// Ids in this page, borrowed from the caller's buffer.
@@ -183,17 +110,19 @@ pub fn scroll(coll: *Collection, start: ?ExternalId, out: []ExternalId) !Page {
 /// cursor is the next *admitted* point, for the same reason it is the next
 /// live one: a cursor onto a point the filter rejects yields an empty page.
 pub fn scrollFiltered(coll: *Collection, start: ?ExternalId, filter: ?hnsw.Index.Filter, out: []ExternalId) !Page {
-    // Held for the whole page: `dropScrollOrder` frees a retired order only
+    // Held for the whole page: `Collection.dropScrollOrder` frees a retired order only
     // when this counter is zero. Taken *after* the order exists, see
     // `scrollOrder` for why the build must not run under it; the loop covers
     // a mutation landing between the build and the guard.
+    // SAFETY: the loop's first statement sets it, and it leaves by `break`.
+    var guard: SearchGuard = undefined;
     const order: []const u32 = while (true) {
-        const guard = SearchGuard.begin(coll);
+        guard = SearchGuard.begin(coll);
         if (coll.scroll_state.current()) |o| break o.items;
         guard.end();
         _ = try scrollOrder(coll);
     };
-    defer SearchGuard.end(.{ .coll = coll });
+    defer guard.end();
     // Built under the write lock, so it is exactly as long as the id space
     // was then; a later append drops it before publishing, so it is either
     // current or already unpublished, never short.
@@ -215,8 +144,7 @@ pub fn scrollFiltered(coll: *Collection, start: ?ExternalId, filter: ?hnsw.Index
     var i = lo;
     while (i < order.len and n < out.len) : (i += 1) {
         const off = order[i];
-        if (coll.deleted.isSet(off)) continue;
-        if (filter) |f| if (!f.admits(off)) continue;
+        if (!coll.admitted(filter, off)) continue;
         out[n] = coll.id_space.external(off);
         n += 1;
     }
@@ -225,8 +153,7 @@ pub fn scrollFiltered(coll: *Collection, start: ?ExternalId, filter: ?hnsw.Index
     // of tombstones does not hand back a cursor that yields an empty page.
     var next: ?ExternalId = null;
     while (i < order.len) : (i += 1) {
-        if (coll.deleted.isSet(order[i])) continue;
-        if (filter) |f| if (!f.admits(order[i])) continue;
+        if (!coll.admitted(filter, order[i])) continue;
         next = coll.id_space.external(order[i]);
         break;
     }
@@ -259,7 +186,7 @@ pub fn sampleRandom(coll: *Collection, rng: std.Random, filter: ?hnsw.Index.Filt
     const patience = 8 * want + 64;
     while (k < want and misses < patience) {
         const off: u32 = @intCast(rng.uintLessThan(usize, n));
-        if (!admitted(coll, filter, off) or !insertSeen(seen, off)) {
+        if (!coll.admitted(filter, off) or !insertSeen(seen, off)) {
             misses += 1;
             continue;
         }
@@ -274,7 +201,7 @@ pub fn sampleRandom(coll: *Collection, rng: std.Random, filter: ?hnsw.Index.Filt
         var i: usize = 0;
         for (0..n) |o| {
             const off: u32 = @intCast(o);
-            if (!admitted(coll, filter, off) or containsSeen(seen, off)) continue;
+            if (!coll.admitted(filter, off) or containsSeen(seen, off)) continue;
             i += 1;
             if (filled < slots.len) {
                 slots[filled] = off;
@@ -288,11 +215,6 @@ pub fn sampleRandom(coll: *Collection, rng: std.Random, filter: ?hnsw.Index.Filt
     }
     for (out[0..k]) |off| clearSeen(seen, off);
     return out[0..k];
-}
-
-fn admitted(coll: *Collection, filter: ?hnsw.Index.Filter, off: u32) bool {
-    if (coll.deleted.isSet(off)) return false;
-    return if (filter) |f| f.admits(off) else true;
 }
 
 fn seenSlot(seen: []const u32, off: u32) usize {

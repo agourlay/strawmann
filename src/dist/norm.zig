@@ -83,6 +83,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const dispatch = @import("dispatch.zig");
 const common = @import("common.zig");
+const Datatype = @import("datatype.zig").Datatype;
+const Metric = @import("metric.zig").Metric;
 
 /// `f32::EPSILON` as Rust defines it, 2⁻²³. Note this is *machine epsilon*,
 /// not the smallest positive float; Zig's `std.math.floatEps(f32)` is the same
@@ -341,13 +343,15 @@ pub fn normalizeInto(dst: []f32, src: []const f32) bool {
     return normalizeInPlace(dst);
 }
 
-/// Apply the metric's ingest preprocessing, if it has any.
+/// Apply the storage type's ingest preprocessing for `metric`, if it has any.
 ///
 /// The single funnel through which every stored and every queried vector
 /// passes, so that "did we normalise the query the same way we normalised the
-/// data?" has exactly one answer in the codebase.
-pub fn preprocessInPlace(metric: @import("metric.zig").Metric, v: []f32) bool {
-    if (!metric.normalisesAtIngest()) return false;
+/// data?" has exactly one answer in the codebase. The rule belongs to the
+/// datatype, not the metric alone: a uint8 cosine collection keeps its
+/// components (`Datatype.normalisesAtIngest`).
+pub fn preprocessInPlace(datatype: Datatype, metric: Metric, v: []f32) bool {
+    if (!datatype.normalisesAtIngest(metric)) return false;
     return normalizeInPlace(v);
 }
 
@@ -581,14 +585,14 @@ test "preprocessInPlace only touches cosine" {
     var v = [_]f32{ 3.0, 4.0 };
     const before = v;
 
-    try std.testing.expect(!preprocessInPlace(.dot, &v));
+    try std.testing.expect(!preprocessInPlace(.float32, .dot, &v));
     try std.testing.expectEqualSlices(f32, &before, &v);
-    try std.testing.expect(!preprocessInPlace(.euclid, &v));
+    try std.testing.expect(!preprocessInPlace(.float32, .euclid, &v));
     try std.testing.expectEqualSlices(f32, &before, &v);
-    try std.testing.expect(!preprocessInPlace(.manhattan, &v));
+    try std.testing.expect(!preprocessInPlace(.float32, .manhattan, &v));
     try std.testing.expectEqualSlices(f32, &before, &v);
 
-    try std.testing.expect(preprocessInPlace(.cosine, &v));
+    try std.testing.expect(preprocessInPlace(.float32, .cosine, &v));
     try std.testing.expectApproxEqAbs(@as(f32, 0.6), v[0], 1e-7);
 }
 
@@ -882,4 +886,12 @@ test "§8.4: Qdrant's scalar and AVX preprocess differ, and by how much" {
     try std.testing.expect(max_component > 0);
     try std.testing.expect(max_component < 1e-6);
     try std.testing.expect(max_score < 1e-5);
+}
+
+test "preprocessInPlace leaves a uint8 cosine vector unnormalised" {
+    var v = [_]f32{ 3, 4 };
+    try std.testing.expect(!preprocessInPlace(.uint8, .cosine, &v));
+    try std.testing.expectEqualSlices(f32, &.{ 3, 4 }, &v);
+    try std.testing.expect(preprocessInPlace(.float32, .cosine, &v));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), v[0], 1e-6);
 }

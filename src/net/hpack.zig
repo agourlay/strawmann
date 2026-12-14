@@ -44,6 +44,9 @@ pub const Error = error{
     InvalidHuffman,
     /// A dynamic table size update larger than the peer's SETTINGS allow.
     TableSizeExceeded,
+    /// A dynamic table size update after a header field: RFC 7541 §4.2
+    /// allows one only at the start of a block.
+    MisplacedSizeUpdate,
     /// Header block larger than the fixed decode arena.
     HeaderTooLarge,
     /// More headers in one block than the fixed array holds.
@@ -657,7 +660,10 @@ pub const Decoder = struct {
                 // is precisely the lifetime `decode` promises its caller.
                 try self.addHeader(name, value);
             } else if (b & 0xe0 == 0x20) {
-                // §6.3: Dynamic Table Size Update.
+                // §6.3: Dynamic Table Size Update. §4.2: it "MUST occur at
+                // the beginning of the first header block following the
+                // change"; after a field it is a decoding error.
+                if (self.header_count > 0) return Error.MisplacedSizeUpdate;
                 const int = try decodeInteger(5, b, src[pos + 1 ..]);
                 pos += 1 + int.consumed;
                 // The bound is what we advertised as SETTINGS_HEADER_TABLE_SIZE
@@ -1044,6 +1050,18 @@ test "dynamic table size update is honoured and bounded" {
     // Larger than the default SETTINGS value must be refused.
     const n2 = encodeInteger(&buf, 5, 0x20, 8192);
     try testing.expectError(Error.TableSizeExceeded, dec.decode(buf[0..n2]));
+
+    // Only at the start of a block: after a field it is refused.
+    var block: [16]u8 = undefined;
+    var m = encodeInteger(&block, 7, 0x80, 2); // :method GET
+    m += encodeInteger(block[m..], 5, 0x20, 1024);
+    try testing.expectError(Error.MisplacedSizeUpdate, dec.decode(block[0..m]));
+    // Two in a row at the start are allowed (§4.2: the smallest, then the final).
+    m = encodeInteger(&block, 5, 0x20, 0);
+    m += encodeInteger(block[m..], 5, 0x20, 2048);
+    m += encodeInteger(block[m..], 7, 0x80, 2);
+    try testing.expectEqual(@as(usize, 1), (try dec.decode(block[0..m])).len);
+    try testing.expectEqual(@as(usize, 2048), dec.table.max_size);
 }
 
 test "decoder bounds the header count" {

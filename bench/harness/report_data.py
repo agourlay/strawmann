@@ -28,7 +28,8 @@ from typing import NamedTuple
 
 import results_io
 
-import compare
+import compare_licence
+import compare_row
 import recall as recall_mod
 from workloads import Gate, Status
 
@@ -57,11 +58,39 @@ SERIES_DARK = {"strawmann": "#FFC65C", "qdrant": "#E8446A"}
 FALLBACK = ("#4C9AFF", "#2EA44F", "#A970FF")
 
 
+#: The upload rows of §4's own table, which every host can name: the floor
+#: `_upload_rows` adds to, so a host that cannot build a table loses nothing.
+_BASE_UPLOAD_ROWS = ("W0-upload", "W1", "W2", "W6-upload", "W7-upload", "W7-2bit-upload",
+                     "W7-1p5bit-upload", "W8-upload", "W14-1bit-upload", "W14-1p5bit-upload",
+                     "W14-2bit-upload", "W14-4bit-upload", "W12-upload", "W15-upload",
+                     "W16-upload")
+
+
+def _upload_rows() -> tuple[str, ...]:
+    """Every row `Workload.upload_only` marks, in table order.
+
+    A hand list stopped at W16-upload, so W17 to W28's upload rows (and
+    W23-delete) printed as throughput rows reading "ok" and missed the ingest
+    table and the noise coverage. Read from the tables instead: the corpus
+    table, the BM25 table, and every feature table whatever `FEATURES` says.
+    A table that cannot be built here (a feature table under a text corpus,
+    which has no vector file to name) is skipped: its rows cannot be on a
+    page this process renders.
+    """
+    import workloads
+    ids = list(_BASE_UPLOAD_ROWS)
+    for t in (workloads.table, workloads.text_table, *workloads.FEATURE_TABLES.values()):
+        try:
+            rows = t()
+        except (SystemExit, OSError, ValueError):
+            continue
+        ids += [w.id for w in rows if w.upload_only and w.id not in ids]
+    return tuple(ids)
+
+
 #: Upload and index rows: a duration, not a query rate.
-UPLOAD_ROWS = ("W0-upload", "W1", "W2", "W6-upload", "W7-upload", "W7-2bit-upload",
-               "W7-1p5bit-upload", "W8-upload", "W14-1bit-upload", "W14-1p5bit-upload",
-               "W14-2bit-upload", "W14-4bit-upload",
-               "W12-upload", "W15-upload", "W16-upload")
+UPLOAD_ROWS = _upload_rows()
+
 
 def colour(label: str, i: int = 0) -> str:
     return SERIES.get(label.lower(), FALLBACK[i % len(FALLBACK)])
@@ -75,7 +104,7 @@ def engine_of(run) -> str | None:
     carries a block named for the engine, which is the engine's own account of
     itself rather than a naming convention.
     """
-    return next((n for n in ("strawmann", "qdrant") if run.meta.get(n)), None)
+    return compare_licence.engine_kind(run.meta)
 
 
 def run_colour(run, i: int = 0) -> str:
@@ -284,6 +313,9 @@ class Run:
     #: The pass a folded label's per-request detail was read from, or None
     #: when the label measured it itself. One pass's timings, not a fold.
     detail_of: str | None = None
+    #: `pair_rows`' cache: the join against another run, built once per
+    #: pair rather than once per table that reads it.
+    _pairs: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def n_ok(self) -> int:
@@ -389,7 +421,7 @@ def gate_pass_of(rows: list[dict], env: str) -> bool:
     was reported as `pass`, because the two-row invocation that ran last had
     passed. `mixed` is not a pass.
     """
-    return compare.gate_of_rows(rows, env) == Gate.passed
+    return compare_licence.gate_of_rows(rows, env) == Gate.passed
 
 
 def load_run(label: str) -> Run:
@@ -771,16 +803,31 @@ def segment_note(runs: list[Run]) -> str:
         # Plain text: the template renders a chart note through Jinja's
         # autoescape, so markup here would arrive as visible angle brackets.
         return (f"ef is not the same unit in both engines. {qd} held {held} "
-                f"for this run — read back from the engine, since `--segments 1` "
-                f"sets a target its optimizer missed — and searches ef candidates "
+                f"for this run (read back from the engine, since `--segments 1` "
+                f"sets a target its optimizer missed) and searches ef candidates "
                 f"in each, so its nominal 128 is up to {128 * (graphs or n):,} node "
                 f"visits while {mine_txt}. Reading the curves at equal x overstates "
                 f"strawmANN.")
     return ("ef is not the same unit in both engines. Qdrant searches ef candidates "
             "in each segment and the default segment count is capped at 8, so its "
-            "nominal 128 is up to 1,024 node visits against strawmANN's 128 — the "
+            "nominal 128 is up to 1,024 node visits against strawmANN's 128: the "
             "cap, not a measurement, because this run captured no segment count. "
             "Reading the curves at equal x overstates strawmANN.")
+
+def pair_rows(runs: list[Run], stale: bool | None = None) -> list[compare_row.Row]:
+    """`compare.joined` for a two-run page, built once per pair.
+
+    Seven sites rebuilt the same join per render, each re-reading the
+    conformance row, the stamps and the noise floor. `[]` for one run.
+    """
+    if len(runs) < 2:
+        return []
+    a, b = runs[0], runs[1]
+    key = (b.label, id(b), stale)
+    if key not in a._pairs:
+        a._pairs[key] = compare_row.joined(a.label, b.label, a.by_id(), b.by_id(), stale=stale)
+    return a._pairs[key]
+
 
 def matched_recall_refusal(runs: list[Run], row_prefix: str = "W10-ef") -> str:
     """Why no matched-recall ratio may be stated between these two runs, or "".
@@ -798,10 +845,10 @@ def matched_recall_refusal(runs: list[Run], row_prefix: str = "W10-ef") -> str:
     if len(runs) != 2:
         return ""
     a, b = runs
-    stale = compare.stale_reasons(a.label, b.label)
+    stale = compare_licence.stale_reasons(a.label, b.label)
     if stale:
         return "STALE: " + "; ".join(stale)
-    lic = compare.licence(a.label, b.label)
+    lic = compare_licence.licence(a.label, b.label)
     # W15 has no ef sweep: text-differ's T1 and T2 make every row's results
     # the oracle's, so its rows are compared as they stand (`text_summary`).
     # That holds only on a licensed, non-STALE pair: returning "" first let a
@@ -822,7 +869,7 @@ def matched_recall_refusal(runs: list[Run], row_prefix: str = "W10-ef") -> str:
     # `matched_recall_caveat` supplies the banner the table is shown under.
     if not lic.get("comparative") and not lic.get("scores_agree"):
         return lic.get("banner") or "licenses_comparative is false"
-    for jr in compare.joined(a.label, b.label, a.by_id(), b.by_id(), stale=False):
+    for jr in pair_rows([a, b], stale=False):
         if jr.id.startswith(row_prefix) and jr.refusal:
             return f"{jr.id}: {jr.refusal}"
     for run in runs:
@@ -845,7 +892,7 @@ def matched_recall_caveat(runs: list[Run]) -> str:
     """
     if len(runs) != 2:
         return ""
-    lic = compare.licence(runs[0].label, runs[1].label)
+    lic = compare_licence.licence(runs[0].label, runs[1].label)
     if lic.get("comparative") or not lic.get("scores_agree"):
         return ""
     return lic.get("caveat") or ""
@@ -931,12 +978,9 @@ def ratio_value(rs: str | None) -> float | None:
     """`compare.Row.ratio` as a number, or None when it is a refusal or a word
     (`-`, `offered`, `saturated`). The one parse of that string, so no section
     forms a ratio the throughput table refused."""
-    if not rs or not rs.endswith("x"):
+    if not rs:
         return None
-    try:
-        return float(rs[:-1])
-    except ValueError:
-        return None
+    return (rs if isinstance(rs, compare_row.Ratio) else compare_row.Ratio.of(rs)).value
 
 
 #: The rows that put data into a collection, in table order: `UPLOAD_ROWS`.

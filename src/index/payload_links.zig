@@ -25,6 +25,11 @@ const min_capacity = 64;
 /// `threads` workers for a few hundred insertions costs more than it saves.
 const serial_below = 1024;
 
+/// The capacity a block of `len` points allocates its graph at.
+fn blockCapacity(len: usize) usize {
+    return @max(len, min_capacity);
+}
+
 /// The links of every block built so far, as `node << 32 | neighbour` in
 /// collection ids, merged into a graph by `finish`.
 pub const Collector = struct {
@@ -55,7 +60,7 @@ pub const Collector = struct {
         // At least `min_capacity`: `Graph.init` sizes the upper levels from
         // the capacity's expected level distribution, and two points that
         // both draw a high level overflow a two-point arena (`CsrOverflow`).
-        var bg = try hnsw.Graph.init(alloc, params, @max(points.len, min_capacity));
+        var bg = try hnsw.Graph.init(alloc, params, blockCapacity(points.len));
         defer bg.deinit();
         bg.cancel = cancel;
         if (points.len < serial_below) {
@@ -194,6 +199,28 @@ test "a block links its points to each other only, past what the main graph has"
     }
     // A node past the merged range has none.
     try testing.expectEqual(@as(usize, 0), g.payloadLinks(n).len);
+}
+
+test "no block size overflows its arena's upper levels at payload_m 4" {
+    // `Graph.init` budgets the upper levels from the expected level
+    // distribution, and a block's levels are drawn per local index, so for a
+    // given seed whether a block of `k` points fits is fixed: a size that
+    // does not fails every build that has a value held by exactly `k`
+    // points (`CsrOverflow`). The collection's default seed and a few others.
+    const seeds = [_]u64{ 0x57ea3111, 0, 1, 2, 3, 42 };
+    for (seeds) |seed| {
+        const params = hnsw.Params.fromM(4, 16, seed);
+        var used: usize = 0;
+        for (1..8192) |k| {
+            used += @as(usize, hnsw.assignLevel(params, @intCast(k - 1))) * params.m;
+            if (k < 2) continue;
+            const budget = hnsw.Graph.linksLen(params, blockCapacity(k)).upper;
+            if (used > budget) {
+                std.debug.print("seed {x} block of {d}: {d} upper slots, budget {d}\n", .{ seed, k, used, budget });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
 }
 
 test "a two-point block links, however high its points' levels" {

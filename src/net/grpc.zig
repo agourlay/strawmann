@@ -224,8 +224,15 @@ pub fn writeResponseHeaders(out: *h2.OutBuf, stream_id: u31) !void {
 /// trailer rather than a second header block.
 pub fn writeTrailers(out: *h2.OutBuf, stream_id: u31, status: Status, message: []const u8) !void {
     var hb: [512]u8 = undefined;
-    var n: usize = 0;
-    n += try hpack.Encoder.writeHeader(hb[n..], "grpc-status", status.text());
+    const n = try writeStatus(&hb, status, message);
+    try out.frame(.headers, h2.Flags.end_headers | h2.Flags.end_stream, stream_id, hb[0..n]);
+}
+
+/// `grpc-status` and, when there is one, `grpc-message`, into `hb`: the
+/// close of every response, trailers or trailers-only. Returns the bytes
+/// written.
+fn writeStatus(hb: []u8, status: Status, message: []const u8) !usize {
+    var n = try hpack.Encoder.writeHeader(hb, "grpc-status", status.text());
     if (message.len > 0) {
         // grpc-message is percent-encoded per the gRPC spec. Our messages are
         // ASCII identifiers and short English phrases, so the encoder below
@@ -235,7 +242,7 @@ pub fn writeTrailers(out: *h2.OutBuf, stream_id: u31, status: Status, message: [
         const encoded = percentEncode(&enc, message);
         n += try hpack.Encoder.writeHeader(hb[n..], "grpc-message", encoded);
     }
-    try out.frame(.headers, h2.Flags.end_headers | h2.Flags.end_stream, stream_id, hb[0..n]);
+    return n;
 }
 
 /// Write a trailers-only error response.
@@ -249,12 +256,7 @@ pub fn writeError(out: *h2.OutBuf, stream_id: u31, status: Status, message: []co
     var n: usize = 0;
     n += try hpack.Encoder.writeHeader(hb[n..], ":status", "200");
     n += try hpack.Encoder.writeHeader(hb[n..], "content-type", "application/grpc");
-    n += try hpack.Encoder.writeHeader(hb[n..], "grpc-status", status.text());
-    if (message.len > 0) {
-        var enc: [256]u8 = undefined;
-        const encoded = percentEncode(&enc, message);
-        n += try hpack.Encoder.writeHeader(hb[n..], "grpc-message", encoded);
-    }
+    n += try writeStatus(hb[n..], status, message);
     try out.frame(.headers, h2.Flags.end_headers | h2.Flags.end_stream, stream_id, hb[0..n]);
 }
 

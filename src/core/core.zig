@@ -26,6 +26,9 @@ test {
     std.testing.refAllDecls(@This());
     _ = ids;
     _ = collection;
+    _ = @import("vector_space.zig");
+    _ = @import("index_build.zig");
+    _ = @import("exact_scan.zig");
     _ = quantized_search;
     _ = persist;
     _ = quantized;

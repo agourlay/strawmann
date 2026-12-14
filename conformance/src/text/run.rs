@@ -3,11 +3,12 @@
 //! fixtures strawmANN's tokenizer and stemmer are checked against.
 
 use crate::common::{write_file, write_json};
-use crate::report::{connect_both, text_licenses, text_row_json, text_tier_line};
-use crate::{differ, engine, relevance, text};
+use crate::report::{connect_both, text_row_json, text_tier_line};
+use crate::{engine, relevance, text};
 use std::path::{Path, PathBuf};
+use text::text_licenses;
 /// One line of the text conformance row.
-use text::TierOutcome as TextTier;
+use text::{Outcome as TextOutcome, TierOutcome as TextTier};
 
 /// The corpus, the queries and the BM25 settings every text command takes.
 ///
@@ -137,7 +138,9 @@ pub struct TextDifferRun {
     #[arg(long)]
     pub skip_upload: bool,
     /// The corpus's name, which the row the sink records is bound to.
-    #[arg(long, default_value = "unknown")]
+    /// Required: no file here is named after the corpus (`corpus.jsonl`), so
+    /// there is nothing to infer it from, and an "unknown" row binds nothing.
+    #[arg(long)]
     pub dataset: String,
     #[arg(long)]
     pub json: Option<PathBuf>,
@@ -208,6 +211,19 @@ fn check_bm25_params(k1: f64, b: f64) -> anyhow::Result<()> {
 
 /// The parity filter of a text collection: `parity == value`
 /// (`engine::TEXT_PARITY_KEY`).
+/// A collection `--skip-upload` may score against the whole corpus's truth:
+/// one holding every document. A previous `text-differ` ends with "M delete
+/// then compare", which leaves a tenth of the points gone, and a second run
+/// over that collection judged it against a truth that still had them.
+fn check_reusable(label: &str, held: u64, docs: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        held == docs as u64,
+        "[{label}] --skip-upload: the collection holds {held} points, the corpus {docs} \
+         (a previous text-differ deletes a tenth); reload it without --skip-upload"
+    );
+    Ok(())
+}
+
 fn parity_filter(value: &str) -> qdrant_client::qdrant::Filter {
     qdrant_client::qdrant::Filter::must([qdrant_client::qdrant::Condition::matches(
         engine::TEXT_PARITY_KEY,
@@ -408,7 +424,7 @@ pub fn run_unicode_tables(a: &UnicodeTablesRun) -> anyhow::Result<()> {
         )?;
     }
     writeln!(z, "}};")?;
-    std::fs::write(&a.out, z)?;
+    write_file(&a.out, z)?;
     eprintln!(
         "wrote {} (Unicode {major}.{minor}.{update})",
         a.out.display()
@@ -571,9 +587,12 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         truth,
     } = load_text_inputs(&a.text, a.truth.as_deref(), a.limit, None)?;
     let params = a.text.params();
-    let engines = connect_both(&a.strawmann, &a.qdrant)?;
-    if !a.skip_upload {
-        for eng in &engines {
+    let engines = connect_both(&a.strawmann, &a.qdrant).await?;
+    for eng in &engines {
+        if a.skip_upload {
+            let held = eng.count(&a.collection).await?;
+            check_reusable(&eng.label, held, docs.len())?;
+        } else {
             load_text_collection(eng, &a.collection, &a.field, params, &docs, 900).await?;
         }
     }
@@ -592,10 +611,9 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         ));
     }
     tiers.push(TextTier {
-        skipped: false,
         tier: "T0 refusal statuses",
         engine: "both".into(),
-        pass: statuses[0] == statuses[1] && statuses[0].0 != 0 && statuses[0].1 != 0,
+        outcome: TextOutcome::of(statuses[0] == statuses[1] && statuses[0].0 != 0 && statuses[0].1 != 0),
         detail: format!(
             "no `using`: strawmann {} qdrant {}; field without a text index: strawmann {} qdrant {}",
             statuses[0].0, statuses[1].0, statuses[0].1, statuses[1].1
@@ -611,24 +629,22 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
             .await?;
         let (max_rel, rank, nm) =
             text_tiers(&index, &queries, &truth.hits, &got, a.text.k1, a.text.b, &a);
-        if eng.label == "strawmann" {
+        if eng.kind().await? == engine::EngineKind::Strawmann {
             strawmann_max_rel = max_rel;
         }
         tiers.push(TextTier {
-            skipped: false,
             tier: "T1 score value",
             engine: eng.label.clone(),
-            pass: max_rel <= a.value_epsilon && nm == 0,
+            outcome: TextOutcome::of(max_rel <= a.value_epsilon && nm == 0),
             detail: format!(
                 "max relative |Δscore| {max_rel:.3e} (ε {:.0e}); {nm} points hold no query term",
                 a.value_epsilon
             ),
         });
         tiers.push(TextTier {
-            skipped: false,
             tier: "T2 tie-aware rank",
             engine: eng.label.clone(),
-            pass: rank == 0,
+            outcome: TextOutcome::of(rank == 0),
             detail: format!(
                 "{rank} of {} queries outside the truth's score sequence",
                 queries.len()
@@ -701,10 +717,9 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         for (name, got, want, kk, bb) in runs {
             let (max_rel, rank, nm) = text_tiers(&index, &mq, want, &got, kk, bb, &a);
             tiers.push(TextTier {
-                skipped: false,
                 tier: name,
                 engine: eng.label.clone(),
-                pass: max_rel <= a.value_epsilon && rank == 0 && nm == 0,
+                outcome: TextOutcome::of(max_rel <= a.value_epsilon && rank == 0 && nm == 0),
                 detail: format!(
                     "{rank} of {} queries off, max relative |Δscore| {max_rel:.3e}",
                     mq.len()
@@ -735,12 +750,15 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         let (max_rel, rank, nm) =
             text_tiers(&after, &mq, &after_truth, &got, a.text.k1, a.text.b, &a);
         let pass = max_rel <= a.value_epsilon && rank == 0 && nm == 0;
-        let reported = eng.label == "qdrant";
+        let reported = eng.kind().await? == engine::EngineKind::Qdrant;
         tiers.push(TextTier {
-            skipped: reported,
             tier: "M delete then compare",
             engine: eng.label.clone(),
-            pass: pass && !reported,
+            outcome: if reported {
+                TextOutcome::Reported
+            } else {
+                TextOutcome::of(pass)
+            },
             detail: format!(
                 "{} of {} points deleted; {rank} of {} queries off, max relative |Δscore| {max_rel:.3e}{}",
                 gone.len(),
@@ -788,11 +806,11 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
     if let Some(path) = &a.json {
         // The build identity, as the vector differ reads it (`fullrun.py`
         // sets all three).
-        let differ::BuildIdentity {
+        let crate::build::BuildIdentity {
             qdrant_version,
             strawmann_commit,
             isa_build,
-        } = differ::BuildIdentity::from_env();
+        } = crate::build::BuildIdentity::from_env();
         let conf = text::TextConformanceRow {
             dataset: &a.dataset,
             params,
@@ -814,7 +832,6 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
             same_order,
             queries.len(),
             &semantic,
-            licenses,
         );
         write_json(path, &row)?;
     }
@@ -927,5 +944,12 @@ mod tests {
         assert!(check_bm25_params(-0.1, 0.75).is_err());
         assert!(check_bm25_params(f64::NAN, 0.75).is_err());
         assert!(check_bm25_params(1.2, 1.5).is_err());
+    }
+
+    #[test]
+    fn a_collection_left_short_by_the_delete_property_is_not_reused() {
+        assert!(check_reusable("qdrant", 1000, 1000).is_ok());
+        let e = check_reusable("qdrant", 900, 1000).unwrap_err().to_string();
+        assert!(e.contains("900") && e.contains("1000"), "{e}");
     }
 }

@@ -27,7 +27,9 @@ from harness_fixtures import (
     _reload,
     _row,
     _sweep,
+    fullrun_patch,
     good_stamp,
+    repoint_fullrun,
 )
 
 from workloads import stamp_hash
@@ -91,6 +93,13 @@ class CompareTests(unittest.TestCase):
         rows, _ = self._joined([_row("W3", 4000)], [_row("W3", 2000)],
                                good_stamp(), good_stamp(), sweeps_a=sw_a, sweeps_b=sw_b)
         self.assertEqual(rows["W3"].ratio, "2.00x", rows["W3"].note_text)
+
+    def test_a_zero_qps_side_is_no_ratio(self):
+        """qa == 0 reached `band_side` and its log(0) where a floor exists."""
+        sw = [("recall.sift1m.bench2.json", _sweep("bench2", "sift1m", 0.9815))]
+        rows, _ = self._joined([_row("W3", 0)], [_row("W3", 2000)],
+                               good_stamp(), good_stamp(), sweeps_a=sw, sweeps_b=sw)
+        self.assertEqual(rows["W3"].ratio, "-")
 
     def test_no_ratio_when_recall_unequal(self):
         sw_a = [("recall.sift1m.bench2.json", _sweep("bench2", "sift1m", 0.9815))]
@@ -193,10 +202,64 @@ class CompareTests(unittest.TestCase):
                                good_stamp(), good_stamp(), sweeps_a=sw_a, sweeps_b=sw_b)
         self.assertEqual(rows["W7"].ratio, "0.95x", rows["W7"].note_text)
 
+    def test_the_conformance_badge_is_the_pairs_own_tier(self):
+        """README's badge was a hand-typed `T0 -> T4` that no run checked."""
+        cmp = self.m["compare"]
+        self.fx.label("a", [_row("W3", 1)], good_stamp(), CONF_T3, ())
+        self.fx.label("b", [_row("W3", 1)], good_stamp(), CONF_T3, ())
+        badge = cmp.conformance_badge("a", "b", "sift1m")
+        tier = cmp.conformance_tier("a", "b")
+        self.assertTrue(tier and tier.startswith("T"))
+        self.assertIn(f"T0 to {tier} pass", badge)
+        self.assertIn(f"T0%20%E2%86%92%20{tier}-2ea44f", badge)
+        self.fx.label("a", [_row("W3", 1)], good_stamp(), CONF_T2, ())
+        self.fx.label("b", [_row("W3", 1)], good_stamp(), CONF_T2, ())
+        self.assertIn("not licensed", cmp.conformance_badge("a", "b", "sift1m"))
+
+    def test_the_recall_tolerance_in_prose_is_recall_tol(self):
+        """The prose hard-coded 0.01 beside the constant it describes."""
+        cmp = self.m["compare"]
+        self.fx.label("a", [_row("W3", 1)], good_stamp(), CONF_T3, ())
+        self.fx.label("b", [_row("W3", 1)], good_stamp(), CONF_T3, ())
+        with mock.patch.object(self.m["compare_markdown"], "RECALL_TOL", 0.02):
+            block = cmp.full_block("a", "b", cmp.load("a"), cmp.load("b"))
+        self.assertIn("within 0.02", block)
+
+    def test_one_latency_format_and_one_throughput_unit(self):
+        """`_dur`, `_us` and `latency_cell` differed on the thousands
+        separator; the README footer said queries/second, the charts q/s."""
+        cmp = self.m["compare"]
+        self.assertEqual(cmp.fmt_us(1_234_567.0), "1,234.57 ms")
+        self.assertEqual(cmp.fmt_us(999.0), "999 µs")
+        self.assertEqual(cmp.latency_cell({"client_p50_us": 1_234_567.0}), "1,234.57 ms / ?")
+        self.fx.label("a", [_row("W3", 1)], good_stamp(), CONF_T3, ())
+        self.fx.label("b", [_row("W3", 1)], good_stamp(), CONF_T3, ())
+        block = cmp.header_block("a", "b", cmp.load("a"), cmp.load("b"))
+        self.assertNotIn("queries/second", block)
+        self.assertIn("qps", block)
+
+    def test_a_landing_ratio_of_one_is_even_not_a_loss(self):
+        cmp = self.m["compare"]
+        self.assertIn('class="ratio even"', cmp.landing_ratio_cell("1.00x"))
+        self.assertIn('class="ratio even"', cmp.landing_ratio_cell("0.999x"))
+        self.assertIn('class="ratio lose"', cmp.landing_ratio_cell("0.99x"))
+        self.assertIn('class="ratio win"', cmp.landing_ratio_cell("1.01x"))
+
+    def test_a_rows_ratio_carries_its_number(self):
+        cmp = self.m["compare"]
+        sw = [("recall.sift1m.bench2.json", _sweep("bench2", "sift1m", 0.9815))]
+        rows, _ = self._joined([_row("W3", 4000)], [_row("W3", 2000)],
+                               good_stamp(), good_stamp(), sweeps_a=sw, sweeps_b=sw)
+        self.assertEqual(rows["W3"].ratio, "2.00x")
+        self.assertEqual(rows["W3"].ratio.value, 2.0)
+        self.assertIsNone(cmp.Ratio.of("parity").value)
+        self.assertEqual(cmp.Ratio.of("1,234.50x").value, 1234.5)
+
     def test_compare_full_is_per_dataset_and_only_sift1m_owns_the_readme(self):
         cmp = self.m["compare"]
+        self.assertIn(("README.md", "compare-table"), cmp.blocks_targets("sift1m"))
+        self.assertIn(("README.md", "conformance-badge"), cmp.blocks_targets("sift1m"))
         head = dict(cmp.blocks_targets("sift1m"))
-        self.assertEqual(head["README.md"], "compare-table")
         self.assertIn("docs/comparison-sift1m.md", head)
         # Another dataset writes its own document and leaves the front page be.
         other = dict(cmp.blocks_targets("dbpedia-openai-100K-1536-angular"))
@@ -285,6 +348,27 @@ class CompareTests(unittest.TestCase):
                                  good_stamp(), good_stamp(), failed, failed, [], [])
         self.assertFalse(cmp.licence("a", "b")["scores_agree"])
 
+    def test_an_advisory_tier_reads_advisory_and_does_not_gate(self):
+        """The differ marks a tier `advisory`; an unmet one printed **FAIL**.
+        A row without the key keeps today's reading."""
+        tiers = [
+            {"tier": "T1 score value", "passed": True},
+            {"tier": "T2 tie-aware rank", "passed": True},
+            {"tier": "T2 ordering", "passed": False, "advisory": True, "detail": "x"},
+        ]
+        conf = {**CONF_T2, "tiers": tiers}
+        _rows, cmp = self._joined([_row("W3", 4000)], [_row("W3", 2000)],
+                                 good_stamp(), good_stamp(), conf, conf, [], [])
+        block = "\n".join(cmp.conformance_block("a", "b"))
+        self.assertIn("advisory, not met (reported only)", block)
+        self.assertNotIn("**FAIL**", block)
+        self.assertTrue(cmp.licence("a", "b")["scores_agree"])
+        old = {**conf, "tiers": [*tiers[:2], {k: v for k, v in tiers[2].items() if k != "advisory"}]}
+        _rows, cmp = self._joined([_row("W3", 4000)], [_row("W3", 2000)],
+                                 good_stamp(), good_stamp(), old, old, [], [])
+        self.assertIn("**FAIL**", "\n".join(cmp.conformance_block("a", "b")))
+        self.assertFalse(cmp.licence("a", "b")["scores_agree"])
+
     def test_the_text_index_note_needs_no_results_on_a_vector_or_empty_host(self):
         """The readme gate renders the blocks for labels that may not exist on
         the host; the note loaded them strictly and the gate exited."""
@@ -297,7 +381,7 @@ class CompareTests(unittest.TestCase):
         d.mkdir(parents=True)
         (d / "run.json").write_text(json.dumps({"engine_comm": "qdrant-dev-24f6",
                                                 "qdrant": {"version": "1.19.3-dev"}}))
-        self.assertEqual(cmp.column_title("qd"), "qdrant 1.19")
+        self.assertEqual(cmp.column_title("qd"), "Qdrant 1.19")
 
     def test_a_text_corpus_gets_a_bm25_panel(self):
         """The landing page's BM25 section: W15's rows, nDCG@10 in the caption,
@@ -406,8 +490,8 @@ class CompareTests(unittest.TestCase):
         meta = json.loads(d.read_text())
         meta["qdrant"] = {"version": "1.20.3"}
         d.write_text(json.dumps(meta))
-        self.assertEqual(cmp.column_title("b"), "b 1.20")
-        self.assertIn("b 1.20", cmp.header_block("a", "b", cmp.load("a"), cmp.load("b")))
+        self.assertEqual(cmp.column_title("b"), "Qdrant 1.20")
+        self.assertIn("Qdrant 1.20", cmp.header_block("a", "b", cmp.load("a"), cmp.load("b")))
 
     # --- per-row build identity (env.txt / run.json are rewritten per invocation) ---
 
@@ -682,7 +766,7 @@ class CompareTests(unittest.TestCase):
         fr = importlib.import_module("fullrun")
         d = self.fx.root / "bench/results/gated"
         d.mkdir(parents=True, exist_ok=True)
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         (d / "rows.json").write_text(json.dumps(
             [_row("W3", 1, gate="FAIL"), _row("W4", 1, gate="pass")]))
         why = list(fr.publish_refusals("gated"))
@@ -696,7 +780,7 @@ class CompareTests(unittest.TestCase):
         fr = importlib.import_module("fullrun")
         d = self.fx.root / "bench/results/failed"
         d.mkdir(parents=True, exist_ok=True)
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         (d / "rows.json").write_text(json.dumps(
             [_row("W3", 1, reps=3), _row("W16-ef32", None, reps=3, status="FAILED")]))
         why = list(fr.publish_refusals("failed"))
@@ -729,7 +813,7 @@ class CompareTests(unittest.TestCase):
         fr = importlib.import_module("fullrun")
         d = self.fx.root / "bench/results/smoke-sm"
         d.mkdir(parents=True, exist_ok=True)
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         (d / "rows.json").write_text(json.dumps(
             [_row("W3", 1, gate="pass"), _row("W4", 2, gate="pass")]))
         why = list(fr.publish_refusals("smoke-sm"))
@@ -758,7 +842,7 @@ class CompareTests(unittest.TestCase):
         fr = importlib.import_module("fullrun")
         d = self.fx.root / "bench/results/smoke-sm"
         d.mkdir(parents=True, exist_ok=True)
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
 
         (d / "rows.json").write_text(json.dumps([_row("W3", 1, gate="pass")]))
         why = list(fr.publish_refusals("smoke-sm"))
@@ -780,21 +864,16 @@ class CompareTests(unittest.TestCase):
 
     def _render(self, fr, labels, rows, conf=CONF_T3):
         """Run `render` with every subprocess stubbed out, returning (rc, out)."""
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         for label in labels:
             d = fr.RESULTS / label
             d.mkdir(parents=True, exist_ok=True)
             (d / "rows.json").write_text(json.dumps(rows))
         (fr.RESULTS / labels[0] / "conformance.json").write_text(json.dumps(conf))
-        real = fr.sh
-        fr.sh = lambda *a, **k: (0, "")
-        try:
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = fr.render(list(labels))
-            return rc, buf.getvalue()
-        finally:
-            fr.sh = real
+        buf = io.StringIO()
+        with fullrun_patch(sh=lambda *a, **k: (0, "")), contextlib.redirect_stdout(buf):
+            rc = fr.render(list(labels), "sift1m")
+        return rc, buf.getvalue()
 
     def test_render_exits_zero_when_the_only_refusal_is_the_asked_for_one(self):
         """A smoke run must be able to exit 0.
@@ -817,12 +896,11 @@ class CompareTests(unittest.TestCase):
         nothing in `fullrun.out`."""
         fr = importlib.import_module("fullrun")
         calls = []
-        real = fr.sh
 
         def record(argv, *a, **k):
             calls.append(" ".join(str(x) for x in argv))
             return 0, ""
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         labels = ["sm-x", "qd-x"]
         rows = [_row("W3", r, gate="pass") for r in (1, 2, 3)]
         for label in labels:
@@ -830,13 +908,9 @@ class CompareTests(unittest.TestCase):
             d.mkdir(parents=True, exist_ok=True)
             (d / "rows.json").write_text(json.dumps(rows))
         (fr.RESULTS / labels[0] / "conformance.json").write_text(json.dumps(CONF_T3))
-        fr.sh = record
-        try:
-            with mock.patch.object(fr, "publish_refusals", lambda label: []), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                fr.render(labels)
-        finally:
-            fr.sh = real
+        with fullrun_patch(sh=record, publish_refusals=lambda label: []), \
+                contextlib.redirect_stdout(io.StringIO()):
+            fr.render(labels, "sift1m")
         page = next(i for i, c in enumerate(calls) if "report.py" in c)
         readme = next(i for i, c in enumerate(calls) if "--write-readme" in c)
         self.assertLess(page, readme, calls)
@@ -870,27 +944,21 @@ class CompareTests(unittest.TestCase):
         is what anyone watches during the run, did not.
         """
         fr = importlib.import_module("fullrun")
-        prev = fr.QDRANT_BINARY
-        try:
-            fr.QDRANT_BINARY = None
-            self.assertIn(fr.QDRANT_IMAGE, fr.qdrant_target())
-            self.assertIn("container", fr.qdrant_target())
+        self.assertIn(fr.QDRANT_IMAGE, fr.qdrant_target(None))
+        self.assertIn("container", fr.qdrant_target(None))
 
-            fr.QDRANT_BINARY = Path("/opt/qdrant/target/release/qdrant")
-            target = fr.qdrant_target()
-            self.assertIn("/opt/qdrant/target/release/qdrant", target)
-            self.assertIn("native", target)
-            # The image must not appear once a binary is pinned: naming both is
-            # how the reader is left to guess which one was measured.
-            self.assertNotIn(fr.QDRANT_IMAGE, target)
-        finally:
-            fr.QDRANT_BINARY = prev
+        target = fr.qdrant_target(Path("/opt/qdrant/target/release/qdrant"))
+        self.assertIn("/opt/qdrant/target/release/qdrant", target)
+        self.assertIn("native", target)
+        # The image must not appear once a binary is pinned: naming both is
+        # how the reader is left to guess which one was measured.
+        self.assertNotIn(fr.QDRANT_IMAGE, target)
 
     def test_unindexed_remainder_is_a_reason_not_to_publish(self):
         fr = importlib.import_module("fullrun")
         d = self.fx.root / "bench/results/lbl"
         d.mkdir(parents=True, exist_ok=True)
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         (d / "collections.json").write_text(json.dumps({"collections": [
             {"collection": "bench0", "points_count": 100_000,
              "indexed_vectors_count": 72_500},
@@ -909,7 +977,7 @@ class CompareTests(unittest.TestCase):
         fr = importlib.import_module("fullrun")
         d = self.fx.root / "bench/results/lbl2"
         d.mkdir(parents=True, exist_ok=True)
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         (d / "collections.json").write_text(json.dumps({"collections": [
             {"collection": "bench2", "points_count": 1_200_000,
              "indexed_vectors_count": 1_100_255},
@@ -925,7 +993,7 @@ class CompareTests(unittest.TestCase):
         fr = importlib.import_module("fullrun")
         d = self.fx.root / "bench/results/lbl3"
         d.mkdir(parents=True, exist_ok=True)
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         (d / "collections.json").write_text(json.dumps({"collections": [
             {"collection": "bench1", "points_count": 1_000_000,
              "indexed_vectors_count": 0},
@@ -946,7 +1014,7 @@ class CompareTests(unittest.TestCase):
         fr = importlib.import_module("fullrun")
         d = self.fx.root / "bench/results/lbl4"
         d.mkdir(parents=True, exist_ok=True)
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         (d / "collections.json").write_text(json.dumps({"collections": [
             {"collection": "bench0", "points_count": 100_000,
              "indexed_vectors_count": 72_500},
@@ -962,7 +1030,7 @@ class CompareTests(unittest.TestCase):
         fr = importlib.import_module("fullrun")
         d = self.fx.root / "bench/results/lbl5"
         d.mkdir(parents=True, exist_ok=True)
-        fr.RESULTS = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
         (d / "collections.json").write_text(json.dumps({"collections": [
             {"collection": "bench0", "points_count": 100_000,
              "indexed_vectors_count": 72_500},
@@ -1313,7 +1381,7 @@ class CompareTests(unittest.TestCase):
         d = json.loads(f.read_text())
         d["engine_comm"] = "strawmann"
         f.write_text(json.dumps(d))
-        self.assertEqual(cmp.column_title("sm-sift-perf"), "strawmann")
+        self.assertEqual(cmp.column_title("sm-sift-perf"), "strawmANN")
 
         # Qdrant keeps its version beside the engine name.
         self.fx.label("qd-sift-perf", [_row("W3", 900)], good_stamp(), CONF_T3, ())
@@ -1322,7 +1390,7 @@ class CompareTests(unittest.TestCase):
         d["engine_comm"] = "qdrant"
         d["qdrant"] = {"version": "1.19.1-dev"}
         f.write_text(json.dumps(d))
-        self.assertEqual(cmp.column_title("qd-sift-perf"), "qdrant 1.19")
+        self.assertEqual(cmp.column_title("qd-sift-perf"), "Qdrant 1.19")
 
         # A run predating `engine_comm` still names itself.
         self.fx.label("ancient", [_row("W3", 900)], good_stamp(), CONF_T3, ())
@@ -1344,9 +1412,24 @@ class CompareTests(unittest.TestCase):
             f.write_text(json.dumps(d))
         block = cmp.header_block("sm-sift-perf", "qd-sift-perf",
                                  cmp.load("sm-sift-perf"), cmp.load("qd-sift-perf"))
-        self.assertIn("strawmann", block)
+        self.assertIn("strawmANN", block)
         self.assertNotIn("sm-sift-perf", block)
         self.assertNotIn("qd-sift-perf", block)
+
+    def test_the_full_table_names_engines_as_the_header_does(self):
+        """README said `strawmann` / `qdrant 1.20` and the documents the raw
+        labels; both now say strawmANN and Qdrant, as the page does."""
+        cmp = self.m["compare"]
+        for lab, eng in (("sm-sift-perf", "strawmann"), ("qd-sift-perf", "qdrant-dev-e5fa")):
+            self.fx.label(lab, [_row("W3", 1000)], good_stamp(), CONF_T3, ())
+            f = cmp.ROOT / "bench/results" / lab / "run.json"
+            d = json.loads(f.read_text())
+            d["engine_comm"] = eng
+            f.write_text(json.dumps(d))
+        block = cmp.full_block("sm-sift-perf", "qd-sift-perf",
+                               cmp.load("sm-sift-perf"), cmp.load("qd-sift-perf"))
+        self.assertIn("| strawmANN qps | Qdrant qps |", block)
+        self.assertIn("recall missing: strawmANN, Qdrant |", block)
 
     def test_the_block_prose_names_a_renamed_qdrant_binary_qdrant(self):
         """1102's README read `[qdrant-dev-e5fa: qps over the 60.6 s ...]`:
@@ -1499,6 +1582,20 @@ class CompareTests(unittest.TestCase):
         self.assertIn("no measured difference, not a small one",
                       rows["W3"].note_text)
 
+    def test_conformance_block_drops_the_dashes_of_an_old_tier_detail(self):
+        """A row written before the differ dropped its em dashes still has them."""
+        cmp = self.m["compare"]
+        self.fx.label("a", [_row("W3", 1000)], good_stamp(), CONF_T3, ())
+        self.fx.label("b", [_row("W3", 1000)], good_stamp(), CONF_T3, ())
+        conf = cmp.ROOT / "bench/results/a/conformance.json"
+        conf.write_text(json.dumps({
+            "tiers": [{"tier": "T3", "passed": True,
+                       "detail": "recall@10 CIs overlap \u2014 QPS is comparable"}],
+            "tier_reached": "T3", "licenses_perf": True, "hash": "abc"}))
+        row = next(ln for ln in cmp.conformance_block("a", "b") if ln.startswith("| T3 "))
+        self.assertNotIn("\u2014", row)
+        self.assertIn("CIs overlap, QPS is comparable", row)
+
     def test_conformance_block_escapes_the_pipes_in_a_tier_detail(self):
         """The differ writes `|` as a field separator inside `detail`."""
         cmp = self.m["compare"]
@@ -1523,7 +1620,7 @@ class CompareTests(unittest.TestCase):
         self.fx.label("b", [_row("W3", 1000)], good_stamp(), CONF_T3, ())
         line = cmp.scope_line("a", "b")
         self.assertIn(cmp.dataset_spec_of("a", "b")["name"], line)
-        self.assertIn("these ratios are this dimension's", line)
+        self.assertIn("These ratios are this dimension's", line)
         # And the dimension itself, whenever the run recorded one.
         self.fx.label("c", [_row("W3", 1000)], good_stamp(), CONF_T3, ())
         meta = json.loads((cmp.ROOT / "bench/results/c/run.json").read_text())
@@ -1604,13 +1701,11 @@ class RetentionTests(unittest.TestCase):
         self.results = self.root / "bench/results"
         self.results.mkdir(parents=True)
         self.fr = importlib.import_module("fullrun")
-        self._saved = (self.fr.ROOT, self.fr.RESULTS, self.fr.planned_rows)
-        self.fr.ROOT, self.fr.RESULTS = self.root, self.results
         # Spans and folding, not the row set: each basis priced as it ran.
-        self.fr.planned_rows = lambda: None
+        repoint_fullrun(self, ROOT=self.root, RESULTS=self.results,
+                        planned_rows=lambda *_: None)
 
     def tearDown(self):
-        self.fr.ROOT, self.fr.RESULTS, self.fr.planned_rows = self._saved
         self.tmp.cleanup()
 
     def _label(self, name, *, age_days=400, files=("rows.json",)):
@@ -1695,15 +1790,12 @@ class RetentionTests(unittest.TestCase):
 
     def test_the_qdrant_log_is_kept_with_its_arm(self):
         """`qdrant-server.log` is rewritten at every start: each arm keeps its own."""
-        native = mock.patch.object(self.fr, "QDRANT_BINARY", Path("/opt/qdrant"))
-        with native:
-            self.assertIsNone(self.fr.keep_qdrant_log("qd-x-rep1"))
+        native = Path("/opt/qdrant")
+        self.assertIsNone(self.fr.keep_qdrant_log("qd-x-rep1", native))
         (self.results / "qdrant-server.log").write_text("Version: 1.19.3-dev, build: d6d3bd35\n")
         # A container arm: the file is an earlier native run's, not its own.
-        with mock.patch.object(self.fr, "QDRANT_BINARY", None):
-            self.assertIsNone(self.fr.keep_qdrant_log("qd-x-rep1"))
-        with native:
-            got = self.fr.keep_qdrant_log("qd-x-rep1")
+        self.assertIsNone(self.fr.keep_qdrant_log("qd-x-rep1", None))
+        got = self.fr.keep_qdrant_log("qd-x-rep1", native)
         self.assertEqual(got, self.results / "qd-x-rep1/server.log")
         self.assertIn("d6d3bd35", got.read_text())
 
@@ -1747,13 +1839,11 @@ class EstimateTests(unittest.TestCase):
         self.results = self.root / "bench/results"
         self.results.mkdir(parents=True)
         self.fr = importlib.import_module("fullrun")
-        self._saved = (self.fr.ROOT, self.fr.RESULTS, self.fr.planned_rows)
-        self.fr.ROOT, self.fr.RESULTS = self.root, self.results
         # Spans and folding, not the row set: each basis priced as it ran.
-        self.fr.planned_rows = lambda: None
+        repoint_fullrun(self, ROOT=self.root, RESULTS=self.results,
+                        planned_rows=lambda *_: None)
 
     def tearDown(self):
-        self.fr.ROOT, self.fr.RESULTS, self.fr.planned_rows = self._saved
         self.tmp.cleanup()
 
     def _at(self, offset_s: float) -> str:
@@ -1847,7 +1937,7 @@ class EstimateTests(unittest.TestCase):
     def test_a_partial_arm_is_not_the_basis_while_a_complete_one_exists(self):
         """dbpedia 1130 was priced from the refused 1118 night's strawmANN
         pass, 41 of 55 rows, because it was the newest."""
-        self.fr.planned_rows = lambda: [f"W{i}" for i in range(10)]
+        repoint_fullrun(self, planned_rows=lambda *_: [f"W{i}" for i in range(10)])
         old = self._label("sm-old", "strawmann", n_rows=10)
         new = self._label("sm-new", "strawmann", n_rows=3)
         for d, when in ((old, "2026-09-01T00:00:00Z"), (new, "2026-09-09T00:00:00Z")):
@@ -1862,7 +1952,8 @@ class EstimateTests(unittest.TestCase):
         38 minutes of settles."""
         text = self.fr.settle_clause(6)
         self.assertNotIn("not in the figure", text)
-        self.assertIn(f"up to {6 * self.fr.SETTLE_TIMEOUT_S // 60} min more", text)
+        timeout = importlib.import_module("gate").SETTLE_TIMEOUT_S
+        self.assertIn(f"up to {6 * timeout // 60} min more", text)
 
 
 if __name__ == "__main__":
@@ -2029,10 +2120,10 @@ class EnvironmentFloorTests(unittest.TestCase):
         self._label("b", "smt-on")
         cmp = self.m["compare"]
         floor = {"rsd": {"W4": 0.01}, "arms": ["a", "b"], "env_hash": "smt-off"}
-        with mock.patch.object(cmp, "read_noise_meta", return_value=floor):
+        with mock.patch.object(self.m["compare_row"], "read_noise_meta", return_value=floor):
             self.assertIsNone(cmp.parity_band("W4", "a", "b"))
         floor["env_hash"] = "smt-on"
-        with mock.patch.object(cmp, "read_noise_meta", return_value=floor):
+        with mock.patch.object(self.m["compare_row"], "read_noise_meta", return_value=floor):
             self.assertIsNotNone(cmp.parity_band("W4", "a", "b"))
 
     def test_the_verdict_tool_refuses_it_too(self):
@@ -2140,15 +2231,14 @@ class HarnessBoundRowTests(unittest.TestCase):
     def test_one_pass_apart_keeps_a_ratio_that_clears_the_band_either_way(self):
         """dbpedia 1110's W7: 1.71x on Qdrant's agreeing passes, 2.02x with
         its odd one, refused all the same."""
-        cmp = self.m["compare"]
         b_row = _row("W9", 13618.0, rep_outlier={"pass": 3, "move": -0.152})
-        with mock.patch.object(cmp, "parity_band", lambda *a: 0.10):
+        with mock.patch.object(self.m["compare_row"], "parity_band", lambda *a: 0.10):
             rows = self._joined([_row("W9", 23359.0)], [b_row])
         self.assertEqual(rows["W9"].ratio, "1.72x", rows["W9"].note_text)
         self.assertIn("clears the ±10.0% band either way: 1.72x on the agreeing passes, "
                       "2.02x with the odd one", rows["W9"].note_text)
         # Inside the band on one reading: still refused.
-        with mock.patch.object(cmp, "parity_band", lambda *a: 0.10):
+        with mock.patch.object(self.m["compare_row"], "parity_band", lambda *a: 0.10):
             rows = self._joined([_row("W9", 2072.0)],
                                 [_row("W9", 1858.0, rep_outlier={"pass": 3, "move": +0.214})])
         self.assertEqual(rows["W9"].ratio, "-")
@@ -2157,20 +2247,19 @@ class HarnessBoundRowTests(unittest.TestCase):
     def test_the_parity_band_is_symmetric_when_the_columns_swap(self):
         """At band 0.21, 0.80x read parity and the same pair swapped, 1.25x,
         a ratio: strawmANN is column a, so a Qdrant lead was the one absorbed."""
-        cmp = self.m["compare"]
         for a, b in ((800.0, 1000.0), (1000.0, 800.0)):
-            with mock.patch.object(cmp, "parity_band", lambda *_: 0.21):
+            with mock.patch.object(self.m["compare_row"], "parity_band", lambda *_: 0.21):
                 rows = self._joined([_row("W9", a)], [_row("W9", b)])
             self.assertNotEqual(rows["W9"].ratio, "parity", (a, b))
         for a, b in ((1200.0, 1000.0), (1000.0, 1200.0)):
-            with mock.patch.object(cmp, "parity_band", lambda *_: 0.21):
+            with mock.patch.object(self.m["compare_row"], "parity_band", lambda *_: 0.21):
                 rows = self._joined([_row("W9", a)], [_row("W9", b)])
             self.assertEqual(rows["W9"].ratio, "parity", (a, b))
         # `_clears_either_way` reads the same rule: 0.80x and 1.25x on the
         # agreeing passes, both clearing 0.21 with the odd pass further out.
         for a, b in ((800.0, 1000.0), (1000.0, 800.0)):
             odd = {"pass": 3, "move": +0.30 if a > b else -0.30}
-            with mock.patch.object(cmp, "parity_band", lambda *_: 0.21):
+            with mock.patch.object(self.m["compare_row"], "parity_band", lambda *_: 0.21):
                 rows = self._joined([_row("W9", a, rep_outlier=odd)], [_row("W9", b)])
             self.assertNotEqual(rows["W9"].ratio, "-", (a, b, rows["W9"].note_text))
 
@@ -2212,7 +2301,9 @@ class RescoreCauseTests(unittest.TestCase):
         row = object.__new__(compare.Row)
         row.ra = {"quantization_rescore": True, "quantization_oversampling": ov_a, "ef": ef}
         row.rb = {"quantization_rescore": True, "quantization_oversampling": ov_b, "ef": ef}
-        return row._rescore_cause()
+        notes = importlib.import_module("compare_notes")
+        n = notes.note(notes.NoteKind.recall_unequal, a=0.9, b=0.8, rescore=row._rescore_cause())
+        return n.text.split("§7.4 compares at equal recall", 1)[1]
 
     def test_matched_pools_leave_the_encoders_to_blame(self):
         """Under `pool` both engines rescore `ef` candidates; saying the pools
@@ -2228,7 +2319,7 @@ class ComparisonDocStubTests(unittest.TestCase):
         """The stub said "Qdrant 1.19.0" above 0925's 1.19.2-dev rows."""
         compare = importlib.import_module("compare")
         doc = compare.new_comparison_doc("dbpedia-openai-1m")
-        self.assertEqual(doc.splitlines()[0], "# strawmann vs Qdrant: dbpedia-openai-1m")
+        self.assertEqual(doc.splitlines()[0], "# strawmANN vs Qdrant: dbpedia-openai-1m")
         self.assertNotRegex(doc.splitlines()[0], r"\d+\.\d+")
         begin, end = compare.markers("compare-full")
         self.assertIn(f"{begin}\n{end}\n", doc)
@@ -2372,7 +2463,7 @@ class MatchedLineTests(unittest.TestCase):
             @staticmethod
             def matched_recall_refusal(runs): return ""
 
-        with mock.patch.dict("sys.modules", {"report_data": FakeRD}):
+        with mock.patch.object(self.m["compare_markdown"], "report_data", FakeRD):
             line = cmp.matched_line("a", "b")
         self.assertIn("2.12x at recall 0.9626", line)
         self.assertIn("falling to 1.48x at 0.9980", line)
@@ -2416,7 +2507,7 @@ class MatchedLineTests(unittest.TestCase):
         cmp = self.m["compare"]
         rd = self._fake_rd([{"recall": 0.9619, "ratio": 2.49}, {"recall": 0.9970, "ratio": 1.11}],
                            refusal="W10-ef64: one pass apart from the other two")
-        with mock.patch.dict("sys.modules", {"report_data": rd}):
+        with mock.patch.object(self.m["compare_markdown"], "report_data", rd):
             self.assertIsNone(cmp.matched_line("a", "b"))
             panel = cmp.landing_block("a", "b", cmp.load("a"), cmp.load("b"))
         self.assertNotIn("At equal recall", panel)
@@ -2427,13 +2518,26 @@ class MatchedLineTests(unittest.TestCase):
         cmp = self.m["compare"]
         rd = self._fake_rd([{"recall": 0.9948, "ratio": 2.05}, {"recall": 0.9985, "ratio": 1.70},
                             {"recall": 0.9989, "ratio": 2.22}])
-        with mock.patch.dict("sys.modules", {"report_data": rd}):
+        with mock.patch.object(self.m["compare_markdown"], "report_data", rd):
             line = cmp.matched_line("a", "b")
             panel = cmp.landing_block("a", "b", cmp.load("a"), cmp.load("b"))
         for text in (line, panel):
             self.assertNotIn("falling to 2.22x at 0.9989", text)
             self.assertIn("lowest 1.70x at 0.9985", text)
         self.assertIn("2.22x at recall 0.9989, the top of the curve", line)
+
+    def test_the_landing_best_anchor_carries_its_own_interval(self):
+        """The panel's headline showed the best anchor without its interval,
+        which held 1.0, while README's line said "not a measured lead"."""
+        from types import SimpleNamespace
+        cmp = self.m["compare"]
+        band = SimpleNamespace(low=0.95, high=2.10)
+        rd = self._fake_rd([{"recall": 0.9948, "ratio": 2.05, "band": band},
+                            {"recall": 0.9985, "ratio": 1.70},
+                            {"recall": 0.9989, "ratio": 1.20}])
+        with mock.patch.object(self.m["compare_markdown"], "report_data", rd):
+            panel = cmp.landing_block("a", "b", cmp.load("a"), cmp.load("b"))
+        self.assertIn("best at recall 0.9948 (0.95x to 2.10x, not a measured lead)", panel)
 
     def test_a_pair_with_no_frontier_drops_the_line(self):
         """A T3 refusal or a missing sweep loses the line, never the block."""
@@ -2447,7 +2551,7 @@ class MatchedLineTests(unittest.TestCase):
             @staticmethod
             def matched_ratios(pa, pb): return []
 
-        with mock.patch.dict("sys.modules", {"report_data": Empty}):
+        with mock.patch.object(self.m["compare_markdown"], "report_data", Empty):
             self.assertIsNone(cmp.matched_line("a", "b"))
 
     def test_a_label_with_no_rows_is_not_an_error(self):
@@ -2463,14 +2567,6 @@ class MatchedLineTests(unittest.TestCase):
         # The real loader against the real empty temp root, not a mock: the
         # mock is what would have missed this.
         self.assertIsNone(cmp.matched_line("strawmann", "qdrant"))
-
-    def test_an_import_failure_is_not_an_error(self):
-        """`report_data` imports compare, so this import is deferred; a stdlib
-        caller without pandas still gets its block."""
-        cmp = self.m["compare"]
-        self._fake_rd([])
-        with mock.patch.dict("sys.modules", {"report_data": None}):
-            self.assertIsNone(cmp.matched_line("a", "b"))
 
     def test_a_licensed_label_with_no_rows_drops_the_line(self):
         """Missing results past the licence check: `load_run`'s SystemExit."""
@@ -2488,7 +2584,7 @@ class MatchedLineTests(unittest.TestCase):
         def boom(pa, pb):
             raise TypeError("a bug")
         rd.matched_ratios = staticmethod(boom)
-        with mock.patch.dict("sys.modules", {"report_data": rd}), \
+        with mock.patch.object(self.m["compare_markdown"], "report_data", rd), \
                 self.assertRaises(TypeError):
             cmp.matched_line("a", "b")
 
@@ -2540,7 +2636,7 @@ class LandingBlockTests(unittest.TestCase):
             self.assertNotIn("track", cell(refused))
 
     def test_counts_read_as_captions(self):
-        hc = self.m["compare"].human_count
+        hc = self.m["compare"].caption_count
         self.assertEqual(hc(1_000_000), "1M")
         self.assertEqual(hc(100_000), "100K")
         self.assertEqual(hc(12_345), "12,345")

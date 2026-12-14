@@ -5,17 +5,39 @@
 
 use crate::differ::{self, tolerance::EpsilonSource};
 use crate::engine::{self, SearchOpts};
-use crate::relevance::Returned;
-use crate::{datasets, metamorphic, text};
+use crate::score::Returned;
+use crate::{datasets, text};
 use std::path::Path;
 
 /// The two engines a comparison drives, strawmANN first: every tier and row
-/// reads index 0 as strawmANN's side.
-pub fn connect_both(strawmann: &str, qdrant: &str) -> anyhow::Result<[engine::Engine; 2]> {
-    Ok([
+/// reads index 0 as strawmANN's side. Each side is asked what it is, so two
+/// URLs reaching one engine (or swapped ones) stop here instead of diffing an
+/// engine against itself, green.
+pub async fn connect_both(strawmann: &str, qdrant: &str) -> anyhow::Result<[engine::Engine; 2]> {
+    let engines = [
         engine::Engine::connect("strawmann", strawmann)?,
         engine::Engine::connect("qdrant", qdrant)?,
-    ])
+    ];
+    check_sides(
+        [engines[0].kind().await?, engines[1].kind().await?],
+        [strawmann, qdrant],
+    )?;
+    Ok(engines)
+}
+
+/// strawmANN at `urls[0]` and Qdrant at `urls[1]`, as `connect_both` needs.
+fn check_sides(kinds: [engine::EngineKind; 2], urls: [&str; 2]) -> anyhow::Result<()> {
+    use engine::EngineKind::{Qdrant, Strawmann};
+    anyhow::ensure!(
+        kinds == [Strawmann, Qdrant],
+        "--strawmann {} answers as {:?} and --qdrant {} as {:?}; \
+         a comparison needs strawmANN then Qdrant",
+        urls[0],
+        kinds[0],
+        urls[1],
+        kinds[1]
+    );
+    Ok(())
 }
 
 /// The first `n` queries of `q` against `collection`, `limit` deep.
@@ -47,57 +69,6 @@ pub fn report(tiers: &mut Vec<differ::TierResult>, r: differ::TierResult) {
     tiers.push(r);
 }
 
-/// §8.6's verdict as a tier, from each engine's properties in the same order,
-/// with the console lines that explain it. `passed` is strawmANN's side: a
-/// property Qdrant fails is a finding, in the detail.
-pub fn metamorphic_tier(
-    strawmann: &[metamorphic::PropertyResult],
-    qdrant: &[metamorphic::PropertyResult],
-) -> (Vec<String>, differ::TierResult) {
-    let mut console: Vec<String> = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
-    let mut strawmann_failed: Vec<String> = Vec::new();
-    for (i, p) in strawmann.iter().enumerate() {
-        let q = &qdrant[i];
-        let c = metamorphic::Comparison {
-            property: p.name,
-            strawmann: p.held,
-            qdrant: q.held,
-        };
-        console.push(format!("  {}", c.describe()));
-        if !p.held {
-            console.push(format!("    strawmann: {}", p.detail));
-            strawmann_failed.push(format!("{}: {}", p.name, p.detail));
-        }
-        if !q.held {
-            console.push(format!("    qdrant:    {}", q.detail));
-        }
-        lines.push(format!(
-            "{}={}/{}",
-            p.name,
-            if p.held { "ok" } else { "FAIL" },
-            if q.held { "ok" } else { "FAIL" }
-        ));
-    }
-    let tier = differ::TierResult {
-        advisory: false,
-        tier: differ::Tier::Metamorphic,
-        passed: strawmann_failed.is_empty(),
-        detail: format!(
-            "{} properties (strawmann/qdrant): {}{}",
-            strawmann.len(),
-            lines.join(", "),
-            if strawmann_failed.is_empty() {
-                String::new()
-            } else {
-                format!(" — strawmann violated: {}", strawmann_failed.join("; "))
-            }
-        ),
-        distribution: None,
-    };
-    (console, tier)
-}
-
 /// The vector conformance row in the shape `results.py` records. Built from
 /// the row itself rather than restated, so the hash in the file is the hash
 /// the gate will check against.
@@ -118,7 +89,8 @@ pub fn differ_row_json(
         // directory while failing to identify the corpus.
         "dataset": row.dataset,
         "dataset_path": base_path.display().to_string(),
-        "metric": format!("{:?}", row.metric),
+        // The spelling `--metric` takes and the cache keys use, not `Debug`'s.
+        "metric": row.metric.as_str(),
         "dim": row.dim,
         "qdrant_version": row.qdrant_version,
         "strawmann_commit": row.strawmann_commit,
@@ -148,6 +120,9 @@ pub fn differ_row_json(
         "tiers": row.tiers.iter().map(|t| serde_json::json!({
             "tier": t.tier.as_str(),
             "passed": t.passed,
+            // Qdrant's T4 fidelity rides in the row as a finding, not a
+            // tier of it: a reader that only saw `passed` rendered it FAIL.
+            "advisory": t.advisory,
             "detail": t.detail,
             // The whole distribution, so the relative pair §8.4 wants for
             // the magnitude-scaling metrics is there beside the absolute
@@ -203,23 +178,15 @@ pub fn differ_verdict_lines(row: &differ::ConformanceRow) -> Vec<String> {
 pub fn text_tier_line(t: &text::TierOutcome) -> String {
     format!(
         "{} {:<36} {:<9} {}",
-        if t.skipped {
-            "NOTE"
-        } else if t.pass {
-            "PASS"
-        } else {
-            "FAIL"
+        match t.outcome {
+            text::Outcome::Reported => "NOTE",
+            text::Outcome::Pass => "PASS",
+            text::Outcome::Fail => "FAIL",
         },
         t.tier,
         t.engine,
         t.detail
     )
-}
-
-/// Whether the text tiers license a comparison: every one passed or was only
-/// reported.
-pub fn text_licenses(tiers: &[text::TierOutcome]) -> bool {
-    tiers.iter().all(|t| t.pass || t.skipped)
 }
 
 /// The text conformance row `--json` writes. The fields `results.py` records,
@@ -231,7 +198,6 @@ pub fn text_row_json(
     same_order: usize,
     queries: usize,
     semantic: &[serde_json::Value],
-    licenses: bool,
 ) -> serde_json::Value {
     let t1 = conf
         .tiers
@@ -267,13 +233,23 @@ pub fn text_row_json(
         "tiers": conf.tiers,
         "same_order": same_order, "queries": queries,
         "semantic": semantic,
-        "licenses_comparative": licenses,
+        "licenses_comparative": conf.licenses_comparative(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comparison_refuses_one_engine_on_both_sides() {
+        use engine::EngineKind::{Qdrant, Strawmann};
+        let urls = ["http://localhost:6344", "http://localhost:6334"];
+        assert!(check_sides([Strawmann, Qdrant], urls).is_ok());
+        assert!(check_sides([Qdrant, Qdrant], urls).is_err());
+        assert!(check_sides([Strawmann, Strawmann], urls).is_err());
+        assert!(check_sides([Qdrant, Strawmann], urls).is_err());
+    }
 
     fn tier(t: differ::Tier, passed: bool, detail: &str) -> differ::TierResult {
         differ::TierResult {
@@ -302,20 +278,11 @@ mod tests {
         }
     }
 
-    fn prop(name: &'static str, held: bool) -> metamorphic::PropertyResult {
-        metamorphic::PropertyResult {
-            name,
-            held,
-            detail: format!("{name} detail"),
-        }
-    }
-
-    fn outcome(tier: &'static str, engine: &str, pass: bool, skipped: bool) -> text::TierOutcome {
+    fn outcome(tier: &'static str, engine: &str, o: text::Outcome) -> text::TierOutcome {
         text::TierOutcome {
             tier,
             engine: engine.to_string(),
-            pass,
-            skipped,
+            outcome: o,
             detail: format!("{tier} on {engine}"),
         }
     }
@@ -347,35 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn the_metamorphic_tier_passes_on_strawmann_alone() {
-        // Qdrant failing a property is a finding, not a failure of the row.
-        let (console, t) = metamorphic_tier(
-            &[prop("a", true), prop("b", true)],
-            &[prop("a", true), prop("b", false)],
-        );
-        assert!(t.passed);
-        assert_eq!(t.tier, differ::Tier::Metamorphic);
-        assert!(!t.advisory && t.distribution.is_none());
-        assert_eq!(
-            t.detail,
-            "2 properties (strawmann/qdrant): a=ok/ok, b=ok/FAIL"
-        );
-        assert_eq!(console.len(), 3);
-        assert_eq!(console[2], "    qdrant:    b detail");
-    }
-
-    #[test]
-    fn a_strawmann_violation_fails_the_metamorphic_tier_and_says_which() {
-        let (console, t) = metamorphic_tier(&[prop("a", false)], &[prop("a", true)]);
-        assert!(!t.passed);
-        assert_eq!(
-            t.detail,
-            "1 properties (strawmann/qdrant): a=FAIL/ok — strawmann violated: a: a detail"
-        );
-        assert_eq!(console[1], "    strawmann: a detail");
-    }
-
-    #[test]
     fn the_differ_row_carries_the_hash_and_t1s_distribution() {
         let mut t1 = tier(differ::Tier::T1ExactValue, true, "max 1e-7");
         let d = differ::tolerance::Distribution::from_samples(vec![1e-7, 2e-7], &[1.0, 1.0]);
@@ -388,7 +326,7 @@ mod tests {
         assert_eq!(v["hash"], format!("{:016x}", r.hash()));
         assert_eq!(v["dataset"], "sift1m");
         assert_eq!(v["dataset_path"], "/d/sift1m.fbin");
-        assert_eq!(v["metric"], "Euclid");
+        assert_eq!(v["metric"], "euclid");
         assert_eq!(v["epsilon_source"], EpsilonSource::Floor.as_str());
         assert_eq!(v["base_checksum"], "00000000000000ab");
         assert_eq!(v["detail"], "max 1e-7");
@@ -399,6 +337,20 @@ mod tests {
         assert_eq!(v["tiers"][0]["tier"], "T0 wire conformance");
         assert_eq!(v["tiers"][1]["passed"], true);
         assert!(v["tiers"][0]["distribution"].is_null());
+        assert_eq!(v["tiers"][0]["advisory"], false);
+    }
+
+    #[test]
+    fn the_differ_row_marks_an_advisory_tier() {
+        let mut qd = tier(differ::Tier::T4QuantFidelity, false, "sq8/qdrant");
+        qd.advisory = true;
+        let r = row(
+            vec![tier(differ::Tier::T4QuantFidelity, true, ""), qd],
+            "abc",
+        );
+        let v = differ_row_json(&r, EpsilonSource::Flag, Path::new("b.fbin"));
+        assert_eq!(v["tiers"][0]["advisory"], false);
+        assert_eq!(v["tiers"][1]["advisory"], true);
     }
 
     #[test]
@@ -432,27 +384,41 @@ mod tests {
 
     #[test]
     fn a_text_tier_line_marks_reported_tiers_as_notes() {
-        let line = text_tier_line(&outcome("T1 score value", "qdrant", true, true));
+        let line = text_tier_line(&outcome(
+            "T1 score value",
+            "qdrant",
+            text::Outcome::Reported,
+        ));
         assert!(line.starts_with("NOTE T1 score value "));
         assert!(line.ends_with("qdrant    T1 score value on qdrant"));
-        assert!(text_tier_line(&outcome("T0", "both", true, false)).starts_with("PASS "));
-        assert!(text_tier_line(&outcome("T0", "both", false, false)).starts_with("FAIL "));
+        assert!(text_tier_line(&outcome("T0", "both", text::Outcome::Pass)).starts_with("PASS "));
+        assert!(text_tier_line(&outcome("T0", "both", text::Outcome::Fail)).starts_with("FAIL "));
+    }
+
+    #[test]
+    fn a_text_tier_keeps_its_passed_and_skipped_keys() {
+        let v = |o| serde_json::to_value(outcome("T1", "qdrant", o)).unwrap();
+        let keys = |o| (v(o)["passed"].clone(), v(o)["skipped"].clone());
+        assert_eq!(keys(text::Outcome::Pass), (true.into(), false.into()));
+        assert_eq!(keys(text::Outcome::Fail), (false.into(), false.into()));
+        assert_eq!(keys(text::Outcome::Reported), (false.into(), true.into()));
+        assert_eq!(v(text::Outcome::Pass)["detail"], "T1 on qdrant");
     }
 
     #[test]
     fn a_reported_text_tier_does_not_block_the_licence() {
-        let reported = outcome("M delete then compare", "qdrant", false, true);
-        let passed = outcome("T1 score value", "strawmann", true, false);
-        assert!(text_licenses(&[passed.clone(), reported]));
-        let failed = outcome("T2 tie-aware rank", "strawmann", false, false);
-        assert!(!text_licenses(&[passed, failed]));
+        let reported = outcome("M delete then compare", "qdrant", text::Outcome::Reported);
+        let passed = outcome("T1 score value", "strawmann", text::Outcome::Pass);
+        assert!(text::text_licenses(&[passed.clone(), reported]));
+        let failed = outcome("T2 tie-aware rank", "strawmann", text::Outcome::Fail);
+        assert!(!text::text_licenses(&[passed, failed]));
     }
 
     #[test]
     fn the_text_row_reads_strawmanns_t1_and_names_its_tolerance() {
         let tiers = [
-            outcome("T1 score value", "qdrant", true, false),
-            outcome("T1 score value", "strawmann", true, false),
+            outcome("T1 score value", "qdrant", text::Outcome::Pass),
+            outcome("T1 score value", "strawmann", text::Outcome::Pass),
         ];
         let conf = text::TextConformanceRow {
             dataset: "scifact",
@@ -470,7 +436,7 @@ mod tests {
             tiers: &tiers,
         };
         let semantic = [serde_json::json!({"engine": "qdrant"})];
-        let v = text_row_json(&conf, 3e-7, 9, 10, &semantic, true);
+        let v = text_row_json(&conf, 3e-7, 9, 10, &semantic);
         assert_eq!(v["hash"], format!("{:016x}", conf.hash()));
         assert_eq!(v["dataset"], "scifact");
         assert_eq!(
@@ -490,5 +456,12 @@ mod tests {
         );
         assert_eq!(v["semantic"][0]["engine"], "qdrant");
         assert_eq!(v["licenses_comparative"], true);
+        // Unnamed builds license nothing, as on the vector row.
+        let anonymous = text::TextConformanceRow {
+            strawmann_commit: crate::build::COMMIT_UNSET,
+            ..conf
+        };
+        let v = text_row_json(&anonymous, 3e-7, 9, 10, &semantic);
+        assert_eq!(v["licenses_comparative"], false);
     }
 }

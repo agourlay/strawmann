@@ -1,9 +1,10 @@
 //! §8.4's ε from measured spread: `dump-scores` writes one arm's exact
 //! scores, `calibrate` derives ε from several.
 
-use crate::common::{parse_metric, read_pair};
-use crate::differ;
+use crate::common::{read_pair, write_file};
 use crate::engine::{self, SearchOpts};
+use crate::{differ, oracle};
+use anyhow::Context;
 use std::path::PathBuf;
 
 /// `calibrate`'s arguments.
@@ -14,9 +15,11 @@ pub struct CalibrateRun {
     pub strawmann_arms: Vec<PathBuf>,
     #[arg(long, num_args = 1..)]
     pub qdrant_arms: Vec<PathBuf>,
-    #[arg(long, default_value = "cosine")]
-    pub metric: String,
-    #[arg(long, default_value_t = 768)]
+    #[arg(long, value_enum, default_value_t = oracle::Metric::Cosine)]
+    pub metric: oracle::Metric,
+    /// The corpus dimension the cell is for. Required: the old default, 768,
+    /// is no corpus's, and a cell filed under it is one nothing looks up.
+    #[arg(long)]
     pub dim: usize,
     #[arg(long, default_value_t = differ::tolerance::DEFAULT_MULTIPLE)]
     pub multiple: f64,
@@ -35,7 +38,7 @@ pub fn run_calibrate(a: CalibrateRun) -> anyhow::Result<()> {
         out,
     } = a;
 
-    let m = parse_metric(&metric)?;
+    let m = metric;
     let s = spread_across_arms(&strawmann_arms)?;
     let q = spread_across_arms(&qdrant_arms)?;
 
@@ -55,7 +58,7 @@ pub fn run_calibrate(a: CalibrateRun) -> anyhow::Result<()> {
         Ok(existing) => table.merge_markdown(&existing),
         Err(_) => table.to_markdown(),
     };
-    std::fs::write(&out, md)?;
+    write_file(&out, md)?;
     println!("wrote {}", out.display());
     // The mirror in `CALIBRATED` is hand-maintained and has drifted
     // from the document before; the exact entry is printed so it is
@@ -85,17 +88,35 @@ fn spread_across_arms(paths: &[PathBuf]) -> anyhow::Result<differ::tolerance::Di
     }
     let mut arms: Vec<Vec<f64>> = Vec::new();
     for p in paths {
-        let text = std::fs::read_to_string(p)?;
-        let scores: Vec<f64> = serde_json::from_str(&text)?;
+        let text =
+            std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+        let scores: Vec<f64> =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
         arms.push(scores);
     }
-    let len = arms.iter().map(|a| a.len()).min().unwrap_or(0);
+    spread(&arms, paths)
+}
+
+/// The max pairwise delta per position over `arms`, which must all hold the
+/// same positions: a shorter arm used to cut every other arm to its length
+/// with nothing said, measuring the spread over part of the query set.
+fn spread(arms: &[Vec<f64>], paths: &[PathBuf]) -> anyhow::Result<differ::tolerance::Distribution> {
+    let len = arms.first().map_or(0, Vec::len);
+    for (a, p) in arms.iter().zip(paths) {
+        anyhow::ensure!(
+            a.len() == len,
+            "{} holds {} scores and {} holds {len}; the arms must score the same queries",
+            p.display(),
+            a.len(),
+            paths[0].display()
+        );
+    }
     let mut deltas = Vec::with_capacity(len);
     let mut mags = Vec::with_capacity(len);
     for i in 0..len {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        for a in &arms {
+        for a in arms {
             lo = lo.min(a[i]);
             hi = hi.max(a[i]);
         }
@@ -113,8 +134,8 @@ pub struct DumpRun {
     pub base: PathBuf,
     #[arg(long)]
     pub queries: PathBuf,
-    #[arg(long, default_value = "cosine")]
-    pub metric: String,
+    #[arg(long, value_enum, default_value_t = oracle::Metric::Cosine)]
+    pub metric: oracle::Metric,
     #[arg(long, default_value_t = 10)]
     pub limit: u64,
     #[arg(long)]
@@ -130,7 +151,7 @@ pub struct DumpRun {
 
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_dump_scores(d: DumpRun) -> anyhow::Result<()> {
-    let m = parse_metric(&d.metric)?;
+    let m = d.metric;
     let (base, q) = read_pair(&d.base, None, &d.queries, d.limit_queries)?;
 
     let eng = engine::Engine::connect_quiet("dump", &d.engine)?;
@@ -152,7 +173,7 @@ pub async fn run_dump_scores(d: DumpRun) -> anyhow::Result<()> {
         .await?;
 
     let scores: Vec<f64> = res.iter().flat_map(|r| r.scores.iter().copied()).collect();
-    std::fs::write(&d.out, serde_json::to_string(&scores)?)?;
+    write_file(&d.out, serde_json::to_string(&scores)?)?;
     println!(
         "wrote {} scores from {} queries to {}",
         scores.len(),
@@ -171,5 +192,14 @@ mod tests {
         // §8.4's method is "measure the spread"; one arm has none.
         let err = spread_across_arms(&[PathBuf::from("a.json")]).unwrap_err();
         assert!(err.to_string().contains("at least two"));
+    }
+
+    #[test]
+    fn arms_of_different_lengths_are_refused_not_truncated() {
+        let paths = [PathBuf::from("a.json"), PathBuf::from("b.json")];
+        let err = spread(&[vec![1.0, 2.0], vec![1.0]], &paths).unwrap_err();
+        assert!(err.to_string().contains("b.json holds 1"), "{err}");
+        let d = spread(&[vec![1.0, 2.0], vec![1.5, 2.0]], &paths).unwrap();
+        assert_eq!((d.count, d.max), (2, 0.5));
     }
 }

@@ -61,7 +61,7 @@ pub fn manhattan(a: []const f32, b: []const f32) f32 {
 /// `Σ xᵢ²`, the squared length, as Qdrant computes it before deciding whether
 /// to normalise. See `norm.zig` for why the *squared* length is the thing being
 /// tested against 1.0.
-pub fn squaredLength(v: []const f32) f32 {
+fn squaredLength(v: []const f32) f32 {
     var acc: f32 = 0.0;
     for (v) |x| acc += x * x;
     return acc;

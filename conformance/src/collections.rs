@@ -44,7 +44,7 @@ pub async fn run_collection_info(
         }
     }
     let doc = serde_json::json!({ "label": label, "engine": url, "collections": got });
-    std::fs::write(out, serde_json::to_string_pretty(&doc)? + "\n")?;
+    crate::common::write_file(out, serde_json::to_string_pretty(&doc)? + "\n")?;
     println!("wrote {}", out.display());
     Ok(())
 }

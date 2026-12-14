@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refit strawmANN's filtered planner: each plan forced, on the same W12 ladder.
 
-`handlers.filteredPlan` picks scanning a counted filter's matches or the
+`plan.filteredPlan` picks scanning a counted filter's matches or the
 two-hop walk from a cost model fit to the 0929 pairs, whose W12 ran 2 requests
 in flight. W12 now runs W4's client, and the 1102 pairs show the model
 mispicking under it: laion W12-sel10 0.63x and h-and-m W12-sel10-ef512 0.52x
@@ -37,6 +37,7 @@ import commit_ab
 import fullrun
 import planner_calibration
 
+import paths
 import workloads
 
 DATASETS = {"sift1m": 128, "laion-small-clip": 512, "h-and-m-2048-angular-filters": 2048,
@@ -70,12 +71,12 @@ def argv(dataset: str, commit: str, tag: str, server_cpus: str, client_cpus: str
             *(["--recall-tests"] if workload == "W16" else [])]
 
 
-#: `handlers.scanRowCycles`'s table: cycles per matched row at each width.
+#: `plan.scanRowCycles`'s table: cycles per matched row at each width.
 SCAN_ROW_CYCLES = ((128, 145), (512, 800), (1536, 1530), (2048, 2250))
 
 
 def scan_row_cycles(dim: int) -> int:
-    """`handlers.scanRowCycles`: the table, joined by lines, proportional outside."""
+    """`plan.scanRowCycles`: the table, joined by lines, proportional outside."""
     (d0, c0), (d1, c1) = SCAN_ROW_CYCLES[0], SCAN_ROW_CYCLES[-1]
     if dim <= d0:
         return dim * c0 // d0
@@ -91,7 +92,7 @@ def model_break_even(selected: int, dim: int, m0: int = M0) -> float:
     """The ef at which `filteredPlan` flips:
     `selected * scan_row_cycles(d) = 580 ef m0 + 1,000,000`.
 
-    The same constants as handlers.zig, which this cannot import: change both.
+    The same constants as src/api/plan.zig, which this cannot import: change both.
     """
     return (selected * scan_row_cycles(dim) - 1_000_000) / (580 * m0)
 
@@ -151,8 +152,8 @@ def head_commit() -> str:
 def main(args_in: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--server-cpus", default="4-11")
-    ap.add_argument("--client-cpus", default="0-3")
+    ap.add_argument("--server-cpus", default=paths.server_cpus())
+    ap.add_argument("--client-cpus", default=paths.client_cpus())
     ap.add_argument("--workload", default="W12", choices=list(WORKLOADS))
     ap.add_argument("--datasets", nargs="+", choices=list(DATASETS),
                     help="default: every corpus, or those with filtered tests for W16")

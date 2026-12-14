@@ -26,7 +26,7 @@
 use crate::oracle::Metric;
 
 /// The measured distribution of `|Δscore|`.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Distribution {
     pub count: usize,
     pub max: f64,
@@ -50,14 +50,20 @@ impl Distribution {
         if abs.is_empty() {
             return Distribution::default();
         }
+        // Over `max(1, |m|)`, the scale `Epsilon::absolute_at` reads a
+        // relative ε at: a spread measured over `|m|` alone came out larger
+        // below magnitude 1 than the tolerance built from it permits there.
         let mut rel: Vec<f64> = abs
             .iter()
             .zip(magnitudes.iter())
-            .map(|(d, m)| if *m > 0.0 { d / m } else { *d })
+            .map(|(d, m)| d / m.abs().max(1.0))
             .collect();
 
-        abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        rel.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // `total_cmp`: a NaN delta sorts last and becomes the max, where
+        // `partial_cmp` called it equal to everything and left the order,
+        // and so every percentile, to wherever it happened to sit.
+        abs.sort_by(f64::total_cmp);
+        rel.sort_by(f64::total_cmp);
 
         let pick = |v: &[f64], q: f64| -> f64 {
             if v.is_empty() {
@@ -136,7 +142,7 @@ pub fn expected_summation_error(dim: usize) -> f64 {
 }
 
 /// A calibrated tolerance for one (metric, dim) cell.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Epsilon {
     pub metric: Metric,
     pub dim: usize,
@@ -411,6 +417,23 @@ impl EpsilonSource {
             EpsilonSource::Flag => "flag",
         }
     }
+
+    /// The line a run prints about the ε it uses, the same in `differ` and
+    /// `relevance`.
+    pub fn line(self, eps: &Epsilon) -> String {
+        match self {
+            EpsilonSource::Flag => format!("epsilon from --epsilon: {:.3e} (§8.4)", eps.value),
+            EpsilonSource::Calibrated => format!(
+                "calibrated epsilon from docs/tolerance.md: {} (§8.4)",
+                eps.describe()
+            ),
+            EpsilonSource::Floor => format!(
+                "NOTE: the §8.4 floor for epsilon ({}): no calibrated cell for this \
+                 (metric, dim); run `calibrate` with per-ISA score dumps",
+                eps.describe()
+            ),
+        }
+    }
 }
 
 /// The ε a run uses: `default_epsilon`'s, with its value replaced by
@@ -458,7 +481,7 @@ pub fn default_epsilon(metric: Metric, dim: usize) -> (Epsilon, EpsilonSource) {
 }
 
 /// A tolerance table, one entry per (metric, dim).
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Table {
     pub entries: Vec<Epsilon>,
 }
@@ -566,13 +589,60 @@ impl Table {
         s.push_str("does not hold, which is what the euclid/128 row above measures. What *is*\n");
         s.push_str("achievable is value equality within a tolerance derived from how much each\n");
         s.push_str("engine already disagrees with itself, which is what this table records.\n");
+        s.push_str(TEXT_TOLERANCE_NOTE);
         s
     }
 }
 
+/// The text query's two tolerances, which the table does not hold: generated
+/// with it, so `calibrate` does not drop them.
+const TEXT_TOLERANCE_NOTE: &str = "
+## The text query (BM25): fixed, not calibrated
+
+`text-differ` and `text-relevance` do not read the table above. Their two
+tolerances are flags with a fixed default of `1e-5`, both relative to the
+oracle's score:
+
+- `--value-epsilon` (T1 score value): the largest
+  `|engine score - oracle score| / oracle score` a returned point may show.
+- `--tie-epsilon` (T2 tie-aware rank, and the tie at the cut in recall):
+  two scores this close are a tie, free to come back in either order.
+
+A BM25 score is an `f32` sum of a handful of per-term weights (one per query
+term the point holds), so its summation error sits near `1e-7` relative, two
+orders under the default, and there is no kernel dispatch to disagree across
+ISAs. The value is a ceiling on that arithmetic rather than a measured spread,
+and each text row records both (`value_epsilon`, `tie_epsilon`) beside the
+delta it measured, which is bound into its hash.
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docs_tolerance_md_is_what_calibrate_writes() {
+        // Prose added by hand outside the generator is lost at the next
+        // `calibrate`, so the file must be exactly what a merge renders.
+        let doc = include_str!("../../../docs/tolerance.md");
+        let table = Table { entries: vec![] };
+        assert_eq!(table.merge_markdown(doc), doc);
+    }
+
+    #[test]
+    fn the_relative_spread_is_measured_at_the_scale_the_tolerance_reads_it() {
+        // Below magnitude 1 `absolute_at` permits ε itself, so the spread a
+        // relative ε is derived from is a delta over max(1, |m|) there too.
+        let d = Distribution::from_samples(vec![0.5, 2.0], &[0.25, -4.0]);
+        assert_eq!(d.max_relative, 0.5);
+    }
+
+    #[test]
+    fn a_nan_delta_is_the_max_and_leaves_the_percentiles_in_order() {
+        let d = Distribution::from_samples(vec![f64::NAN, 1.0, 2.0], &[1.0; 3]);
+        assert!(d.max.is_nan());
+        assert_eq!(d.p50, 2.0);
+    }
 
     #[test]
     fn distribution_percentiles_are_nearest_rank() {
@@ -815,6 +885,21 @@ mod tests {
         assert_eq!(src, EpsilonSource::Floor);
         assert_eq!(e.value, expected_summation_error(960));
         assert!(e.relative);
+    }
+
+    #[test]
+    fn each_epsilon_source_says_where_the_value_came_from() {
+        let (e, _) = resolve_epsilon(Metric::Euclid, 960, Some(1e-3));
+        assert_eq!(
+            EpsilonSource::Flag.line(&e),
+            "epsilon from --epsilon: 1.000e-3 (§8.4)"
+        );
+        let (e, src) = resolve_epsilon(Metric::Euclid, 960, None);
+        assert_eq!(src, EpsilonSource::Floor);
+        assert!(src.line(&e).starts_with("NOTE: the §8.4 floor"));
+        let (e, src) = resolve_epsilon(Metric::Euclid, 128, None);
+        assert_eq!(src, EpsilonSource::Calibrated);
+        assert!(src.line(&e).contains("docs/tolerance.md"));
     }
 
     #[test]

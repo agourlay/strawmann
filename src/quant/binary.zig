@@ -214,7 +214,7 @@ pub fn encodeWith(enc: Encoding, stats: ?*const Stats, dst: []u64, v: []const f3
 /// exactly as `signDot` does, but it is **not** the number Qdrant puts on the
 /// wire, so a path whose stage-1 score can reach a client (`rescore = false`)
 /// must score with `signDot` instead.
-pub fn similarity(a: []const u64, b: []const u64) f32 {
+fn similarity(a: []const u64, b: []const u64) f32 {
     return -@as(f32, @floatFromInt(hamming.native.call(a, b)));
 }
 
@@ -258,7 +258,7 @@ pub const Codes = struct {
         return self.row(offset);
     }
 
-    pub fn set(self: *Codes, offset: u32, v: []const f32) void {
+    fn set(self: *Codes, offset: u32, v: []const f32) void {
         encode(self.row(offset), v);
     }
 };
@@ -266,23 +266,6 @@ pub const Codes = struct {
 // =========================================================================
 // Oversampling and rescore
 // =========================================================================
-
-/// What the rescore stage scores against.
-///
-/// §5.3: "rescoring should itself run against a cheaper-than-fp32
-/// representation". Making this an axis rather than a constant is what lets
-/// §6.7's `(ef, oversampling, rescore-encoding)` sweep exist.
-pub const RescoreEncoding = enum {
-    /// No rescore. Binary scores are returned directly, fastest and least
-    /// accurate, and the baseline the others are measured against.
-    none,
-    /// Rescore against SQ8 codes. Roughly 4× cheaper than fp32 per §5.2's
-    /// bytes/vector, at some accuracy cost.
-    sq8,
-    /// Rescore against the full fp32 vectors. Most accurate, and the term
-    /// §5.3 predicts will dominate the binary row's latency.
-    fp32,
-};
 
 /// §6.7: "quantized search produces `limit × oversampling` candidates,
 /// rescored with the full-precision (or next-tier) representation."
@@ -322,10 +305,9 @@ pub const max_oversampling: f64 = 65536.0;
 /// Takes the candidate ids a cheap encoding produced, rescores them with a more
 /// accurate one, and returns the top `limit`.
 pub const Rescorer = struct {
-    encoding: RescoreEncoding,
-    /// Called to rescore one candidate. Supplied by the collection, which owns
-    /// the fp32 arena and any SQ8 codes.
-    score: *const fn (ctx: *const anyopaque, query: []const f32, node: u32) f32,
+    /// Called to rescore one candidate against the query `ctx` holds.
+    /// Supplied by the collection, which owns the fp32 arena.
+    score: *const fn (ctx: *const anyopaque, node: u32) f32,
     ctx: *const anyopaque,
     /// Asks for a candidate's row ahead of `score`, `prefetch_distance`
     /// candidates early. Null issues none, which is how stage 2 ran until
@@ -340,7 +322,6 @@ pub const Rescorer = struct {
     /// by the §8.7 total order, so ties break identically to every other path.
     pub fn run(
         self: Rescorer,
-        query: []const f32,
         candidates: []const u32,
         limit: usize,
         out: []Scored,
@@ -350,7 +331,7 @@ pub const Rescorer = struct {
         if (self.prefetch) |pf| for (candidates[0..@min(ahead, candidates.len)]) |c| pf(self.ctx, c);
         for (candidates, 0..) |c, i| {
             if (self.prefetch) |pf| if (i + ahead < candidates.len) pf(self.ctx, candidates[i + ahead]);
-            out[i] = .{ .id = c, .score = self.score(self.ctx, query, c) };
+            out[i] = .{ .id = c, .score = self.score(self.ctx, c) };
         }
         const slice = out[0..candidates.len];
         std.mem.sort(Scored, slice, {}, struct {
@@ -504,7 +485,7 @@ test "every matrix dimension is a whole number of vector registers when stored" 
 test "a prefetching Rescorer ranks as one without, asking for each candidate once" {
     const Ctx = struct {
         asked: [64]u8 = @splat(0),
-        fn score(_: *const anyopaque, _: []const f32, node: u32) f32 {
+        fn score(_: *const anyopaque, node: u32) f32 {
             // Ties on purpose, so the order is the §8.7 tie-break's too.
             return @floatFromInt(node % 7);
         }
@@ -517,13 +498,13 @@ test "a prefetching Rescorer ranks as one without, asking for each candidate onc
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 13) % 64);
     var plain_ctx = Ctx{};
     var plain_out: [40]Scored = undefined;
-    const plain = (Rescorer{ .encoding = .fp32, .score = Ctx.score, .ctx = @ptrCast(&plain_ctx) })
-        .run(&.{}, &ids, 10, &plain_out);
+    const plain = (Rescorer{ .score = Ctx.score, .ctx = @ptrCast(&plain_ctx) })
+        .run(&ids, 10, &plain_out);
     for ([_]usize{ 1, 4, 40, 100 }) |distance| {
         var ctx = Ctx{};
         var out: [40]Scored = undefined;
-        const r = Rescorer{ .encoding = .fp32, .score = Ctx.score, .ctx = @ptrCast(&ctx), .prefetch = Ctx.prefetch, .prefetch_distance = distance };
-        try testing.expectEqualSlices(Scored, plain, r.run(&.{}, &ids, 10, &out));
+        const r = Rescorer{ .score = Ctx.score, .ctx = @ptrCast(&ctx), .prefetch = Ctx.prefetch, .prefetch_distance = distance };
+        try testing.expectEqualSlices(Scored, plain, r.run(&ids, 10, &out));
         for (ids) |id| try testing.expectEqual(@as(u8, 1), ctx.asked[id]);
     }
 }
@@ -557,13 +538,14 @@ test "§8.6: recall is monotonically non-decreasing in oversampling" {
     const Ctx = struct {
         data: []const f32,
         dim: usize,
-        fn score(ctx: *const anyopaque, q: []const f32, node: u32) f32 {
+        q: []const f32 = &.{},
+        fn score(ctx: *const anyopaque, node: u32) f32 {
             const self: *const @This() = @ptrCast(@alignCast(ctx));
-            return dist.native.dot(q, self.data[@as(usize, node) * self.dim ..][0..self.dim]);
+            return dist.native.dot(self.q, self.data[@as(usize, node) * self.dim ..][0..self.dim]);
         }
     };
     var ctx = Ctx{ .data = data, .dim = dim };
-    const rescorer = Rescorer{ .encoding = .fp32, .score = Ctx.score, .ctx = @ptrCast(&ctx) };
+    const rescorer = Rescorer{ .score = Ctx.score, .ctx = @ptrCast(&ctx) };
 
     const queries = 40;
     var last_recall: f64 = -1.0;
@@ -573,12 +555,13 @@ test "§8.6: recall is monotonically non-decreasing in oversampling" {
         for (0..queries) |_| {
             var q: [dim]f32 = undefined;
             for (&q) |*x| x.* = rnd.floatNorm(f32);
+            ctx.q = &q;
 
             // Exact top-k by fp32 dot.
             const exact = try testing.allocator.alloc(Scored, n);
             defer testing.allocator.free(exact);
             for (0..n) |i| {
-                exact[i] = .{ .id = @intCast(i), .score = Ctx.score(@ptrCast(&ctx), &q, @intCast(i)) };
+                exact[i] = .{ .id = @intCast(i), .score = Ctx.score(@ptrCast(&ctx), @intCast(i)) };
             }
             std.mem.sort(Scored, exact, {}, struct {
                 fn lt(_: void, a: Scored, b: Scored) bool {
@@ -608,7 +591,7 @@ test "§8.6: recall is monotonically non-decreasing in oversampling" {
 
             const out = try testing.allocator.alloc(Scored, take);
             defer testing.allocator.free(out);
-            const final = rescorer.run(&q, cand_ids, k, out);
+            const final = rescorer.run(cand_ids, k, out);
 
             hits += tu.countShared(final, exact[0..k]);
         }
@@ -626,18 +609,18 @@ test "§8.6: recall is monotonically non-decreasing in oversampling" {
 
 test "rescorer returns the §8.7 total order" {
     const Ctx = struct {
-        fn score(_: *const anyopaque, _: []const f32, node: u32) f32 {
+        fn score(_: *const anyopaque, node: u32) f32 {
             // Deliberately tie every pair so the id tie-break is what orders
             // the output.
             return if (node % 2 == 0) 1.0 else 0.5;
         }
     };
     var dummy: u8 = 0;
-    const r = Rescorer{ .encoding = .fp32, .score = Ctx.score, .ctx = @ptrCast(&dummy) };
+    const r = Rescorer{ .score = Ctx.score, .ctx = @ptrCast(&dummy) };
 
     const ids = [_]u32{ 7, 2, 5, 4, 9, 0 };
     var out: [6]Scored = undefined;
-    const got = r.run(&.{}, &ids, 6, &out);
+    const got = r.run(&ids, 6, &out);
 
     // Score descending, then id ascending: evens (score 1.0) first in id order,
     // then odds.
@@ -651,15 +634,15 @@ test "rescorer returns the §8.7 total order" {
 
 test "rescorer honours the limit" {
     const Ctx = struct {
-        fn score(_: *const anyopaque, _: []const f32, node: u32) f32 {
+        fn score(_: *const anyopaque, node: u32) f32 {
             return @floatFromInt(node);
         }
     };
     var dummy: u8 = 0;
-    const r = Rescorer{ .encoding = .fp32, .score = Ctx.score, .ctx = @ptrCast(&dummy) };
+    const r = Rescorer{ .score = Ctx.score, .ctx = @ptrCast(&dummy) };
     const ids = [_]u32{ 1, 2, 3, 4, 5 };
     var out: [5]Scored = undefined;
-    const got = r.run(&.{}, &ids, 2, &out);
+    const got = r.run(&ids, 2, &out);
     try testing.expectEqual(@as(usize, 2), got.len);
     try testing.expectEqual(@as(u32, 5), got[0].id);
     try testing.expectEqual(@as(u32, 4), got[1].id);

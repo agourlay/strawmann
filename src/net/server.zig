@@ -283,6 +283,9 @@ pub const Connection = struct {
     /// reader stops, EPOLLIN interest is dropped so the kernel holds the
     /// bytes, and `ioMain` resumes parsing once the buffer has been flushed.
     paused: bool = false,
+    /// When the peer last sent a byte (`monotonicNs`), or when the slot
+    /// accepted it. What `idleExpired` measures quiet from.
+    last_active_ns: u64 = 0,
 
     /// Owning I/O thread's completion queue, so a worker knows where to send
     /// the result back.
@@ -349,7 +352,7 @@ fn notify(event_fd: linux.fd_t) void {
 pub const sys = struct {
     pub const SysError = error{SyscallFailed};
 
-    fn check(rc: usize) SysError!usize {
+    pub fn check(rc: usize) SysError!usize {
         return switch (linux.errno(rc)) {
             .SUCCESS => rc,
             else => SysError.SyscallFailed,
@@ -673,6 +676,17 @@ pub const Config = struct {
     /// (see `stats.connections_refused`). Sixteen leaves headroom for that without
     /// quadrupling the footprint.
     connections_per_io: usize = 16,
+    /// A connection that has not sent the HTTP/2 preface this long after it
+    /// was accepted is closed. Without it, a client that connects and says
+    /// nothing holds one of the `connections_per_io` slots forever, and a
+    /// handful of them turn every later client away. 0 disables it.
+    preface_timeout_ms: u64 = 30_000,
+    /// A connection with no stream open, nothing in flight and nothing left
+    /// to write that has sent nothing this long is sent a GOAWAY (NO_ERROR)
+    /// and closed. 0, the default, keeps idle connections open, as Qdrant's
+    /// tonic server does: a client between benchmark phases may sit quiet
+    /// for minutes on a channel it means to reuse.
+    idle_timeout_ms: u64 = 0,
     /// CPU indices for I/O threads, then workers. Null disables pinning.
     pin_io: ?[]const usize = null,
     pin_workers: ?[]const usize = null,
@@ -921,6 +935,61 @@ pub const Server = struct {
     }
 };
 
+/// SIGTERM and SIGINT, read as data rather than handled: `block` masks them
+/// on the calling thread, so every thread it spawns afterwards inherits the
+/// mask and none of them is interrupted, and `wait` reads the next one from a
+/// signalfd. The caller then stops the server from an ordinary thread, which
+/// is what `Server.stop` (it joins threads) needs and a handler cannot give.
+pub const StopSignals = struct {
+    fd: linux.fd_t,
+    old: linux.sigset_t,
+
+    fn set() linux.sigset_t {
+        var s = linux.sigemptyset();
+        linux.sigaddset(&s, .TERM);
+        linux.sigaddset(&s, .INT);
+        return s;
+    }
+
+    pub fn block() sys.SysError!StopSignals {
+        const s = set();
+        // SAFETY: written by the sigprocmask call below before any read.
+        var old: linux.sigset_t = undefined;
+        _ = try sys.check(linux.sigprocmask(linux.SIG.BLOCK, &s, &old));
+        errdefer _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
+        const fd: linux.fd_t = @intCast(try sys.check(linux.signalfd(-1, &s, linux.SFD.CLOEXEC)));
+        return .{ .fd = fd, .old = old };
+    }
+
+    /// The next stop signal's number, blocking until one arrives.
+    pub fn wait(self: StopSignals) sys.SysError!u32 {
+        // SAFETY: read only after a read that filled it returned success.
+        var info: linux.signalfd_siginfo = undefined;
+        while (true) {
+            const rc = linux.read(self.fd, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));
+            switch (linux.errno(rc)) {
+                .SUCCESS => return info.signo,
+                .INTR => continue,
+                else => return sys.SysError.SyscallFailed,
+            }
+        }
+    }
+
+    /// Closes the fd and restores the mask `block` found.
+    pub fn deinit(self: StopSignals) void {
+        sys.close(self.fd);
+        _ = linux.sigprocmask(linux.SIG.SETMASK, &self.old, null);
+    }
+};
+
+test "a stop signal is read, not delivered" {
+    const signals = try StopSignals.block();
+    defer signals.deinit();
+    // To this thread only: blocked, it stays pending until the read takes it.
+    _ = linux.tgkill(linux.getpid(), linux.gettid(), .TERM);
+    try std.testing.expectEqual(@as(u32, @backingInt(linux.SIG.TERM)), try signals.wait());
+}
+
 /// epoll user-data tags. Connections are tagged by index so a wakeup resolves
 /// without a lookup.
 const tag_listen: u64 = std.math.maxInt(u64);
@@ -1132,6 +1201,7 @@ fn ioMain(server: *Server, index: usize) void {
         }
         // Completions can arrive while we were servicing sockets.
         drainCompletions(t);
+        const now = nowNs();
         for (t.conns, 0..) |*c, ci| {
             if (!c.active) continue;
             if (c.out.len > c.out_sent) flushOut(t, c, ci);
@@ -1150,6 +1220,14 @@ fn ioMain(server: *Server, index: usize) void {
             std.debug.assert(!c.active or c.closing or !c.paused or c.out.len > c.out_sent);
             // The peer said GOAWAY and everything it was owed is on the wire.
             if (c.active and !c.closing and c.h2c.goaway_received and drained(c)) closeConn(t, c, ci);
+            if (c.active and idleExpired(c, now, server.config)) {
+                if (c.h2c.preface_seen) {
+                    // Best effort: the connection closes either way.
+                    c.h2c.sendGoaway(&c.out, .no_error) catch |ge| std.log.debug("GOAWAY before idle close: {t}", .{ge});
+                    flushOut(t, c, ci);
+                }
+                closeConn(t, c, ci);
+            }
         }
     }
     // `stop` clears `running` only after the workers are joined, but a
@@ -1160,6 +1238,21 @@ fn ioMain(server: *Server, index: usize) void {
     for (t.conns, 0..) |*c, ci| {
         if (c.active and c.out.len > c.out_sent) flushOut(t, c, ci);
     }
+}
+
+/// The connection has been quiet past its timeout and may be closed without
+/// dropping anything: before the preface there is nothing to drop; after it,
+/// no stream may be open or half-assembled, and nothing may be owed.
+fn idleExpired(c: *const Connection, now: u64, config: Config) bool {
+    if (c.closing) return false;
+    const quiet_ms = (now -| c.last_active_ns) / std.time.ns_per_ms;
+    if (!c.h2c.preface_seen) return config.preface_timeout_ms != 0 and quiet_ms >= config.preface_timeout_ms;
+    if (config.idle_timeout_ms == 0 or quiet_ms < config.idle_timeout_ms) return false;
+    if (c.h2c.pending != null) return false;
+    for (c.h2c.streams[0..c.h2c.usable_streams]) |*st| {
+        if (st.state != .idle) return false;
+    }
+    return drained(c);
 }
 
 /// Nothing left to deliver: no request in flight, no response parked, and
@@ -1221,6 +1314,7 @@ fn acceptLoop(server: *Server, t: *IoThread) void {
         c.h2c.local.max_frame_size = advertisedMaxFrame(server.config.read_buffer);
         c.inflight = .{ .raw = 0 };
         c.paused = false;
+        c.last_active_ns = nowNs();
         for (c.scratch) |*sc| sc.resp = .{};
 
         sys.epollAdd(t.epfd, fd, linux.EPOLL.IN, @intCast(ci)) catch {
@@ -1281,6 +1375,7 @@ fn readConn(server: *Server, t: *IoThread, c: *Connection, ci: usize) void {
         }
         c.in_len += got;
         t.stats.bytes_in += got;
+        c.last_active_ns = nowNs();
     }
     parseInput(server, t, c, ci);
 }
@@ -1722,6 +1817,18 @@ const RawClient = struct {
     consumed: usize = 0,
 
     fn connect(port: u16) !RawClient {
+        var c = try connectSilent(port);
+        errdefer c.close();
+        try c.writeAll(h2.client_preface);
+        var ob: [64]u8 = undefined;
+        var out = h2.OutBuf.init(&ob);
+        try out.frame(.settings, 0, 0, &.{});
+        try c.writeAll(out.written());
+        return c;
+    }
+
+    /// A TCP connection that has sent nothing, not even the preface.
+    fn connectSilent(port: u16) !RawClient {
         const fd = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
         errdefer sys.close(fd);
         var tv = linux.timeval{ .sec = 5, .usec = 0 };
@@ -1729,13 +1836,7 @@ const RawClient = struct {
         setNoDelay(fd);
         const sa = Address.init(Address.loopback, port).sockaddrIn();
         if (linux.errno(linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
-        var c = RawClient{ .fd = fd };
-        try c.writeAll(h2.client_preface);
-        var ob: [64]u8 = undefined;
-        var out = h2.OutBuf.init(&ob);
-        try out.frame(.settings, 0, 0, &.{});
-        try c.writeAll(out.written());
-        return c;
+        return .{ .fd = fd };
     }
 
     fn close(self: *RawClient) void {
@@ -1825,7 +1926,13 @@ fn slowEmptyOkDispatch(ctx: *anyopaque, req: *const Request, out: *ResponseBuf) 
     return emptyOkDispatch(ctx, req, out);
 }
 
-fn startTestServer(handler: HandlerFn) !struct { srv: *Server, port: u16 } {
+const TestServer = struct { srv: *Server, port: u16 };
+
+fn startTestServer(handler: HandlerFn) !TestServer {
+    return startTestServerTimeouts(handler, 30_000, 0);
+}
+
+fn startTestServerTimeouts(handler: HandlerFn, preface_timeout_ms: u64, idle_timeout_ms: u64) !TestServer {
     var dummy: u8 = 0;
     const srv = try Server.init(testing.allocator, .{
         .addr = Address.init(Address.loopback, 0),
@@ -1836,6 +1943,8 @@ fn startTestServer(handler: HandlerFn) !struct { srv: *Server, port: u16 } {
         .request_buffer = 4096,
         .response_buffer = 4096,
         .write_buffer = 64 * 1024,
+        .preface_timeout_ms = preface_timeout_ms,
+        .idle_timeout_ms = idle_timeout_ms,
     }, handler, @ptrCast(&dummy));
     errdefer srv.deinit();
     const port = try srv.bind();
@@ -1985,4 +2094,68 @@ test "an I/O thread that stops with a completion queued still writes it" {
     _ = try cl.expectFrame(1, .data);
     const trailers = try cl.expectFrame(1, .headers);
     try testing.expect(trailers.header.hasFlag(h2.Flags.end_stream));
+}
+
+fn sleepMs(ms: u64) void {
+    var ts = linux.timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
+    _ = linux.nanosleep(&ts, null);
+}
+
+test "a connection that never sends the preface is closed after the preface timeout" {
+    const s = try startTestServerTimeouts(emptyOkDispatch, 100, 0);
+    defer {
+        s.srv.stop();
+        s.srv.deinit();
+    }
+    var cl = try RawClient.connectSilent(s.port);
+    defer cl.close();
+    // EOF well inside the client's 5 s receive timeout, with no frame: the
+    // server never got far enough to send its SETTINGS.
+    try testing.expectEqual(@as(?RawClient.Frame, null), try cl.readFrame());
+}
+
+test "the preface timeout does not apply once the preface is in, and idle is off by default" {
+    const s = try startTestServerTimeouts(emptyOkDispatch, 100, 0);
+    defer {
+        s.srv.stop();
+        s.srv.deinit();
+    }
+    var cl = try RawClient.connect(s.port);
+    defer cl.close();
+    sleepMs(300);
+    try cl.sendRequest(1, "/a");
+    _ = try cl.expectFrame(1, .headers);
+    _ = try cl.expectFrame(1, .data);
+    const trailers = try cl.expectFrame(1, .headers);
+    try testing.expect(trailers.header.hasFlag(h2.Flags.end_stream));
+}
+
+/// Answers after 300 ms, three idle timeouts in the test below.
+fn slowerEmptyOkDispatch(ctx: *anyopaque, req: *const Request, out: *ResponseBuf) Completion {
+    sleepMs(300);
+    return emptyOkDispatch(ctx, req, out);
+}
+
+test "an idle connection gets a GOAWAY and is closed, but not while a request is in flight" {
+    const s = try startTestServerTimeouts(slowerEmptyOkDispatch, 30_000, 100);
+    defer {
+        s.srv.stop();
+        s.srv.deinit();
+    }
+    var cl = try RawClient.connect(s.port);
+    defer cl.close();
+    try cl.sendRequest(1, "/a");
+    // The request outlives the idle timeout three times over and is still
+    // answered in full; only then does the quiet connection get its GOAWAY.
+    var ended1 = false;
+    var goaway: ?u32 = null;
+    while (try cl.readFrame()) |f| {
+        if (f.header.stream_id == 1 and f.header.frame_type == .headers and f.header.hasFlag(h2.Flags.end_stream)) ended1 = true;
+        if (f.header.frame_type == .goaway) {
+            try testing.expect(ended1);
+            goaway = std.mem.readInt(u32, f.payload[4..8], .big);
+        }
+    }
+    try testing.expect(ended1);
+    try testing.expectEqual(@as(?u32, @backingInt(h2.ErrorCode.no_error)), goaway);
 }

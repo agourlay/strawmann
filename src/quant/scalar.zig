@@ -88,7 +88,7 @@ pub const Params = struct {
     }
 
     /// Worst-case absolute error per component: half a quantization step.
-    pub fn maxComponentError(self: Params) f32 {
+    fn maxComponentError(self: Params) f32 {
         return self.alpha * 0.5;
     }
 };
@@ -215,7 +215,7 @@ pub fn decode(params: Params, dst: []f32, codes: []const u8) void {
 /// it carries no query-side quantization error at all, often the better
 /// accuracy/speed trade at low `ef`, where the rescore stage of §5.3 dominates
 /// and shaving code-side error matters more than shaving cycles.
-pub const AsymmetricQuery = struct {
+const AsymmetricQuery = struct {
     params: Params,
     /// `Σ qᵢ`, so the `lo` term of the reconstruction is a single multiply.
     query_sum: f32,

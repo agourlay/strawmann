@@ -495,17 +495,67 @@ impl Bm25Truth {
 }
 
 /// One tier's outcome in a text conformance run, as `text-differ` reports it.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug)]
 pub struct TierOutcome {
     pub tier: &'static str,
     pub engine: String,
-    /// `passed` in the JSON, as the vector differ's tiers spell it, which
-    /// `compare.py` and the report read.
-    #[serde(rename = "passed")]
-    pub pass: bool,
-    /// Not run; neither passes nor licenses anything.
-    pub skipped: bool,
+    pub outcome: Outcome,
     pub detail: String,
+}
+
+/// How a text tier came out. Two booleans spelled four states, one of which
+/// (passed and only reported) no tier produces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Pass,
+    Fail,
+    /// Run and recorded, gating nothing: a finding about Qdrant.
+    Reported,
+}
+
+impl Outcome {
+    pub fn of(pass: bool) -> Outcome {
+        if pass { Outcome::Pass } else { Outcome::Fail }
+    }
+
+    /// The row's `(passed, skipped)`, which `compare.py`, the report and the
+    /// row hash read.
+    pub fn wire(self) -> (bool, bool) {
+        match self {
+            Outcome::Pass => (true, false),
+            Outcome::Fail => (false, false),
+            Outcome::Reported => (false, true),
+        }
+    }
+}
+
+impl serde::Serialize for TierOutcome {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        /// `passed` as the vector differ's tiers spell it.
+        #[derive(serde::Serialize)]
+        struct Wire<'a> {
+            tier: &'a str,
+            engine: &'a str,
+            passed: bool,
+            skipped: bool,
+            detail: &'a str,
+        }
+        let (passed, skipped) = self.outcome.wire();
+        Wire {
+            tier: self.tier,
+            engine: &self.engine,
+            passed,
+            skipped,
+            detail: &self.detail,
+        }
+        .serialize(s)
+    }
+}
+
+/// Whether the text tiers license a comparison: every one passed or was only
+/// reported.
+pub fn text_licenses(tiers: &[TierOutcome]) -> bool {
+    tiers.iter().all(|t| t.outcome != Outcome::Fail)
 }
 
 /// The tiers that license strawmANN's text rows, in order: T1 is the one §8.5
@@ -541,10 +591,12 @@ impl TextConformanceRow<'_> {
                 .tiers
                 .iter()
                 .filter(|t| {
-                    t.tier == name && !t.skipped && (t.engine == "strawmann" || t.engine == "both")
+                    t.tier == name
+                        && t.outcome != Outcome::Reported
+                        && (t.engine == "strawmann" || t.engine == "both")
                 })
                 .peekable();
-            if ran.peek().is_none() || !ran.all(|t| t.pass) {
+            if ran.peek().is_none() || !ran.all(|t| t.outcome == Outcome::Pass) {
                 break;
             }
             reached = Some(name);
@@ -553,13 +605,25 @@ impl TextConformanceRow<'_> {
     }
 
     /// Whether the row licenses a performance claim: T1 reached, and builds
-    /// that are named (`differ::identity_known`).
+    /// that are named (`build::identity_known`).
     pub fn licenses_perf(&self) -> bool {
         let t1 = LICENSING_TIERS
             .iter()
             .position(|t| Some(*t) == self.tier_reached());
         t1.is_some_and(|i| i >= 1)
-            && crate::differ::identity_known(
+            && crate::build::identity_known(
+                self.strawmann_commit,
+                self.qdrant_version,
+                self.isa_build,
+            )
+    }
+
+    /// Whether the row licenses a strawmANN-vs-Qdrant comparison: every tier
+    /// passed or was only reported, and builds that are named, the condition
+    /// `ConformanceRow::licenses_comparative_claim` puts on the vector row.
+    pub fn licenses_comparative(&self) -> bool {
+        text_licenses(self.tiers)
+            && crate::build::identity_known(
                 self.strawmann_commit,
                 self.qdrant_version,
                 self.isa_build,
@@ -571,29 +635,32 @@ impl TextConformanceRow<'_> {
     /// checksums, and every tier's name, engine and outcome.
     pub fn hash(&self) -> u64 {
         let mut h = crate::oracle::Fnv1a::new();
-        let mut mix = |bytes: &[u8]| h.write(bytes);
-        mix(b"text");
-        mix(self.dataset.as_bytes());
-        mix(&ORACLE_REVISION.to_le_bytes());
-        mix(&[
+        h.write(b"text");
+        h.write_str(self.dataset);
+        h.write(&ORACLE_REVISION.to_le_bytes());
+        h.write(&[
             u8::from(self.params.lowercase),
             u8::from(self.params.english_stopwords),
             u8::from(self.params.english_stemmer),
         ]);
         for x in [self.k1, self.b, self.value_epsilon, self.tie_epsilon] {
-            mix(&x.to_le_bytes());
+            h.write(&x.to_le_bytes());
         }
-        mix(&(self.limit as u64).to_le_bytes());
-        mix(self.qdrant_version.as_bytes());
-        mix(self.strawmann_commit.as_bytes());
-        mix(self.isa_build.as_bytes());
-        mix(&self.corpus_checksum.to_le_bytes());
-        mix(&self.query_checksum.to_le_bytes());
-        mix(&(self.tiers.len() as u64).to_le_bytes());
+        h.write(&(self.limit as u64).to_le_bytes());
+        crate::build::hash_builds(
+            &mut h,
+            self.qdrant_version,
+            self.strawmann_commit,
+            self.isa_build,
+        );
+        h.write(&self.corpus_checksum.to_le_bytes());
+        h.write(&self.query_checksum.to_le_bytes());
+        h.write(&(self.tiers.len() as u64).to_le_bytes());
         for t in self.tiers {
-            mix(t.tier.as_bytes());
-            mix(t.engine.as_bytes());
-            mix(&[u8::from(t.pass), u8::from(t.skipped)]);
+            h.write_str(t.tier);
+            h.write_str(&t.engine);
+            let (passed, skipped) = t.outcome.wire();
+            h.write(&[u8::from(passed), u8::from(skipped)]);
         }
         h.finish()
     }
@@ -635,7 +702,7 @@ pub fn agreement(
     index: &Bm25Index,
     truth: &Bm25Truth,
     queries: &[String],
-    returned: &[crate::relevance::Returned],
+    returned: &[crate::score::Returned],
     limit: usize,
     tie_epsilon: f64,
 ) -> TextAgreement {
@@ -659,7 +726,7 @@ pub fn agreement(
         if got.ids.iter().copied().eq(want.iter().map(|h| h.0)) {
             out.exact_order += 1;
         }
-        let floor = want.last().map(|h| h.1 * (1.0 - tie_epsilon));
+        let kth = want.last().map(|h| h.1);
         let in_truth: HashSet<u32> = want.iter().map(|h| h.0).collect();
         let mut hits = 0usize;
         // A point returned twice is one hit, as in `relevance::evaluate`.
@@ -671,8 +738,12 @@ pub fn agreement(
             };
             abs.push((score - oracle).abs());
             oracles.push(oracle);
-            let hit =
-                in_truth.contains(&id) || floor.is_some_and(|f| want.len() == limit && oracle >= f);
+            // Relative to the k-th: BM25 scores have no fixed scale.
+            let hit = in_truth.contains(&id)
+                || kth.is_some_and(|k| {
+                    want.len() == limit
+                        && crate::oracle::ties_at_cut(oracle, k, k.abs() * tie_epsilon)
+                });
             if hit && seen.insert(id) {
                 hits += 1;
             }
@@ -691,12 +762,22 @@ pub fn agreement(
     };
     // Relative to the oracle's score, or absolute where that is not positive:
     // the rule `check_ranking` applies to the same deltas.
-    let d = crate::differ::tolerance::Distribution::from_samples(abs, &oracles);
+    // Not the vector `max_relative`, which reads below magnitude 1 as
+    // absolute, and BM25 scores sit there.
+    use crate::score::tolerance::Distribution;
+    let rel: Vec<f64> = abs
+        .iter()
+        .zip(&oracles)
+        .map(|(d, o)| if *o > 0.0 { d / o } else { *d })
+        .collect();
+    let ones = vec![1.0; rel.len()];
+    let r = Distribution::from_samples(rel, &ones);
+    let d = Distribution::from_samples(abs, &oracles);
     out.scored_points = d.count;
     out.max_abs_delta = d.max;
-    out.max_rel_delta = d.max_relative;
+    out.max_rel_delta = r.max;
     out.p99_abs_delta = d.p99;
-    out.p99_rel_delta = d.p99_relative;
+    out.p99_rel_delta = r.p99;
     out
 }
 
@@ -721,7 +802,7 @@ impl Bm25Index {
     fn rescore<'a>(
         &'a self,
         terms: &'a [String],
-        got: &'a crate::relevance::Returned,
+        got: &'a crate::score::Returned,
         k1: f64,
         b: f64,
     ) -> impl Iterator<Item = (u32, f64, Option<f64>)> + 'a {
@@ -741,7 +822,7 @@ impl Bm25Index {
         &self,
         query: &str,
         want: &[(u32, f64)],
-        got: &crate::relevance::Returned,
+        got: &crate::score::Returned,
         k1: f64,
         b: f64,
         tie_epsilon: f64,
@@ -781,8 +862,7 @@ mod tests {
         TierOutcome {
             tier,
             engine: engine.into(),
-            pass,
-            skipped: false,
+            outcome: Outcome::of(pass),
             detail: String::new(),
         }
     }
@@ -837,7 +917,7 @@ mod tests {
         assert!(!row(&t1_failed).licenses_perf());
 
         let mut anonymous = row(&full);
-        anonymous.strawmann_commit = crate::differ::COMMIT_UNSET;
+        anonymous.strawmann_commit = crate::build::COMMIT_UNSET;
         assert!(!anonymous.licenses_perf());
     }
 
@@ -846,8 +926,10 @@ mod tests {
         let pass = [outcome("T1 score value", "strawmann", true)];
         let fail = [outcome("T1 score value", "strawmann", false)];
         let base = row(&pass).hash();
-        // The value itself: rows already published carry it.
-        assert_eq!(base, 0xc275_a308_e400_f11b);
+        // The value itself: rows already published carry it. Rows before
+        // 2026-12-14 carry 0xc275_a308_e400_f11b, from before the strings
+        // were length-prefixed (`Fnv1a::write_str`).
+        assert_eq!(base, 0x9f63_eacb_455d_fb16);
         assert_eq!(base, row(&pass).hash());
         assert_ne!(base, row(&fail).hash());
         let mut other = row(&pass);
@@ -1021,7 +1103,7 @@ mod tests {
 
     #[test]
     fn agreement_scores_every_returned_point_against_the_oracle() {
-        use crate::relevance::Returned;
+        use crate::score::Returned;
         let docs: Vec<Vec<String>> = ["a b", "a a c", "b c", "c", "d"]
             .iter()
             .map(|s| vec![(*s).to_string()])
@@ -1105,7 +1187,7 @@ mod tests {
 
     #[test]
     fn a_ranking_check_accepts_ties_reordered_and_nothing_else() {
-        use crate::relevance::Returned;
+        use crate::score::Returned;
         // Points 0 and 1 tie, point 2 scores lower.
         let docs: Vec<Vec<String>> = ["a b", "a c", "a d d d"]
             .iter()

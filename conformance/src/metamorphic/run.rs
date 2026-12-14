@@ -1,8 +1,9 @@
 //! §8.6's properties, driven against both engines by `differ`.
 
 use crate::differ;
+use crate::differ::metamorphic_tier;
 use crate::engine::{self, SearchOpts};
-use crate::report::{metamorphic_tier, query_first};
+use crate::report::query_first;
 use crate::{datasets, metamorphic, oracle};
 
 /// §8.6: "Each is asserted against strawmann alone, and the interesting ones

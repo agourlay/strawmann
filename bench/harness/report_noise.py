@@ -5,7 +5,10 @@ Moved out of `report.py`, which re-exports every name here.
 
 from __future__ import annotations
 
-import compare
+from enum import StrEnum
+
+import compare_licence
+import compare_row
 import regression
 from regression import SIGMA, noise_band
 from report_data import UPLOAD_ROWS, Run
@@ -26,12 +29,12 @@ def noise_dataset_mismatch(runs: list) -> str | None:
     before floors carried a dataset. A floor stamped with a *different* dataset
     is refused: that is not a weaker answer, it is an answer to another question.
     """
-    floor_ds = noise_meta(runs).get("dataset")
-    if not floor_ds:
+    meta = noise_meta(runs)
+    floor_ds = meta.get("dataset")
+    if not runs or not floor_ds:
         return None
-    row_ds = next(((r.meta.get("dataset") or {}).get("name") for r in runs
-                   if (r.meta.get("dataset") or {}).get("name")), None)
-    if row_ds and row_ds != floor_ds:
+    row_ds = compare_licence.floor_dataset_mismatch(meta, runs[0].label, runs[-1].label)
+    if row_ds:
         return (f"The noise floor was measured on {floor_ds} and these rows are "
                 f"{row_ds}; run-to-run spread does not carry between corpora, so "
                 f"no row here is banded.")
@@ -69,7 +72,7 @@ def noise_env_mismatch(runs: list) -> str | None:
     meta = noise_meta(runs)
     if not meta.get("rsd"):
         return None
-    if compare.env_matches(meta, runs[0].label, runs[1].label):
+    if compare_licence.env_matches(meta, runs[0].label, runs[1].label):
         return None
     return ("The noise floor was measured under another environment hash than "
             "these rows (SMT, governor, isolation: findings 46), so no row here "
@@ -97,7 +100,7 @@ def noise_engine_mismatch(runs: list) -> str | None:
         return None
     arms = meta.get("arms")
     engines = {(r.meta.get("engine_comm") or r.label) for r in runs}
-    if arms and engines.issubset(set(arms)):
+    if compare_licence.floor_covers(meta, runs[0].label, runs[1].label) is True:
         return None
     whose = f"was measured on {', '.join(arms)}" if arms else "does not say which engine it was measured on"
     return (f"The noise floor {whose} and these rows are "
@@ -192,8 +195,34 @@ def reps_of(runs) -> int | None:
 
 
 
+class VerdictKind(StrEnum):
+    """What a ratio's verdict says, so no caller matches its wording."""
+    none = "none"
+    no_floor = "no-floor"
+    clears = "clears"
+    too_noisy = "too-noisy"
+    inconclusive = "inconclusive"
+
+
+class Verdict(str):
+    """`ratio_verdict`'s sentence, carrying its `kind`. A `str` so every
+    reader of the sentence is unchanged; callers that decide on it read
+    `kind` where they matched a prefix."""
+    kind: VerdictKind
+
+    def __new__(cls, text: str, kind: VerdictKind) -> Verdict:
+        v = super().__new__(cls, text)
+        v.kind = kind
+        return v
+
+    @property
+    def undecided(self) -> bool:
+        """Inside the band, or too noisy to have one: no direction."""
+        return self.kind in (VerdictKind.inconclusive, VerdictKind.too_noisy)
+
+
 def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
-                  reps: int | None = None) -> str:
+                  reps: int | None = None) -> Verdict:
     """Whether a ratio clears the noise floor, or is indistinguishable from 1.
 
     Two engines, so the spreads add: a 3σ threshold on the ratio is
@@ -209,7 +238,7 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
     so instead of leaving a reader to treat 1.05x as a result.
     """
     if ratio is None:
-        return ""
+        return Verdict("", VerdictKind.none)
     if wid not in noise:
         # Silence here reads as "judged and fine": W4 carried "clears the ±19%
         # noise floor" while W10-ef32 carried a bare 2.11x, and nothing told a
@@ -217,7 +246,7 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
         # `noise.json` does not cover every row, and the count moves as
         # rows are added; `noise_provenance` reports the coverage of
         # *these* rows rather than a number frozen in a comment.
-        return "no noise floor measured for this row"
+        return Verdict("no noise floor measured for this row", VerdictKind.no_floor)
     band = noise_band(noise[wid], arms=2)
     # `noise_band` returns `max(3*sqrt(2)*rsd, MIN_EFFECT)`, so on a quiet row
     # the number printed is the policy minimum and not this host's measured
@@ -227,8 +256,8 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
     measured = SIGMA * (2 ** 0.5) * noise[wid]
     what = ("minimum reportable effect" if band > measured + 1e-12
             else "measured noise floor")
-    if compare.band_side(ratio, band) != 0:
-        return f"clears the ±{band * 100:.0f}% {what}"
+    if compare_row.band_side(ratio, band) != 0:
+        return Verdict(f"clears the ±{band * 100:.0f}% {what}", VerdictKind.clears)
     # A band this wide is not a verdict, it is an admission.
     #
     # "within the ±64% band: no measured difference, not a small one" is the
@@ -241,6 +270,7 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
     #
     # Past this width the honest report is that the row needs more passes.
     if band >= UNDISCRIMINATING_BAND:
-        return (f"too noisy to judge: ±{band * 100:.0f}% over {reps or '?'} passes, "
-                f"wider than any difference this row could show — needs more passes")
-    return f"inconclusive: within the ±{band * 100:.0f}% {what}"
+        return Verdict(f"too noisy to judge: ±{band * 100:.0f}% over {reps or '?'} passes, "
+                       f"wider than any difference this row could show; needs more passes",
+                       VerdictKind.too_noisy)
+    return Verdict(f"inconclusive: within the ±{band * 100:.0f}% {what}", VerdictKind.inconclusive)

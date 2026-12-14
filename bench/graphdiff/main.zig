@@ -58,6 +58,7 @@ const strawmann = @import("strawmann");
 const hnsw = strawmann.index.hnsw;
 const build_hnsw = strawmann.index.build;
 const heap = strawmann.index.heap;
+const Flat = strawmann.index.flat.Flat;
 const dist = strawmann.dist;
 const Graph = hnsw.Graph;
 const Candidate = heap.Candidate;
@@ -72,12 +73,8 @@ const empty = hnsw.empty_neighbour;
 /// Mapped rather than read, so two runs over SIFT1M share one page cache copy
 /// and the 512 MB does not land in this process's heap.
 pub const Corpus = struct {
-    dim: usize,
-    count: usize,
-    vectors: []const f32,
-    kernel: dist.Kernel,
-    map: []align(4096) const u8,
-    /// `order[node]` is the vector node `node` holds, or identity when null.
+    /// The rows. `flat.order[node]` is the vector node `node` holds, or
+    /// identity when null.
     ///
     /// The harness does not upload SIFT1M in file order: bfb sends batches over
     /// several connections and the server assigns each point the next offset as
@@ -86,7 +83,9 @@ pub const Corpus = struct {
     /// function of the *node id*: a different arrival order is a different set
     /// of upper-level nodes and a different entry point, not merely a different
     /// interleaving of the same build.
-    order: ?[]const u32 = null,
+    flat: Flat,
+    count: usize,
+    map: []align(4096) const u8,
 
     pub fn open(path: []const u8, kernel: dist.Kernel, limit: usize) !Corpus {
         const fd = std.os.linux.open(
@@ -116,10 +115,8 @@ pub const Corpus = struct {
         const n = if (limit == 0) count else @min(limit, count);
         const floats: [*]const f32 = @ptrCast(@alignCast(map.ptr + 8));
         return .{
-            .dim = dim,
+            .flat = .{ .dim = dim, .vectors = floats[0 .. n * dim], .kernel = kernel },
             .count = n,
-            .vectors = floats[0 .. n * dim],
-            .kernel = kernel,
             .map = map,
         };
     }
@@ -130,38 +127,26 @@ pub const Corpus = struct {
 
     /// The vector node `node` holds.
     pub fn vectorOf(self: *const Corpus, node: u32) u32 {
-        return if (self.order) |o| o[node] else node;
+        return self.flat.vectorOf(node);
     }
 
     pub fn row(self: *const Corpus, node: u32) []const f32 {
-        const v = self.vectorOf(node);
-        return self.vectors[@as(usize, v) * self.dim ..][0..self.dim];
+        return self.flat.row(node);
     }
 
     /// The row of a *vector*, which is what ground truth and the diff speak in.
     pub fn vectorRow(self: *const Corpus, vec: u32) []const f32 {
-        return self.vectors[@as(usize, vec) * self.dim ..][0..self.dim];
-    }
-
-    fn between(ctx: *const anyopaque, a: u32, b: u32) f32 {
-        const self: *const Corpus = @ptrCast(@alignCast(ctx));
-        return dist.similarity(self.kernel, self.row(a), self.row(b));
+        return self.flat.vectorRow(vec);
     }
 
     pub fn scorer(self: *const Corpus) build_hnsw.Scorer {
-        return .{ .ctx = @ptrCast(self), .between = between };
+        return .{ .ctx = @ptrCast(&self.flat), .between = Flat.between };
     }
 
     /// A query bound to the corpus, the shape `hnsw.Index` scores against.
-    pub const Probe = struct {
-        corpus: *const Corpus,
-        query: []const f32,
-
-        pub fn score(ctx: *const anyopaque, node: u32) f32 {
-            const self: *const Probe = @ptrCast(@alignCast(ctx));
-            return dist.similarity(self.corpus.kernel, self.query, self.corpus.row(node));
-        }
-    };
+    pub fn probe(self: *const Corpus, query: []const f32) Flat.Probe {
+        return self.flat.probe(query);
+    }
 };
 
 /// The engine's monotonic clock (`sysinfo.monotonicNs`): the builder threads
@@ -396,20 +381,20 @@ pub fn diff(
                 if (take_a) {
                     only_a += 1;
                     if (corpus) |c| {
-                        lengths.only_a_sum += dist.similarity(c.kernel, c.vectorRow(vec), c.vectorRow(sa[ia]));
+                        lengths.only_a_sum += dist.similarity(c.flat.kernel, c.vectorRow(vec), c.vectorRow(sa[ia]));
                         lengths.only_a_n += 1;
                     }
                     ia += 1;
                 } else if (take_b) {
                     only_b += 1;
                     if (corpus) |c| {
-                        lengths.only_b_sum += dist.similarity(c.kernel, c.vectorRow(vec), c.vectorRow(sb[ib]));
+                        lengths.only_b_sum += dist.similarity(c.flat.kernel, c.vectorRow(vec), c.vectorRow(sb[ib]));
                         lengths.only_b_n += 1;
                     }
                     ib += 1;
                 } else {
                     if (corpus) |c| {
-                        lengths.common_sum += dist.similarity(c.kernel, c.vectorRow(vec), c.vectorRow(sa[ia]));
+                        lengths.common_sum += dist.similarity(c.flat.kernel, c.vectorRow(vec), c.vectorRow(sa[ia]));
                         lengths.common_n += 1;
                     }
                     ia += 1;
@@ -451,12 +436,8 @@ pub fn diff(
 
 /// Exact top-`k` for one query, by scanning every point.
 fn bruteTop(c: *const Corpus, q: []const f32, k: usize, scratch: []Candidate, out: []u32) void {
-    var top = heap.TopK.init(scratch, k);
-    for (0..c.count) |i| {
-        const id: u32 = @intCast(i);
-        _ = top.push(.{ .id = id, .score = dist.similarity(c.kernel, q, c.row(id)) });
-    }
-    for (0..k) |i| out[i] = if (i < top.len) top.items[i].id else empty;
+    const top = c.flat.bruteTop(c.count, q, scratch[0..k]);
+    for (0..k) |i| out[i] = if (i < top.len) top[i].id else empty;
 }
 
 /// Ground truth for the first `nq` queries, computed in parallel.
@@ -519,7 +500,7 @@ pub fn recall(
 
     var hits: u64 = 0;
     for (0..nq) |qi| {
-        var probe = Corpus.Probe{ .corpus = c, .query = queries.row(@intCast(qi)) };
+        var probe = c.probe(queries.row(@intCast(qi)));
         const index = hnsw.Index{ .graph = g, .scorer = hnsw.Scorer.of(&probe) };
         var top = heap.TopK.init(out, k);
         index.search(ef, &scratch, &top);
@@ -573,7 +554,7 @@ pub fn oracleHits(
     defer alloc.free(out);
     for (0..nq) |qi| {
         const want = gt[qi * k ..][0..k];
-        var probe = Corpus.Probe{ .corpus = c, .query = queries.row(@intCast(qi)) };
+        var probe = c.probe(queries.row(@intCast(qi)));
         const index = hnsw.Index{ .graph = g, .scorer = hnsw.Scorer.of(&probe) };
         var top = heap.TopK.init(out, k);
         const entry = if (inv) |iv| iv[want[0]] else want[0];
@@ -978,7 +959,7 @@ pub fn main(init: std.process.Init) !void {
     const threads = if (args.threads != 0) args.threads else std.Thread.getCpuCount() catch 1;
 
     try w.print("corpus   {s}\n", .{args.vectors});
-    try w.print("points   {d} x {d}, {s}\n", .{ corpus.count, corpus.dim, @tagName(args.kernel) });
+    try w.print("points   {d} x {d}, {s}\n", .{ corpus.count, corpus.flat.dim, @tagName(args.kernel) });
     if (args.shuffle != 0) try w.print("arrival  reordered in batches of {d} " ++
         "(the harness uploads with -b 100 -t 8 -p 8)\n", .{args.shuffle});
     try w.print("params   m={d} ef_construct={d} seed=0x{x} threads={d}{s}{s}{s}\n", .{
@@ -994,7 +975,7 @@ pub fn main(init: std.process.Init) !void {
     var nq: usize = 0;
     if (args.queries.len != 0) {
         queries = try Corpus.open(args.queries, args.kernel, 0);
-        if (queries.?.dim != corpus.dim) return error.QueryDimMismatch;
+        if (queries.?.flat.dim != corpus.flat.dim) return error.QueryDimMismatch;
         nq = @min(args.nq, queries.?.count);
         try w.print("queries  {d} of {d}, recall@{d}\n", .{ nq, queries.?.count, args.k });
         try w.flush();
@@ -1022,7 +1003,7 @@ pub fn main(init: std.process.Init) !void {
         }
         // The builder and the recall pass below both read rows through it; the
         // ground truth above was computed in file order and stays that way.
-        corpus.order = order;
+        corpus.flat.order = order;
 
         const g = try alloc.create(Graph);
         g.* = try Graph.init(alloc, hnsw.Params.fromM(args.m, args.ef_construct, args.seedOf(i)), corpus.count);
@@ -1070,7 +1051,7 @@ pub fn main(init: std.process.Init) !void {
         try w.print("\n", .{});
         try w.flush();
     }
-    corpus.order = null; // everything below is in vector space
+    corpus.flat.order = null; // everything below is in vector space
     defer for (builds) |b| {
         b.graph.deinit();
         alloc.destroy(b.graph);
@@ -1351,4 +1332,18 @@ test "two builds that lose the same queries overlap fully, disjoint ones not at 
     try testing.expectEqual(@as(f64, 1), worseOverlap(&best, &a, &a));
     const b = [_]u8{ 10, 9, 10, 9 };
     try testing.expectEqual(@as(f64, 0), worseOverlap(&best, &a, &b));
+}
+
+test "ground truth lists each query's neighbours nearest first, so --oracle-entry starts at the nearest" {
+    // Points on a line at 0, 1, ..., 9; the query at 6.2 is nearest 6, then 7
+    // and 5. `oracleHits` seeds from `want[0]`: the heap root it was before,
+    // the k-th nearest, is not the answer its doc promises to start from.
+    var v: [10]f32 = undefined;
+    for (&v, 0..) |*x, i| x.* = @floatFromInt(i);
+    const c = Corpus{ .flat = .{ .dim = 1, .vectors = &v, .kernel = .euclid }, .count = 10, .map = undefined };
+    var qv = [_]f32{6.2};
+    const q = Corpus{ .flat = .{ .dim = 1, .vectors = &qv, .kernel = .euclid }, .count = 1, .map = undefined };
+    const gt = try groundTruth(testing.allocator, &c, &q, 1, 3, 0);
+    defer testing.allocator.free(gt);
+    try testing.expectEqualSlices(u32, &.{ 6, 7, 5 }, gt);
 }

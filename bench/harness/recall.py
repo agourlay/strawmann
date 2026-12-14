@@ -51,33 +51,11 @@ from typing import NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import paths
 import regression
+from identity import COLLECTIONS
 
 ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
 CONF = ROOT / "conformance"
 
-#: The collections §4's search rows actually query, and what each one is.
-#: `bench2` is the fp32 collection W3/W4/W5/W9/W10 use; the rest are §6.7's
-#: encodings, built by their own upload rows.
-COLLECTIONS = {
-    "bench2": "fp32",
-    "bench6": "SQ8 scalar quantization",
-    "bench7": "binary quantization",
-    "bench7b2": "binary quantization, 2 bits",
-    "bench7b15": "binary quantization, 1.5 bits",
-    "bench14t1": "TurboQuant, 1 bit",
-    "bench14t15": "TurboQuant, 1.5 bits",
-    "bench14t2": "TurboQuant, 2 bits",
-    "bench14t4": "TurboQuant, 4 bits",
-    "bench8": "product quantization x16",
-    # Swept once per grade rather than once: W12's rows differ only in
-    # selectivity (`FILTER_GRADES`), and each grade needs its own restricted
-    # ground truth. Absent from this map until 2026-09-08, which is why W12
-    # was the row §8 refused for having a qps and no recall.
-    "bench12": "fp32 with keyword payloads (filtered)",
-    # Swept in its own phase, after W16's rows (`workloads.isolated_groups`),
-    # against the dataset's own filtered tests rather than our ground truth.
-    "bench16": "fp32 with the dataset's own payload, each query under its own condition",
-}
 
 #: The `ef` values W10 sweeps, plus the 128 every other search row pins. A
 #: sweep speaks for a row only at an `ef` the row searched, so this list is the
@@ -175,7 +153,7 @@ def recall_path(label: str, dataset: str, collection: str,
     not measure.
 
     `limit` is not cosmetic — the engines search at `max(ef, limit)` (Qdrant's
-    `graph_layers.rs`, our `handlers.effectiveEf`), so a sweep at `limit 100`
+    `graph_layers.rs`, our `plan.effectiveEf`), so a sweep at `limit 100`
     and nominal `ef=32` searched at 100 and its `recall_at_10` is recall at
     ef=100. A standard `fullrun` never collides, since §4 gives each collection
     one parameter set; repeating a sweep at a second setting does.
@@ -634,7 +612,7 @@ def usable_ef(ef: list[int], limit: int) -> EfSplit:
     """`ef` values that mean what they say at `limit`, and the ones that don't.
 
     Both engines resolve a query's traversal width as `max(ef, limit)` —
-    Qdrant in `graph_layers.rs`, strawmANN in `handlers.effectiveEf`, written
+    Qdrant in `graph_layers.rs`, strawmANN in `plan.effectiveEf`, written
     against that source. So at `limit 100` a nominal `ef=32` searches at 100,
     and a sweep that recorded it as `ef=32` would be publishing a point that
     was never measured: same width as ef=64, same width as ef=100, three rows

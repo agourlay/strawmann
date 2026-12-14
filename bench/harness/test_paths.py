@@ -825,6 +825,29 @@ class KernelAlignTests(unittest.TestCase):
         self.assertEqual(self.check.missing_canary_rules(warned), ["unused-decls"])
         self.assertEqual(self.check.missing_canary_rules("not json\n"), list(rules))
 
+    def test_every_internal_flag_a_step_passes_is_dispatched(self):
+        """The dispatch was an eight-branch if-chain beside eight hidden flags,
+        kept in step by hand; the flags now come from the one table."""
+        checks = self.check.internal_checks()
+        me = str(HERE.parents[1] / "scripts/check.py")
+        used = {a[2:] for s in self.check.steps() if me in s.argv
+                for a in s.argv if a.startswith("--")}
+        self.assertTrue(used)
+        self.assertLessEqual(used, set(checks))
+        called = []
+        with mock.patch.object(self.check, "internal_checks",
+                               return_value={k: (lambda k=k: called.append(k) or 7)
+                                             for k in checks}), \
+                mock.patch.object(sys, "argv", ["check.py", "--check-ci"]):
+            self.assertEqual(self.check.main(), 7)
+        self.assertEqual(called, ["check-ci"])
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["check.py", "--help"]), \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            self.check.main()
+        self.assertIn("label matches REGEX", out.getvalue())
+        self.assertNotIn("--check-ci", out.getvalue())
+
     def test_a_step_whose_tool_is_missing_fails_and_the_gate_goes_on(self):
         """`subprocess.run` raised FileNotFoundError on a host without zig,
         crashing the gate so the steps after it went unrun and unreported."""

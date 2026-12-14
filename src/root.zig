@@ -10,6 +10,7 @@
 const std = @import("std");
 
 pub const lock = @import("lock.zig");
+pub const wire = @import("wire.zig");
 pub const dist = @import("dist/dist.zig");
 pub const sysinfo = @import("sysinfo.zig");
 pub const proto = @import("proto/proto.zig");
@@ -27,6 +28,7 @@ test {
     // omission rather than a silently untested module.
     std.testing.refAllDecls(@This());
     _ = lock;
+    _ = wire;
     _ = dist;
     _ = proto;
     _ = net;

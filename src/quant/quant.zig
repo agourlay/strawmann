@@ -5,13 +5,13 @@
 //! | `scalar` | int8, global quantile bounds (bfb uses 0.99) | VNNI `vpdpbusd` where available | symmetric and asymmetric, both measured |
 //! | `binary` | 1 bit/dim, sign-based | XOR + `@popCount` | fastest; needs oversampling + rescore |
 //! | `product-x{4,8,16,32,64}` | PQ, 8 bit/subquantizer | LUT ADC | k-means codebooks trained on a sample |
+//! | `turbo` | TurboQuant, 1 to 4 bit/dim, rotated | asymmetric, float query | Qdrant's `TurboQuantization { bits }` (`turbo.zig`) |
 //! | PQ4 / FastScan | 4 bit, `vpshufb` LUT | in-register lookup | stretch goal; not built (removed in 647e683) |
 //!
-//! §6.7 also fixes two behaviours that are not about accuracy at all:
-//!
-//!   "Match bfb's flags, minus the Qdrant-proprietary `turbo*` variants (return
-//!    a clear error; document the exclusion so nobody accidentally compares
-//!    against them)."
+//! §6.7 excluded the `turbo*` variants as Qdrant-proprietary; Qdrant 1.19
+//! ships TurboQuant in its collection API, so `turbo.zig` now matches it
+//! rather than refusing it. §6.7 also fixes a behaviour that is not about
+//! accuracy at all:
 //!
 //!   "`always_ram` is always true for us. `--quantization-in-ram false` is
 //!    accepted and ignored, loudly."

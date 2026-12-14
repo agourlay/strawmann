@@ -20,7 +20,7 @@ const search = collection.search;
 const bruteForce = collection.bruteForce;
 const quantized = @import("quantized.zig");
 const quant_mod = @import("../quant/quant.zig");
-const heap = @import("../index/heap.zig");
+const heap = @import("../heap.zig");
 const hnsw = @import("../index/hnsw.zig");
 const tu = @import("../testing_util.zig");
 const Candidate = heap.Candidate;
@@ -89,6 +89,15 @@ pub const RescorePrefetch = enum {
     first,
     /// The whole next row: stage 2 reads every row it asks for in full.
     whole,
+
+    /// The probe's prefetch call and how many candidates ahead it runs.
+    fn plan(self: RescorePrefetch) struct { call: ?*const fn (*const anyopaque, u32) void, distance: usize } {
+        return switch (self) {
+            .off => .{ .call = null, .distance = 0 },
+            .first => .{ .call = collection.Probe.prefetch, .distance = 4 },
+            .whole => .{ .call = collection.Probe.prefetchWhole, .distance = 1 },
+        };
+    }
 };
 
 /// Two-stage search: traverse with the quantized representation, then rescore.
@@ -233,8 +242,8 @@ pub fn searchQuantized(
     // cost recall@10 at ef=256 0.072.
     //
     // In production it holds because `Workspace.max_limit` and `max_ef`
-    // (handlers.zig) are equal. They are two independent constants, so raising
-    // `max_limit` alone would trip this — which is the point of asserting it
+    // (api/workspace.zig) are equal. They are two independent constants, so raising
+    // `max_limit` alone would trip this, which is the point of asserting it
     // here rather than trusting the coincidence.
     //
     // What this pool is and is not evidence for: decisions.md §5 keeps the
@@ -299,27 +308,19 @@ pub fn searchQuantized(
     // difference between rescoring and reading a f16 row as if it were f32.
     var probe_buf: [collection.Probe.max_buffer]u8 align(collection.Probe.buffer_align) = undefined;
     const probe = collection.Probe.init(coll, query, &probe_buf);
+    const prefetch = qp.rescore_prefetch.plan();
     const rescorer = quant_mod.binary.Rescorer{
-        .encoding = .fp32,
         .ctx = @ptrCast(&probe),
-        .prefetch = switch (qp.rescore_prefetch) {
-            .off => null,
-            .first => collection.Probe.prefetch,
-            .whole => collection.Probe.prefetchWhole,
-        },
-        .prefetch_distance = switch (qp.rescore_prefetch) {
-            .off => 0,
-            .first => 4,
-            .whole => 1,
-        },
+        .prefetch = prefetch.call,
+        .prefetch_distance = prefetch.distance,
         .score = struct {
-            fn f(ctx: *const anyopaque, _: []const f32, node: u32) f32 {
+            fn f(ctx: *const anyopaque, node: u32) f32 {
                 const pr: *const collection.Probe = @ptrCast(@alignCast(ctx));
                 return pr.scoreNode(node);
             }
         }.f,
     };
-    const final = rescorer.run(query, qscratch.candidates[0..n], limit, qscratch.rescored);
+    const final = rescorer.run(qscratch.candidates[0..n], limit, qscratch.rescored);
 
     out.reset(limit);
     for (final) |f| out.push(.{ .id = f.id, .score = f.score });
@@ -892,8 +893,8 @@ test "rebuilds racing overwrites and searches never touch a freed store, and end
     }
     // Nothing is left mid-flight: the log is closed and empty, and whatever
     // was retired under a reader is reclaimable now that none is running.
-    try testing.expect(!c.overwrite_log_active);
-    try testing.expectEqual(@as(usize, 0), c.overwrite_log.count());
+    try testing.expect(!c.overwrite_log.active);
+    try testing.expectEqual(@as(usize, 0), c.overwrite_log.rows.count());
     _ = collection.reclaimRetired(&c);
     try testing.expectEqual(@as(usize, 0), c.retired_quant.items.len);
     try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);

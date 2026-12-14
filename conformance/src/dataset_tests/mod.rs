@@ -28,8 +28,8 @@ use serde_json::Value;
 use std::io::BufRead;
 use std::path::Path;
 
-use crate::differ::tolerance::Epsilon;
 use crate::oracle::{self, GroundTruth, Metric, Neighbour};
+use crate::score::tolerance::Epsilon;
 
 /// The `condition` a dataset-tests truth and sweep carry. Each query has its
 /// own condition, so no single one names the sweep; this names where they
@@ -631,7 +631,7 @@ fn judge(
         if our_ids.contains(&id) {
             continue;
         }
-        if kth.is_finite() && (s - kth).abs() <= tol {
+        if oracle::ties_at_cut(s, kth, tol) {
             ties += 1;
         } else {
             extra.push((id, s));
@@ -662,13 +662,23 @@ fn judge(
 }
 
 /// `payloads.jsonl`, one object per row in row order (§4.3: id = row index).
+/// Blank lines may only end the file: one between rows was skipped, and every
+/// row after it took the id of the row before.
 pub fn read_payloads(path: &Path) -> anyhow::Result<Vec<Value>> {
     let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut out = Vec::new();
+    let mut blank: Option<usize> = None;
     for (i, line) in std::io::BufReader::new(f).lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
+            blank.get_or_insert(i + 1);
             continue;
+        }
+        if let Some(b) = blank {
+            anyhow::bail!(
+                "{}:{b}: a blank line between rows would shift every later row's id",
+                path.display()
+            );
         }
         out.push(
             serde_json::from_str(&line)
@@ -682,15 +692,34 @@ pub fn read_payloads(path: &Path) -> anyhow::Result<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::oracle::Judgement;
-    use crate::relevance::{Returned, evaluate};
+    use crate::relevance::evaluate;
+    use crate::score::Returned;
     use serde_json::json;
 
     fn parse(v: Value) -> Result<Option<Conditions>, String> {
         parse_conditions(Some(&v))
     }
 
+    #[test]
+    fn payloads_refuse_a_blank_line_between_rows() {
+        let dir = std::env::temp_dir().join(format!("payloads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("payloads.jsonl");
+        std::fs::write(&p, "{\"a\":0}\n{\"a\":1}\n\n").unwrap();
+        assert_eq!(read_payloads(&p).unwrap().len(), 2);
+        std::fs::write(&p, "{\"a\":0}\n\n{\"a\":1}\n").unwrap();
+        let e = read_payloads(&p).unwrap_err().to_string();
+        assert!(
+            e.ends_with(
+                "payloads.jsonl:2: a blank line between rows would shift every later row's id"
+            ),
+            "{e}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn eps() -> Epsilon {
-        crate::differ::tolerance::default_epsilon(Metric::Cosine, 2).0
+        crate::score::tolerance::default_epsilon(Metric::Cosine, 2).0
     }
 
     #[test]

@@ -38,6 +38,7 @@ import ab_common
 import fullrun
 from ab_common import COMMON, stop_perf
 
+import engines
 import procstat
 import workloads
 
@@ -81,7 +82,7 @@ def w9_row(arm: str, batch: int, queries: int) -> workloads.Workload:
 
 
 def strawmann_pid() -> int | None:
-    """The engine itself: `start_strawmann` may return the `systemd-run`
+    """The engine itself: `StrawmannNative.proc` may be the `systemd-run`
     that scopes it, whose pid is not the one to profile."""
     found = [pid for pid, comm in procstat.engine_processes() if comm.startswith("strawmann")]
     return found[0] if len(found) == 1 else None
@@ -99,13 +100,11 @@ def summarise(rows: list[dict], corpus_bytes: int) -> list[dict]:
     once. Above the measured bus, the scans are sharing lines; at it, they
     are not.
     """
-    by_arm: dict[str, list[dict]] = {}
-    for r in rows:
-        by_arm.setdefault(r["arm"], []).append(r)
+    by_arm = ab_common.measured_by(rows, lambda r: r["arm"])
     _median, _ratio = ab_common.median_of, ab_common.ratio
     out = []
     for arm, _, batch in ARMS:
-        got = [r for r in by_arm.get(arm, []) if r.get("qps")]
+        got = by_arm.get(arm, [])
         if not got:
             continue
         out.append({
@@ -118,7 +117,7 @@ def summarise(rows: list[dict], corpus_bytes: int) -> list[dict]:
             "dram_mb_per_q": _median(got, lambda r: (v / 1e6 if (v := _ratio(
                 r, "dram_bytes", "n_queries")) is not None else None)),
             "implied_gbs": _median(got, lambda r: r["qps"] * corpus_bytes / 1e9),
-            "foreign": sorted({r["foreign"] for r in got if r.get("foreign")}),
+            "foreign": ab_common.foreign_of(got),
         })
     return out
 
@@ -127,9 +126,8 @@ def table_text(summary: list[dict], bus: str) -> str:
     lines = [f"bus (strawmann --probe): {bus}",
              (f"{'arm':<8} {'reps':>4} {'q/s':>8} {'spread':>7} {'cores':>6} "
              f"{'Mcyc/q':>8} {'IPC':>5} {'DRAM MB/q':>10} {'implied GB/s':>13}  foreign")]
+    f = ab_common.cell
     for s in summary:
-        def f(v, fmt):
-            return format(v, fmt) if v is not None else "-"
         lines.append(
             f"{s['arm']:<8} {s['reps']:>4} {f(s['qps'], '8.2f')} {f(s['qps_spread'], '7.2f')} "
             f"{f(s['cores'], '6.2f')} {f(s['cycles_per_q'] and s['cycles_per_q'] / 1e6, '8.0f')} "
@@ -138,8 +136,10 @@ def table_text(summary: list[dict], bus: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def measure(w: workloads.Workload, uri: str, label: str, arm: str, rep: int) -> dict:
-    results = fullrun.RESULTS / label
+def measure(w: workloads.Workload, uri: str, out: Path, arm: str, rep: int) -> dict:
+    """One rep of one arm, written under the A/B's own directory `out`, as
+    `commit_ab` writes its rows, rather than beside it in `bench/results`."""
+    results = out / f"{arm}-r{rep}"
     # No warm-up: at 1,000 queries it is as long as the row itself, and a
     # full-arena scan has nothing to warm that the row's own start does not.
     row = ab_common.run_row(w, uri, results, warmup=False)
@@ -150,9 +150,8 @@ def measure(w: workloads.Workload, uri: str, label: str, arm: str, rep: int) -> 
     return row
 
 
-def profile(w: workloads.Workload, uri: str, label: str) -> None:
+def profile(w: workloads.Workload, uri: str, results: Path) -> None:
     """One more stream7 pass under `perf record`, and its report beside it."""
-    results = fullrun.RESULTS / label
     results.mkdir(parents=True, exist_ok=True)
     data = results / "perf.data"
     pid = strawmann_pid()
@@ -161,7 +160,7 @@ def profile(w: workloads.Workload, uri: str, label: str) -> None:
         return
     rec = subprocess.Popen(perf_record_argv(pid, data))
     try:
-        workloads.run_one(w, uri, results, COMMON)
+        workloads.run_one(workloads.RowRequest(w, uri, results, COMMON))
     finally:
         stop_perf(rec, 120)
     rep = subprocess.run(["perf", "report", "-i", str(data), "--stdio", "--no-children",
@@ -179,7 +178,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--server-cpus", required=True)
     ap.add_argument("--client-cpus", required=True)
     ap.add_argument("--dataset", default="dbpedia-openai-1m")
-    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--reps", type=int, default=ab_common.AB_REPS)
     ap.add_argument("--queries", type=int, default=1000)
     ap.add_argument("--tag", default=f"w9ab-{time.strftime('%m%d')}")
     args = ap.parse_args(argv[1:])
@@ -221,26 +220,24 @@ def run_sessions(args, out: Path, rows: list[dict]) -> int:
     uri = f"http://localhost:{PORT}"
     for workers, runs in plan(args.reps):
         print(f"\n=== {workers} workers: {', '.join(f'{a} rep {r}' for a, r in runs)}", flush=True)
-        fullrun.wipe_strawmann_storage()
+        engines.wipe_strawmann_storage()
         log = out / f"server-{workers}w.log"
         upload_dir = out / f"upload-{workers}w"
         upload_dir.mkdir(parents=True, exist_ok=True)
 
-        def start(workers=workers, log=log):
-            return fullrun.start_strawmann(args.server_cpus, PORT, log, workers,
-                                           workloads.required_capacity())
+        engine = engines.StrawmannNative.published(args.server_cpus, PORT, log, workers,
+                                                   workloads.required_capacity())
 
         def body(workers=workers, runs=runs):
             for arm, rep in runs:
                 fullrun.settle(f"{arm} rep {rep}")
                 rows.append(measure(w9_row(arm, batch_of[arm], args.queries), uri,
-                                    f"{args.tag}-{arm}-r{rep}", arm, rep))
+                                    out, arm, rep))
             if workers == 7:
                 fullrun.settle("the profile")
-                profile(w9_row("profile", 1, args.queries), uri, f"{args.tag}-stream7-profile")
+                profile(w9_row("profile", 1, args.queries), uri, out / "stream7-profile")
 
-        if ab_common.session(start, fullrun.stop_strawmann, workloads.by_id()["W2"], uri,
-                             upload_dir, body):
+        if ab_common.session(engine, workloads.by_id()["W2"], uri, upload_dir, body):
             return 1
     return 0
 

@@ -28,6 +28,7 @@ import ab_common
 import commit_ab
 import fullrun
 
+import engines
 import procstat
 import workloads
 
@@ -96,13 +97,13 @@ def main(argv: list[str]) -> int:
     out = fullrun.RESULTS / args.tag
     out.mkdir(parents=True, exist_ok=True)
     log = out / "server.log"
-    workers = max(1, fullrun.cpu_count(args.server_cpus) - 1)
+    workers = fullrun.provenance.workers_for(args.server_cpus)
     uri = f"http://localhost:{PORT}"
     rows: list[dict] = []
 
-    def start():
-        return fullrun.start_strawmann(args.server_cpus, PORT, log, workers,
-                                       workloads.required_capacity(), binary=args.binary)
+    engine = engines.StrawmannNative.published(args.server_cpus, PORT, log, workers,
+                                               workloads.required_capacity(),
+                                               binary=args.binary)
 
     def body():
         if (cg := engine_cgroup()) is None:
@@ -120,11 +121,9 @@ def main(argv: list[str]) -> int:
                     rows.append(row)
         return 0
 
-    def stop(engine):
-        fullrun.stop_strawmann(engine)
-        commit_ab.write_summary(out, rows, ["resident", "reread"])
-
-    return ab_common.session(start, stop, table["W2"], uri, out, body)
+    return ab_common.session(engine, table["W2"], uri, out, body,
+                             after=lambda: commit_ab.write_summary(out, rows,
+                                                                   ["resident", "reread"]))
 
 
 if __name__ == "__main__":

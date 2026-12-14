@@ -46,6 +46,21 @@ def load_pct() -> int:
     return int(load_per_core_pct())
 
 
+def poll(ready, timeout_s: float, every_s: float, waiting=None) -> tuple[bool, float]:
+    """Ask `ready()` every `every_s` seconds until it says yes, for at most
+    `timeout_s`. `waiting()` runs before each sleep. Returns whether it did,
+    and the seconds that took. The one settle loop: `wait_quiet` and the
+    per-row retries each had a copy."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        if ready():
+            return True, time.monotonic() - t0
+        if waiting is not None:
+            waiting()
+        time.sleep(every_s)
+    return False, time.monotonic() - t0
+
+
 def wait_quiet(limit_pct: float = setup.LOAD_PER_CORE_MAX_PCT, cap_s: int = 300) -> int:
     """§7.1: do not start a timed row on a busy machine.
 
@@ -54,31 +69,26 @@ def wait_quiet(limit_pct: float = setup.LOAD_PER_CORE_MAX_PCT, cap_s: int = 300)
     most `cap_s`, and returns the seconds waited.
     """
     cores = os.cpu_count() or 1
-    waited = 0
-    while waited < cap_s:
-        if read_load1() / cores * 100 <= limit_pct:
-            return waited
-        time.sleep(15)
-        waited += 15
-    return waited
+    _, waited = poll(lambda: read_load1() / cores * 100 <= limit_pct, cap_s, 15)
+    return int(waited)
 
 
 #: Processes that are *supposed* to be running during a measurement, matched by
 #: prefix because Linux truncates `comm` to 15 characters: the ISA arms appear as
 #: `strawmann-avx5` and `strawmann-base`, so exact matching flagged every ISA
 #: sweep row as contaminated by its own engine.
-_OURS = setup._OURS
+_OURS = setup.OURS
 
 
 #: `setup`'s scripts, plus the reference-rate calibration `perfstat` runs,
 #: which is a bare `python3 -c` and therefore foreign by `setup`'s rule.
-_OUR_SCRIPTS = (*setup._OUR_SCRIPTS, perfstat.CALIBRATION_TAG)
-_OUR_SCRIPT_NAMES = setup._OUR_SCRIPT_NAMES
+_OUR_SCRIPTS = (*setup.OUR_SCRIPTS, perfstat.CALIBRATION_TAG)
+_OUR_SCRIPT_NAMES = setup.OUR_SCRIPT_NAMES
 
 
 def _is_ours(cmdline: str) -> bool:
-    """`setup._is_ours`, which also knows the calibration run."""
-    return setup._is_ours(cmdline, _OUR_SCRIPTS)
+    """`setup.is_ours`, which also knows the calibration run."""
+    return setup.is_ours(cmdline, _OUR_SCRIPTS)
 
 
 
@@ -125,7 +135,7 @@ class CpuSample:
     """Every process's CPU seconds so far, and the machine's, at one instant."""
     t: float
     #: pid -> (user+system seconds, command line), with the process's start
-    #: ticks third when they were read (`setup._cpu_before`). Kernel threads
+    #: ticks third when they were read (`setup.cpu_before`). Kernel threads
     #: carry their `comm` in place of a command line.
     procs: dict[int, tuple]
     #: Non-idle seconds summed over all cores from `/proc/stat`, or None.
@@ -176,7 +186,7 @@ def cpu_sample() -> CpuSample:
         if not cmd:
             kernel.add(pid)
             cmd = st[st.find("(") + 1:st.rfind(")")]
-        cpu, start = parsed["cpu_user_s"] + parsed["cpu_system_s"], setup._start_ticks(st)
+        cpu, start = parsed["cpu_user_s"] + parsed["cpu_system_s"], setup.start_ticks(st)
         procs[pid] = (cpu, cmd) if start is None else (cpu, cmd, start)
     ru = resource.getrusage(resource.RUSAGE_CHILDREN)
     return CpuSample(time.monotonic(), procs, _system_busy_s(), frozenset(kernel),
@@ -222,7 +232,7 @@ def foreign_between(before: CpuSample, after: CpuSample,
         cpu1, cmd = cur[0], cur[1]
         # A reused pid's earlier time was someone else's; a process that
         # re-executed in place keeps its own.
-        cpu0 = setup._cpu_before(before.procs.get(pid), cur)
+        cpu0 = setup.cpu_before(before.procs.get(pid), cur)
         d = max(0.0, cpu1 - cpu0)
         if pid in after.kernel or _is_ours(cmd):
             accounted += d

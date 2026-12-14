@@ -70,13 +70,15 @@ under the old floor and needs **5.3%** under this one, and W4 went from 13.2% to
 2.0%. A contaminated floor is not a conservative floor; it hides real
 differences behind a threshold that was never about noise.
 
-Reproduce it with `bench/harness/noisefloor.sh`, which is where the sequence
-lives now. Two things in that script are load-bearing and were each learned by
-getting them wrong. It **settles before every pass**, because `workloads.py`
+It was reproduced with `bench/harness/noisefloor.sh`, since retired: it
+predated placement and the engine scopes, and every label now folds its own
+floor from its `fullrun.py --reps 3` passes (below). Two things in that script
+were load-bearing, were each learned by getting them wrong, and `fullrun.py`
+keeps both. It **settled before every pass**, because `workloads.py`
 runs the gate at the *start* of an invocation and `load1` is a one-minute
 average, so a pass launched straight after a 1M-point upload reads that upload's
 load and stamps `FAIL`, the measurement's own load, with no foreign process to
-blame. And it **aborts the moment a repetition fails the gate**, rather than
+blame. And it **aborted the moment a repetition failed the gate**, rather than
 completing all six and discovering it at the end.
 
 `bench/harness/regression.py` consumes this and renders a verdict per row. It
@@ -174,11 +176,11 @@ of arms that disagree about it.
 That figure is provisional and reads as an upper bound. The passes ran
 `off`-then-`on` in every pair rather than alternating, so any drift within a
 pair is charged to the sidecar; two of the eight rows were discarded for
-foreign load, and the host was compiling throughout. `bench/harness/perf-overhead.sh`
-is the same measurement done properly, ABBA ordering, a settle before every
-pass, contaminated rows discarded rather than averaged, and a refusal to state
-a figure at all when fewer than two clean pairs survive. It wants a quiet host,
-which is what §7.1 defines.
+foreign load, and the host was compiling throughout. `perf-overhead.sh` was
+the same measurement done properly (ABBA ordering, a settle before every pass,
+contaminated rows discarded) and is retired with `noisefloor.sh`: it drove an
+engine without the placement and scopes every run now has. A pair measured
+with `fullrun.py --perf` against one without is that comparison today.
 
 **Known deviations from §7.** §7.1's warm-up phase is implemented: every
 measured search row is preceded by a discarded pass of `WARMUP_N` (2000)

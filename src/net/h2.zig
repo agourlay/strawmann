@@ -419,12 +419,9 @@ pub const Connection = struct {
         return null;
     }
 
+    /// A slot for a new stream `id`. Its one caller, `headersTarget`, has
+    /// already looked `id` up: a stream id in use reuses its slot there.
     pub fn openStream(self: *Connection, id: u31) Error!usize {
-        // A stream id already in use must reuse its slot. The ordinary gRPC
-        // request-with-trailers shape (HEADERS, DATA, HEADERS+END_STREAM)
-        // otherwise allocates a second slot for the same id on the trailing
-        // HEADERS and leaks it for the life of the connection.
-        if (self.findStream(id)) |existing| return existing;
         if (self.goaway_received) return Error.RefusedStream;
 
         // Bounded by `usable_streams`, not by the array length: a slot without
@@ -1778,9 +1775,9 @@ test "a repeated stream id reuses its slot rather than leaking a new one" {
     defer tc.deinit();
     const c = &tc.c;
 
-    const a = try c.openStream(7);
-    const b = try c.openStream(7);
-    try testing.expectEqual(a, b);
+    const a = try c.headersTarget(7);
+    const b = try c.headersTarget(7);
+    try testing.expectEqual(a.stream, b.stream);
 
     var live: usize = 0;
     for (c.streams[0..c.usable_streams]) |s| {

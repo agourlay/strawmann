@@ -21,15 +21,10 @@
 
 pub mod run;
 
-use crate::differ::tolerance::Epsilon;
 use crate::oracle::{GroundTruth, Judgement, Rescorer};
+use crate::score::tolerance::Epsilon;
 
-/// One query's returned results, as they came off the wire.
-#[derive(Clone, Debug)]
-pub struct Returned {
-    pub ids: Vec<u32>,
-    pub scores: Vec<f64>,
-}
+pub use crate::score::Returned;
 
 /// A 95% confidence interval on a recall.
 ///
@@ -42,7 +37,7 @@ pub struct Returned {
 ///
 /// Not the wire format: the recall JSON carries `recall_at_10_ci95_low` and
 /// `..._high` from an explicit struct in `main`, so this is an in-memory type.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Ci95 {
     pub low: f64,
     pub high: f64,
@@ -65,7 +60,7 @@ impl Ci95 {
 }
 
 /// §4.4's geometric metrics for one run.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Geometric {
     pub queries: usize,
     pub recall_at_1: f64,
@@ -537,7 +532,7 @@ pub fn mrr(qrels: &[Qrel], query: usize, returned: &[u32], k: usize) -> f64 {
     0.0
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Semantic {
     pub queries: usize,
     pub ndcg_at_10: f64,
@@ -588,7 +583,7 @@ pub fn validate_condition(
         (Some(a), Some(t)) if a != t => {
             return Err(format!(
                 "this sweep filters on `{a}` and the ground truth is restricted to \
-                 `{t}` — the two are different questions (W12 point 3)"
+                 `{t}`: the two are different questions (W12 point 3)"
             ));
         }
         (Some(a), None) => {

@@ -1,7 +1,6 @@
 //! `dataset-truth-check`: a bundle's shipped filtered neighbours against
 //! our own fp64 top-k (findings 55).
 
-use crate::common::parse_metric;
 use crate::{dataset_tests, datasets, differ, oracle};
 use std::path::PathBuf;
 
@@ -13,12 +12,12 @@ pub struct DatasetTruthCheckRun {
     /// Check the first N tests only.
     #[arg(long)]
     pub limit_queries: Option<usize>,
-    #[arg(long, default_value = "cosine")]
-    pub metric: String,
+    #[arg(long, value_enum, default_value_t = oracle::Metric::Cosine)]
+    pub metric: oracle::Metric,
 }
 
 pub fn run_dataset_truth_check(a: DatasetTruthCheckRun) -> anyhow::Result<()> {
-    let m = parse_metric(&a.metric)?;
+    let m = a.metric;
     let (base, _) = datasets::npy_convert::read_npy(&a.dataset_dir.join("vectors.npy"))?;
     let payloads = dataset_tests::read_payloads(&a.dataset_dir.join("payloads.jsonl"))?;
     // §4.3: ids are row indices, so payload row i is point i's. A payload

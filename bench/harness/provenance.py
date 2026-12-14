@@ -81,6 +81,20 @@ def sh(argv: list[str], timeout: int = 600, **kw) -> tuple[int, str]:
         return 127, str(e)
 
 
+#: Qdrant's default REST port.
+QDRANT_REST_DEFAULT = 6333
+
+
+def qdrant_rest_port() -> int:
+    """The REST port of the Qdrant this process measures.
+
+    `$QDRANT_REST_PORT` when a driver runs Qdrant somewhere other than its
+    default (`qdrant_ab.py` uses 6336 so it can run beside a night's Qdrant),
+    else 6333. Read per call, so a subprocess sees what its driver exported.
+    """
+    return int(os.environ.get("QDRANT_REST_PORT") or QDRANT_REST_DEFAULT)
+
+
 def qdrant_rest_root(port: int | str, timeout: float = 5) -> dict:
     """`GET /` on a Qdrant REST port, parsed: the server's own name and
     version. Raises whatever `urlopen` or the JSON parse raises; each caller
@@ -232,6 +246,18 @@ def cpus_in(spec: str) -> set[int]:
         else:
             out.add(int(part))
     return out
+
+
+def cpu_count(spec: str) -> int:
+    """How many CPUs a list like `4-11` names."""
+    return len(cpus_in(spec))
+
+
+def workers_for(server_cpus: str) -> int:
+    """The engine's worker count on `server_cpus`: one I/O thread, the rest
+    workers. `--cpus` refuses a pool that does not fit, and running as many
+    workers as cores would put two threads on one core."""
+    return max(1, cpu_count(server_cpus) - 1)
 
 
 def running_binary(pid: int | None) -> Path | None:
@@ -616,14 +642,13 @@ def qdrant_native_build(pid: int | None) -> dict:
         banner = server_banner_build(_proc_stdout_head(pid))
         if banner:
             out.update(commit=banner, commit_source="server banner")
-    for port in (6333,):
-        try:
-            got = qdrant_rest_root(port)
-            out.update(version=str(got.get("version")) or None,
-                       version_source=f"server REST :{port}")
-            break
-        except Exception:  # noqa: BLE001  (no server answering is a missing version)
-            continue
+    port = qdrant_rest_port()
+    try:
+        got = qdrant_rest_root(port)
+        out.update(version=str(got.get("version")) or None,
+                   version_source=f"server REST :{port}")
+    except Exception:  # noqa: BLE001  (no server answering is a missing version)
+        pass
     return out
 
 
@@ -644,13 +669,13 @@ def _qdrant_version(cid: str, image: str, ports: str, netmode: str = "") -> dict
     identity of what ran.
 
     Under `--network host` there is no port mapping to read: the container binds
-    the host's 6333 directly, and `NetworkSettings.Ports` is empty. Without the
+    the host's REST port (`qdrant_rest_port`) directly, and `NetworkSettings.Ports` is empty. Without the
     branch for it this function would find no published port, fall through to
     the tag, and quietly downgrade every Qdrant row's build identity the moment
     the proxy was removed -- the same silent-null failure this docstring was
     written about, reintroduced by the fix for something else.
     """
-    host_port = "6333" if netmode == "host" else None
+    host_port = str(qdrant_rest_port()) if netmode == "host" else None
     try:
         mapping = json.loads(ports) if ports else None
         binds = (mapping or {}).get("6333/tcp") or []
@@ -1023,8 +1048,21 @@ def collect(label: str, uri: str, engine_pid: int | None,
     return out
 
 
+def main(argv: list[str]) -> int:
+    """Print what `collect` records for a run, as JSON."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="provenance.py", description=main.__doc__)
+    ap.add_argument("label", nargs="?", default="strawmann",
+                    help="the run's label; a label starting `qdrant` describes Qdrant "
+                         "(default: %(default)s)")
+    ap.add_argument("dataset", nargs="?", default="sift1m",
+                    help="the corpus whose checksums to record (default: %(default)s)")
+    args = ap.parse_args(argv)
+    print(json.dumps(collect(args.label, "http://localhost:6334", None, args.label,
+                             args.dataset), indent=2))
+    return 0
+
+
 if __name__ == "__main__":
     import sys
-    label = sys.argv[1] if len(sys.argv) > 1 else "strawmann"
-    dataset = sys.argv[2] if len(sys.argv) > 2 else "sift1m"
-    print(json.dumps(collect(label, "http://localhost:6334", None, label, dataset), indent=2))
+    raise SystemExit(main(sys.argv[1:]))

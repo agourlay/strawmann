@@ -51,12 +51,22 @@ pub const Node = struct {
     /// The child, the first of a list's children in `kids`, a variable,
     /// a condition, or a prefetch index.
     a: u16 = 0,
-    /// The second child, or a list's length.
+    /// The second child (a decay's target), or a list's length.
     b: u16 = 0,
-    /// A quotient's default, or a decay's target, is present.
-    extra: bool = false,
-    /// A constant, a quotient's default, or a decay's lambda.
-    value: f64 = 0,
+    /// What the op carries beyond its children.
+    arg: Arg = .none,
+};
+
+/// A node's own operand, per op.
+pub const Arg = union(enum) {
+    none,
+    /// A constant's value.
+    constant: f64,
+    /// A quotient's value when its divisor is zero; without one, the
+    /// quotient fails.
+    div_default: f64,
+    /// A decay's lambda, and whether `b` is its target (else 0).
+    decay: struct { lambda: f64, target: bool },
 };
 
 /// A default for a payload variable: a number, or a value that is not one.
@@ -127,7 +137,7 @@ pub fn score(f: *const Formula, p: Point, detail: *[]const u8) EvalError!f32 {
 fn eval(f: *const Formula, i: u16, p: Point, detail: *[]const u8) EvalError!f64 {
     const n = f.nodes[i];
     switch (n.op) {
-        .constant => return n.value,
+        .constant => return n.arg.constant,
         .score => {
             if (n.a < max_scores) if (p.scores[n.a]) |s| return s;
             return if (n.a < max_scores) f.score_defaults[n.a] orelse 0 else 0;
@@ -181,7 +191,10 @@ fn eval(f: *const Formula, i: u16, p: Point, detail: *[]const u8) EvalError!f64 
             const left = try eval(f, n.a, p, detail);
             if (left == 0) return 0;
             const right = try eval(f, n.b, p, detail);
-            if (right == 0 and n.extra) return n.value;
+            if (right == 0) switch (n.arg) {
+                .div_default => |d| return d,
+                else => {},
+            };
             return finite(left / right, "div", detail);
         },
         .pow => {
@@ -190,13 +203,14 @@ fn eval(f: *const Formula, i: u16, p: Point, detail: *[]const u8) EvalError!f64 
             return finite(std.math.pow(f64, base, exponent), "pow", detail);
         },
         .exp_decay, .gauss_decay, .lin_decay => {
+            const decay = n.arg.decay;
             const x = try eval(f, n.a, p, detail);
-            const target: f64 = if (n.extra) try eval(f, n.b, p, detail) else 0;
+            const target: f64 = if (decay.target) try eval(f, n.b, p, detail) else 0;
             const d = x - target;
             return switch (n.op) {
-                .exp_decay => @exp(n.value * @abs(d)),
-                .gauss_decay => @exp(n.value * d * d),
-                else => @max(-n.value * @abs(d) + 1.0, 0.0),
+                .exp_decay => @exp(decay.lambda * @abs(d)),
+                .gauss_decay => @exp(decay.lambda * d * d),
+                else => @max(-decay.lambda * @abs(d) + 1.0, 0.0),
             };
         },
     }
@@ -251,14 +265,14 @@ test "a formula evaluates as Qdrant's scorer does: scores, defaults, shortcuts a
     f.score_defaults[1] = 3;
     const s0 = try node(&f, .{ .op = .score, .a = 0 });
     const s1 = try node(&f, .{ .op = .score, .a = 1 });
-    const two = try node(&f, .{ .op = .constant, .value = 2 });
+    const two = try node(&f, .{ .op = .constant, .arg = .{ .constant = 2 } });
     f.root = try list(&f, .sum, &.{ s0, try list(&f, .mult, &.{ two, s1 }) });
     try testing.expectEqual(@as(f32, 6.5), try score(&f, p, &detail));
     // No score and no default: 0.
     try testing.expectEqual(@as(f32, 6), try score(&f, .{ .blob = &.{}, .scores = &no_scores }, &detail));
 
     // A product stops at a zero: ln(0) after it is never evaluated.
-    const zero = try node(&f, .{ .op = .constant, .value = 0 });
+    const zero = try node(&f, .{ .op = .constant, .arg = .{ .constant = 0 } });
     const ln0 = try node(&f, .{ .op = .ln, .a = zero });
     f.root = try list(&f, .mult, &.{ zero, ln0 });
     try testing.expectEqual(@as(f32, 0), try score(&f, p, &detail));
@@ -266,16 +280,16 @@ test "a formula evaluates as Qdrant's scorer does: scores, defaults, shortcuts a
     try testing.expectError(error.NonFinite, score(&f, p, &detail));
     try testing.expectEqualStrings("ln", detail);
     // A quotient by zero takes its default, a zero numerator is 0.
-    f.root = try node(&f, .{ .op = .div, .a = two, .b = zero, .extra = true, .value = 7 });
+    f.root = try node(&f, .{ .op = .div, .a = two, .b = zero, .arg = .{ .div_default = 7 } });
     try testing.expectEqual(@as(f32, 7), try score(&f, p, &detail));
     f.root = try node(&f, .{ .op = .div, .a = two, .b = zero });
     try testing.expectError(error.NonFinite, score(&f, p, &detail));
 
     // Each decay is worth its midpoint at `scale` from the target.
-    const x = try node(&f, .{ .op = .constant, .value = 13 });
-    const target = try node(&f, .{ .op = .constant, .value = 3 });
+    const x = try node(&f, .{ .op = .constant, .arg = .{ .constant = 13 } });
+    const target = try node(&f, .{ .op = .constant, .arg = .{ .constant = 3 } });
     for ([_]Op{ .exp_decay, .gauss_decay, .lin_decay }) |op| {
-        f.root = try node(&f, .{ .op = op, .a = x, .b = target, .extra = true, .value = try decayLambda(op, 0.25, 10) });
+        f.root = try node(&f, .{ .op = op, .a = x, .b = target, .arg = .{ .decay = .{ .lambda = try decayLambda(op, 0.25, 10), .target = true } } });
         try testing.expectApproxEqAbs(@as(f32, 0.25), try score(&f, p, &detail), 1e-6);
     }
     try testing.expectError(error.BadMidpoint, decayLambda(.exp_decay, 1, null));

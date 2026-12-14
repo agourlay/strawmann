@@ -45,6 +45,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 
@@ -849,24 +850,35 @@ def _overhead(reps: int = 5) -> int:
     return 0
 
 
-if __name__ == "__main__":
+def main(argv: list[str]) -> int:
+    """The command line: `--self-test`, `--overhead`, `--events [SET]`, or no
+    argument to count a running engine for `$PERF_SECONDS` (3) seconds."""
+    import argparse
     import json
-    import sys
 
-    if "--self-test" in sys.argv:
-        raise SystemExit(_self_test())
-    if "--overhead" in sys.argv:
-        raise SystemExit(_overhead())
-    if "--events" in sys.argv:
-        at = sys.argv.index("--events") + 1
-        name = sys.argv[at] if len(sys.argv) > at else "default"
-        for e, spelling in resolve(EVENT_SETS[name]):
+    ap = argparse.ArgumentParser(prog="perfstat.py", description=main.__doc__)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--self-test", action="store_true",
+                      help="check the parser, the ratios and the row shape")
+    mode.add_argument("--overhead", action="store_true",
+                      help="measure what the sidecar costs a CPU-bound child")
+    mode.add_argument("--events", nargs="?", const="default", choices=tuple(EVENT_SETS),
+                      metavar="SET", help="the events SET resolves to on this host "
+                      f"(one of {', '.join(EVENT_SETS)}; default: %(const)s)")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    if args.overhead:
+        return _overhead()
+    if args.events:
+        chosen = resolve(EVENT_SETS[args.events])
+        for e, spelling in chosen:
             print(f"  {e.field:<24} {spelling:<40} {e.means}")
-        missing = [e.field for e in EVENT_SETS[name]
-                   if e.field not in {x.field for x, _ in resolve(EVENT_SETS[name])}]
+        missing = [e.field for e in EVENT_SETS[args.events]
+                   if e.field not in {x.field for x, _ in chosen}]
         if missing:
             print("  unsupported on this host: " + " ".join(missing))
-        raise SystemExit(0)
+        return 0
 
     # No argument: attach to whatever engine is running for a few seconds, so
     # the thing can be pointed at a live server without a whole run.
@@ -874,11 +886,16 @@ if __name__ == "__main__":
     procs = procstat.engine_processes()
     if not procs:
         print("no engine process found", file=sys.stderr)
-        raise SystemExit(1)
+        return 1
     car = Sidecar(procs[0][0])
     if not car.start():
         print(car.note, file=sys.stderr)
-        raise SystemExit(1)
+        return 1
     time.sleep(float(os.environ.get("PERF_SECONDS", "3")))
     row = car.stop()
     print(json.dumps({**row, **derive(row)}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

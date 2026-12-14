@@ -1,0 +1,329 @@
+"""What decides whether a run's tables may reach the front page, and the
+render that records, reports and splices them.
+
+Split out of `fullrun.py`, which keeps `main` and re-exports these.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+from phases import SESSION
+from run_common import RESULTS, ROOT, say, sh
+
+import workloads
+
+
+class Refusal(str):
+    """One reason a label's rows may not be spliced into the front page.
+
+    `by_design` splits the two kinds, because `render` turns this list into an exit
+    code. A single pass is the refusal the caller *asked for* — `smoke-test.sh`
+    fixes `--reps 1` precisely so a fast run cannot reach README.md — so it fires
+    on every smoke run and has not failed anything. Every other refusal here names
+    a defect in the measurement and still fails the run.
+
+    A `str` subclass rather than a pair, so callers that only read the message are
+    unchanged.
+    """
+
+    by_design = False
+
+    def __new__(cls, text: str, by_design: bool = False) -> Refusal:
+        r = super().__new__(cls, text)
+        r.by_design = by_design
+        return r
+
+
+def is_defect(reason: str) -> bool:
+    """Whether a refusal should fail the run, for reasons from any source.
+
+    `render` mixes `publish_refusals`' output with its own plain strings, and
+    those -- a refused sink, `--lax`, an unlicensed differ -- are all defects.
+    """
+    return not getattr(reason, "by_design", False)
+
+
+def publish_refusals(label: str) -> list[Refusal]:
+    """Why this label's rows may not be spliced into the front page.
+
+    Each of these was found by a run that published anyway and reported
+    success: foreign load, a half-gated arm and an unindexed
+    remainder. The rows carry the evidence in every case; nothing
+    read it at the point where the decision to publish is made.
+    """
+    out: list[str] = []
+    rows_path = RESULTS / label / "rows.json"
+    if not rows_path.exists():
+        return out
+    try:
+        rows = json.loads(rows_path.read_text())
+    except json.JSONDecodeError:
+        return out
+    rows = rows["rows"] if isinstance(rows, dict) else rows
+
+    # Foreign load that arrived *during* the run. The gate refuses to start
+    # beside a busy process, so this is the case it cannot cover: a compile that
+    # begins after the first row. `compare.py` already refuses the affected
+    # rows' ratios, but the run went on to splice the survivors into the front
+    # page and exit 0, which is how ten rows measured against a pinned `rustc`
+    # came to be published with nothing but one summary line
+    # saying so.
+    dirty = [r["id"] for r in rows if r.get("foreign")]
+    if dirty:
+        out.append(f"{label} measured {len(dirty)} row(s) under foreign load "
+                   f"({', '.join(dirty[:6])}{', …' if len(dirty) > 6 else ''}): "
+                   f"§7.1 does not tolerate one arm getting load the other did not")
+
+    # §7.1's verdict travels on each row, and `workloads.py` re-checks per
+    # invocation, so an arm can be half-gated: the sift1m run stamped
+    # 25 of Qdrant's 26 rows FAIL, published anyway, and reported `gate=pass`
+    # from an `env.txt` the two-row invocation had overwritten.
+    bad_gate = [r["id"] for r in rows if r.get("gate") and r["gate"] != workloads.Gate.passed]
+    if bad_gate:
+        out.append(f"{label} measured {len(bad_gate)} row(s) under a failed §7.1 gate "
+                   f"({', '.join(bad_gate[:6])}{', …' if len(bad_gate) > 6 else ''}): "
+                   f"those rows are development-grade and cannot be quoted")
+
+    # A row that did not measure. laion 1111's five W16 rows failed on both
+    # engines (bfb refused `--acorn` on a dataset source), the run exited 1,
+    # and the page still replaced the clean 1109 pair with five `FAILED`
+    # rows. `not_applicable` is a documented boundary, not a failure, so it
+    # does not count.
+    failed = [r["id"] for r in rows
+              if r.get("status") in (workloads.Status.failed, workloads.Status.no_output)]
+    if failed:
+        out.append(f"{label} has {len(failed)} row(s) that did not measure "
+                   f"({', '.join(failed[:6])}{', …' if len(failed) > 6 else ''}): "
+                   f"a page with a FAILED row would replace the published one")
+
+    # A single pass gives neither §7.2(5)'s alternation nor §7.4's three
+    # repetitions, and folds no noise floor, so no ratio is banded. The report
+    # banners that; README.md is keyed by corpus, not by label, so a clean
+    # smoke run would otherwise have replaced the headline table with unbanded
+    # numbers and exited 0. `reps` is stamped by `aggregate.fold`, so its
+    # absence is one pass. `by_design`: withholds the README write without
+    # failing the run, since it is what was asked for.
+    if rows and not any((r.get("reps") or 1) >= 2 for r in rows):
+        out.append(Refusal(f"{label} is a single pass: §7.2(5) wants the arms alternated "
+                           f"and §7.4 three repetitions, and no per-corpus noise floor is "
+                           f"folded below three, so no ratio here is banded (--reps 3)",
+                           by_design=True))
+
+    out += unindexed_remainders(label, rows)
+    return out
+
+
+def unindexed_remainders(label: str, rows: list | None = None) -> list[str]:
+    """Collections the engine left partly outside its index, from the read-back.
+
+    A row searching one is measuring a graph search *plus* a scan of whatever did
+    not make it in, and nothing in the row says so — the qps is simply lower. Both
+    engines are asked to index everything, so a remainder is a defect in the run:
+    27,500 of bench0's 100,000 points is most of what W0's 6.05x
+    was.
+
+    Only collections a *query* row read. `bench1` is loaded with
+    `--skip-wait-index` because W1 measures ingest and nothing searches it, so its
+    whole corpus is outside the index by design — and once the engine reported an
+    honest `0` there instead of `null`, every full run refused its own README over
+    it. W1's row does carry `collection: bench1`, so `n_queries` is what separates
+    a row that searched from one that uploaded.
+
+    `rows` absent flags everything: a refusal is the fail-safe direction.
+    """
+    path = RESULTS / label / "collections.json"
+    if not path.exists():
+        return []
+    try:
+        info = json.loads(path.read_text())
+    except json.JSONDecodeError:
+        return []
+    out = []
+    # From this run's own `run.json`, not from `workloads.upload_n()`: that
+    # global follows `$STRAWMANN_DATASET`, so the check read the sift1m count
+    # against dbpedia rows whenever the variable was not set in the calling
+    # process, and flagged W11's own append as a remainder.
+    meta = RESULTS / label / "run.json"
+    uploaded = 0
+    if meta.exists():
+        try:
+            uploaded = int(json.loads(meta.read_text()).get("upload_n") or 0)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            uploaded = 0
+    if not uploaded:
+        uploaded = workloads.upload_n()
+    searched: set[str] | None = None
+    if rows:
+        named = {r.get("collection") for r in rows if r.get("n_queries")}
+        named.discard(None)
+        searched = named or None
+    for c in info.get("collections", []):
+        pts, idx = c.get("points_count"), c.get("indexed_vectors_count")
+        if pts is None or idx is None or idx >= pts:
+            continue
+        if searched is not None and c.get("collection") not in searched:
+            continue
+        # W15's rows query the text index; its placeholder vectors are never
+        # searched, and Qdrant leaves a collection under its indexing
+        # threshold (scifact's 5,183 points) wholly unindexed by design.
+        if c.get("collection") == workloads.W15_COLLECTION:
+            continue
+        # More points than the run uploaded means a mutating row grew it.
+        # Survivors are now read back *before* those run, so this branch is for
+        # results predating that capture, where the only read-back is the late
+        # one and W11's still-rebuilding remainder is that row's subject
+        # (findings 25) rather than a defect in the rows before it. The nested
+        # `after_mutating_rows` record is not walked here for the same reason.
+        if pts > uploaded:
+            continue
+        out.append(f"{label}: {c['collection']} has {pts - idx:,} of {pts:,} points "
+                   f"outside the index, so rows searching it measure a graph search "
+                   f"plus a scan of the remainder")
+    return out
+
+
+def session_refusals(labels: list[str], skipped: list[str],
+                     session: str | None = None) -> list[Refusal]:
+    """Why this invocation's two labels are not one measurement.
+
+    `--skip qdrant` still rendered and published, pairing today's strawmANN arm
+    with whatever an earlier run left under the Qdrant label on the same stamp:
+    `compare.stale_reasons` compares stamps, not `session`, so nothing saw two
+    runs. Skipping one engine is the run that was asked for (by design); a label
+    whose `run.json` names another session is a defect.
+
+    Skipping both is `compare.conformance_recovery`'s documented way to license
+    rows already on disk, so there the two labels need only share a session
+    with each other.
+    """
+    session = session or SESSION
+    ran = [e for e in ("strawmann", "qdrant") if e not in skipped]
+    if len(ran) == 1:
+        gone = "qdrant" if ran == ["strawmann"] else "strawmann"
+        return [Refusal(f"--skip {gone}: this run measured one engine, so the "
+                        f"other label holds an earlier run's rows", by_design=True)]
+    seen = {}
+    for label in labels:
+        try:
+            meta = json.loads((RESULTS / label / "run.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+        seen[label] = meta.get("session") if isinstance(meta, dict) else None
+    want = session if ran else next(iter(seen.values()), None)
+    return [Refusal(f"{label}: run.json names session {theirs!r}, not "
+                    f"{want!r}; the pair is two runs")
+            for label, theirs in seen.items() if not theirs or theirs != want]
+
+
+def render(labels: list[str], dataset: str, lax: bool = False,
+           refusals: list[str] | None = None) -> int:
+    """Record, then render, then decide whether the README may change.
+
+    Three refusals, each printed with what would have been done:
+
+      * `results.py ingest` (there is no `record` subcommand; the call to one
+        exited 2 on every full run and nothing read the code) refused the rows,
+        so §8's sink holds nothing that licenses them;
+      * `--lax` was used, so the §7.1 gate failed and every row is
+        development-grade;
+      * the differ's row has `licenses_comparative` false, so a table of ratios
+        between the engines is not a claim §8 lets this project make.
+
+    ...plus whatever `publish_refusals` found in the rows themselves.
+
+    The HTML report is rendered regardless, from both labels in one page, since
+    it carries its own licence banner; what is refused is splicing numbers into
+    README.md and the per-dataset comparison document.
+
+    Only a refusal that names a *defect* fails the run (`is_defect`). The three
+    above all do; a single pass does not, because `smoke-test.sh` fixes
+    `--reps 1` and a run doing what it was told is not a run that went wrong.
+    """
+    say("recording and rendering")
+    rc = 0
+    sink_ok = True
+    for label in labels:
+        code, out = sh([sys.executable, str(ROOT / "bench/harness/results.py"),
+                        "ingest", label], 300, cwd=ROOT)
+        print(out.rstrip(), flush=True)
+        if code != 0:
+            sink_ok = False
+            rc |= 1
+            print(f"  !! results.py ingest {label} exited {code}", file=sys.stderr)
+
+    conf = {}
+    cpath = RESULTS / labels[0] / "conformance.json"
+    if cpath.exists():
+        try:
+            conf = json.loads(cpath.read_text())
+        except json.JSONDecodeError:
+            conf = {}
+    comparative = bool(conf.get("licenses_comparative"))
+
+    reasons = list(refusals or [])
+    if not sink_ok:
+        reasons.append("the §8 sink refused the rows (see above)")
+    for label in labels:
+        reasons += publish_refusals(label)
+    if lax:
+        reasons.append("--lax: the §7.1 gate failed, every row is development-grade")
+    if not conf:
+        reasons.append("no conformance.json: nothing licenses these numbers")
+    elif not comparative:
+        reasons.append(f"licenses_comparative is false (differ reached "
+                       f"{conf.get('tier_reached')!r}): a ratio between the engines "
+                       f"is not a claim §8 allows")
+
+    # Rendered before the README is decided, not after: `--write-readme` asks
+    # `compare.warn_unarchived` whether this pair has a page that is not in
+    # `docs/reports/`, and with the page not yet written the answer was always
+    # no. 1102's three panels lost their link with nothing said.
+    #
+    # One report, both labels, side by side — called once per label it produced
+    # two single-engine pages and printed a path neither was at. No `-o`:
+    # `report.default_out` keys the name by dataset and labels, and a second
+    # spelling here is the copy that cannot see what the runs measured.
+    code, out = sh(["uv", "run", "--project", str(ROOT / "bench"),
+                    str(ROOT / "bench/harness/report.py"), *labels], 600, cwd=ROOT)
+    print(out.rstrip(), flush=True)
+    if code != 0:
+        # Not "no report was written": `report.py` renders for ungated and
+        # refused runs on purpose, since the page carries its own banner. A
+        # non-zero exit here means it could not render, and it says why above.
+        print(f"  !! report.py exited {code}; see its output above", file=sys.stderr)
+        rc |= 1
+
+    cmp_argv = [sys.executable, str(ROOT / "bench/harness/compare.py"), labels[0], labels[1]]
+    if reasons:
+        print("\n!! NOT writing README.md / docs/comparison-<dataset>.md, "
+              "because:", flush=True)
+        for r in reasons:
+            print(f"!!   - {r}", flush=True)
+        print(f"!! would have run: {' '.join([*cmp_argv, '--write-readme'])}", flush=True)
+        print("!! the block it would have written follows, for the record:\n", flush=True)
+        code, out = sh([*cmp_argv, "--readme"], 300, cwd=ROOT)
+        print(out.rstrip(), flush=True)
+        # Refusing to publish is not itself a failure, and conflating the two
+        # cost the exit code its meaning: the single-pass refusal fires on every
+        # smoke run, so `rc |= 1` made the script incapable of exiting 0 and
+        # `done` cried wolf on a clean sift1m run that had just passed T4. Only
+        # a refusal naming a defect fails the run; a by-design one still
+        # withholds README.md.
+        if any(is_defect(r) for r in reasons):
+            rc |= 1
+        else:
+            print("!! (every reason above is a property of the run that was "
+                  "asked for, not a fault in it: this run has not failed)",
+                  flush=True)
+    else:
+        import compare
+        if (page := compare.archive_report(dataset, labels[0], labels[1])):
+            print(f"  report copied into docs/reports/{page}, for the panel's link "
+                  f"(commit it with the pages)", flush=True)
+        code, out = sh([*cmp_argv, "--write-readme"], 300, cwd=ROOT)
+        print(out.rstrip(), flush=True)
+        rc |= code
+
+    return rc

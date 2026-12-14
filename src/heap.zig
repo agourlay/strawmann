@@ -140,11 +140,7 @@ pub const TopK = struct {
     /// list, which is all the caller wants at that point.
     pub fn finish(self: *TopK) []Candidate {
         const out = self.items[0..self.len];
-        std.mem.sort(Candidate, out, {}, struct {
-            fn lt(_: void, a: Candidate, b: Candidate) bool {
-                return a.better(b);
-            }
-        }.lt);
+        std.mem.sort(Candidate, out, {}, Candidate.betterFirst);
         return out;
     }
 };
@@ -335,11 +331,7 @@ test "topk agrees with a full sort" {
 
         const sorted = try testing.allocator.dupe(Candidate, all);
         defer testing.allocator.free(sorted);
-        std.mem.sort(Candidate, sorted, {}, struct {
-            fn lt(_: void, x: Candidate, y: Candidate) bool {
-                return x.better(y);
-            }
-        }.lt);
+        std.mem.sort(Candidate, sorted, {}, Candidate.betterFirst);
 
         try testing.expectEqual(k, got.len);
         for (0..k) |i| {

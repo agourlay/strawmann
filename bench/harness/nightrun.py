@@ -194,9 +194,18 @@ def keep_report(root: Path, night: Path, dataset: str, sm: str, qd: str,
     return report
 
 
+#: How long the headless analysis may take. Generous (a long one ran about
+#: 40 min), but bounded: a hung `claude` blocked every corpus chained after it.
+ANALYSIS_TIMEOUT_S = float(os.environ.get("ANALYSIS_TIMEOUT_S", 2 * 3600))
+
+
 def analyse(root: Path, night: Path, dataset: str, sm: str, qd: str, prev: str | None,
-            log: Log) -> None:
-    """Headless `claude -p` with read-only tools writes `analysis.md`."""
+            log: Log, timeout_s: float | None = None) -> None:
+    """Headless `claude -p` with read-only tools writes `analysis.md`.
+
+    Killed after `ANALYSIS_TIMEOUT_S`; what it streamed by then is still
+    read, and the log says it timed out."""
+    limit = ANALYSIS_TIMEOUT_S if timeout_s is None else timeout_s
     claude = shutil.which("claude", path=child_env()["PATH"])
     if claude is None:
         log("no claude on PATH; analysis skipped")
@@ -209,9 +218,14 @@ def analyse(root: Path, night: Path, dataset: str, sm: str, qd: str, prev: str |
     out, err = night / "analysis.md", night / "analysis.err"
     stream = night / "analysis.jsonl"
     with stream.open("w") as fo, err.open("w") as fe:
-        rc = subprocess.run([claude, "-p", prompt, "--output-format", "stream-json",
-                             "--verbose", "--allowedTools", ANALYSIS_TOOLS],
-                            cwd=root, stdout=fo, stderr=fe, env=child_env()).returncode
+        try:
+            rc = subprocess.run([claude, "-p", prompt, "--output-format", "stream-json",
+                                 "--verbose", "--allowedTools", ANALYSIS_TOOLS],
+                                cwd=root, stdout=fo, stderr=fe, env=child_env(),
+                                timeout=limit).returncode
+        except subprocess.TimeoutExpired:
+            log(f"analysis timed out after {limit:.0f} s and was killed")
+            rc = "timeout"
     text = analysis_text(stream.read_text(errors="replace"))
     if not text.strip():
         # A redo that fails must not cost the analysis that was already there.
@@ -223,6 +237,12 @@ def analyse(root: Path, night: Path, dataset: str, sm: str, qd: str, prev: str |
     tmp.replace(out)
     lines = text.count("\n")
     log(f"analysis exited {rc} ({lines} lines in {out}; every message in {stream.name})")
+
+
+def default_qdrant_binary(root: Path) -> Path:
+    """A Qdrant checkout beside this one, as `workloads` finds bfb's, rather
+    than a path under one user's home."""
+    return root.parent / "qdrant/target/release/qdrant"
 
 
 def analysis_text(stream: str) -> str:
@@ -327,10 +347,10 @@ def main(argv: list[str], root: Path = ROOT) -> int:
         # Asked exactly as the run will ask it: `auto`, with `--perf`'s
         # instrument. The resolver explains itself on stdout; the answer is
         # the only thing this flag prints there.
-        fullrun.PERF_SET = "default"
+        cfg = fullrun.RunConfig(dataset=args.dataset, perf_set="default")
         with contextlib.redirect_stdout(sys.stderr):
             try:
-                ref = fullrun.resolve_rps_reference("auto", [sm, qd])
+                ref = fullrun.resolve_rps_reference("auto", [sm, qd], cfg)
             except ValueError as e:
                 print(e)
                 ref = None
@@ -369,8 +389,7 @@ def main(argv: list[str], root: Path = ROOT) -> int:
         f"oversampling {oversampling}")
     log(f"strawmann {provenance.git_head(root, short=True)} "
         f"{dirty_summary(git(['status', '--short', '--untracked-files=all'], root) or '')}")
-    binary = Path(os.environ.get("QDRANT_BINARY",
-                                 Path.home() / "Workspace/qdrant/target/release/qdrant"))
+    binary = Path(os.environ.get("QDRANT_BINARY") or default_qdrant_binary(root))
     if not os.access(binary, os.X_OK):
         log(f"EXIT={EXIT_NO_QDRANT} (no Qdrant binary at {binary}; set QDRANT_BINARY)")
         return EXIT_NO_QDRANT
@@ -405,8 +424,8 @@ def main(argv: list[str], root: Path = ROOT) -> int:
 
     python = shutil.which("python3", path=child_env()["PATH"]) or sys.executable
     cmd = [python, "bench/harness/fullrun.py",
-           "--server-cpus", os.environ.get("SERVER_CPUS", "4-11"),
-           "--client-cpus", os.environ.get("CLIENT_CPUS", "0-3"),
+           "--server-cpus", paths.server_cpus(),
+           "--client-cpus", paths.client_cpus(),
            "--dataset", args.dataset, "--reps", reps, "--segment-policy", "equal-work",
            "--oversampling-policy", oversampling,
            "--perf", "--qdrant-binary", str(binary),

@@ -1,9 +1,10 @@
 //! `relevance`: §8.6 / W10's harness side, recall on one engine over an
 //! `ef` sweep.
 
-use crate::common::{parse_metric, read_vectors, write_json};
+use crate::common::{read_vectors, resolve_metric, write_json};
 use crate::engine::{self, Filters, SearchOpts};
 use crate::{dataset_tests, datasets, differ, oracle, relevance};
+use anyhow::Context;
 use std::path::{Path, PathBuf};
 
 /// §8.6 / W10's harness side — recall on one engine over an `ef` sweep.
@@ -33,8 +34,10 @@ pub struct RelevanceRun {
         conflicts_with_all = ["queries", "ground_truth", "filter_field"]
     )]
     pub dataset_tests: Option<PathBuf>,
-    #[arg(long, default_value = "euclid")]
-    pub metric: String,
+    /// The ground truth's metric when absent; when given, it must agree.
+    /// Required with `--dataset-tests`, whose `tests.jsonl` names none.
+    #[arg(long, value_enum)]
+    pub metric: Option<oracle::Metric>,
     #[arg(long, default_value_t = 10)]
     pub limit: u64,
     /// `ef` values to sweep. `0` means "let the server choose".
@@ -123,10 +126,11 @@ pub struct RelevanceRun {
 }
 
 impl RelevanceRun {
-    /// The `(ignore, rescore)` pair `Engine::query_quant_oversampled` takes,
-    /// or `None` when the sweep sends no quantization params at all.
-    fn quant(&self) -> Option<(bool, bool)> {
-        self.quantization_rescore.map(|rescore| (false, rescore))
+    /// The quantization params every query sends, `None` when the sweep
+    /// sends none at all.
+    fn quant(&self) -> Option<engine::QuantSearch> {
+        self.quantization_rescore
+            .map(|rescore| engine::QuantSearch::Quantized { rescore })
     }
 
     /// The condition this sweep searches under, spelled exactly the way
@@ -244,6 +248,21 @@ fn fixed_or_na(v: f64, prec: usize) -> String {
     }
 }
 
+/// A sweep line's recall@1, @10, @100, MRDE and recall@10 CI, each `n/a`
+/// when it was not measured: recall@1 and @10 printed `NaN` for a sweep with
+/// no query carrying a truth, where recall@100 already said `n/a`.
+fn recall_cells(recall: [f64; 3], mrde: f64, ci: (f64, f64)) -> String {
+    format!(
+        "{:>10}  {:>10}  {:>10}  {:>10}  [{}, {}]",
+        fixed_or_na(recall[0], 4),
+        fixed_or_na(recall[1], 4),
+        fixed_or_na(recall[2], 4),
+        fixed_or_na(mrde, 5),
+        fixed_or_na(ci.0, 4),
+        fixed_or_na(ci.1, 4),
+    )
+}
+
 /// The `--queries` / `--ground-truth` path: an oracle truth and the query file
 /// it was computed from, checked against each other and against the sweep's
 /// condition. Returns the truth, the (capped) queries and the condition.
@@ -251,10 +270,11 @@ fn load_file_truth(
     r: &RelevanceRun,
     gt_path: &Path,
     q_path: &Path,
-    m: oracle::Metric,
     b: &datasets::Vectors,
 ) -> anyhow::Result<(oracle::GroundTruth, datasets::Vectors, Option<String>)> {
     let gt = oracle::load(gt_path)?;
+    let m = resolve_metric(r.metric, gt.metric)
+        .map_err(|e| anyhow::anyhow!("{e} ({})", gt_path.display()))?;
     // The whole query file, so its checksum can be compared against
     // the ground truth's; the cap is applied afterwards.
     let q_full = read_vectors(q_path, None)?;
@@ -274,11 +294,7 @@ fn load_file_truth(
     )
     .map_err(|e| anyhow::anyhow!("{e} (ground truth: {})", gt_path.display()))?;
     let q = match r.limit_queries {
-        Some(cap) if cap < q_full.n => datasets::Vectors {
-            n: cap,
-            dim: q_full.dim,
-            data: q_full.data[..cap * q_full.dim].to_vec(),
-        },
+        Some(cap) if cap < q_full.n => q_full.prefix(cap),
         _ => q_full,
     };
     Ok((gt, q, condition))
@@ -331,7 +347,6 @@ fn load_dataset_truth(
 
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_relevance(r: RelevanceRun) -> anyhow::Result<()> {
-    let m = parse_metric(&r.metric)?;
     let base_path = match (&r.base, &r.dataset_tests) {
         (Some(b), _) => b.clone(),
         (None, Some(t)) => t.with_file_name("vectors.npy"),
@@ -340,6 +355,9 @@ pub async fn run_relevance(r: RelevanceRun) -> anyhow::Result<()> {
     let b = read_vectors(&base_path, r.limit_base)?;
     let (gt, q, condition, ground_truth_name, tests) = match &r.dataset_tests {
         Some(path) => {
+            let m = r.metric.ok_or_else(|| {
+                anyhow::anyhow!("--metric is required with --dataset-tests: tests.jsonl names none")
+            })?;
             let (gt, q, recs) = load_dataset_truth(&r, path, m, &b)?;
             (
                 gt,
@@ -353,10 +371,12 @@ pub async fn run_relevance(r: RelevanceRun) -> anyhow::Result<()> {
             let (Some(gt_path), Some(q_path)) = (&r.ground_truth, &r.queries) else {
                 anyhow::bail!("--queries and --ground-truth are required without --dataset-tests");
             };
-            let (gt, q, condition) = load_file_truth(&r, gt_path, q_path, m, &b)?;
+            let (gt, q, condition) = load_file_truth(&r, gt_path, q_path, &b)?;
             (gt, q, condition, gt_path.display().to_string(), None)
         }
     };
+    // Either branch settled it against the truth.
+    let m = gt.metric;
     let filter = r.filter();
     anyhow::ensure!(
         gt.dim == b.dim && b.dim == q.dim,
@@ -408,7 +428,10 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
     if !r.skip_upload {
         eprintln!(
             "creating {} ({} x {}, {})",
-            r.collection, b.n, b.dim, r.metric
+            r.collection,
+            b.n,
+            b.dim,
+            m.as_str()
         );
         let spec = engine::CollectionSpec {
             hnsw_m: r.hnsw_m,
@@ -427,16 +450,7 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
     // bare f64 through made it absolute for all four, so on euclid the
     // tie clause never fired.
     let (eps, eps_source) = differ::tolerance::resolve_epsilon(m, b.dim, r.epsilon);
-    eprintln!(
-        "tie tolerance: {} [{}]",
-        eps.describe(),
-        match eps_source {
-            differ::tolerance::EpsilonSource::Flag => "from --epsilon",
-            differ::tolerance::EpsilonSource::Calibrated => "calibrated, docs/tolerance.md",
-            differ::tolerance::EpsilonSource::Floor =>
-                "§8.4 floor: no calibrated cell for this (metric, dim); run `calibrate`",
-        }
-    );
+    eprintln!("tie tolerance: {}", eps_source.line(&eps));
     // §4.3's tie clause judged on the oracle's own fp64 score of each
     // returned point, not on the score the engine reported for it.
     let rescorer = oracle::Rescorer::new(m, &b.data, b.n, &q.data, n_q, b.dim);
@@ -459,16 +473,15 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
         "ef", "recall@1", "recall@10", "recall@100", "mrde"
     );
     let mut points: Vec<RecallPoint> = Vec::new();
-    for &e in &r.ef {
+    for (ei, &e) in r.ef.iter().enumerate() {
         let hnsw_ef = if e == 0 { None } else { Some(e) };
         let t = std::time::Instant::now();
-        // A quantized sweep carries no filter; a per-query list wins over one
-        // shared filter.
+        // A per-query list wins over one shared filter. A quantized sweep
+        // has neither: `validate_condition` refused one with a condition.
         let quant = r.quant();
-        let filters = match (quant, per_query.as_deref(), filter.as_ref()) {
-            (Some(_), _, _) => None,
-            (None, Some(each), _) => Some(Filters::Each(each)),
-            (None, None, one) => one.map(Filters::One),
+        let filters = match (per_query.as_deref(), filter.as_ref()) {
+            (Some(each), _) => Some(Filters::Each(each)),
+            (None, one) => one.map(Filters::One),
         };
         let opts = SearchOpts {
             exact: r.exact,
@@ -485,7 +498,6 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
         let elapsed = t.elapsed().as_secs_f64();
         let g = relevance::evaluate(&gt, &res, &eps, r.limit as usize, Some(&rescorer));
         if let Some(path) = &r.per_query {
-            use std::io::Write as _;
             let each = relevance::recall_at_10_per_query(
                 &gt,
                 &res,
@@ -493,37 +505,23 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
                 r.limit as usize,
                 Some(&rescorer),
             );
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
-            for (qi, v) in each.iter().enumerate() {
-                let recall = if v.is_nan() {
-                    serde_json::Value::Null
-                } else {
-                    serde_json::json!(v)
-                };
-                writeln!(
-                    f,
-                    "{}",
-                    serde_json::json!({"ef": e, "query": qi, "recall_at_10": recall,
-                                       "returned": res[qi].ids.len()})
-                )?;
-            }
+            let returned: Vec<usize> = res.iter().map(|x| x.ids.len()).collect();
+            // The first `ef` starts the file: appending from the first line
+            // mixed this run's lines with every earlier run's.
+            write_per_query(path, ei == 0, e, &each, &returned)?;
         }
         println!(
-            "{:>6}  {:>10.4}  {:>10.4}  {:>10}  {:>10.5}  [{:.4}, {:.4}]   {:.1} q/s{}{}{}",
+            "{:>6}  {}   {:.1} q/s{}{}{}",
             if r.exact {
                 "exact".to_string()
             } else {
                 e.to_string()
             },
-            g.recall_at_1,
-            g.recall_at_10,
-            fixed_or_na(g.recall_at_100, 4),
-            g.mean_relative_distance_error,
-            g.recall_at_10_ci95.low,
-            g.recall_at_10_ci95.high,
+            recall_cells(
+                [g.recall_at_1, g.recall_at_10, g.recall_at_100],
+                g.mean_relative_distance_error,
+                (g.recall_at_10_ci95.low, g.recall_at_10_ci95.high),
+            ),
             n_q as f64 / elapsed,
             if g.short_lists > 0 {
                 format!(
@@ -577,7 +575,7 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
         let sweep = RecallSweep {
             label: r.label.clone(),
             collection: r.collection.clone(),
-            metric: r.metric.clone(),
+            metric: m.as_str().to_string(),
             limit: r.limit,
             epsilon: eps.value,
             epsilon_relative: eps.relative,
@@ -610,6 +608,39 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
     Ok(())
 }
 
+/// `--per-query`'s lines for one `ef`, after the file's earlier lines unless
+/// `fresh`.
+fn write_per_query(
+    path: &Path,
+    fresh: bool,
+    ef: u64,
+    each: &[f64],
+    returned: &[usize],
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    crate::common::create_parent(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!fresh)
+        .truncate(fresh)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    for (qi, (v, n)) in each.iter().zip(returned).enumerate() {
+        let recall = if v.is_nan() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(v)
+        };
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({"ef": ef, "query": qi, "recall_at_10": recall, "returned": n})
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,6 +649,35 @@ mod tests {
     fn an_unmeasured_recall_prints_as_not_applicable() {
         assert_eq!(fixed_or_na(f64::NAN, 4), "n/a");
         assert_eq!(fixed_or_na(0.98765, 4), "0.9877");
+    }
+
+    #[test]
+    fn a_sweep_line_says_n_a_for_every_recall_it_did_not_measure() {
+        let nan = f64::NAN;
+        let line = recall_cells([nan, nan, nan], nan, (nan, nan));
+        assert!(!line.contains("NaN"), "{line}");
+        assert_eq!(line.matches("n/a").count(), 6, "{line}");
+        let line = recall_cells([1.0, 0.95, nan], 0.001, (0.9, 1.0));
+        assert_eq!(
+            line,
+            "    1.0000      0.9500         n/a     0.00100  [0.9000, 1.0000]"
+        );
+    }
+
+    #[test]
+    fn a_per_query_file_holds_one_run_not_every_run() {
+        let dir = std::env::temp_dir().join(format!("per-query-{}", std::process::id()));
+        let path = dir.join("pq.jsonl");
+        let lines = || std::fs::read_to_string(&path).unwrap().lines().count();
+        for _run in 0..2 {
+            write_per_query(&path, true, 64, &[1.0, f64::NAN], &[10, 10]).unwrap();
+            write_per_query(&path, false, 128, &[1.0, 0.5], &[10, 10]).unwrap();
+            assert_eq!(lines(), 4);
+        }
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.starts_with(r#"{"ef":64,"query":0,"#), "{first}");
+        assert!(first.contains(r#""recall_at_10":null"#), "{first}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The harness reads a sweep from `--json`, never from stdout, so every

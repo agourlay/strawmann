@@ -15,9 +15,7 @@ this split; they orchestrate, and orchestration is what `report.py` is.
 from __future__ import annotations
 
 import html
-import os
 from collections.abc import Callable
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -25,20 +23,18 @@ import perfstat
 import plotly.graph_objects as go
 import plotly.io as pio
 
-import compare
 import procstat
-import provenance
 import recall as recall_mod
 from report_data import (
     BUILD_ROWS,
     ENCODINGS,
-    ROOT,
     Run,
     describe,
     frontier_points,
     matched_ratios,
     matched_recall_caveat,
     matched_recall_refusal,
+    pair_rows,
     ratio_value,
     run_colour,
     run_meta_tag,
@@ -156,13 +152,12 @@ def joined_verdicts(runs: list[Run]) -> dict[str, str | None]:
     if len(runs) != 2:
         return {}
     out: dict[str, str | None] = {}
-    for jr in compare.joined(runs[0].label, runs[1].label,
-                             runs[0].by_id(), runs[1].by_id()):
+    for jr in pair_rows(runs):
         # Parity is a comparison with a verdict, not a refusal: hatching it
         # drew rows the table compares as rows it declines to.
         refusal = None
         if ratio_value(jr.ratio) is None and jr.ratio != "parity":
-            refusal = (jr.refusal or "; ".join(n.strip("[]") for n in jr.notes)
+            refusal = (jr.refusal or "; ".join(n.text for n in jr.notes)
                        or "not comparable")
         out[jr.id] = refusal
     return out
@@ -193,7 +188,7 @@ def chart_throughput(runs: list[Run], df: pd.DataFrame) -> dict | None:
     # own measured rate, which is licensed on its own (§8 T1). What is not
     # licensed is reading the pair as a comparison, and that is what the label
     # and the caption say.
-    label = {w: row_label(w, "  \u2014 not compared" if w in refused else "")
+    label = {w: row_label(w, "  (not compared)" if w in refused else "")
              for w in present}
     fig = go.Figure()
     for i, run in enumerate(runs):
@@ -212,7 +207,7 @@ def chart_throughput(runs: list[Run], df: pd.DataFrame) -> dict | None:
     # (`_label_margin`).
     fig.update_layout(**layout(barmode="group", height=90 + 42 * len(present),
                               margin=_label_margin(label),
-                              xaxis_title="queries per second"))
+                              xaxis_title="qps (queries per second)"))
     fig.update_yaxes(autorange="reversed")
     note = "Higher is better."
     shown = [w for w in present if w in refused]
@@ -242,8 +237,8 @@ def chart_ef_sweep(runs: list[Run], df: pd.DataFrame) -> dict | None:
                         hovertemplate="ef=%{x}<br>%{y:,.0f} qps<extra>" + run.label + "</extra>")
     if not any_pts:
         return None
-    fig.update_layout(**layout(xaxis_title="ef (candidate list size)",
-                              yaxis_title="queries per second"))
+    fig.update_layout(**layout(xaxis_title=EF_AXIS,
+                              yaxis_title="qps (queries per second), log scale"))
     fig.update_xaxes(type="log")
     fig.update_yaxes(type="log", tickformat=SI_TICKS)
     return dict(
@@ -274,7 +269,7 @@ def chart_latency_percentiles(runs: list[Run]) -> dict | None:
                         hovertemplate="%{x}: %{y:.3f} ms<extra>" + run.label + "</extra>")
     if not any_pts:
         return None
-    fig.update_layout(**layout(yaxis_title="milliseconds (log)"))
+    fig.update_layout(**layout(yaxis_title="milliseconds, log scale"))
     fig.update_yaxes(type="log")
     return dict(
         section="latency", title="W4: request latency percentiles under saturation",
@@ -358,12 +353,12 @@ def chart_latency_distribution(runs: list[Run]) -> dict | None:
         note=("Every request bfb timed, not a reconstruction from percentiles. "
               "Bimodality is visible here and invisible in a percentile table. "
               "Dotted lines are each engine's p99. <b>The clip hides the tail, and the "
-              "tail is where these engines differ</b> — read the percentile table above "
+              "tail is where these engines differ</b>: read the percentile table above "
               "as well as this shape: "
               + "; ".join(f"{r.label} p99 {full.quantile(0.99):,.1f} ms, "
                           f"max {full.max():,.1f} ms" for r, _i, _s, full in series)
               + ". A distribution that looks better in the body can be the worse one "
-                f"past the clip — and a max is one request. Past {mark:,.1f} ms, the "
+                f"past the clip, and a max is one request. Past {mark:,.1f} ms, the "
                 f"higher of the two p99s, each engine put: {weights} requests."
                 + single_pass_note([r for r, *_ in series])))
 
@@ -387,7 +382,7 @@ def chart_server_vs_client(runs: list[Run]) -> dict | None:
                             hovertemplate="%{x}: %{y:.3f} ms<extra>" + name + "</extra>")
     if not any_pts:
         return None
-    fig.update_layout(**layout(yaxis_title="milliseconds (log)"))
+    fig.update_layout(**layout(yaxis_title="milliseconds, log scale"))
     fig.update_yaxes(type="log")
     return dict(
         section="latency", title="W4: server time against client round trip",
@@ -435,13 +430,13 @@ def chart_quantization_recall(runs: list[Run]) -> dict | None:
                                f"{name} · {run.label}" + "</extra>")
     if not drawn:
         return None
-    fig.update_layout(**layout(xaxis_title="ef (search breadth)",
+    fig.update_layout(**layout(xaxis_title=EF_AXIS,
                               yaxis_title="recall@10"))
     fig.update_xaxes(type="log", tickvals=[32, 64, 128, 256, 512])
     return dict(
         section="recall", title="What each quantization costs in recall",
         html=fig_html(fig),
-        note="<b>Colour is the encoding here, not the engine</b> — the engines are the "
+        note="<b>Colour is the encoding here, not the engine</b>: the engines are the "
              "line style. Each sweep is joined on the quantization parameters it "
              "actually sent, so a curve speaks only for the search its row ran. "
              "Higher is better, and the encodings are not free: read this against the "
@@ -583,14 +578,9 @@ def _worth_plotting(values: dict[str, dict[str, float]]) -> bool:
     return sum(len(v) for v in values.values()) >= 2
 
 
-#: Said whenever an axis ends up logarithmic, and not when it does not. A log
-#: axis makes the *distance* between two marks meaningless while leaving their
-#: order and position honest, and a reader who does not know which axis they
-#: are looking at will read a gap as a difference.
-#: Now said once, in the appendix's lede, and on the axis title of every
-#: chart it applies to: repeated under each chart it was the same sentence
-#: eight times.
-LOG_NOTE = ""
+#: An `ef` axis, named one way on every chart and labelled when logarithmic:
+#: the appendix says every log axis says so on its title.
+EF_AXIS = "ef (search candidate list size), log scale"
 
 
 def _absent_note(missing: list[str], what: str) -> str:
@@ -667,7 +657,7 @@ def _dumbbell(runs: list[Run], values: dict[str, dict[str, float]],
     log = force_log or (bool(flat) and min(flat) > 0 and max(flat) / min(flat) >= _LOG_SPREAD)
     fig.update_layout(**layout(height=90 + 26 * len(order),
                                margin=_label_margin(label),
-                               xaxis_title=axis_title + (" (log scale)"
+                               xaxis_title=axis_title + (", log scale"
                                                          if log and not force_log else "")))
     ticks = dict(tickformat=SI_TICKS) if si else {}
     if log:
@@ -773,13 +763,12 @@ def chart_query_cost(runs: list[Run], df: pd.DataFrame) -> dict | None:
         return None
     # The one axis here that runs into six figures, and therefore the one that
     # asks for SI ticks: `600k` rather than `600000`.
-    fig, log = _dumbbell(runs, vals, order, "cycles per query", "cycles",
+    fig, _ = _dumbbell(runs, vals, order, "cycles per query", "cycles",
                          digits=":,.0f", si=True)
     return dict(section="hardware", title="What one query cost, in cycles",
                 html=fig_html(fig),
                 note="Lower is better; the bar between a pair is the gap. "
-                     + (LOG_NOTE if log else "")
-                     + "Load rows are absent: they have no queries to divide by, "
+                      "Load rows are absent: they have no queries to divide by, "
                        "and an absolute count under a per-query axis would be a "
                        "different quantity wearing this one's label. So are W11's, "
                        "whose counters include the concurrent writer's indexing.")
@@ -809,15 +798,15 @@ def chart_dram_per_query(runs: list[Run], df: pd.DataFrame) -> dict | None:
     order = [w for w in dict.fromkeys(df["id"]) if w in vals]
     if not order or not _worth_plotting(vals):
         return None
-    fig, log = _dumbbell(runs, vals, order, "KiB of demand fills from DRAM per query",
+    fig, _ = _dumbbell(runs, vals, order, "KiB of demand fills from DRAM per query",
                          "KiB")
     return dict(section="hardware", title="Demand loads from DRAM per query",
                 html=fig_html(fig),
                 note="Demand loads served from DRAM, times the cache line the "
-                     "measuring host reported. Lower is better. " + (LOG_NOTE if log else "")
-                     + "<b>Demand only</b>: the hardware prefetcher's fills are a "
+                     "measuring host reported. Lower is better."
+                      "<b>Demand only</b>: the hardware prefetcher's fills are a "
                        "separate counter and are not in this number, so a row that "
-                       "streams — an exact scan above all — moved far more than this "
+                       "streams (an exact scan above all) moved far more than this "
                        "says. On the graph rows, where there is little for a "
                        "prefetcher to predict, it is most of the traffic and is the "
                        "outstanding-miss quantity §5.2 argues the engine is limited "
@@ -871,12 +860,12 @@ def chart_tlb_per_query(runs: list[Run], df: pd.DataFrame) -> dict | None:
     order = [w for w in dict.fromkeys(df["id"]) if w in vals]
     if not order or not _worth_plotting(vals):
         return None
-    fig, log = _dumbbell(runs, vals, order, "data TLB walks per query", "walks")
+    fig, _ = _dumbbell(runs, vals, order, "data TLB walks per query", "walks")
     return dict(section="hardware", title="TLB walks per query",
                 html=fig_html(fig),
                 note="Data TLB misses that reached a page walk, per query. Lower is "
-                     "better. " + (LOG_NOTE if log else "")
-                     + "§5.5 argues a memory-resident index needs hugepage care; this "
+                     "better. "
+                      "§5.5 argues a memory-resident index needs hugepage care; this "
                        "is what not taking it costs, and `--no-huge-pages` is the A/B "
                        "arm that prices it.")
 
@@ -934,10 +923,10 @@ def _pressure_chart(runs: list[Run], df: pd.DataFrame, resource: str,
     order = [w for w in dict.fromkeys(df["id"]) if w in ms]
     if not order or not _worth_plotting(ms):
         return None
-    fig, log = _dumbbell(runs, ms, order, f"time fully stalled on {what} (ms)", "ms")
+    fig, _ = _dumbbell(runs, ms, order, f"time fully stalled on {what} (ms)", "ms")
     missing = [w for w in dict.fromkeys(df["id"]) if w not in ms]
     note = (f"Time every task in the engine's cgroup was stalled on {what}. Lower "
-            f"is better. " + (LOG_NOTE if log else ""))
+            f"is better. ")
     if missing:
         note += _absent_note(missing, f"stalled on {what}")
     return dict(section="stalls", title=title, html=fig_html(fig), note=note)
@@ -1015,6 +1004,14 @@ def recall_for(run: Run, collection: str) -> dict:
         return run.recall
     dataset = (run.meta.get("dataset") or {}).get("name") or "sift1m"
     return recall_mod.load_recall_json(run.label, dataset, collection)
+
+def _matched_class(r: dict) -> str:
+    """Grey where the ratio's range over the recall CI crosses 1: the
+    direction is not established, so it is coloured as neither."""
+    if r["band"] and r["band"][0] <= 1 <= r["band"][1]:
+        return "muted"
+    return "up" if r["ratio"] >= 1 else "down"
+
 
 def matched_recall_table(runs: list[Run]) -> str:
     """The comparison at equal recall, which is the only fair one.
@@ -1209,20 +1206,20 @@ def _matched_table(a: Run, b: Run, pa: list, pb: list, sweep: str = "W10",
         meas = f'<td class="num">{r["measured"]:,.0f}</td>'
         interp = f'<td class="num muted">{r["interpolated"]:,.0f}</td>'
         cells = (interp + meas) if r["swapped"] else (meas + interp)
-        band = (f'{r["band"][0]:.2f} &ndash; {r["band"][1]:.2f}x'
+        band = (f'{r["band"][0]:.2f} to {r["band"][1]:.2f}x'
                 if r["band"] else '<span class="muted">-</span>')
         body.append(
             f'<tr><td class="num">{r["recall"]:.4f}</td>'
             f'<td class="desc">{src_run.label} at ef={r["ef"]}, '
             f'{other_run.label} interpolated</td>{cells}'
-            f'<td class="num {"up" if r["ratio"] >= 1 else "down"}">'
+            f'<td class="num {_matched_class(r)}">'
             f'{r["ratio"]:.2f}x</td>'
             f'<td class="num muted">{band}</td></tr>')
     if not body:
         return ""
     rows = "".join(body)
     head = (f"<th>recall@10</th><th>measured at</th>"
-            f'<th class="num">{a.label} q/s</th><th class="num">{b.label} q/s</th>'
+            f'<th class="num">{a.label} qps</th><th class="num">{b.label} qps</th>'
             f'<th class="num">{a.label} / {b.label}</th>'
             f'<th class="num" title="the ratio with the anchor recall moved across its '
             f'95% interval">range over recall CI</th>')
@@ -1231,15 +1228,15 @@ def _matched_table(a: Run, b: Run, pa: list, pb: list, sweep: str = "W10",
     return (f'<div class="tablewrap"><table><thead><tr>{head}</tr></thead>'
             f'<tbody>{rows}</tbody></table></div>'
             f'<details class="more"><summary>How this is computed</summary>'
-            f'<p class="note">Interpolated linear in log(q/s) between the two '
+            f'<p class="note">Interpolated linear in log(qps) between the two '
             f'bracketing measurements, nothing extrapolated past the measured range. '
             f'Throughput is bfb\'s {sweep} sweep, recall '
-            f'the conformance sweep, joined on <code>ef</code> — same <code>m</code> and '
+            f'the conformance sweep, joined on <code>ef</code>: same <code>m</code> and '
             f'<code>ef_construct</code>, but separate builds, so the pairing assumes two '
             f'builds with identical parameters are equivalent.</p>'
             + (f'<p class="note"><b>The last column is why the ratio is not a result on its '
             f'own.</b> The ratio treats the anchor\'s recall as exact; it is an estimate, '
-            f'and moving it across its 95% interval moves the interpolated rate with it — '
+            f'and moving it across its 95% interval moves the interpolated rate with it: '
             f'near the top of the sweep 0.003 of recall spans a factor of 1.8, so two '
             f'decimals there quote the interpolation. Even that is the narrow reading: it '
             f'moves one recall and not the other, adjacent anchors share bracketing '
@@ -1290,12 +1287,12 @@ def chart_frontier(runs: list[Run]) -> dict | None:
             line=dict(color=run_colour(run, i), width=2),
             marker=dict(size=8), meta=run_meta_tag(run),
             text=[f"ef={p['ef']}" for p in pts],
-            hovertemplate="%{text}<br>recall@10 %{x:.4f}<br>%{y:,.0f} q/s<extra></extra>"))
+            hovertemplate="%{text}<br>recall@10 %{x:.4f}<br>%{y:,.0f} qps<extra></extra>"))
         plotted += 1
     if not plotted:
         return None
     fig.update_layout(**layout(xaxis_title="recall@10 (vs the fp64 oracle)",
-                               yaxis_title="queries per second (log)"))
+                               yaxis_title="qps (queries per second), log scale"))
     fig.update_yaxes(type="log", tickformat=SI_TICKS)
     return dict(
         section="summary",
@@ -1304,41 +1301,6 @@ def chart_frontier(runs: list[Run]) -> dict | None:
         note="Read it vertically: at any recall both engines reach, the higher curve "
              "is faster. Throughput from " + " and ".join(sorted(sources)) +
              ", recall from the conformance sweep, joined on ef. " + segment_note(runs))
-
-def bfb_commit(runs: list[Run] | None = None) -> str:
-    """Which load generator produced these rows, from the rows.
-
-    §9 pins the toolchain because "a benchmark that silently changes its load
-    generator is not a benchmark", and this read the *live checkout's* HEAD —
-    so the page attributed its rows to whatever happened to be checked out when
-    the report was rendered. Caught on the dbpedia-openai-1m report: it claimed
-    `dev @ 14d793d` for rows `run.json` says were measured under
-    `dev @ 6f216634`, because the checkout had moved in between. Not a cosmetic
-    difference either — that pair is the same fork patch rewritten onto eight
-    newer upstream commits, which is a different generator, which is the exact
-    thing §9's pin exists to notice.
-
-    So: the pin each run recorded, which travels with the measurement. Two runs
-    that disagree are named rather than reconciled — a comparison whose arms
-    were driven by different generators is not one. The live checkout is the
-    last resort, for a run taken before the pin was recorded, and says that it
-    is a guess about the past.
-    """
-    pins = {(r.meta or {}).get("harness", {}).get("bfb_pin") for r in (runs or [])}
-    pins.discard(None)
-    if len(pins) == 1:
-        return str(pins.pop())
-    if len(pins) > 1:
-        return "MISMATCH: " + " vs ".join(sorted(str(x) for x in pins))
-    candidates = [Path(os.environ["BFB_REPO"])] if os.environ.get("BFB_REPO") else []
-    candidates += [ROOT.parent / "bfb", Path.home() / "Workspace/bfb"]
-    for p in candidates:
-        if (p / ".git").exists():
-            head = provenance.git_head(p, short=True)
-            if head is not None:
-                return f"dev @ {head} (checkout now; this run recorded none)"
-    return "dev (commit unknown)"
-
 
 def datasets_of(runs: list[Run]) -> list[str]:
     """Every dataset these runs measured, sorted. One name is the healthy case.

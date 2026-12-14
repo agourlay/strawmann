@@ -1,29 +1,45 @@
-//! The helpers every subcommand shares: metric and tier flags, reading a
-//! corpus, and writing what a run produced.
+//! The helpers every subcommand shares: the metric a ground truth settles,
+//! reading a corpus, and writing what a run produced.
 
 use crate::{datasets, oracle};
 use std::path::Path;
 
-/// One spelling table: `Metric::parse` is what the dataset descriptor goes
-/// through, and a second copy here had drifted (`euclidean` was legal in a
-/// descriptor and refused on the command line).
-pub fn parse_metric(s: &str) -> anyhow::Result<oracle::Metric> {
-    oracle::Metric::parse(s)
-        .ok_or_else(|| anyhow::anyhow!("unknown metric {s}; expected dot|cosine|euclid|manhattan"))
+/// `--metric` where a ground truth already names one: the flag, if given,
+/// must agree with it, and is otherwise the truth's. Two sources that could
+/// disagree are one source and a check.
+pub fn resolve_metric(
+    flag: Option<oracle::Metric>,
+    truth: oracle::Metric,
+) -> anyhow::Result<oracle::Metric> {
+    match flag {
+        Some(m) if m != truth => anyhow::bail!(
+            "--metric {} but the ground truth was computed under {}",
+            m.as_str(),
+            truth.as_str()
+        ),
+        _ => Ok(truth),
+    }
 }
 
-/// `--max-tier` as a rank: T0..T4, and nothing else. It was compared as a
-/// string at each gate, so an unknown value ran everything but T4 without a
-/// word, and `T2` did not stop before T3.
-pub fn parse_max_tier(s: &str) -> anyhow::Result<u8> {
-    Ok(match s {
-        "T0" => 0,
-        "T1" => 1,
-        "T2" => 2,
-        "T3" => 3,
-        "T4" => 4,
-        other => anyhow::bail!("unknown --max-tier {other}; expected T0|T1|T2|T3|T4"),
-    })
+/// The corpus name for a conformance row: what the caller said, or the base
+/// file's stem when it said nothing.
+///
+/// The stem alone was the rule until a dataset arrived whose fbin is not named
+/// after it. §4.3 binds a conformance row to a corpus, and `base.fbin` names
+/// two different ones — `dbpedia-openai-1m` and `dbpedia-openai-100K-1536-angular`
+/// both convert to it — so a row identified by stem could not tell them apart.
+/// The checksums still could, which is why this was wrong without being unsafe.
+///
+/// The fallback stays, because `differ` and `oracle` are runnable by hand and a name inferred
+/// from the file is better than an empty one.
+pub fn dataset_name(explicit: &str, base_path: &Path) -> String {
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    base_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| base_path.display().to_string())
 }
 
 pub fn read_vectors(path: &Path, limit: Option<usize>) -> anyhow::Result<datasets::Vectors> {
@@ -56,7 +72,7 @@ pub fn read_pair(
     let q = read_vectors(queries, query_limit)?;
     anyhow::ensure!(
         b.dim == q.dim,
-        "base dim {} != query dim {} — these are not the same dataset",
+        "base dim {} != query dim {}: these are not the same dataset",
         b.dim,
         q.dim
     );
@@ -65,17 +81,18 @@ pub fn read_pair(
 
 /// Create the directory `path` is to be written in, if it has one.
 pub fn create_parent(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     Ok(())
 }
 
 /// Write `contents` to `path`, creating its directory first.
 pub fn write_file(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
+    use anyhow::Context;
     create_parent(path)?;
-    std::fs::write(path, contents)?;
-    Ok(())
+    std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Write `value` to `path` as pretty-printed JSON, creating its directory
@@ -89,23 +106,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metric_parsing_accepts_the_spelling_variants() {
-        assert_eq!(parse_metric("euclid").unwrap(), oracle::Metric::Euclid);
-        assert_eq!(parse_metric("l2").unwrap(), oracle::Metric::Euclid);
-        assert_eq!(parse_metric("l1").unwrap(), oracle::Metric::Manhattan);
-        assert_eq!(parse_metric("cosine").unwrap(), oracle::Metric::Cosine);
-        assert!(parse_metric("hamming").is_err());
+    fn a_missing_input_file_is_named_in_the_error() {
+        let dir = std::env::temp_dir().join(format!("no-such-{}", std::process::id()));
+        for name in ["base.fbin", "base.fvecs"] {
+            let p = dir.join(name);
+            let e = format!("{:#}", read_vectors(&p, None).unwrap_err());
+            assert!(e.contains(&p.display().to_string()), "{e}");
+        }
+        let p = dir.join("gt.json");
+        let e = format!("{:#}", oracle::load(&p).unwrap_err());
+        assert!(e.contains(&p.display().to_string()), "{e}");
     }
 
     #[test]
-    fn max_tier_is_validated_and_ordered() {
-        assert_eq!(parse_max_tier("T0").unwrap(), 0);
-        assert_eq!(parse_max_tier("T2").unwrap(), 2);
-        assert_eq!(parse_max_tier("T4").unwrap(), 4);
-        assert!(parse_max_tier("T2").unwrap() < parse_max_tier("T3").unwrap());
-        // Unknown names used to run every tier but T4, silently.
-        assert!(parse_max_tier("T9").is_err());
-        assert!(parse_max_tier("t1").is_err());
-        assert!(parse_max_tier("").is_err());
+    fn outputs_create_their_directory_first() {
+        let dir = std::env::temp_dir().join(format!("outputs-{}", std::process::id()));
+        write_file(&dir.join("a/b.json"), "{}").unwrap();
+        let gt = crate::fixtures::gt(oracle::Metric::Dot, 4, 1, vec![2], vec![3.0]);
+        oracle::save(&gt, &dir.join("c/d.gt.json")).unwrap();
+        assert_eq!(oracle::load(&dir.join("c/d.gt.json")).unwrap().ids, vec![2]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_flag_may_only_repeat_the_truths_metric() {
+        use oracle::Metric::{Cosine, Euclid};
+        assert_eq!(resolve_metric(None, Euclid).unwrap(), Euclid);
+        assert_eq!(resolve_metric(Some(Euclid), Euclid).unwrap(), Euclid);
+        let e = resolve_metric(Some(Cosine), Euclid)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cosine") && e.contains("euclid"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod dataset_name_tests {
+    use super::*;
+
+    #[test]
+    fn an_explicit_name_wins_over_the_filename() {
+        let p = Path::new("/d/dbpedia-openai-100K-1536-angular/base.fbin");
+        assert_eq!(
+            dataset_name("dbpedia-openai-100K-1536-angular", p),
+            "dbpedia-openai-100K-1536-angular"
+        );
+    }
+
+    #[test]
+    fn the_stem_is_the_fallback_and_is_why_this_exists() {
+        let p = Path::new("/d/dbpedia-openai-100K-1536-angular/base.fbin");
+        assert_eq!(
+            dataset_name("", p),
+            "base",
+            "the old behaviour, kept for hand runs"
+        );
+        // SIFT1M is the case where the two agree, which is why the stem rule
+        // survived as long as it did.
+        assert_eq!(
+            dataset_name("", Path::new("/d/sift1m/sift1m.fbin")),
+            "sift1m"
+        );
     }
 }

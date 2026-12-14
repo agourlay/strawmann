@@ -28,11 +28,11 @@
 
 pub mod run;
 
-use crate::differ::tolerance::Epsilon;
 use crate::oracle::{Metric, preprocess};
-use crate::relevance::Returned;
+use crate::score::Returned;
+use crate::score::tolerance::Epsilon;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct PropertyResult {
     pub name: &'static str,
     pub held: bool,
@@ -90,7 +90,7 @@ fn each_query_agrees(
     what: &str,
 ) -> PropertyResult {
     each_query(name, a.len().min(b.len()), |qi| {
-        crate::differ::ids_agree_up_to_ties(&a[qi], &b[qi], eps)
+        crate::score::ids_agree_up_to_ties(&a[qi], &b[qi], eps)
             .map_err(|why| format!("query {qi}: {what}: {why}"))
     })
 }
@@ -189,7 +189,7 @@ pub fn permutation_invariance(a: &[Returned], b: &[Returned], eps: &Epsilon) -> 
                 b[qi].ids.len()
             ));
         }
-        crate::differ::ids_agree_up_to_ties(&a[qi], &b[qi], eps)
+        crate::score::ids_agree_up_to_ties(&a[qi], &b[qi], eps)
             .map_err(|why| format!("query {qi}: insertion order changed the result list: {why}"))?;
         for i in 0..a[qi].ids.len() {
             let (x, y) = (a[qi].scores[i], b[qi].scores[i]);
@@ -249,7 +249,7 @@ pub fn prefix_property(small: &[Returned], large: &[Returned], eps: &Epsilon) ->
             ids: large[qi].ids[..k].to_vec(),
             scores: large[qi].scores[..k].to_vec(),
         };
-        crate::differ::ids_agree_up_to_ties(&small[qi], &head, eps).map_err(|why| {
+        crate::score::ids_agree_up_to_ties(&small[qi], &head, eps).map_err(|why| {
             format!(
                 "query {qi}: top_{k} is not a prefix of the longer list ({:?} vs {:?}): {why}",
                 small[qi].ids,
@@ -306,7 +306,7 @@ pub fn offset_consistency(
             ids: expect.to_vec(),
             scores: without[qi].scores[offset..].to_vec(),
         };
-        crate::differ::ids_agree_up_to_ties(&with_offset[qi], &tail, eps)
+        crate::score::ids_agree_up_to_ties(&with_offset[qi], &tail, eps)
             .map_err(|why| format!("query {qi}: offset slice differs ({a:?} vs {expect:?}): {why}"))
     })
 }
@@ -376,7 +376,7 @@ pub fn quantization_dominance(points: &[(f64, f64)]) -> PropertyResult {
 /// where.
 ///
 /// §8.6: "a property that holds for one engine and not the other is a finding."
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Comparison {
     pub property: &'static str,
     pub strawmann: bool,

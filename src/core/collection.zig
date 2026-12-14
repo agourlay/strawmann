@@ -21,17 +21,14 @@
 //! a row that already holds another point's data.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const dist = @import("../dist/dist.zig");
 const ids = @import("ids.zig");
-const index_log = @import("index_log.zig");
 const storage = @import("storage.zig");
-const heap = @import("../index/heap.zig");
+const heap = @import("../heap.zig");
 const hnsw = @import("../index/hnsw.zig");
 const build_hnsw = @import("../index/build.zig");
-const payload_links = @import("../index/payload_links.zig");
 const build_options = @import("build_options");
-const scroll_mod = @import("scroll.zig");
+const scroll_state = @import("scroll_state.zig");
 const quantized = @import("quantized.zig");
 const quant_mod = @import("../quant/quant.zig");
 const lock = @import("../lock.zig");
@@ -40,21 +37,59 @@ const sparse_mod = @import("sparse.zig");
 const multi_mod = @import("multivector.zig");
 const text_mod = @import("../text/text.zig");
 const tu = @import("../testing_util.zig");
+const vector_space = @import("vector_space.zig");
+const index_build = @import("index_build.zig");
+const exact_scan = @import("exact_scan.zig");
+
+pub const row_align = vector_space.row_align;
+pub const strideFor = vector_space.strideFor;
+pub const VectorSpace = vector_space.VectorSpace;
+pub const Probe = vector_space.Probe;
+pub const scoreStored = vector_space.scoreStored;
+const scoreStoredRaw = vector_space.scoreStoredRaw;
+pub const scorerFor = vector_space.scorerFor;
+const CodeScorer = vector_space.CodeScorer;
+pub const reclaimRetired = index_build.reclaimRetired;
+const destroyStore = index_build.destroyStore;
+pub const mapGraph = index_build.mapGraph;
+pub const BuildMode = index_build.BuildMode;
+pub const buildIndex = index_build.buildIndex;
+pub const fullScanThresholdPoints = index_build.fullScanThresholdPoints;
+const logGraphQuality = index_build.logGraphQuality;
+pub const rebuild_ratio = index_build.rebuild_ratio;
+pub const needsRebuild = index_build.needsRebuild;
+pub const vacuumDue = index_build.vacuumDue;
+pub const invalidateIndex = index_build.invalidateIndex;
+pub const drain_chunk = index_build.drain_chunk;
+pub const drainTail = index_build.drainTail;
+const drainChunk = index_build.drainChunk;
+const liveInsert = index_build.liveInsert;
+pub const bruteForceRange = exact_scan.bruteForceRange;
+pub const bruteForceRangeFiltered = exact_scan.bruteForceRangeFiltered;
+pub const max_gather = exact_scan.max_gather;
+pub const probeScratchStride = exact_scan.probeScratchStride;
+pub const bruteForceRangeMulti = exact_scan.bruteForceRangeMulti;
+pub const searchSelected = exact_scan.searchSelected;
+pub const bruteForce = exact_scan.bruteForce;
+pub const exact_scan_cap = exact_scan.exact_scan_cap;
+pub const exact_scan_large_bytes = exact_scan.exact_scan_large_bytes;
+pub const ScanGate = exact_scan.ScanGate;
+pub const exactScanCapped = exact_scan.exactScanCapped;
+const acquireScanSlot = exact_scan.acquireScanSlot;
+const releaseScanSlot = exact_scan.releaseScanSlot;
+pub const exact_gather_window_ns = exact_scan.exact_gather_window_ns;
+pub const ExactGather = exact_scan.ExactGather;
+/// The process-wide gather (`exact_scan.exact_gather`), a `var` an alias
+/// cannot copy.
+pub const exact_gather = &exact_scan.exact_gather;
 
 pub const Metric = dist.Metric;
 pub const ExternalId = ids.ExternalId;
 pub const Candidate = heap.Candidate;
 
-/// §6.4: row stride padded to a cache line.
-pub const row_align = 64;
-
 /// Qdrant's `DEFAULT_FULL_SCAN_THRESHOLD` (`lib/segment/src/types.rs`,
 /// VERIFIED at v1.19.0), in KB.
 pub const default_full_scan_threshold_kb: usize = 10_000;
-
-pub fn strideFor(dim: usize, dt: dist.Datatype) usize {
-    return std.mem.alignForward(usize, dim * dt.elemSize(), row_align);
-}
 
 /// The largest dimension a non-fp32 collection accepts.
 ///
@@ -73,7 +108,7 @@ pub const max_converted_dim = 16384;
 /// No `toProto` here. It returned bare 1/2/3 while `proto/messages.zig` defined
 /// `CollectionStatus` with exactly those names and values, two spellings of one
 /// wire enum in two files with nothing tying them together. The mapping now
-/// lives at the API boundary (`handlers.collectionStatus`), which is the layer
+/// lives at the API boundary (`api/collections.zig` `collectionStatus`), which is the layer
 /// that may name both types: nothing under `core/` depends on `proto/`.
 pub const Status = enum {
     green,
@@ -128,7 +163,7 @@ pub const Config = struct {
     /// Qdrant's `HnswConfigDiff.full_scan_threshold`, in kilobytes of vector
     /// storage: below it Qdrant 1.19 answers unfiltered queries with a plain
     /// scan instead of the graph. Applied at the API layer
-    /// (`handlers.fullScanPreferred`), where the request that could have
+    /// (`api/plan.zig` `fullScanPreferred`), where the request that could have
     /// asked for `exact` is; the in-process search entry points ignore it so
     /// a unit test of the graph on a small collection tests the graph.
     hnsw_full_scan_threshold_kb: usize = default_full_scan_threshold_kb,
@@ -181,6 +216,24 @@ pub const Config = struct {
     huge_pages: bool = true,
 };
 
+/// `Collection.overwrite_log`: the rows, and whether a build is between its
+/// first arena read and its publish, which is when they are recorded.
+pub const OverwriteLog = struct {
+    rows: std.bit_set.Dynamic,
+    active: bool = false,
+
+    /// Record `offset` if a build is reading the arena.
+    fn note(self: *OverwriteLog, offset: u32) void {
+        if (self.active) self.rows.set(offset);
+    }
+
+    /// Stop recording and forget what was recorded.
+    pub fn close(self: *OverwriteLog) void {
+        self.active = false;
+        self.rows.unsetAll();
+    }
+};
+
 pub const Error = error{
     DimensionMismatch,
     CapacityExceeded,
@@ -205,267 +258,57 @@ pub const Error = error{
     PlacementUnavailable,
 };
 
-/// One dense vector space.
-pub const VectorSpace = struct {
-    dim: usize,
-    stride: usize,
-    /// What each element is stored as. The arena is bytes either way; this is
-    /// how to read them.
-    datatype: dist.Datatype,
-    /// Row-major arena, `capacity * stride` bytes, 64-byte aligned.
-    arena: []align(row_align) u8,
-    /// Where the arena's bytes live. `pinned` is the historical and default
-    /// case: the arena is heap memory this process allocated. The other two are
-    /// a mapping of `backing`, and `region` owns it.
-    placement: storage.Placement = .pinned,
-    /// Set exactly when `placement.isMapped()`. `deinit` unmaps rather than
-    /// frees, and a `Region` that outlived its fd would be a segfault on first
-    /// touch, so the fd is held for the arena's whole life.
-    region: ?storage.Region = null,
-    backing: ?std.os.linux.fd_t = null,
-
-    pub fn init(alloc: std.mem.Allocator, dim: usize, dt: dist.Datatype, capacity: usize, huge_pages: bool) !VectorSpace {
-        const stride = strideFor(dim, dt);
-        const bytes = try alloc.alignedAlloc(u8, .@"64", stride * capacity);
-        if (huge_pages) adviseHugePages(bytes);
-        // Zero the whole arena once so that padding bytes are correct even for
-        // rows never written, which matters for a brute-force scan over a
-        // partially-filled collection.
-        //
-        // This must run *after* the madvise: it is the first touch, so it is
-        // where the pages are faulted in, and the kernel decides page size at
-        // fault time. Zeroing first gives 4 KiB pages that khugepaged may or may
-        // not collapse later.
-        @memset(bytes, 0);
-        return .{ .dim = dim, .stride = stride, .datatype = dt, .arena = bytes };
-    }
-
-    /// An arena backed by a file, under `cached` or `cold`.
+/// The seqlock that lets a search read a row without the write lock once
+/// rows can be overwritten in place.
+pub const RowVersions = struct {
+    /// Per-row write counter, odd while that row is being overwritten.
     ///
-    /// The file is created at full capacity with `fallocate` (§6.4: "The arena
-    /// is preallocated with `fallocate` at collection creation"), so no write
-    /// during the run triggers block allocation. That preallocation is what
-    /// keeps this inside §1: the non-goal is *disk-resident (larger-than-RAM)
-    /// operation*, meaning an engine that works when the data does not fit.
-    /// Here it always fits; the placement decides where the pages live and who
-    /// may evict them, not whether the collection is bounded by RAM.
+    /// Only consulted once `in_place` is set, so an append-only collection
+    /// never touches this array and never pays a cache line for it.
+    rows: []std.atomic.Value(u32) = &.{},
+    /// Whether any row has ever been overwritten in place.
     ///
-    /// Deliberately *not* zeroed. `fallocate` mode 0 already gives zeroed
-    /// extents, and touching every page here would prefault the whole arena,
-    /// which is precisely what `cold` exists not to do — a `@memset` would turn
-    /// the cold arm into the cached arm and nothing would fail.
-    pub fn initMapped(
-        dim: usize,
-        dt: dist.Datatype,
-        capacity: usize,
-        metric: dist.Metric,
-        path: []const u8,
-        placement: storage.Placement,
-    ) !VectorSpace {
-        std.debug.assert(placement.isMapped());
-        const stride = strideFor(dim, dt);
-        const size = stride * capacity;
+    /// A search reads rows without the write lock, which is safe for as long
+    /// as rows are written once and then published: `count()` orders the
+    /// contents. An *update* breaks that, because the row is already visible.
+    /// This flag is what tells readers to start checking, and it is set (and
+    /// drained for) before the first such write rather than after it.
+    in_place: std.atomic.Value(bool) = .init(false),
 
-        // Unlink first, so the arena is guaranteed to start zeroed.
-        //
-        // `openSized` opens with O_CREAT and no O_TRUNC, and `fallocate` mode 0
-        // allocates without zeroing what is already there. Re-creating a
-        // collection of the same name in the same `--data-dir` — which is
-        // exactly what bfb's Delete-then-Create setup does on every run — would
-        // otherwise map the previous run's bytes. The rows themselves are
-        // written before they are read, so that would not show up as obvious
-        // garbage; the *padding* between `dim * elemSize` and `stride` would be
-        // stale, and the padding is what the SIMD kernels read to the end of
-        // their vector width. Wrong distances, from a file, on the second run
-        // only. `VectorSpace.init` zeroes for the same reason.
-        storage.removeFile(path);
-
-        const fd = try storage.openSized(path, storage.header_size + size, true);
-        errdefer storage.closeFd(fd);
-
-        var h = storage.Header.init(.vectors, 0, capacity, stride);
-        h.dim = dim;
-        // The metric, because for a `.vectors` file that is what
-        // `kind_field` means (`storage.Header.metricField`). Writing 0 here
-        // produced a header that passed every structural check and named a
-        // metric that does not exist, which is precisely the "plausible
-        // garbage" the kind discriminator exists to prevent.
-        h.kind_field = @intCast(metric.toProto());
-        h.flags = if (dt.normalisesAtIngest(metric)) storage.Header.Flags.normalised else 0;
-        h.datatype = @backingInt(dt);
-        try storage.writeHeader(fd, &h);
-
-        const region = try storage.mapRegion(fd, storage.header_size, size, placement);
-        // `mapRegion` returns 4 KiB alignment; the arena's contract is 64, and
-        // a page boundary satisfies it. The cast is checked here rather than
-        // assumed, because every `rowBytes` offset is computed from this base.
-        std.debug.assert(@intFromPtr(region.bytes.ptr) % row_align == 0);
-        const arena: []align(row_align) u8 = @alignCast(region.bytes[0..size]);
-
-        return .{
-            .dim = dim,
-            .stride = stride,
-            .datatype = dt,
-            .arena = arena,
-            .placement = placement,
-            .region = region,
-            .backing = fd,
-        };
-    }
-
-    /// Ask for 2 MiB pages behind the vector arena (§5.5).
-    ///
-    /// The arena is the single largest and most randomly-accessed allocation in
-    /// the process, which makes it exactly the case transparent huge pages
-    /// exist for. At the headline tier it is 6.8 GB, **1.7 million 4 KiB
-    /// pages** against an L2 dTLB holding a few thousand entries, so in the
-    /// steady state essentially every vector fetch also costs a page walk.
-    ///
-    /// `storage.zig` already does this for the mmap path; the resident arena
-    /// did not, and the resident arena is what every benchmark so far has
-    /// actually used. Measured on the running headline collection before the
-    /// fix: `AnonHugePages: 0 kB` against 6.9 GB of anonymous memory.
-    ///
-    /// §5.5's own microbenchmark puts the win at ~16% of access latency for a
-    /// ~1000x reduction in dTLB misses. That is a smaller effect than the
-    /// page-walk count suggests, because Zen 5 overlaps walks well, which is
-    /// why this is advisory and unchecked rather than something to depend on.
-    ///
-    /// Advisory in the strict sense too: with `/sys/kernel/mm/
-    /// transparent_hugepage/enabled` set to `never` this does nothing, and on a
-    /// fragmented system the kernel may decline. Nothing here is load-bearing
-    /// for correctness, so the return value is deliberately ignored.
-    fn adviseHugePages(bytes: []u8) void {
-        if (builtin.target.os.tag != .linux) return;
-        const two_mib = 2 * 1024 * 1024;
-        if (bytes.len < two_mib) return;
-
-        // Advise only the 2 MiB-aligned interior. The kernel can only back
-        // naturally-aligned 2 MiB regions with a huge page, so advising the
-        // ragged ends achieves nothing and asking about memory the allocator
-        // may share with other objects is impolite.
-        const start = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), two_mib);
-        const end = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, two_mib);
-        if (end <= start) return;
-        _ = std.os.linux.madvise(@ptrFromInt(start), end - start, std.os.linux.MADV.HUGEPAGE);
-    }
-
-    pub fn deinit(self: *VectorSpace, alloc: std.mem.Allocator) void {
-        if (self.region) |*r| {
-            r.deinit();
-            if (self.backing) |fd| storage.closeFd(fd);
-            self.region = null;
-            self.backing = null;
-            self.arena = &.{};
-            return;
-        }
-        alloc.free(self.arena);
-    }
-
-    /// The raw bytes of one row, without interpreting them.
-    ///
-    /// §6.4: "Point *n* lives at `base + n × stride`, computed, never looked
-    /// up." An out-of-range offset is a silent read of a neighbouring row in
-    /// ReleaseFast: plausible data, wrong answer, no crash.
-    pub fn rowBytes(self: *const VectorSpace, offset: u32) []const u8 {
-        std.debug.assert(@as(usize, offset) * self.stride + self.stride <= self.arena.len);
-        const start = @as(usize, offset) * self.stride;
-        return self.arena[start..][0 .. self.dim * self.datatype.elemSize()];
-    }
-
-    /// §6.4: "Point *n* lives at `base + n × stride`, computed, never looked up."
-    ///
-    /// fp32 only, and asserted rather than checked: a caller that reaches for
-    /// f32 rows on a f16 collection has a type confusion, not a runtime
-    /// condition to handle.
-    pub fn row(self: *const VectorSpace, offset: u32) []f32 {
-        std.debug.assert(self.datatype == .float32);
-        std.debug.assert(@as(usize, offset) * self.stride + self.stride <= self.arena.len);
-        const start = @as(usize, offset) * self.stride;
-        const bytes = self.arena[start..][0 .. self.dim * @sizeOf(f32)];
-        return @alignCast(std.mem.bytesAsSlice(f32, bytes));
-    }
-
-    pub fn rowConst(self: *const VectorSpace, offset: u32) []const f32 {
-        return self.row(offset);
-    }
-
-    pub fn rowF16(self: *const VectorSpace, offset: u32) []const f16 {
-        std.debug.assert(self.datatype == .float16);
-        return @alignCast(std.mem.bytesAsSlice(f16, self.rowBytes(offset)));
-    }
-
-    pub fn rowU8(self: *const VectorSpace, offset: u32) []const u8 {
-        std.debug.assert(self.datatype == .uint8);
-        return self.rowBytes(offset);
-    }
-
-    /// Widen a row into `dst`, whatever it is stored as.
-    ///
-    /// For the paths that genuinely need fp32 and are not the search path:
-    /// persistence, codebook training, and the tests that compare storage
-    /// types against each other. It is a conversion, so it is never on the
-    /// hot path, and callers that reach for it there are making a mistake this
-    /// comment cannot prevent.
-    ///
-    /// Not covered by `beginInPlace`'s drain: the callers are the build
-    /// thread (`buildQuantStore`), which holds no `SearchGuard`, so the first
-    /// overwrite can land while this is mid-row with the flag unobserved.
-    /// That torn row is harmless here, and only here: it went on
-    /// `overwrite_log`, and `buildIndex` re-encodes every logged row from
-    /// the arena, under the write lock, before the store is served.
-    pub fn readIntoGuarded(self: *const VectorSpace, coll: *const Collection, offset: u32, dst: []f32) []const f32 {
-        if (!coll.in_place_updates.load(.acquire)) return self.readInto(offset, dst);
+    /// Row `row`'s version once no overwrite of it is in flight (even). A
+    /// reader reads the row after this and keeps what it read only if `is`
+    /// still holds.
+    pub inline fn settled(self: *const RowVersions, row: u32) u32 {
         while (true) {
-            const v1 = coll.row_versions[offset].load(.acquire);
-            if (v1 & 1 != 0) {
-                std.atomic.spinLoopHint();
-                continue;
-            }
-            const out = self.readInto(offset, dst);
-            if (coll.row_versions[offset].load(.acquire) == v1) return out;
+            const v = self.rows[row].load(.acquire);
+            if (v & 1 == 0) return v;
+            std.atomic.spinLoopHint();
         }
     }
 
-    pub fn readInto(self: *const VectorSpace, offset: u32, dst: []f32) []const f32 {
-        std.debug.assert(dst.len >= self.dim);
-        const out = dst[0..self.dim];
-        switch (self.datatype) {
-            .float32 => @memcpy(out, self.rowConst(offset)),
-            .float16 => for (self.rowF16(offset), out) |x, *d| {
-                d.* = @floatCast(x);
-            },
-            .uint8 => for (self.rowU8(offset), out) |x, *d| {
-                d.* = @floatFromInt(x);
-            },
-        }
-        return out;
+    pub inline fn is(self: *const RowVersions, row: u32, v: u32) bool {
+        return self.rows[row].load(.acquire) == v;
     }
 
-    /// Copy a vector into its row, converting to the storage type and zeroing
-    /// any stride padding.
-    ///
-    /// The conversions are Qdrant's, verified against their source: f16 is a
-    /// round-to-nearest cast, and u8 is a *saturating truncation* rather than
-    /// a validated range, so out-of-range components are silently clamped
-    /// exactly as the real server clamps them (`dist/datatype.zig`).
-    fn write(self: *VectorSpace, offset: u32, v: []const f32) void {
-        std.debug.assert(v.len == self.dim);
-        const start = @as(usize, offset) * self.stride;
-        const dst = self.arena[start..][0..self.stride];
-        const used = self.dim * self.datatype.elemSize();
-        switch (self.datatype) {
-            .float32 => @memcpy(dst[0..used], std.mem.sliceAsBytes(v)),
-            .float16 => dist.datatype.convertToF16(
-                @alignCast(std.mem.bytesAsSlice(f16, dst[0..used])),
-                v,
-            ),
-            .uint8 => dist.datatype.convertToU8(dst[0..used], v),
+    /// `reader.read()` over the rows in the tuple `rows`, consistent: read
+    /// directly while rows are write-once (`in_place` loaded with `order`),
+    /// else retried until no row moved under it. A retry costs one more
+    /// read, which is cheaper than a lock held across every one.
+    pub inline fn readConsistent(
+        self: *const RowVersions,
+        comptime order: std.builtin.AtomicOrder,
+        rows: anytype,
+        reader: anytype,
+    ) @TypeOf(reader.read()) {
+        if (!self.in_place.load(order)) return reader.read();
+        while (true) {
+            var v: [rows.len]u32 = undefined;
+            inline for (rows, 0..) |row, i| v[i] = self.settled(row);
+            const out = reader.read();
+            var same = true;
+            inline for (rows, 0..) |row, i| same = same and self.is(row, v[i]);
+            if (same) return out;
         }
-        // §6.4: padding bytes are zeroed so they contribute nothing to dot/L2.
-        // Required on every write, not just the first: an update-in-place lands
-        // on a row that may already hold a different point's bytes.
-        @memset(dst[used..], 0);
     }
 };
 
@@ -491,10 +334,6 @@ pub const Collection = struct {
     /// The sub-vectors, when `config.multivector`.
     multi: ?multi_mod.Store = null,
 
-    /// Points covered by the HNSW graph. Below `count()` while a build is
-    /// pending, which is exactly what `indexed_vectors_count` must report.
-    indexed_count: usize = 0,
-
     /// Monotonic operation counter, returned as `UpdateResult.operation_id`.
     operation_id: u64 = 0,
 
@@ -508,6 +347,9 @@ pub const Collection = struct {
     /// used to dereference `graph` for `count`, which a concurrent rebuild
     /// could retire and `reclaimRetired` free between the load and the
     /// read. A scalar that travels with the pointer needs no guard.
+    ///
+    /// Also what `indexed_vectors_count` reports: below `count()` while a
+    /// build is pending.
     graph_count: std.atomic.Value(usize) = .init(0),
     /// Guards `graph` publication. A search reads it with acquire ordering, so
     /// a graph is either fully built and visible or not visible at all; there
@@ -592,6 +434,9 @@ pub const Collection = struct {
     /// one writer (the build thread), replacements are rare, and the readers
     /// are short: the longest is W9's exact scan at ~28 ms.
     active_searches: std.atomic.Value(usize) = .init(0),
+    /// The searches among `active_searches` that began before
+    /// `versions.in_place` was set (`SearchGuard.before_in_place`).
+    searches_before_in_place: std.atomic.Value(usize) = .init(0),
     /// Requests currently holding a pointer to this collection.
     ///
     /// One level up from `active_searches`, which protects a *graph* from
@@ -608,19 +453,8 @@ pub const Collection = struct {
     /// read-back started a 240 s build of `bench1` seconds before its drop on
     /// every 0925 pass, and the drop sat through all of it.
     drop_requested: std.atomic.Value(bool) = .init(false),
-    /// Per-row write counter, odd while that row is being overwritten.
-    ///
-    /// Only consulted once `in_place_updates` is set, so an append-only
-    /// collection never touches this array and never pays a cache line for it.
-    row_versions: []std.atomic.Value(u32) = &.{},
-    /// Whether any row has ever been overwritten in place.
-    ///
-    /// A search reads rows without the write lock, which is safe for as long
-    /// as rows are written once and then published: `count()` orders the
-    /// contents. An *update* breaks that, because the row is already visible.
-    /// This flag is what tells readers to start checking, and it is set (and
-    /// drained for) before the first such write rather than after it.
-    in_place_updates: std.atomic.Value(bool) = .init(false),
+    /// What a lock-free reader of a row checks once rows can be overwritten.
+    versions: RowVersions = .{},
 
     /// Handle for an in-flight background build.
     ///
@@ -682,7 +516,7 @@ pub const Collection = struct {
     /// under a reader mid-page. Readers hold `SearchGuard` across a page, and
     /// `dropScrollOrder` frees a retired order only when no reader can be
     /// inside one.
-    scroll_state: scroll_mod.Scroll = .{},
+    scroll_state: scroll_state.Scroll = .{},
     /// Points overwritten in place since the published graph was built.
     ///
     /// `needsRebuild` counts the *appended* tail as `total - graph.count`,
@@ -714,14 +548,15 @@ pub const Collection = struct {
     /// builder re-encode those rows into the store it is about to publish and
     /// count them as pending for the graph it is about to publish. Written by
     /// `noteOverwrite` and read/cleared by `buildIndex`, both under
-    /// `write_lock`; `overwrite_log_active` says whether a build is between
-    /// its first arena read and its publish.
-    overwrite_log: std.bit_set.Dynamic,
-    overwrite_log_active: bool = false,
+    /// `write_lock`.
+    overwrite_log: OverwriteLog,
     /// Test hook: called by `buildIndex` after the graph and codes are built
     /// and before either is published, so a test can land an overwrite in
     /// exactly the read-to-publish window without racing a thread.
     build_hook: ?*const fn (*Collection) void = null,
+    /// Test hook: called by the payload-link phase of a build before each
+    /// block is linked.
+    payload_link_hook: ?*const fn (*Collection) void = null,
 
     /// Counts of vectors the cosine short-circuit left untouched, for §8.3's
     /// conformance check. A divergence from Qdrant's count localises a
@@ -774,7 +609,7 @@ pub const Collection = struct {
         for (versions) |*v| v.* = .init(0);
 
         // One bit per row, allocated up front for the same reason as
-        // `row_versions`: the write that needs it has already been accepted.
+        // `versions.rows`: the write that needs it has already been accepted.
         var overwrite_log = try std.bit_set.Dynamic.initEmpty(alloc, config.capacity);
         errdefer overwrite_log.deinit(alloc);
         var unlinked = try std.bit_set.Dynamic.initEmpty(alloc, config.capacity);
@@ -812,8 +647,8 @@ pub const Collection = struct {
             .id_space = id_space,
             .deleted = deleted,
             .payload = payload,
-            .row_versions = versions,
-            .overwrite_log = overwrite_log,
+            .versions = .{ .rows = versions },
+            .overwrite_log = .{ .rows = overwrite_log },
             .unlinked = unlinked,
         };
     }
@@ -850,10 +685,10 @@ pub const Collection = struct {
         self.scroll_state.deinit(self.alloc);
         self.alloc.free(self.name);
         self.space.deinit(self.alloc);
-        self.alloc.free(self.row_versions);
+        self.alloc.free(self.versions.rows);
         self.id_space.deinit(self.alloc);
         self.deleted.deinit(self.alloc);
-        self.overwrite_log.deinit(self.alloc);
+        self.overwrite_log.rows.deinit(self.alloc);
         self.unlinked.deinit(self.alloc);
         self.payload.deinit(self.alloc);
         if (self.sparse) |*sp| sp.deinit();
@@ -930,10 +765,8 @@ pub const Collection = struct {
         const dim = self.config.dim;
         if (self.multi == null or flat.len == 0 or flat.len % dim != 0) return Error.DimensionMismatch;
         // The first sub-vector is preprocessed with the arena row it shares.
-        if (self.config.datatype.normalisesAtIngest(self.config.metric)) {
-            var i: usize = dim;
-            while (i < flat.len) : (i += dim) _ = dist.norm.preprocessInPlace(self.config.metric, flat[i .. i + dim]);
-        }
+        var i: usize = dim;
+        while (i < flat.len) : (i += dim) _ = dist.norm.preprocessInPlace(self.config.datatype, self.config.metric, flat[i .. i + dim]);
         return self.upsertInner(id, flat[0..dim], flat, payload, map_field);
     }
 
@@ -947,7 +780,7 @@ pub const Collection = struct {
 
         self.write_lock.lock();
         defer self.write_lock.unlock();
-        scroll_mod.dropScrollOrder(self);
+        self.dropScrollOrder();
 
         var r = self.id_space.reserve(id) catch |e| return switch (e) {
             error.MapFull => Error.MapFull,
@@ -966,7 +799,7 @@ pub const Collection = struct {
         // cosine therefore preprocesses with the identity and pays for the
         // norms per comparison, and this matches it (`dist/datatype.zig`).
         if (self.config.datatype.normalisesAtIngest(self.config.metric)) {
-            if (dist.norm.preprocessInPlace(self.config.metric, vec)) {
+            if (dist.norm.preprocessInPlace(self.config.datatype, self.config.metric, vec)) {
                 self.normalized_count += 1;
             } else {
                 self.short_circuited_count += 1;
@@ -1001,14 +834,17 @@ pub const Collection = struct {
             // ones already inside; the version bump either side of the write
             // is what lets a reader detect that it read across it.
             beginInPlace(self);
-            const ver = &self.row_versions[r.offset];
+            const ver = &self.versions.rows[r.offset];
             const v = ver.load(.monotonic);
             ver.store(v + 1, .release);
-            self.space.write(r.offset, vec);
+            // The multivector first: its store refuses a set whole (too
+            // many sub-vectors, store full), and a refusal after the dense
+            // write left the row new and its set old, with no `noteOverwrite`.
             if (self.multi) |*m| m.set(r.offset, multi_flat) catch |e| {
                 ver.store(v + 2, .release);
                 return multiError(e);
             };
+            self.space.write(r.offset, vec);
             ver.store(v + 2, .release);
             noteOverwrite(self, r.offset, vec);
             // The slot swap is atomic on its own; a reader sees the old blob
@@ -1033,6 +869,19 @@ pub const Collection = struct {
         // the count this write has already advanced (`buildIndex`).
 
         return r.offset;
+    }
+
+    /// Retire the current scroll order. Called with the write lock held (or
+    /// from `deinit`, when nothing else runs).
+    ///
+    /// Never frees the order it unpublishes: a scroll on another worker may
+    /// be walking it. It goes on `Scroll.retired`, and everything on that
+    /// list is freed here the next time no reader is inside a search or a
+    /// scroll, the same quiescence rule `reclaimRetired` applies to graphs.
+    /// In the common case, a write with no concurrent scroll, that is
+    /// immediately.
+    pub fn dropScrollOrder(self: *Collection) void {
+        self.scroll_state.retire(self.alloc, &self.active_searches);
     }
 
     fn multiError(e: multi_mod.Error) Error {
@@ -1082,7 +931,7 @@ pub const Collection = struct {
         self.write_lock.lock();
         defer self.write_lock.unlock();
         const off = self.id_space.lookup(id) orelse return false;
-        scroll_mod.dropScrollOrder(self);
+        self.dropScrollOrder();
         if (self.deleted.isSet(off)) return false;
         self.deleted.set(off);
         self.deleted_count += 1;
@@ -1093,6 +942,13 @@ pub const Collection = struct {
         self.payload.forgetPoint(off);
         if (self.sparse) |*sp| sp.clear(off);
         return true;
+    }
+
+    /// Whether `off` is live and `filter` admits it: what every scan over
+    /// points asks before it takes one.
+    pub inline fn admitted(self: *const Collection, filter: ?hnsw.Index.Filter, off: u32) bool {
+        if (self.deleted.isSet(off)) return false;
+        return if (filter) |f| f.admits(off) else true;
     }
 
     pub const TextSearchError = error{ NoTextIndex, OutOfMemory, InvalidUtf8 };
@@ -1124,8 +980,7 @@ pub const Collection = struct {
             filter: ?hnsw.Index.Filter,
             bound: usize,
             pub fn admits(a: @This(), point: u32) bool {
-                if (point >= a.bound or a.coll.deleted.isSet(point)) return false;
-                return if (a.filter) |fl| fl.admits(point) else true;
+                return point < a.bound and a.coll.admitted(a.filter, point);
             }
         };
         const allowed = Allowed{ .coll = self, .filter = filter, .bound = self.id_space.count() };
@@ -1201,7 +1056,7 @@ pub const Collection = struct {
 fn noteOverwrite(self: *Collection, offset: u32, vec: []const f32) void {
     // Under the write lock, so the builder's read of this bit and its
     // publish are ordered against this write; see `overwrite_log`.
-    if (self.overwrite_log_active) self.overwrite_log.set(offset);
+    self.overwrite_log.note(offset);
 
     if (offset >= @max(self.graph_count.load(.acquire), self.drain_to.load(.acquire))) return;
     _ = self.overwritten_since_build.fetchAdd(1, .monotonic);
@@ -1217,169 +1072,12 @@ fn noteOverwrite(self: *Collection, offset: u32, vec: []const f32) void {
     }
 }
 
-/// §6.5: "`exact: true` → brute force with a range-partitioned parallel scan,
-/// since it's the recall ground truth and the pure-bandwidth benchmark."
-///
-/// §4: W9 (`--search-exact`) "is the most SIMD-revealing full-stack workload -
-/// a linear scan with perfect hardware prefetching, so the memory system stops
-/// hiding the kernel, and it doubles as the recall ground truth."
-///
-/// The scan is deterministic by construction: it visits offsets in ascending
-/// order and the heap's total order (§8.7) breaks ties by id, so the result is
-/// independent of how the range is partitioned across threads.
-pub fn bruteForceRange(
-    coll: *const Collection,
-    query: []const f32,
-    from: u32,
-    to: u32,
-    out: *heap.TopK,
-) void {
-    bruteForceRangeFiltered(coll, query, from, to, null, out);
-}
-
-/// `bruteForceRange` admitting only what `filter` admits, beside the
-/// tombstone check. The predicate runs before the distance, since a payload
-/// test is cheaper than a d=1536 dot product and most points fail it.
-pub fn bruteForceRangeFiltered(
-    coll: *const Collection,
-    query: []const f32,
-    from: u32,
-    to: u32,
-    filter: ?hnsw.Index.Filter,
-    out: *heap.TopK,
-) void {
-    std.debug.assert(from <= to);
-    std.debug.assert(to <= coll.id_space.count());
-    // The query's shape is `Probe.init`'s to check: `dim`, or a multiple of
-    // it for a multivector collection.
-    // Converted once for the whole range. A per-row conversion would be a
-    // correctness-preserving way to make the narrow datatypes slower than the
-    // wide one, which is the opposite of why they exist.
-    var buf: [Probe.max_buffer]u8 align(Probe.buffer_align) = undefined;
-    const probe = Probe.init(coll, query, &buf);
-    var off = from;
-    while (off < to) : (off += 1) {
-        if (coll.deleted.isSet(off)) continue;
-        if (filter) |f| if (!f.admits(off)) continue;
-        out.push(.{ .id = off, .score = probe.scoreNode(off) });
-    }
-}
-
-/// The most queries one pass of the arena may carry.
-///
-/// A gathered scan reads each row once for K queries instead of K times, so the
-/// arena's bytes cross the bus once rather than K times. K is bounded because
-/// the probes are per-query state and §6.3 forbids allocating on the query
-/// path: the caller hands over scratch, and at d=1536 sixteen probes are 48 KiB
-/// of it.
-pub const max_gather = 16;
-
-/// Bytes of scratch one probe needs for this collection, at its alignment.
-///
-/// `Probe.max_buffer` is the worst case over every dimension this server
-/// accepts (16,384 elements at f16, so 32 KiB) and is what a *stack* buffer has
-/// to declare. A gathered scan sizes from the collection instead, because K of
-/// the worst case is not a stack, and at d=128 this is 256 bytes.
-pub fn probeScratchStride(coll: *const Collection) usize {
-    const bytes = coll.config.dim * @sizeOf(f16);
-    return std.mem.alignForward(usize, bytes, Probe.buffer_align);
-}
-
-/// `bruteForceRangeFiltered` for several queries in one pass of the arena.
-///
-/// findings 45: W9 is bandwidth-bound at 85% of the bus, so nothing about the
-/// kernel, the ISA or prefetching moves it. The engine ahead is the one that
-/// *reads less*, and Qdrant's plain index scores a whole batch per walk
-/// (`BatchFilteredSearcher`), which is why it scales 2.22x from `-p 1` to `-p 8`
-/// against strawmANN's 1.51x. `handlers.BatchJob` established that a request's
-/// queries can be fanned across workers; this is the inverse, and for an exact
-/// search the inverse is the right direction: fanning K exact queries out costs
-/// K passes over the same bytes.
-///
-/// The row is read once and scored K times, so the tombstone and filter tests
-/// are paid once too. `outs[i]` receives query `i`'s candidates; the results are
-/// identical to calling `bruteForceRangeFiltered` per query, which is what the
-/// differential test asserts.
-pub fn bruteForceRangeMulti(
-    coll: *const Collection,
-    queries: []const []const f32,
-    from: u32,
-    to: u32,
-    filter: ?hnsw.Index.Filter,
-    scratch: []u8,
-    outs: []*heap.TopK,
-) void {
-    std.debug.assert(from <= to);
-    std.debug.assert(to <= coll.id_space.count());
-    std.debug.assert(queries.len == outs.len);
-    std.debug.assert(queries.len <= max_gather);
-    const stride = probeScratchStride(coll);
-    std.debug.assert(scratch.len >= queries.len * stride);
-    std.debug.assert(@intFromPtr(scratch.ptr) % Probe.buffer_align == 0);
-
-    // Converted once each, for the whole range, exactly as the single-query
-    // scan converts once: a per-row conversion would make the narrow datatypes
-    // slower than the wide one, which is the opposite of why they exist.
-    var probes: [max_gather]Probe = undefined;
-    for (queries, 0..) |q, i| {
-        std.debug.assert(q.len == coll.config.dim);
-        probes[i] = Probe.init(coll, q, scratch[i * stride ..][0..stride]);
-    }
-
-    var off = from;
-    while (off < to) : (off += 1) {
-        if (coll.deleted.isSet(off)) continue;
-        if (filter) |f| if (!f.admits(off)) continue;
-        // The row's bytes are in cache now, which is the whole point: every
-        // query pays the distance and none of them pays the fetch again.
-        for (probes[0..queries.len], outs) |*probe, out| {
-            out.push(.{ .id = off, .score = probe.scoreNode(off) });
-        }
-    }
-}
-
-/// Score exactly the points whose bit is set in `bits` (`payload.Store.select`
-/// wrote them), skipping tombstones. This is the plain path for a selective
-/// filter: when the index says the matching set is small, walking it is both
-/// cheaper than a traversal and exact, which is the dispatch Qdrant makes on
-/// the same threshold (`decisions.md`, W12).
-pub fn searchSelected(
-    coll: *const Collection,
-    query: []const f32,
-    bits: []const u64,
-    bound: u32,
-    out: *heap.TopK,
-) void {
-    const guard = SearchGuard.begin(coll);
-    defer guard.end();
-    std.debug.assert(bound <= coll.id_space.count());
-    var buf: [Probe.max_buffer]u8 align(Probe.buffer_align) = undefined;
-    const probe = Probe.init(coll, query, &buf);
-    const words = (@as(usize, bound) + 63) / 64;
-    for (bits[0..words], 0..) |word_in, w| {
-        var word = word_in;
-        while (word != 0) {
-            const bit: u6 = @intCast(@ctz(word));
-            word &= word - 1;
-            const off: u32 = @intCast(w * 64 + bit);
-            if (off >= bound) break;
-            if (coll.deleted.isSet(off)) continue;
-            out.push(.{ .id = off, .score = probe.scoreNode(off) });
-        }
-    }
-}
-
-/// Single-threaded brute force over the whole collection.
-pub fn bruteForce(coll: *const Collection, query: []const f32, out: *heap.TopK) void {
-    bruteForceRange(coll, query, 0, @intCast(coll.id_space.count()), out);
-}
-
 // -------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------
 
 const testing = std.testing;
-const wire = @import("../proto/wire.zig");
+const wire = @import("../wire.zig");
 
 pub fn makeCollection(dim: usize, metric: Metric, cap: usize) !Collection {
     return makeCollectionDt(dim, metric, .float32, cap);
@@ -1424,6 +1122,49 @@ test "§6.4 stride is padded to 64 bytes and padding is zeroed" {
     for (pad) |b| try testing.expectEqual(@as(u8, 0), b);
 }
 
+test "a first overwrite waits for the searches already running, not for a search load to stop" {
+    var c = try makeCollection(4, .euclid, 8);
+    defer c.deinit();
+    var v = [_]f32{ 1, 2, 3, 4 };
+    _ = try c.upsert(.{ .num = 0 }, &v);
+    // A reader that always holds a guard: it begins the next before it ends
+    // the last, so `active_searches` never reads zero while it runs.
+    const Reader = struct {
+        fn run(coll: *Collection, stop: *std.atomic.Value(bool)) void {
+            var held = SearchGuard.begin(coll);
+            while (!stop.load(.acquire)) {
+                const next = SearchGuard.begin(coll);
+                held.end();
+                held = next;
+            }
+            held.end();
+        }
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    const t = try std.Thread.spawn(.{}, Reader.run, .{ &c, &stop });
+    // Long enough that the reader is inside its loop.
+    while (c.active_searches.load(.acquire) == 0) std.atomic.spinLoopHint();
+    const Stopper = struct {
+        fn run(s: *std.atomic.Value(bool)) void {
+            const until = monotonicNs() + 3 * std.time.ns_per_s;
+            while (monotonicNs() < until) std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
+            s.store(true, .release);
+        }
+    };
+    const st = try std.Thread.spawn(.{}, Stopper.run, .{&stop});
+    const t0 = monotonicNs();
+    var w = [_]f32{ 4, 3, 2, 1 };
+    _ = try c.upsert(.{ .num = 0 }, &w);
+    const waited = monotonicNs() - t0;
+    const stopped_first = stop.load(.acquire);
+    stop.store(true, .release);
+    t.join();
+    st.join();
+    try testing.expect(!stopped_first);
+    try testing.expect(waited < std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), c.searches_before_in_place.load(.acquire));
+}
+
 test "padding stays zeroed after an update-in-place overwrites a row" {
     // The case a one-shot @memset at init would miss: row 0 is written twice,
     // and the second vector must not leave the first one's bytes in the pad.
@@ -1452,7 +1193,7 @@ test "upsert stores vectors retrievably and densely" {
     }
     try testing.expectEqual(@as(usize, 5), c.count());
     for (0..5) |i| {
-        const r = c.space.rowConst(@intCast(i));
+        const r = c.space.row(@intCast(i));
         try testing.expectEqual(@as(f32, @floatFromInt(i)), r[0]);
     }
 }
@@ -1473,7 +1214,7 @@ test "an overwrite with a payload the store refuses changes neither the row nor 
     const off = try c.upsertWithPayload(.{ .num = 7 }, &v, w.written(), 3);
     const blob_before = try testing.allocator.dupe(u8, c.payload.get(off));
     defer testing.allocator.free(blob_before);
-    const ver_before = c.row_versions[off].load(.monotonic);
+    const ver_before = c.versions.rows[off].load(.monotonic);
 
     // A field-3 entry that claims five bytes and has none.
     const malformed = [_]u8{ 0x1a, 0x05 };
@@ -1489,9 +1230,9 @@ test "an overwrite with a payload the store refuses changes neither the row nor 
     for ([_][]const u8{ &malformed, oversized }) |bad| {
         var nv = [_]f32{ 9, 9, 9, 9 };
         try testing.expectError(Error.PayloadRejected, c.upsertWithPayload(.{ .num = 7 }, &nv, bad, 3));
-        try testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, c.space.rowConst(off)[0..4]);
+        try testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, c.space.row(off)[0..4]);
         try testing.expectEqualSlices(u8, blob_before, c.payload.get(off));
-        try testing.expectEqual(ver_before, c.row_versions[off].load(.monotonic));
+        try testing.expectEqual(ver_before, c.versions.rows[off].load(.monotonic));
         try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
     }
 }
@@ -1511,7 +1252,7 @@ test "§8.3 cosine: ingest normalises and the short-circuit is counted" {
     _ = try c.upsert(.{ .num = 1 }, &unnormalised);
     try testing.expectEqual(@as(usize, 1), c.normalized_count);
     try testing.expectEqual(@as(usize, 0), c.short_circuited_count);
-    const stored = c.space.rowConst(0);
+    const stored = c.space.row(0);
     try testing.expectApproxEqAbs(@as(f32, 0.6), stored[0], 1e-6);
 
     // Already unit: stored untouched, and counted separately so the
@@ -1528,7 +1269,7 @@ test "non-cosine metrics store the vector verbatim" {
         defer c.deinit();
         var v = [_]f32{ 3, 4, 0, 0 };
         _ = try c.upsert(.{ .num = 1 }, &v);
-        const stored = c.space.rowConst(0);
+        const stored = c.space.row(0);
         try testing.expectEqual(@as(f32, 3), stored[0]);
         try testing.expectEqual(@as(f32, 4), stored[1]);
         try testing.expectEqual(@as(usize, 0), c.normalized_count);
@@ -1546,7 +1287,7 @@ test "prepareQuery preprocesses exactly like ingest" {
     const q = try c.prepareQuery(&scratch, &[_]f32{ 3, 4, 0, 0 });
     // Query and stored vector went through the same funnel, so the self-score
     // is 1. If only one side were normalised it would be 5.
-    const score = dist.similarity(c.config.metric.kernel(), q, c.space.rowConst(0));
+    const score = dist.similarity(c.config.metric.kernel(), q, c.space.row(0));
     try testing.expectApproxEqAbs(@as(f32, 1.0), score, 1e-6);
 }
 
@@ -1572,7 +1313,7 @@ test "brute force finds the true nearest neighbours" {
     for (0..n) |i| {
         all[i] = .{
             .id = @intCast(i),
-            .score = dist.similarity(.euclid, &q, c.space.rowConst(@intCast(i))),
+            .score = dist.similarity(.euclid, &q, c.space.row(@intCast(i))),
         };
     }
     std.mem.sort(Candidate, &all, {}, Candidate.betterFirst);
@@ -1683,7 +1424,7 @@ test "§8.6 metamorphic: score(x,x) is maximal for every metric" {
         // Query with a stored vector; it must come back first.
         const target: u32 = 7;
         var q: [32]f32 = undefined;
-        @memcpy(&q, c.space.rowConst(target));
+        @memcpy(&q, c.space.row(target));
 
         var top_storage: [5]Candidate = undefined;
         var top = heap.TopK.init(&top_storage, 5);
@@ -1730,10 +1471,15 @@ pub const monotonicNs = @import("../sysinfo.zig").monotonicNs;
 /// litmus test needs. Zig has no `@fence` (0.16, 0.17); a seq_cst RMW is the
 /// portable spelling of the full barrier, and on x86 the reader's cost is
 /// nil (a locked RMW already is one, a seq_cst load is a plain load).
+///
+/// It drains `searches_before_in_place`, not `active_searches`: only the
+/// searches that began before the flag can skip the check, and under a
+/// saturating search load the total never reads zero, so waiting for it
+/// held the first overwrite (and the write lock) for as long as the load ran.
 fn beginInPlace(self: *Collection) void {
-    if (self.in_place_updates.load(.monotonic)) return;
-    _ = self.in_place_updates.swap(true, .seq_cst);
-    while (self.active_searches.load(.seq_cst) != 0) std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
+    if (self.versions.in_place.load(.monotonic)) return;
+    _ = self.versions.in_place.swap(true, .seq_cst);
+    while (self.searches_before_in_place.load(.seq_cst) != 0) std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
 }
 
 /// Marks a search as in flight, so a rebuild knows when its predecessor's
@@ -1745,6 +1491,9 @@ fn beginInPlace(self: *Collection) void {
 /// observe zero while a reader is still inside.
 pub const SearchGuard = struct {
     coll: *const Collection,
+    /// Counted in `searches_before_in_place`: begun while rows were still
+    /// write-once, so a first overwrite must wait for it (`beginInPlace`).
+    before_in_place: bool = false,
 
     pub fn begin(coll: *const Collection) SearchGuard {
         // Cast away const: the counter is the one part of a collection that a
@@ -1766,1048 +1515,27 @@ pub const SearchGuard = struct {
         // models the source is written against, not for this host.
         //
         // The fourth instance is `beginInPlace`'s, whose other half is the
-        // load of `in_place_updates` in `Probe.scoreNode`.
+        // load of `versions.in_place` in `Probe.scoreNode`.
         _ = mutable.active_searches.fetchAdd(1, .seq_cst);
-        return .{ .coll = coll };
+        // Once rows are overwritten in place every search checks versions,
+        // and nothing waits for it. Before that, the same store-buffering
+        // pair as above: count first, then read the flag, and stand down if
+        // it was already set.
+        if (coll.versions.in_place.load(.monotonic)) return .{ .coll = coll };
+        _ = mutable.searches_before_in_place.fetchAdd(1, .seq_cst);
+        if (coll.versions.in_place.load(.seq_cst)) {
+            _ = mutable.searches_before_in_place.fetchSub(1, .release);
+            return .{ .coll = coll };
+        }
+        return .{ .coll = coll, .before_in_place = true };
     }
 
     pub fn end(self: SearchGuard) void {
         const mutable: *Collection = @constCast(self.coll);
+        if (self.before_in_place) _ = mutable.searches_before_in_place.fetchSub(1, .release);
         _ = mutable.active_searches.fetchSub(1, .release);
     }
 };
-
-/// Free everything retired by an earlier rebuild, if no search can hold it.
-///
-/// Called by the build thread after it has published a replacement. Retained
-/// memory is not a leak in the "forgot to free" sense, it is a leak in the
-/// sense that matters: measured at 676 KB per graph at capacity 4096, which is
-/// ~181 MB per graph at the headline capacity of 1.1M, plus ~141 MB per
-/// retired SQ8 store. Five rebuilds under a write-heavy workload held about
-/// 1.3 GB that could never be returned, and `rebuild_ratio` bounds the pending
-/// tail rather than the number of rebuilds.
-///
-/// Returns the number of items freed, which is what the test asserts on.
-pub fn reclaimRetired(coll: *Collection) usize {
-    // Zero readers means every search that could have observed a replaced
-    // pointer has returned: a search that starts after this load reads the
-    // *current* graph, because publication happened before the caller invoked
-    // this. A non-zero count is not a failure, it just defers the work to the
-    // next rebuild.
-    // seq_cst: the writer half of the store-buffering pair `SearchGuard.begin`
-    // describes, against the publication a few lines above the call site.
-    if (coll.active_searches.load(.seq_cst) != 0) return 0;
-
-    var freed: usize = 0;
-    for (coll.retired_graphs.items) |g| {
-        g.deinit();
-        coll.alloc.destroy(g);
-        freed += 1;
-    }
-    coll.retired_graphs.clearRetainingCapacity();
-    for (coll.retired_quant.items) |q| {
-        destroyStore(coll.alloc, q);
-        freed += 1;
-    }
-    coll.retired_quant.clearRetainingCapacity();
-    return freed;
-}
-
-fn destroyStore(alloc: std.mem.Allocator, store: *quantized.Store) void {
-    store.deinit(alloc);
-    alloc.destroy(store);
-}
-
-/// A query, converted once into the collection's storage type.
-///
-/// The same shape as `quantized.Query` and for the same reason: a comparison
-/// must not convert per candidate. Qdrant converts the query the same way
-/// (`metric_query_scorer.rs` calls `slice_from_float_cow` on the preprocessed
-/// query), so a f16 collection compares f16 against f16 and a uint8 collection
-/// compares bytes against bytes, including the saturating cast. Matching that
-/// is what §8.5's T1 tier measures.
-///
-/// `buf` is caller-owned and lives for the whole search; `Probe` never
-/// allocates, per §6.3.
-pub const Probe = struct {
-    coll: *const Collection,
-    kernel: dist.Kernel,
-    /// Set for `.uint8` + cosine only: Σq², the query half of the divisor
-    /// Qdrant applies at query time. Computed once here rather than per
-    /// candidate.
-    query_norm2: f32 = 0,
-    stored: union(enum) {
-        f32: []const f32,
-        f16: []const f16,
-        u8: []const u8,
-        /// A multivector query's sub-vectors, scored by MaxSim against the
-        /// collection's (`core/multivector.zig`).
-        multi: []const f32,
-    },
-
-    /// The stack buffer every search entry point declares.
-    ///
-    /// `max_converted_dim` elements at the widest converted element (f16), so
-    /// one constant covers every datatype and `Collection.init` refuses the
-    /// dimensions it would not cover.
-    pub const max_buffer = max_converted_dim * @sizeOf(f16);
-    /// What `init`'s `@alignCast` to `[]f16` needs of `buf`. Declared on the
-    /// buffers rather than trusted: a `[N]u8` local is only guaranteed
-    /// byte-aligned, and the cast asserts in Debug and is UB in ReleaseFast.
-    /// 64 rather than `@alignOf(f16)` so the converted query starts on a
-    /// cache line, the same reason the arena stride is 64 (§6.4).
-    pub const buffer_align = 64;
-
-    pub fn init(coll: *const Collection, query: []const f32, buf: []u8) Probe {
-        std.debug.assert(@intFromPtr(buf.ptr) % @alignOf(f16) == 0);
-        const kernel = coll.config.metric.kernel();
-        if (coll.multi != null) {
-            std.debug.assert(query.len > 0 and query.len % coll.config.dim == 0);
-            return .{ .coll = coll, .kernel = kernel, .stored = .{ .multi = query } };
-        }
-        std.debug.assert(query.len == coll.config.dim);
-        return switch (coll.config.datatype) {
-            .float32 => .{ .coll = coll, .kernel = kernel, .stored = .{ .f32 = query } },
-            .float16 => blk: {
-                const out: []f16 = @alignCast(std.mem.bytesAsSlice(f16, buf[0 .. query.len * 2]));
-                dist.datatype.convertToF16(out, query);
-                break :blk .{ .coll = coll, .kernel = kernel, .stored = .{ .f16 = out } };
-            },
-            .uint8 => blk: {
-                const out = buf[0..query.len];
-                dist.datatype.convertToU8(out, query);
-                var n2: u32 = 0;
-                if (coll.config.metric == .cosine) {
-                    n2 = dist.dot_i8.u8u8_native.call(out, out);
-                }
-                break :blk .{
-                    .coll = coll,
-                    .kernel = kernel,
-                    .query_norm2 = @floatFromInt(n2),
-                    .stored = .{ .u8 = out },
-                };
-            },
-        };
-    }
-
-    /// The internal similarity for one candidate. Higher is better, on every
-    /// path, which is what lets the result heap stay metric-agnostic.
-    ///
-    /// Reads the row consistently even while it is being overwritten: see
-    /// `Collection.readRow`. On an append-only collection, which is every
-    /// workload except a mixed read/write one, that costs a single predictable
-    /// load of a flag that is in L1 by the second candidate.
-    pub fn scoreNode(self: *const Probe, node: u32) f32 {
-        // seq_cst pairs with `SearchGuard.begin`'s increment against
-        // `beginInPlace`'s publish-then-drain; the same instruction as an
-        // acquire load on x86 and AArch64, so the hot path pays nothing.
-        if (!self.coll.in_place_updates.load(.seq_cst)) return self.scoreRow(node);
-        // A row being rewritten: take the version either side and retry if it
-        // moved. Retrying costs one recomputed distance, which is cheaper than
-        // the alternative of holding a lock across every comparison.
-        while (true) {
-            const v1 = self.coll.row_versions[node].load(.acquire);
-            if (v1 & 1 != 0) {
-                std.atomic.spinLoopHint();
-                continue;
-            }
-            const s = self.scoreRow(node);
-            if (self.coll.row_versions[node].load(.acquire) == v1) return s;
-        }
-    }
-
-    fn scoreRow(self: *const Probe, node: u32) f32 {
-        const space = &self.coll.space;
-        return switch (self.stored) {
-            .f32 => |q| dist.similarity(self.kernel, q, space.rowConst(node)),
-            .f16 => |q| switch (self.kernel) {
-                .dot => dist.dot_f16.dot_native.call(q, space.rowF16(node)),
-                .euclid => dist.dot_f16.euclid_native.call(q, space.rowF16(node)),
-                .manhattan => dist.dot_f16.manhattan_native.call(q, space.rowF16(node)),
-            },
-            .u8 => |q| self.scoreU8(q, space.rowU8(node)),
-            .multi => |q| self.coll.multi.?.maxSim(self.kernel, q, node),
-        };
-    }
-
-    fn scoreU8(self: *const Probe, q: []const u8, row: []const u8) f32 {
-        // Cosine is the only metric that does not collapse to a kernel here:
-        // with no ingest normalisation the divisor has to be computed, so this
-        // is Qdrant's `cosine_similarity_bytes` including its zero-norm case,
-        // which returns 0 rather than a NaN.
-        if (self.kernel == .dot and self.coll.config.metric == .cosine) {
-            const d: f32 = @floatFromInt(dist.dot_i8.u8u8_native.call(q, row));
-            // `Σ row²` is a dot product with itself, so it uses the same vector
-            // kernel. It was a scalar loop, on the per-candidate path,
-            // immediately below a call that was not.
-            const row_norm2: f32 = @floatFromInt(dist.dot_i8.u8u8_native.call(row, row));
-            if (self.query_norm2 == 0 or row_norm2 == 0) return 0;
-            return d / @sqrt(self.query_norm2 * row_norm2);
-        }
-        return switch (self.kernel) {
-            .dot => @floatFromInt(dist.dot_i8.u8u8_native.call(q, row)),
-            .euclid => @floatFromInt(dist.dot_i8.euclid_u8_native.call(q, row)),
-            .manhattan => @floatFromInt(dist.dot_i8.manhattan_u8_native.call(q, row)),
-        };
-    }
-
-    /// What `hnsw.Scorer.of` binds to. Named `score` on every prepared query
-    /// so one constructor serves them all.
-    pub fn score(ctx: *const anyopaque, node: u32) f32 {
-        const self: *const Probe = @ptrCast(@alignCast(ctx));
-        return self.scoreNode(node);
-    }
-
-    /// `node`'s row, so the traversal can ask for it before it scores
-    /// (`hnsw.Scorer.prefetch`): whole up to `whole_row_bytes`, its first line
-    /// past it. At d=1536 a row is 96 lines and a 32-neighbour list would be
-    /// 3,000 prefetches for 32 that matter first; the hardware prefetcher
-    /// follows the rest of a row once the kernel starts streaming it.
-    ///
-    /// At d=128 a row is 8 lines, and one of them left the other seven to
-    /// demand misses the next hop waited on (findings 67). Whole, on sift1m
-    /// through the server (2026-09-30, three runs each, the quiet two quoted):
-    /// W3 1,538 and 1,950 to 2,231 and 2,302 q/s with cycles per query down
-    /// about 19%, where Qdrant reads 2,008; W4 22,440 and 22,904 to 25,696
-    /// and 25,717; demand fills about 12,400 to 3,000 per query. The SQ8 rule
-    /// (`quantized.sq8_whole_row_bytes`), measured to the same width.
-    pub fn prefetch(ctx: *const anyopaque, node: u32) void {
-        const self: *const Probe = @ptrCast(@alignCast(ctx));
-        prefetchStored(self.coll, node);
-    }
-
-    /// The widest row `prefetch` asks for whole: eight lines, d=128 in fp32.
-    pub const whole_row_bytes: usize = 512;
-
-    // A wider prefetch past 512 bytes was swept on 2026-11-11 (ab-1112,
-    // `--probe-prefetch-bytes`, since removed) and lost everywhere: laion W4
-    // -2.1% at 512 bytes and -10.6% at its whole 2 KiB row, although demand
-    // DRAM per query fell 56%; dbpedia W4 -0.9% at 512. The extra hints cost
-    // more than the misses they saved, as on h-and-m (decisions.md,
-    // 2026-09-29). The rule above stands for every width.
-
-    /// A node's whole stored row, for a reader that will read all of it next:
-    /// quantized search's stage 2 (`--rescore-prefetch whole`), not a
-    /// traversal, whose neighbours mostly lose after their first lines.
-    pub fn prefetchWhole(ctx: *const anyopaque, node: u32) void {
-        const self: *const Probe = @ptrCast(@alignCast(ctx));
-        const row = self.coll.space.rowBytes(node);
-        dist.common.prefetchRow(row.ptr, row.len);
-    }
-};
-
-/// Compare two stored rows, without converting either.
-///
-/// The index builder's question, and it never involves an fp32 query: both
-/// operands are already in the storage type, so the comparison happens there.
-pub fn scoreStored(coll: *const Collection, a: u32, b: u32) f32 {
-    if (!coll.in_place_updates.load(.acquire)) return scoreStoredRaw(coll, a, b);
-    // The build runs on its own thread while ingest continues, so both rows can
-    // be overwritten underneath it. A torn read here is not a wrong score for
-    // one query, it is a wrong edge baked into the graph until the next
-    // rebuild, which is the more expensive kind of wrong.
-    //
-    // Builder threads hold no `SearchGuard`, so `beginInPlace`'s drain does
-    // not wait for them: the very first overwrite can tear a row under a
-    // builder that read the flag as clear. That is tolerated rather than
-    // guarded because the row is on `overwrite_log`, so the graph is
-    // published counting it as pending (`overwritten_since_build`) and the
-    // codes are re-encoded from the arena at publish; the wrong edge is
-    // exactly the one a post-publish overwrite would have left, and the
-    // rebuild rule already covers that.
-    while (true) {
-        const va = coll.row_versions[a].load(.acquire);
-        const vb = coll.row_versions[b].load(.acquire);
-        if ((va | vb) & 1 != 0) {
-            std.atomic.spinLoopHint();
-            continue;
-        }
-        const s = scoreStoredRaw(coll, a, b);
-        if (coll.row_versions[a].load(.acquire) == va and
-            coll.row_versions[b].load(.acquire) == vb) return s;
-    }
-}
-
-fn scoreStoredRaw(coll: *const Collection, a: u32, b: u32) f32 {
-    const space = &coll.space;
-    const kernel = coll.config.metric.kernel();
-    if (coll.multi) |*m| return m.maxSimStored(kernel, a, b);
-    return switch (coll.config.datatype) {
-        .float32 => dist.similarity(kernel, space.rowConst(a), space.rowConst(b)),
-        .float16 => switch (kernel) {
-            .dot => dist.dot_f16.dot_native.call(space.rowF16(a), space.rowF16(b)),
-            .euclid => dist.dot_f16.euclid_native.call(space.rowF16(a), space.rowF16(b)),
-            .manhattan => dist.dot_f16.manhattan_native.call(space.rowF16(a), space.rowF16(b)),
-        },
-        .uint8 => blk: {
-            const ra = space.rowU8(a);
-            const rb = space.rowU8(b);
-            if (kernel == .dot and coll.config.metric == .cosine) {
-                // The build's inner loop, so the same rule applies with more
-                // force: two vector calls, not two scalar loops.
-                const na = dist.dot_i8.u8u8_native.call(ra, ra);
-                const nb = dist.dot_i8.u8u8_native.call(rb, rb);
-                if (na == 0 or nb == 0) break :blk 0;
-                const d: f32 = @floatFromInt(dist.dot_i8.u8u8_native.call(ra, rb));
-                break :blk d / @sqrt(@as(f32, @floatFromInt(na)) * @as(f32, @floatFromInt(nb)));
-            }
-            break :blk switch (kernel) {
-                .dot => @as(f32, @floatFromInt(dist.dot_i8.u8u8_native.call(ra, rb))),
-                .euclid => @as(f32, @floatFromInt(dist.dot_i8.euclid_u8_native.call(ra, rb))),
-                .manhattan => @as(f32, @floatFromInt(dist.dot_i8.manhattan_u8_native.call(ra, rb))),
-            };
-        },
-    };
-}
-
-/// `Probe.prefetch`'s rule, for any reader of a stored row in a traversal:
-/// whole up to `Probe.whole_row_bytes`, its first line past it. `inline`
-/// because `Probe.prefetch` is the query path's per-neighbour hook, where one
-/// extra load and branch read as +3% instructions per query (laion 1111), so
-/// it must compile to what it was before the rule was shared.
-inline fn prefetchStored(coll: *const Collection, node: u32) void {
-    const row = coll.space.rowBytes(node);
-    if (row.len <= Probe.whole_row_bytes)
-        dist.common.prefetchRow(row.ptr, row.len)
-    else
-        @prefetch(row.ptr, .{ .rw = .read, .locality = 3, .cache = .data });
-}
-
-pub fn scorerFor(coll: *const Collection) build_hnsw.Scorer {
-    const S = struct {
-        fn between(ctx: *const anyopaque, a: u32, b: u32) f32 {
-            const c: *const Collection = @ptrCast(@alignCast(ctx));
-            return scoreStored(c, a, b);
-        }
-        fn prefetch(ctx: *const anyopaque, node: u32) void {
-            prefetchStored(@ptrCast(@alignCast(ctx)), node);
-        }
-    };
-    return .{
-        .ctx = @ptrCast(coll),
-        .between = S.between,
-        .prefetch = if (coll.build_prefetch) S.prefetch else null,
-    };
-}
-
-/// The build's `between` over a quantized store's codes: binary (dot,
-/// cosine) with the sign dot the traversal uses (`quant.binary.signDot`),
-/// and SQ8 (dot, cosine, euclid) searched on its codes with its stored edges
-/// chosen on fp32 (`Scorer.select`). Null otherwise, and the build scores
-/// fp32 (`scorerFor`).
-///
-/// Measured through the server on dbpedia-100K (d=1536, two builds each,
-/// 2026-09-30), recall@10 at `ef` 128:
-///
-/// | store  | graph      | build           | recall            |
-/// |--------|------------|-----------------|-------------------|
-/// | binary | fp32       | 16.4 s          | 0.9655, 0.9678    |
-/// | binary | codes      | 3.4 s           | 0.9655, 0.9654    |
-/// | SQ8    | fp32       | 16.0, 15.7 s    | 0.9794 to 0.9801  |
-/// | SQ8    | codes      | 8.6 s           | 0.9781, 0.9783    |
-/// | SQ8    | hybrid     | 9.5, 9.6 s      | 0.9816, 0.9794    |
-///
-/// SQ8 on codes alone lost 0.0018 beyond a 0.0001 spread, and choosing the
-/// edges on fp32 took it back. Binary's selection stays on codes: its
-/// recall already sits inside the fp32 graphs' spread.
-///
-/// SQ8 is reconstructed from the row sums the store keeps (`RowStats`), with
-/// `x = lo + α·c` per component: `Σxy = d·lo² + lo·α·(Σa + Σb) + α²·Σab` and
-/// `Σ(x − y)² = α²·(Σa² − 2Σab + Σb²)`, `Σab` one `u8 × u8` kernel call.
-const CodeScorer = struct {
-    fn fp32Between(ctx: *const anyopaque, a: u32, b: u32) f32 {
-        const c: *const Collection = @ptrCast(@alignCast(ctx));
-        return scoreStored(c, a, b);
-    }
-
-    store: *const quantized.Store,
-    euclid: bool,
-
-    fn bind(self: *CodeScorer, coll: *const Collection, store: *const quantized.Store) ?build_hnsw.Scorer {
-        const kernel = coll.config.metric.kernel();
-        if (kernel == .manhattan) return null;
-        self.* = .{ .store = store, .euclid = kernel == .euclid };
-        return switch (store.*) {
-            // Searched on codes, edges chosen on fp32 (`Scorer.select`).
-            .scalar => .{ .ctx = @ptrCast(self), .between = sq8, .select_ctx = @ptrCast(coll), .select = fp32Between },
-            .binary => if (kernel == .dot) .{ .ctx = @ptrCast(self), .between = binary } else null,
-            // TurboQuant builds on fp32 until it has a code-to-code score
-            // (Qdrant's symmetric TQ+ form).
-            .none, .product, .turbo => null,
-        };
-    }
-
-    fn sq8(ctx: *const anyopaque, a: u32, b: u32) f32 {
-        const self: *const CodeScorer = @ptrCast(@alignCast(ctx));
-        const s = &self.store.scalar;
-        const ab: f32 = @floatFromInt(dist.dot_i8.u8u8_native.call(s.row(a), s.row(b)));
-        const sa = s.stats[a];
-        const sb = s.stats[b];
-        const alpha = s.params.alpha;
-        if (self.euclid) {
-            const sq: f32 = @as(f32, @floatFromInt(sa.sq)) + @as(f32, @floatFromInt(sb.sq)) - 2 * ab;
-            return -(alpha * alpha * sq);
-        }
-        const lo = s.params.lo;
-        const d: f32 = @floatFromInt(s.dim);
-        const sums: f32 = @as(f32, @floatFromInt(sa.sum)) + @as(f32, @floatFromInt(sb.sum));
-        return d * lo * lo + lo * alpha * sums + alpha * alpha * ab;
-    }
-
-    fn binary(ctx: *const anyopaque, a: u32, b: u32) f32 {
-        const self: *const CodeScorer = @ptrCast(@alignCast(ctx));
-        const bin = &self.store.binary;
-        return quant_mod.binary.signDot(bin.dim, bin.codes.rowConst(a), bin.codes.rowConst(b));
-    }
-};
-
-/// A graph whose links live under `placement`, Qdrant's
-/// `GraphLinksResidency`: `pinned` on the heap (`hnsw.Graph.init`), `cached`
-/// and `cold` in a shared mapping of an unnamed file in `dir`
-/// (`storage.openUnnamed`), populated at map time or faulted in by the walks
-/// that read them, and evictable either way. The per-node offsets and levels
-/// stay on the heap: they are what Qdrant keeps in its links file's header and
-/// reads once per node, not per hop.
-///
-/// The build writes the links through the mapping, so a graph just built is in
-/// the page cache whatever its placement, as the arena is after an upload:
-/// a cold measurement drops the cache first (`storage.residentPages`'s test).
-pub fn mapGraph(alloc: std.mem.Allocator, params: hnsw.Params, capacity: usize, placement: storage.Placement, dir: ?[]const u8) !hnsw.Graph {
-    if (!placement.isMapped()) return hnsw.Graph.init(alloc, params, capacity);
-    const d = dir orelse return Error.PlacementNeedsDirectory;
-    const len = hnsw.Graph.linksLen(params, capacity);
-    const words = len.level0 + len.upper;
-    const fd = try storage.openUnnamed(d, words * @sizeOf(u32));
-    // The mapping keeps the file; the descriptor is not needed past it.
-    defer storage.closeFd(fd);
-    const region = try alloc.create(storage.Region);
-    errdefer alloc.destroy(region);
-    region.* = try storage.mapRegion(fd, 0, words * @sizeOf(u32), placement);
-    errdefer region.deinit();
-    const links: [*]u32 = @ptrCast(region.bytes.ptr);
-    const owner = try alloc.create(MappedLinks);
-    errdefer alloc.destroy(owner);
-    owner.* = .{ .alloc = alloc, .region = region };
-    return hnsw.Graph.initBorrowed(alloc, params, capacity, links[0..len.level0], links[len.level0..words], .{ .ctx = owner, .release = MappedLinks.release });
-}
-
-const MappedLinks = struct {
-    alloc: std.mem.Allocator,
-    region: *storage.Region,
-
-    fn release(ctx: *anyopaque) void {
-        const self: *MappedLinks = @ptrCast(@alignCast(ctx));
-        self.region.deinit();
-        self.alloc.destroy(self.region);
-        self.alloc.destroy(self);
-    }
-};
-
-pub const BuildMode = enum {
-    /// §8.7 option (c): deterministic, single-threaded. What conformance uses.
-    serial,
-    /// §8.7 option (b): all cores, checksum-stable per (seed, thread count).
-    parallel,
-};
-
-/// Build the HNSW graph over everything currently ingested.
-///
-/// Synchronous. `buildIndexDetached` runs this on its own thread so the RPC
-/// that triggers it can return Yellow immediately, which is what bfb's poll
-/// loop expects to see.
-pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
-    // The drainer links into the published graph, which this copies to extend
-    // and then replaces; neither may run while the other writes it.
-    coll.index_writer.lock();
-    defer coll.index_writer.unlock();
-    const n = coll.id_space.count();
-    if (n == 0) {
-        // Nothing to build over, but the same publish rule as below: under
-        // the write lock, then ask whether ingest already outran it. Without
-        // the second step a point that landed between the read of `n` and
-        // this store left the collection `.ready` over no graph, Yellow, and
-        // `ensureIndexBuilding` early-outs on `.ready`, so `wait_index` hung
-        // until the next upsert happened to invalidate.
-        coll.write_lock.lock();
-        defer coll.write_lock.unlock();
-        coll.index_state.store(.ready, .release);
-        invalidateIndex(coll);
-        return;
-    }
-
-    // §6.5 quotes 26 s for a 1M bulk build. Measured, that figure
-    // holds for no configuration this project runs: a quiet 1M build at d=128
-    // is 15-45 s, the same count at d=1536 is 250-348 s, and a build competing
-    // with the queries of the row that provoked it is 105 s. Build time scales
-    // with the vector width and collapses under contention, so one number
-    // cannot describe it. W11 measured 489
-    // qps over a 102 s row without ever recovering — which is only explicable
-    // if the build ran far longer than that under contention with the queries,
-    // or did not finish. Neither could be told from the outside: `server.log`
-    // recorded the startup banner and nothing else, so the question stayed a
-    // hypothesis through two reports. One line in and one line out is enough
-    // to settle it, and a rebuild is bounded by `rebuild_ratio` so this cannot
-    // become chatter.
-    const build_started_ns = monotonicNs();
-    const pending_at_entry = n -| coll.graph_count.load(.acquire);
-    if (log_rebuilds) index_log.print(
-        "index: rebuild start points={d} pending={d} overwritten={d} threads={d} mode={s}\n",
-        .{ n, pending_at_entry, coll.overwritten_since_build.load(.acquire), threads, @tagName(mode) },
-    );
-
-    const g = try coll.alloc.create(hnsw.Graph);
-    errdefer coll.alloc.destroy(g);
-    g.* = try mapGraph(coll.alloc, hnsw.Params.fromM(
-        coll.config.hnsw_m,
-        coll.config.hnsw_ef_construct,
-        coll.config.seed,
-    ), coll.config.capacity, coll.config.graph_placement, coll.config.dir);
-    errdefer g.deinit();
-    g.cancel = &coll.drop_requested;
-
-    // Scratch for widening rows the builder has to re-encode at publish
-    // (below). Taken before the log opens so that an allocation failure
-    // cannot leave a build with overwrites it recorded but cannot apply.
-    const widen = try coll.alloc.alloc(f32, coll.config.dim);
-    defer coll.alloc.free(widen);
-
-    // From here until publish, every overwrite is logged as well as applied:
-    // the builder is about to read rows it will not look at again.
-    coll.write_lock.lock();
-    coll.overwrite_log_active = true;
-    coll.write_lock.unlock();
-    // If the build fails partway, close the log so the next one starts clean.
-    errdefer {
-        coll.write_lock.lock();
-        coll.overwrite_log_active = false;
-        coll.overwrite_log.unsetAll();
-        coll.write_lock.unlock();
-    }
-
-    // Extend the published graph rather than rebuild it, where that is sound.
-    //
-    // A rebuild costs the whole collection every time: W11 appends 200,000
-    // points to 1,000,000 and re-inserts all 1,200,000, and every query scans
-    // the pending tail until it lands (findings 25, 31 — the row reads 0.41x).
-    // A bulk build *is* insertion one node at a time into a graph that already
-    // holds its predecessors, so inserting only what arrived is the same
-    // operation for six times less work.
-    //
-    // Three conditions, and all three are about soundness rather than taste:
-    //
-    //   * the published graph must have the parameters this build was asked
-    //     for, or the extension inherits a graph nobody requested;
-    //   * nothing may have been overwritten in place since it was built. An
-    //     overwritten row sits in the graph at the position its *old* vector
-    //     occupied, and only a full rebuild moves it. `overwritten_since_build`
-    //     is exactly that count;
-    //   * and it must actually be smaller, or there is nothing to extend.
-    //
-    // The copy is what keeps this safe with no new concurrency: readers keep
-    // traversing the old graph, untouched, and see the new points when this one
-    // is published. Nothing here mutates a graph a reader can reach — which is
-    // what separates it from the live insertion findings 31 asks for, and is
-    // why it can be done now.
-    const prior = publishedGraph(coll);
-    const extend_from: usize = blk: {
-        if (mode != .parallel) break :blk 0;
-        const old_g = prior orelse break :blk 0;
-        if (coll.overwritten_since_build.load(.acquire) != 0) break :blk 0;
-        // A vacuum is a whole rebuild: the copy would keep every tombstone
-        // it links.
-        if (vacuumDue(coll)) break :blk 0;
-        if (old_g.count == 0 or old_g.count >= n) break :blk 0;
-        if (!std.meta.eql(old_g.params, g.params)) break :blk 0;
-        if (old_g.capacity != g.capacity) break :blk 0;
-        g.copyFrom(old_g);
-        break :blk old_g.count;
-    };
-    if (log_rebuilds and extend_from > 0) index_log.print(
-        "index: extending from {d} rather than rebuilding {d}\n",
-        .{ extend_from, n },
-    );
-    // The vacuum: every point tombstoned now, in the range this build links,
-    // is left out of the graph (`hnsw.Graph.left_out`). Taken under the
-    // lock so it is one instant's tombstones, and recorded in `unlinked`
-    // before any of them can be upserted again.
-    var left_out = try std.bit_set.Dynamic.initEmpty(coll.alloc, coll.config.capacity);
-    defer left_out.deinit(coll.alloc);
-    {
-        coll.write_lock.lock();
-        defer coll.write_lock.unlock();
-        var it = coll.deleted.iterator(.{});
-        while (it.next()) |off| {
-            if (off >= extend_from and off < n) left_out.set(off);
-        }
-        coll.unlinked.setUnion(left_out);
-    }
-    const left_out_n = left_out.count();
-    g.left_out = &left_out;
-    defer g.left_out = null;
-    // §6.7's codes first, and the graph built with them where a code-to-code
-    // score exists (`CodeScorer`): findings 68, a quantized collection's graph
-    // cost what the fp32 one does (dbpedia W7-upload 275 s against Qdrant's
-    // 137, its cycles its W2's), where Qdrant's cost a fraction of its own.
-    //
-    // A failure here fails the build, like every other allocation in it: the
-    // `catch {}` that used to sit here published the graph over the codes of
-    // the *previous* build, zero for every row appended since, on a
-    // collection that told its client it was quantized. `buildQuantStore`
-    // publishes nothing on error, so the previous store stays served, the errdefers
-    // above drop the graph and close the log, and the caller
-    // (`ensureIndexBuilding`) returns the collection to `.absent` for the
-    // next poll to retry. Built here and published with the graph below.
-    var pending: ?quantized.Store = if (coll.quant_mode != .none)
-        try buildQuantStore(coll, coll.quant_mode, threads)
-    else
-        null;
-    errdefer if (pending) |*st| st.deinit(coll.alloc);
-    // SAFETY: read only through the scorer `bind` returns, which it initialises first.
-    var code_scorer: CodeScorer = undefined;
-    const scorer = (if (pending) |*st| code_scorer.bind(coll, st) else null) orelse scorerFor(coll);
-    // `m: 0` builds no main graph (Qdrant's multitenant setting): every
-    // point is a node with no links, and the payload blocks below are the
-    // only edges.
-    if (coll.config.hnsw_m == 0) {
-        g.count = n;
-        g.entry_point = 0;
-    } else switch (mode) {
-        .serial => {
-            var b = try build_hnsw.Builder.init(coll.alloc, g, scorer);
-            defer b.deinit(coll.alloc);
-            try b.buildSerial(n);
-        },
-        .parallel => {
-            const stats = try build_hnsw.extendParallel(coll.alloc, g, scorer, extend_from, n, threads);
-            // §6.5: "Measure lock contention explicitly; if it shows,
-            // partition-then-merge is the fallback." The measurement was
-            // taken and then parked on a `build_stats` field that nothing
-            // ever read, which is the same as not taking it: the fallback
-            // cannot be triggered by a number no operator can see. `repaired`
-            // rides along because it is the size of the effect findings 34 is
-            // about.
-            if (log_rebuilds) index_log.print(
-                "index: parallel build threads={d} nodes={d} repaired={d} contended={d}\n",
-                .{ stats.threads, stats.nodes, stats.repaired, stats.contended_acquisitions },
-            );
-        },
-    }
-    try buildPayloadLinks(coll, g, scorer, n, threads);
-    // Free any previous graph only after the new one is ready, so a concurrent
-    // search never observes a freed pointer.
-    const old = coll.graph;
-    // The codes the graph was built with go out first and whole, at the point
-    // they always did: a build that fails before here publishes neither, and
-    // the overwrite log below replays into this store.
-    if (pending) |st| {
-        pending = null;
-        try publishQuantStore(coll, st);
-    }
-
-    if (coll.build_hook) |hook| hook(coll);
-
-    // Publish, under the write lock.
-    //
-    // The lock is what closes the read-to-publish window. An overwrite that
-    // landed after the builder read its row is in the graph and (until here)
-    // in the codes at the row's *old* position, and `noteOverwrite` encoded
-    // it into the store that was current at the time, which
-    // `publishQuantStore` has just retired. Every such row is on `overwrite_log`, so: re-encode it
-    // into the store about to be served, and count it as pending for the
-    // graph about to be served, exactly as an overwrite after publish would
-    // be counted. Nothing can be added to the log while the lock is held, so
-    // the log, the counter and the pointers move together.
-    coll.write_lock.lock();
-    coll.overwrite_log_active = false;
-    var moved: usize = 0;
-    if (coll.overwrite_log.count() > 0) {
-        const store = coll.quant.load(.acquire);
-        var it = coll.overwrite_log.iterator(.{});
-        while (it.next()) |off| {
-            // Past `n` is the tail: neither in this graph nor in these codes,
-            // and the next build reads it fresh.
-            if (off >= n) continue;
-            moved += 1;
-            if (store) |st| st.encodeRow(@intCast(off), coll.space.readInto(@intCast(off), widen));
-        }
-        coll.overwrite_log.unsetAll();
-    }
-    // An atomic store: since the previous graph is served throughout a
-    // rebuild, a search may be loading this pointer at this very moment
-    // (`publishedGraph`). It sees the old one or the new one, each whole, and
-    // the old one is retired below rather than freed while it is held.
-    @atomicStore(?*hnsw.Graph, &coll.graph, g, .seq_cst);
-    coll.graph_count.store(n, .release);
-    coll.indexed_count = n;
-    // Not zero: the rows overwritten after the builder read them are in the
-    // graph at the wrong position, and `needsRebuild` must know. Storing (not
-    // subtracting) is exact here because every writer of this counter holds
-    // the lock this thread holds.
-    coll.overwritten_since_build.store(moved, .release);
-    // Tombstones this graph links: deleted after the snapshot above, or below
-    // `extend_from` in the copied graph. What the next vacuum would drop.
-    {
-        var linked_dead: usize = 0;
-        var it = coll.deleted.iterator(.{});
-        while (it.next()) |off| {
-            if (off < n) linked_dead += 1;
-        }
-        coll.deleted_since_build.store(linked_dead -| left_out_n, .release);
-    }
-
-    // Publish first, *then* ask whether ingest already outran this graph.
-    //
-    // A write that landed during the build is not lost by publishing
-    // `.ready`: an appended row is past `n` and served by `scanPendingTail`,
-    // an overwritten row is on the log just replayed and counted above, and a
-    // delete is filtered at query time. So the graph goes out, and the same
-    // rule that governs a write *after* publish decides whether a rebuild is
-    // due (`invalidateIndex` from `.ready`: `needsRebuild`'s ratio). It used
-    // to be a flag, set by any write during the build, that sent this to
-    // `.absent` unconditionally, so under sustained writes (W11) a correct
-    // graph was thrown away at every publish, every query brute-forced, and
-    // the collection never returned to `.ready`.
-    //
-    // Under the lock, so the count `needsRebuild` reads covers every write
-    // that observed `.building`; a write that observes `.ready` runs the
-    // same check itself from the API layer. Both downgrades are idempotent.
-    coll.index_state.store(.ready, .release);
-    const due_again = needsRebuild(coll);
-    invalidateIndex(coll);
-    coll.write_lock.unlock();
-
-    // Published, so the timing is a fact rather than an estimate. `again=true`
-    // says ingest outran this build and the next one is already due, which is
-    // the shape a row like W11 would show if it never returned to a quiet
-    // graph for the whole measurement.
-    if (log_rebuilds) index_log.print(
-        "index: rebuild published points={d} re-encoded={d} ms={d} again={}\n",
-        .{ n, moved, (monotonicNs() -| build_started_ns) / std.time.ns_per_ms, due_again },
-    );
-    if (log_rebuilds) logGraphQuality(coll.alloc, g);
-
-    // Retire, never free *here*: a search may still be traversing it. See
-    // `retired_graphs`.
-    if (old) |o| {
-        coll.retired_graphs.append(coll.alloc, o) catch |e| {
-            // Nothing safe to do on OOM here except keep the graph alive. It is
-            // reachable only from this list, so the leak is bounded by the
-            // number of rebuilds and is preferable to a use-after-free.
-            std.log.warn("retire graph: {t}; leaking it", .{e});
-        };
-    }
-
-    // Then reclaim, now that the replacement is published. Without this the
-    // retired list only ever grew: every rebuild added a graph (and, on a
-    // quantized collection, a store) that lived until the collection was
-    // dropped. If a search is in flight the reclaim is skipped and the next
-    // rebuild retries, so this is best-effort by design and never blocks the
-    // build on a reader.
-    _ = reclaimRetired(coll);
-}
-
-/// `hnsw_config.full_scan_threshold` in points, Qdrant's integer arithmetic
-/// (`HnswGraphConfig`: kilobytes over the vector's bytes).
-pub fn fullScanThresholdPoints(coll: *const Collection) usize {
-    const avg_vector_size = coll.config.dim * coll.config.datatype.elemSize();
-    // `saturating_mul`, as Qdrant's is: the value is client-supplied.
-    const kb = coll.config.hnsw_full_scan_threshold_kb;
-    const bytes: usize = if (kb > std.math.maxInt(usize) / 1024) std.math.maxInt(usize) else kb * 1024;
-    return if (avg_vector_size == 0) 1 else bytes / avg_vector_size;
-}
-
-/// The largest payload block worth linking in a graph of `n` points with
-/// `g`'s level-0 links: Qdrant's `max_block_size`, `n / K * 4` for `K` the
-/// average links per point, since a block larger than the graph's
-/// percolation point stays connected through the main graph.
-fn maxPayloadBlock(g: *const hnsw.Graph, n: usize) usize {
-    // Without a main graph nothing else connects a block: Qdrant builds
-    // every one (`max_block_size`, `has_main_graph`).
-    if (g.params.m0 == 0) return std.math.maxInt(usize);
-    var links: usize = 0;
-    for (g.level0[0 .. n * g.params.m0]) |l| {
-        if (l != hnsw.empty_neighbour) links += 1;
-    }
-    const k = @max(links / @max(n, 1), 1);
-    return n / k * 4;
-}
-
-/// Qdrant's payload blocks over `g`'s first `n` points
-/// (`index/payload_links.zig`), from the indexed payload fields as they stand
-/// (`payload.Store.forEachPayloadBlock`), with `payload_m` (default `m`;
-/// 0 builds none). Tombstoned points are left out of every block.
-fn buildPayloadLinks(coll: *Collection, g: *hnsw.Graph, scorer: build_hnsw.Scorer, n: usize, threads: usize) !void {
-    const pm = coll.config.hnsw_payload_m orelse coll.config.hnsw_m;
-    if (pm == 0 or coll.payload.fields.items.len == 0) return;
-    const started_ns = monotonicNs();
-    const Sink = struct {
-        coll: *Collection,
-        scorer: build_hnsw.Scorer,
-        params: hnsw.Params,
-        threads: usize,
-        n: usize,
-        live: std.ArrayList(u32) = .empty,
-        collector: payload_links.Collector = .{},
-
-        pub fn block(self: *@This(), points: []const u32) !void {
-            self.live.clearRetainingCapacity();
-            for (points) |p| {
-                if (p < self.n and !self.coll.deleted.isSet(p)) try self.live.append(self.coll.alloc, p);
-            }
-            try self.collector.linkBlock(self.coll.alloc, self.scorer, self.live.items, self.params, self.threads, &self.coll.drop_requested);
-        }
-    };
-    var sink = Sink{
-        .coll = coll,
-        .scorer = scorer,
-        .params = hnsw.Params.fromM(pm, coll.config.hnsw_ef_construct, coll.config.seed),
-        .threads = threads,
-        .n = n,
-    };
-    defer sink.live.deinit(coll.alloc);
-    defer sink.collector.deinit(coll.alloc);
-    {
-        coll.payload.lockFields();
-        defer coll.payload.unlockFields();
-        try coll.payload.forEachPayloadBlock(coll.alloc, fullScanThresholdPoints(coll), maxPayloadBlock(g, n), &sink);
-    }
-    const kept = try sink.collector.finish(g, n);
-    if (log_rebuilds) index_log.print(
-        "index: payload blocks={d} points={d} links={d} payload_m={d} ms={d}\n",
-        .{ sink.collector.blocks, sink.collector.points, kept, pm, (monotonicNs() -| started_ns) / std.time.ns_per_ms },
-    );
-}
-
-/// What `buildQuantStore` hands the builder: the collection, plus one row of
-/// scratch to widen into. Single-threaded by construction, since the build
-/// runs inside the build lock.
-const SourceCtx = struct {
-    coll: *const Collection,
-    scratch: []f32,
-};
-
-/// Train and encode a store from the arena, publishing nothing. `threads`
-/// is for the parts of the build that parallelise without changing the
-/// store (PQ training and encoding, `quantized.BuildOptions.threads`).
-fn buildQuantStore(coll: *Collection, mode: quant_mod.Mode, threads: usize) !quantized.Store {
-    // Quantization trains and encodes from fp32. On a narrow collection that
-    // means widening each row into scratch: quantizing an already-narrow store
-    // is a second lossy step, and §6.7's codebooks are defined over the values,
-    // not over their storage width.
-    const widen = try coll.alloc.alloc(f32, coll.config.dim);
-    defer coll.alloc.free(widen);
-    var ctx = SourceCtx{ .coll = coll, .scratch = widen };
-    const src = quantized.Source{
-        .ctx = @ptrCast(&ctx),
-        .row = struct {
-            fn f(c: *const anyopaque, offset: u32) []const f32 {
-                const sc: *const SourceCtx = @ptrCast(@alignCast(c));
-                return sc.coll.space.readIntoGuarded(sc.coll, offset, sc.scratch);
-            }
-        }.f,
-        // The same read into a caller-owned scratch, so the encoding threads
-        // do not share `widen`.
-        .row_into = struct {
-            fn f(c: *const anyopaque, offset: u32, scratch: []f32) []const f32 {
-                const sc: *const SourceCtx = @ptrCast(@alignCast(c));
-                return sc.coll.space.readIntoGuarded(sc.coll, offset, scratch);
-            }
-        }.f,
-        .count = coll.id_space.count(),
-        .dim = coll.config.dim,
-    };
-    return quantized.buildWith(coll.alloc, mode, src, coll.config.capacity, .{
-        .quantile = coll.quant_quantile,
-        .threads = threads,
-        .metric = coll.config.metric,
-        .codes_placement = coll.config.codes_placement,
-        .dir = coll.config.dir,
-    });
-}
-
-/// Publish `store` in place of the served one, taking ownership of it: freed
-/// here if the publish cannot happen.
-fn publishQuantStore(coll: *Collection, store_in: quantized.Store) !void {
-    var store = store_in;
-    errdefer store.deinit(coll.alloc);
-    // `buildIndex` builds a store only for a mode other than `.none`, so
-    // `choosePath` never sends a query down the quantized path to score
-    // against nothing.
-    std.debug.assert(store != .none);
-
-    // Reserve the retire slot *before* publishing, so the publish cannot fail
-    // halfway: swapping in the new store and then failing to record the old
-    // one would leak the old one, 141 MB for SQ8 at the headline capacity,
-    // which is what the previous `catch {}` did. If the reservation fails
-    // the collection keeps the encoding it already had and the `errdefer`
-    // above frees the new, unpublished store, which nobody can be holding.
-    coll.retired_quant.ensureUnusedCapacity(coll.alloc, 1) catch return error.OutOfMemory;
-    const boxed = coll.alloc.create(quantized.Store) catch return error.OutOfMemory;
-    boxed.* = store;
-
-    // One-word publish; `searchQuantized` loads it under `SearchGuard`, so it
-    // sees a whole store or none, and the one it saw stays allocated until no
-    // reader can hold it (`reclaimRetired`). seq_cst on both, per
-    // `SearchGuard.begin`: this store and that load are the two halves of the
-    // same store-buffering pair as the graph pointer's.
-    //
-    // Under the write lock, so that `noteOverwrite`, which runs under the
-    // same lock, never encodes into a store that has just been retired: the
-    // one it loads is the one that is still published when it is done.
-    coll.write_lock.lock();
-    defer coll.write_lock.unlock();
-    if (coll.quant.swap(boxed, .seq_cst)) |old| {
-        coll.retired_quant.appendAssumeCapacity(old);
-    }
-}
-
-/// What this particular build produced, beside how long it took.
-///
-/// §8.7 records that `buildParallel`'s graph depends on the thread
-/// interleaving and offers `buildSerial` as the conformance fallback, so an
-/// unstable checksum was known and accepted. What was never recorded is what
-/// the instability is *worth*: findings 34 measured three builds of SIFT1M at
-/// the same parameters on the same host reaching recall@10 of 0.99957, 0.99678
-/// and 0.99337 at `ef` 512 — a spread wider than the distance between this
-/// engine and Qdrant, against Qdrant's own 0.00009 over three builds.
-///
-/// A node nothing points at is invisible to search at any `ef`, so the orphan
-/// count is where a graph-quality difference should show. Logged rather than
-/// asserted: the number is the subject of an open question, and the harness
-/// reads it out of `server.log` so a run can put each pass's graph beside that
-/// pass's recall instead of inferring one from the other.
-///
-/// Costs one pass over the edges — about 16M visits on a 1M-point graph at
-/// m=16, tens of milliseconds against a build measured in tens of seconds —
-/// and is skipped entirely under `zig build test` with the rest of the
-/// narration. A failure to allocate is not a failure to build: it prints
-/// nothing and returns.
-fn logGraphQuality(alloc: std.mem.Allocator, graph: *const hnsw.Graph) void {
-    // No main graph (`m: 0`) has nothing to reach: its only links are the
-    // payload blocks', and `reachability` reads level 0, which it lacks.
-    if (graph.params.m0 == 0) return;
-    const r = build_hnsw.reachability(alloc, graph) catch return;
-    // `seed` is on this line because nothing else in a run records it. §8.7
-    // asks for it in `meta.json`; this is what lets a *run* carry it too. It
-    // is provenance rather than a correction: under this level draw six builds
-    // at four seeds sit within 0.00003 of recall@10 at `ef` 512 (`decisions.md`).
-    index_log.print(
-        "index: graph checksum={x} nodes={d} unreachable={d} in_degree_zero={d} " ++
-            "unreachable_with_out_edges={d} seed=0x{x}\n",
-        .{
-            graph.checksum(),             graph.count,
-            graph.count -| r.reachable,   r.in_degree_zero,
-            r.unreachable_with_out_edges, graph.params.seed,
-        },
-    );
-}
-
-/// Fraction of the collection allowed to sit outside the graph before a
-/// rebuild is worth starting.
-///
-/// The pending tail is scanned exhaustively on every query (see `search`), so
-/// its cost is linear and this ratio is the knob that bounds it. Ten percent of
-/// a 1M collection is a 100k-vector scan, around 51 MB at d=128 (512-byte
-/// padded rows), comparable to one graph traversal's random-access cost, so
-/// the tail roughly doubles query time in the worst case before a rebuild
-/// reclaims it.
-///
-/// Lower would rebuild more often. §6.5 puts the bulk build at 26 s for 1M
-/// points; measurement puts it at 15-45 s for 1M at d=128, 250-348 s for
-/// 990,000 at d=1536, and 105 s when it runs against the searches of the row
-/// that triggered it (W11). It runs in the background, but it is
-/// not free, it is not a constant, and a write-heavy workload should not spend
-/// all its cores rebuilding.
-///
-/// This ratio is therefore a guess that has never been swept. It is the one
-/// knob that decides whether W11 measures a rebuild or a graph, and 0.20 —
-/// the ratio `w11_n` holds to the corpus — sits deliberately above it.
-pub const rebuild_ratio: f64 = 0.10;
-
-/// Whether `buildIndex` narrates itself.
-///
-/// Off under `zig build test`: the suite builds hundreds of small indexes and
-/// 562 lines of rebuild narration buried the one line a failing test prints.
-/// A running server rebuilds at a rate `rebuild_ratio` bounds, so there it is
-/// two lines an hour, not chatter.
-const log_rebuilds = !builtin.is_test;
-
-/// True when enough points have accumulated outside the graph to justify a
-/// rebuild.
-///
-/// "Outside the graph" is the appended tail plus every point overwritten in
-/// place since the build (`overwritten_since_build`): an overwritten point is
-/// *in* the graph, but at the position its old vector had, so for the purpose
-/// of "is this graph still the graph of this collection" it counts the same
-/// as a point the graph has never seen.
-///
-/// Reads `graph_count`, not `graph`: this runs on request threads with no
-/// `SearchGuard`, and the graph itself may be retired and freed underneath.
-pub fn needsRebuild(coll: *const Collection) bool {
-    const total = coll.id_space.count();
-    const covered_n = coll.graph_count.load(.acquire);
-    if (covered_n == 0) return total > 0;
-    std.debug.assert(covered_n <= total);
-    if (vacuumDue(coll)) return true;
-    const overwritten = coll.overwritten_since_build.load(.acquire);
-    if (total <= covered_n and overwritten == 0) return false;
-    const pending: f64 = @floatFromInt(total - covered_n + overwritten);
-    const covered: f64 = @floatFromInt(covered_n);
-    return pending / covered >= rebuild_ratio;
-}
-
-/// Qdrant's vacuum condition: at least `deleted_threshold` of a graph of at
-/// least `vacuum_min_vector_number` points deleted since it was built. The
-/// rebuild it triggers leaves every tombstone out (`buildIndex`), so a query
-/// no longer walks through them.
-pub fn vacuumDue(coll: *const Collection) bool {
-    const covered = coll.graph_count.load(.acquire);
-    if (covered == 0 or covered < coll.config.vacuum_min_vector_number) return false;
-    const dead: f64 = @floatFromInt(coll.deleted_since_build.load(.acquire));
-    return dead >= coll.config.deleted_threshold * @as(f64, @floatFromInt(covered));
-}
-
-/// Record that points were written.
-///
-/// **This no longer drops the graph.** It used to: any upsert set the state to
-/// `.absent`, so the next query brute-forced the entire collection and kept
-/// doing so until a rebuild finished. W11 measured that collapse at 121 qps
-/// against 1,645 for an engine that indexes incrementally, the one workload
-/// where the strawman lost, and it lost by 15x.
-///
-/// A graph built over the first N points stays *correct* for those N points
-/// when point N+1 arrives; it is merely incomplete. `search` covers the
-/// difference by scanning the tail exhaustively, which costs recall nothing and
-/// costs time in proportion to the tail. So the graph is kept and a rebuild is
-/// scheduled only once the tail is large enough to matter.
-pub fn invalidateIndex(coll: *Collection) void {
-    switch (coll.index_state.load(.acquire)) {
-        .ready => {
-            // Keep serving from the graph; `search` scans whatever is past
-            // `graph.count`. Only step aside for a rebuild when the tail has
-            // grown past `rebuild_ratio`.
-            // `indexed_count` is left alone. The graph is still traversed
-            // (`choosePath`) and still covers its rows, so they are indexed;
-            // zeroing it reported W11's bench2 as 0 of 1,250,000 indexed
-            // while 1,000,000 were being answered from the graph, and Qdrant
-            // in the same state reported 1,220,500. The rebuild's publish
-            // stores the new count.
-            if (needsRebuild(coll)) {
-                coll.index_state.store(.absent, .release);
-            }
-        },
-        // Points that arrive *during* a build are not in the graph it will
-        // publish (`buildIndex` snapshots the count at entry), but nothing
-        // needs recording here: the build re-runs this function's `.ready`
-        // arm itself, under the write lock, immediately after publishing, so
-        // it sees this write's count. Doing more here (a "stale" flag that
-        // downgraded the publish to `.absent`) threw away a correct graph on
-        // every write-during-build; doing less than the build's own check
-        // stranded those points, `status()` Yellow forever with no rebuild
-        // able to start.
-        .building, .absent => {},
-    }
-}
 
 /// How a query is answered. One closed set, resolved once, instead of the same
 /// two booleans re-tested in each search entry point.
@@ -2925,7 +1653,7 @@ pub const Admission = struct {
 
     pub fn pred(ctx: *const anyopaque, node: u32) bool {
         const self: *const Admission = @ptrCast(@alignCast(ctx));
-        return !self.coll.deleted.isSet(node) and self.extra.admits(node);
+        return self.coll.admitted(self.extra, node);
     }
 };
 
@@ -2971,120 +1699,6 @@ pub fn admission(coll: *const Collection, extra: ?hnsw.Index.Filter, storage_: *
     }
     if (coll.deleted_count > 0) return .{ .pred = notDeleted, .ctx = coll };
     return null;
-}
-
-/// How many appended points the drainer links before it publishes them.
-///
-/// A reader sees none of a chunk until all of it is linked, so this is the
-/// drain's visibility latency: 1,024 points at d=1536 is about a quarter of a
-/// second on eight threads, against a W11-steady append of 26 s.
-pub const drain_chunk: usize = 1024;
-
-/// Link the pending tail into the published graph in the background, a chunk
-/// at a time, until nothing is pending or a rebuild is due.
-///
-/// Every query scans the tail exhaustively, so a point that waits there costs
-/// every query until a rebuild: at d=1536 W11-steady's 49,500 appended points
-/// were 304 MB a query and search fell from 3,570 to 244 qps (findings 8), and
-/// the rebuild never published inside the row (findings 11). Linking a point
-/// costs about one query, once. Past `rebuild_ratio` a rebuild takes over, as
-/// before, and that keeps bulk ingest into a built graph on the parallel
-/// build. Quantized collections are left to the rebuild: §6.7 traverses on
-/// codes, and a linked point would have none (`liveInsert`).
-pub fn drainTail(coll: *Collection, threads: usize) void {
-    defer coll.drain_running.store(false, .release);
-    const t0 = monotonicNs();
-    const from = coll.graph_count.load(.acquire);
-    var chunks: usize = 0;
-    while (drainChunk(coll, threads)) chunks += 1;
-    // One line per drain, as a rebuild has two: whether the drainer kept up
-    // with the writer is the whole question a mixed row asks of it, and
-    // `pending` at exit is the answer (0 when it caught up, or the tail it
-    // left to a rebuild).
-    const to = coll.graph_count.load(.acquire);
-    if (log_rebuilds and chunks > 0) index_log.print(
-        "index: drain linked={d} chunks={d} ms={d} pending={d} rebuild_due={}\n",
-        .{ to - from, chunks, (monotonicNs() -| t0) / std.time.ns_per_ms, coll.id_space.count() -| to, needsRebuild(coll) },
-    );
-}
-
-/// One chunk of `drainTail`; false when there is nothing to do or it must stop.
-fn drainChunk(coll: *Collection, threads: usize) bool {
-    // No main graph to link into (`m: 0`): appended points stay in the
-    // scanned tail until a rebuild links their payload blocks, as Qdrant's
-    // stay in its unindexed appendable segment.
-    if (coll.config.hnsw_m == 0) return false;
-    coll.index_writer.lock();
-    defer coll.index_writer.unlock();
-    if (coll.drop_requested.load(.acquire)) return false;
-    if (coll.index_state.load(.acquire) != .ready) return false;
-    if (coll.quant.load(.acquire) != null) return false;
-    if (needsRebuild(coll)) return false;
-    // Stable while `index_writer` is held: only a rebuild replaces it.
-    const g = publishedGraph(coll) orelse return false;
-    const from = @atomicLoad(usize, &g.count, .acquire);
-    const total = coll.id_space.count();
-    if (from == 0 or from >= total) return false;
-    const to = @min(total, from + drain_chunk);
-
-    coll.write_lock.lock();
-    coll.drain_to.store(to, .release);
-    coll.write_lock.unlock();
-
-    build_hnsw.drainLive(coll.alloc, g, scorerFor(coll), from, to, threads) catch {
-        // Nothing was published, so the chunk is tail again: an overwrite in
-        // it must not count against the graph (`noteOverwrite`).
-        coll.write_lock.lock();
-        coll.drain_to.store(coll.graph_count.load(.acquire), .release);
-        coll.write_lock.unlock();
-        return false;
-    };
-
-    // Published as `insertLive` publishes one node: the graph's count last,
-    // with release, so a reader that loads it finds every node below it
-    // linked, and one that loaded the old count scans the chunk in its tail.
-    @atomicStore(usize, &g.count, to, .release);
-    coll.write_lock.lock();
-    coll.graph_count.store(to, .release);
-    coll.indexed_count = to;
-    coll.write_lock.unlock();
-    return true;
-}
-
-/// Extend the published graph by the point just appended, or leave it to the
-/// tail scan.
-///
-/// Best effort by design: every reason to decline leaves the point exactly
-/// where it would have been without the flag, in `[graph.count, total)`, which
-/// `scanPendingTail` covers exhaustively. So a declined insert costs the tail
-/// scan it already cost and never correctness.
-///
-/// Declines when there is no graph to extend, when the graph is already behind
-/// (a tail exists, and filling the frontier out of order would strand the
-/// nodes in between), and when the builder cannot be made or the CSR is full.
-///
-/// The caller holds `write_lock`.
-fn liveInsert(coll: *Collection, offset: u32) void {
-    const g = publishedGraph(coll) orelse return;
-    if (@atomicLoad(usize, &g.count, .acquire) != offset) return;
-    // Never into a quantized collection. §6.7's stage 1 traverses on *codes*,
-    // and the quantizer encoded the points the build covered: a live-inserted
-    // point would be reachable in the graph with no code to score it by. The
-    // pending tail is what scores those, in fp32, and it only does so while the
-    // graph does not claim them. Caught by the quantized path's differential
-    // test against the exact scan, which returned a stale point as the nearest.
-    if (coll.quant.load(.acquire) != null) return;
-
-    if (coll.live_builder) |*b| {
-        // A rebuild publishes a new graph; the builder follows it. The scratch
-        // is sized to the collection's capacity, which does not change.
-        b.graph = g;
-    } else {
-        coll.live_builder = build_hnsw.Builder.init(coll.alloc, g, scorerFor(coll)) catch return;
-    }
-    build_hnsw.insertLive(&coll.live_builder.?, offset) catch return;
-    coll.graph_count.store(@as(usize, offset) + 1, .release);
-    coll.indexed_count = @as(usize, offset) + 1;
 }
 
 /// Search over fp32, using the graph when one is published and brute force
@@ -3180,590 +1794,6 @@ pub fn searchFiltered(
     bruteForceRangeFiltered(coll, query, 0, total, extra, out);
 }
 
-/// How many exact scans of a very large collection may run at once,
-/// process-wide.
-///
-/// Concurrent scans of a collection far larger than the cache contend for
-/// the memory bus, and past some size fewer of them finish sooner: W9 on
-/// dbpedia-openai-1m (6.1 GB of fp32 per scan) read 10.98 q/s with four at
-/// a time against ~10 with all seven workers scanning, at a sixth of the
-/// demand fills (2026-09-29). Below it the cap only costs: at 0.5 to 0.9 GB
-/// (sift1m, dbpedia-100K, h-and-m) four at a time read 10 to 26% under seven,
-/// because those scans still share lines through the cache. So only scans
-/// past `exact_scan_large_bytes` wait for a slot; the threshold sits between
-/// the two measured regimes, and nothing between them has been measured.
-pub const exact_scan_cap: u32 = 4;
-/// The scan size from which `exact_scan_cap` applies.
-pub const exact_scan_large_bytes: usize = 4 << 30;
-/// The slots, admitted in arrival order.
-///
-/// Was a compare-exchange on an in-flight count plus a 50 us sleep, which
-/// admits whichever waiter wakes first: a scan could lose every race, and on
-/// dbpedia 0930 W9's p99 rose to 1,505 ms and its max to 3,292 ms over a
-/// 576 ms p50 (findings 60). A ticket is admitted once fewer than `cap`
-/// tickets before it are still out, so a scan waits for at most the `cap`
-/// ahead of it, and waiters sleep on `served` rather than poll.
-pub const ScanGate = struct {
-    cap: u32,
-    next: std.atomic.Value(u32) = .init(0),
-    served: std.atomic.Value(u32) = .init(0),
-
-    pub fn acquire(self: *ScanGate) u32 {
-        const ticket = self.next.fetchAdd(1, .acq_rel);
-        while (true) {
-            const done = self.served.load(.acquire);
-            // Wrapping: tickets and releases both count modulo 2^32.
-            if (ticket -% done < self.cap) return ticket;
-            lock.futexWait(&self.served, done);
-        }
-    }
-
-    pub fn release(self: *ScanGate) void {
-        _ = self.served.fetchAdd(1, .acq_rel);
-        // Every sleeper, not one: only the next ticket may enter, and a wake
-        // that reaches another leaves it asleep with nothing left to wake it.
-        lock.futexWake(&self.served, lock.wake_all);
-    }
-};
-
-var exact_scan_gate: ScanGate = .{ .cap = exact_scan_cap };
-
-/// Whether an exact scan of `bytes` of vectors waits for one of
-/// `exact_scan_cap` slots.
-pub fn exactScanCapped(bytes: usize) bool {
-    return bytes >= exact_scan_large_bytes;
-}
-
-fn acquireScanSlot() void {
-    _ = exact_scan_gate.acquire();
-}
-
-fn releaseScanSlot() void {
-    exact_scan_gate.release();
-}
-
-/// How long the first exact query of a group waits for others to join, at
-/// most. Not measured: an upper bound by arithmetic. A scan this applies to
-/// reads at least `exact_scan_large_bytes`, and 4 GiB at even 200 GB/s is
-/// 20 ms, so a window of 1 ms costs a query that nobody joins at most 5%.
-/// The window needs to cover only the request round trip, not the arrival
-/// gaps of independent clients: a group's members return together, so their
-/// clients' next requests arrive together and re-form it.
-pub const exact_gather_window_ns: u64 = std.time.ns_per_ms;
-
-/// Exact queries from separate requests sharing one pass of the arena
-/// (`--exact-gather`, findings 10).
-///
-/// At d=1536 concurrent scans share no cache lines, so seven workers each
-/// scanning 6 GB read 9.74 q/s on dbpedia-openai-1m where one pass carrying 8
-/// queries read 51.06. The 2026-09 gather (decisions.md, "Gathering exact
-/// queries is not the fix for W9, measured") put every gathered query on one
-/// worker; here every member worker scans a disjoint slice of the rows for
-/// all of the group's queries, so the pass is shared and still parallel.
-///
-/// A group forms on the first worker to arrive (the leader, whose stack holds
-/// the group). Workers arriving for the same collection join it until it
-/// closes. The leader closes it once it has `max_gather` members, or once
-/// `window_ns` has passed *and* it holds a `gate` slot: the group stays open
-/// while it waits for the slot, so the time a scan would spend queued anyway
-/// is spent gathering. A group takes one slot, being one pass of the bus.
-/// Then each member scans `[total * i / n, total * (i + 1) / n)` into per-query
-/// partial heaps, and after a barrier each member merges every member's
-/// partial for its own query. The §8.7 total order makes the top-k of the
-/// union of slice top-ks the top-k of the whole range, the same argument that
-/// makes `bruteForceRange` independent of partitioning, so the answer is the
-/// ungathered scan's. A second barrier keeps every partial alive until all
-/// merges are done; the leader then waits for every member to leave before its
-/// frame (the group) goes away. Every barrier wakes all sleepers: the
-/// `ScanGate` hang (dbpedia 1006) was a wake-one reaching the wrong sleeper.
-///
-/// Unfiltered only: the handler sends a filtered exact query the ordinary way.
-/// A member's query is validated before it joins, so nothing a member does
-/// after joining can fail.
-pub const ExactGather = struct {
-    /// The scan size from which queries gather; a parameter so a test can
-    /// gather on a small collection.
-    threshold_bytes: usize = exact_scan_large_bytes,
-    window_ns: u64 = exact_gather_window_ns,
-    gate: *ScanGate,
-    mutex: lock.Mutex = .{},
-    /// The open group, if any. Written under `mutex`.
-    forming: ?*Group = null,
-
-    /// A member's scratch: probes for up to `max_gather` queries, and
-    /// `max_gather` partial heaps of `parts.len / max_gather` candidates each.
-    pub const Scratch = struct {
-        probe: []u8,
-        parts: []Candidate,
-    };
-
-    const Group = struct {
-        coll: *const Collection,
-        /// Members joined. Written under the mutex; the leader sleeps on it.
-        count: std.atomic.Value(u32) = .init(1),
-        // SAFETY: slot `i` is written before `count` is released past it.
-        queries: [max_gather][]const f32 = undefined,
-        // SAFETY: slot `i` is written before `count` is released past it.
-        wants: [max_gather]usize = undefined,
-        // SAFETY: slot `i` is written before `count` is released past it.
-        parts: [max_gather]*[max_gather]heap.TopK = undefined,
-        /// Every member's partial for query `q` holds `wants[q]`, so a member
-        /// joins only if its heaps fit every query and its query fits every
-        /// member's heaps.
-        max_want: usize,
-        min_cap: usize,
-        /// Set by the leader before `phase` is released.
-        n: u32 = 0,
-        total: u32 = 0,
-        /// 0 while open, 1 once closed and `n`, `total` are final.
-        phase: std.atomic.Value(u32) = .init(0),
-        scanned: std.atomic.Value(u32) = .init(0),
-        merged: std.atomic.Value(u32) = .init(0),
-        left: std.atomic.Value(u32) = .init(0),
-    };
-
-    /// Whether an exact scan of `coll` gathers at all.
-    pub fn applies(self: *const ExactGather, coll: *const Collection) bool {
-        // Its probes hold one query of `dim` each; a multivector's is longer.
-        if (coll.multi != null) return false;
-        return @as(usize, coll.id_space.count()) * coll.space.stride >= self.threshold_bytes;
-    }
-
-    /// Answer `query` exactly into `out` (capacity `out.k`), sharing the
-    /// pass with whatever group it joins or leads. Returns the group's size,
-    /// or null without touching `out` when this query does not gather: below
-    /// the threshold, or a group is open that it cannot join (another
-    /// collection, or heaps that do not fit). The caller then scans the
-    /// ordinary way, which is what it would have done without the flag.
-    pub fn search(self: *ExactGather, coll: *const Collection, query: []const f32, scratch: Scratch, out: *heap.TopK) ?u32 {
-        if (!self.applies(coll)) return null;
-        std.debug.assert(query.len == coll.config.dim);
-        std.debug.assert(scratch.probe.len >= max_gather * probeScratchStride(coll));
-        const cap = scratch.parts.len / max_gather;
-        const want = out.k;
-        if (want > cap) return null;
-
-        // Before joining: the leader reads `total` under its own guard, and
-        // this member scans it under this one.
-        const guard = SearchGuard.begin(coll);
-        defer guard.end();
-
-        var parts: [max_gather]heap.TopK = undefined;
-        // SAFETY: initialised only on the path where this caller leads the group.
-        var own: Group = undefined;
-        // SAFETY: assigned on every path that reaches its first read.
-        var g: *Group = undefined;
-        var slot: u32 = 0;
-        var full = false;
-        self.mutex.lock();
-        if (self.forming) |f| {
-            if (f.coll != coll or want > f.min_cap or f.max_want > cap) {
-                self.mutex.unlock();
-                return null;
-            }
-            slot = f.count.load(.monotonic);
-            f.queries[slot] = query;
-            f.wants[slot] = want;
-            f.parts[slot] = &parts;
-            f.max_want = @max(f.max_want, want);
-            f.min_cap = @min(f.min_cap, cap);
-            f.count.store(slot + 1, .release);
-            if (slot + 1 == max_gather) {
-                self.forming = null;
-                full = true;
-            }
-            g = f;
-        } else {
-            own = .{ .coll = coll, .max_want = want, .min_cap = cap };
-            own.queries[0] = query;
-            own.wants[0] = want;
-            own.parts[0] = &parts;
-            self.forming = &own;
-            g = &own;
-        }
-        self.mutex.unlock();
-        const leader = slot == 0;
-
-        if (leader) {
-            const deadline = monotonicNs() + self.window_ns;
-            while (true) {
-                const seen = g.count.load(.acquire);
-                if (seen >= max_gather) break;
-                const now = monotonicNs();
-                if (now >= deadline) break;
-                lock.futexWaitTimeout(&g.count, seen, deadline - now);
-            }
-            _ = self.gate.acquire();
-            self.mutex.lock();
-            if (self.forming == g) self.forming = null;
-            g.n = g.count.load(.monotonic);
-            self.mutex.unlock();
-            g.total = @intCast(coll.id_space.count());
-            g.phase.store(1, .release);
-            lock.futexWake(&g.phase, lock.wake_all);
-        } else {
-            if (full) lock.futexWake(&g.count, lock.wake_all);
-            while (g.phase.load(.acquire) == 0) lock.futexWait(&g.phase, 0);
-        }
-
-        const n = g.n;
-        const total = g.total;
-        if (n == 1) {
-            // Nobody joined: today's scan, under the slot it already holds.
-            bruteForceRangeFiltered(coll, query, 0, total, null, out);
-            self.gate.release();
-            return 1;
-        }
-
-        var ptrs: [max_gather]*heap.TopK = undefined;
-        for (0..n) |q| {
-            parts[q] = heap.TopK.init(scratch.parts[q * cap ..][0..g.wants[q]], g.wants[q]);
-            ptrs[q] = &parts[q];
-        }
-        const from: u32 = @intCast(@as(u64, total) * slot / n);
-        const to: u32 = @intCast(@as(u64, total) * (slot + 1) / n);
-        bruteForceRangeMulti(coll, g.queries[0..n], from, to, null, scratch.probe, ptrs[0..n]);
-
-        arriveAndWait(&g.scanned, n);
-        // The pass is over; only merging is left, which reads no arena.
-        if (leader) self.gate.release();
-        for (g.parts[0..n]) |member| {
-            const p = &member[slot];
-            for (p.items[0..p.len]) |c| out.push(c);
-        }
-        arriveAndWait(&g.merged, n);
-
-        if (leader) {
-            // `own` is this frame's: every member must be done reading it.
-            while (g.left.load(.acquire) < n - 1) std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
-        } else {
-            // The last touch of the group.
-            _ = g.left.fetchAdd(1, .release);
-        }
-        return n;
-    }
-
-    /// A barrier for `n`: the last arrival wakes every sleeper.
-    fn arriveAndWait(counter: *std.atomic.Value(u32), n: u32) void {
-        if (counter.fetchAdd(1, .acq_rel) + 1 == n) {
-            lock.futexWake(counter, lock.wake_all);
-            return;
-        }
-        while (true) {
-            const seen = counter.load(.acquire);
-            if (seen >= n) return;
-            lock.futexWait(counter, seen);
-        }
-    }
-};
-
-/// The process-wide gather, on the process-wide gate.
-pub var exact_gather: ExactGather = .{ .gate = &exact_scan_gate };
-
-test "the scan gate admits in ticket order and never more than its cap at once" {
-    const G = struct {
-        var gate: ScanGate = .{ .cap = 3 };
-        var in_flight = std.atomic.Value(u32).init(0);
-        var worst = std.atomic.Value(u32).init(0);
-        var out_of_order = std.atomic.Value(u32).init(0);
-        fn run() void {
-            for (0..200) |_| {
-                const t = gate.acquire();
-                const now = in_flight.fetchAdd(1, .acq_rel) + 1;
-                _ = worst.fetchMax(now, .acq_rel);
-                // Admitted only once every ticket `cap` or more before it has
-                // been released.
-                if (t -% gate.served.load(.acquire) >= gate.cap) _ = out_of_order.fetchAdd(1, .monotonic);
-                std.atomic.spinLoopHint();
-                _ = in_flight.fetchSub(1, .acq_rel);
-                gate.release();
-            }
-        }
-    };
-    var handles: [8]std.Thread = undefined;
-    for (&handles) |*h| h.* = try std.Thread.spawn(.{}, G.run, .{});
-    for (handles) |h| h.join();
-    try testing.expect(G.worst.load(.acquire) <= 3);
-    try testing.expectEqual(@as(u32, 0), G.out_of_order.load(.acquire));
-    try testing.expectEqual(@as(u32, 1600), G.gate.served.load(.acquire));
-}
-
-fn sleepMs(ms: u32) void {
-    var ts = std.os.linux.timespec{ .sec = 0, .nsec = @as(isize, ms) * std.time.ns_per_ms };
-    _ = std.os.linux.nanosleep(&ts, null);
-}
-
-test "the scan gate wakes the admissible ticket when it is not first in the futex queue" {
-    // dbpedia 1006: the differ's closed 32-query exact batch hung for 600 s.
-    // `release` woke one sleeper, and when that sleeper was not the next ticket
-    // it slept again, stranding the one that was: with no later arrival to
-    // release the gate, nothing woke it. Here ticket 2 sleeps before ticket 1,
-    // so a wake-one reaches the wrong ticket first.
-    const G = struct {
-        var gate: ScanGate = .{ .cap = 1 };
-        var done = std.atomic.Value(u32).init(0);
-        fn run() void {
-            _ = gate.acquire();
-            gate.release();
-            _ = done.fetchAdd(1, .acq_rel);
-        }
-    };
-    try testing.expectEqual(@as(u32, 0), G.gate.acquire());
-    G.gate.next.store(2, .release);
-    (try std.Thread.spawn(.{}, G.run, .{})).detach(); // ticket 2, asleep first
-    sleepMs(50);
-    G.gate.next.store(1, .release);
-    (try std.Thread.spawn(.{}, G.run, .{})).detach(); // ticket 1, asleep behind it
-    sleepMs(50);
-    G.gate.release();
-    var waited: usize = 0;
-    while (G.done.load(.acquire) < 2 and waited < 200) : (waited += 1) {
-        sleepMs(10);
-    }
-    // Detached rather than joined: on a regression ticket 1 never returns.
-    try testing.expectEqual(@as(u32, 2), G.done.load(.acquire));
-}
-
-/// Per-thread scratch for the gather tests, sized as a worker's would be but
-/// with 64-candidate partial heaps.
-const GatherTestScratch = struct {
-    probe: []align(Probe.buffer_align) u8,
-    parts: []Candidate,
-    const part_cap = 64;
-
-    fn init(coll: *const Collection) !GatherTestScratch {
-        const probe = try testing.allocator.alignedAlloc(u8, .fromByteUnits(Probe.buffer_align), max_gather * probeScratchStride(coll));
-        errdefer testing.allocator.free(probe);
-        const parts = try testing.allocator.alloc(Candidate, max_gather * part_cap);
-        return .{ .probe = probe, .parts = parts };
-    }
-
-    fn deinit(self: GatherTestScratch) void {
-        testing.allocator.free(self.probe);
-        testing.allocator.free(self.parts);
-    }
-
-    fn view(self: GatherTestScratch) ExactGather.Scratch {
-        return .{ .probe = self.probe, .parts = self.parts };
-    }
-};
-
-fn makeGatherCollection(dim: usize, n: usize, seed: u64) !Collection {
-    var c = try makeCollection(dim, .dot, n + 16);
-    errdefer c.deinit();
-    var prng = std.Random.DefaultPrng.init(seed);
-    const rnd = prng.random();
-    const v = try testing.allocator.alloc(f32, dim);
-    defer testing.allocator.free(v);
-    for (0..n) |i| {
-        // A coarse grid, so equal scores happen and the §8.7 id tie-break
-        // decides between members' partials.
-        for (v) |*x| x.* = @floatFromInt(rnd.intRangeAtMost(i32, -2, 2));
-        _ = try c.upsert(.{ .num = i }, v);
-    }
-    _ = c.delete(.{ .num = 7 });
-    _ = c.delete(.{ .num = n / 2 });
-    return c;
-}
-
-/// Many threads querying through one gather, each answer checked against the
-/// ungathered exact scan. Threads start together so groups form.
-const GatherStress = struct {
-    coll: *const Collection,
-    gather: *ExactGather,
-    rounds: usize,
-    max_jitter_us: u32,
-    go: std.atomic.Value(u32) = .init(0),
-    done: std.atomic.Value(u32) = .init(0),
-    mismatches: std.atomic.Value(u32) = .init(0),
-    fallbacks: std.atomic.Value(u32) = .init(0),
-    largest: std.atomic.Value(u32) = .init(0),
-
-    fn run(self: *GatherStress, t: usize) void {
-        defer _ = self.done.fetchAdd(1, .acq_rel);
-        const s = GatherTestScratch.init(self.coll) catch {
-            _ = self.mismatches.fetchAdd(1, .monotonic);
-            return;
-        };
-        defer s.deinit();
-        var prng = std.Random.DefaultPrng.init(0x6a7 + t);
-        const rnd = prng.random();
-        const dim = self.coll.config.dim;
-        var q: [32]f32 = undefined;
-        while (self.go.load(.acquire) == 0) std.atomic.spinLoopHint();
-        for (0..self.rounds) |_| {
-            for (q[0..dim]) |*x| x.* = @floatFromInt(rnd.intRangeAtMost(i32, -2, 2));
-            // Limits differ across members of one group.
-            const want = rnd.intRangeAtMost(usize, 1, GatherTestScratch.part_cap);
-            var got_store: [GatherTestScratch.part_cap]Candidate = undefined;
-            var got = heap.TopK.init(&got_store, want);
-            if (self.max_jitter_us > 0) {
-                var ts = std.os.linux.timespec{ .sec = 0, .nsec = @as(isize, rnd.uintAtMost(u32, self.max_jitter_us)) * std.time.ns_per_us };
-                _ = std.os.linux.nanosleep(&ts, null);
-            }
-            if (self.gather.search(self.coll, q[0..dim], s.view(), &got)) |size| {
-                _ = self.largest.fetchMax(size, .monotonic);
-            } else {
-                _ = self.fallbacks.fetchAdd(1, .monotonic);
-                continue;
-            }
-            var ref_store: [GatherTestScratch.part_cap]Candidate = undefined;
-            var ref = heap.TopK.init(&ref_store, want);
-            bruteForce(self.coll, q[0..dim], &ref);
-            const w = ref.finish();
-            const g = got.finish();
-            var same = w.len == g.len;
-            if (same) for (w, g) |a, b| {
-                if (a.id != b.id or a.score != b.score) same = false;
-            };
-            if (!same) _ = self.mismatches.fetchAdd(1, .monotonic);
-        }
-    }
-
-    /// Run `threads` workers to completion, or fail after `limit_ms` rather
-    /// than hang the suite (detached for that reason).
-    fn runAll(self: *GatherStress, threads: usize, limit_ms: u32) !void {
-        for (0..threads) |t| (try std.Thread.spawn(.{}, run, .{ self, t })).detach();
-        self.go.store(1, .release);
-        var waited: u32 = 0;
-        while (self.done.load(.acquire) < threads and waited < limit_ms) : (waited += 10) sleepMs(10);
-        try testing.expectEqual(@as(u32, @intCast(threads)), self.done.load(.acquire));
-    }
-};
-
-test "gathered exact queries from many threads each return the ungathered scan's answer" {
-    var c = try makeGatherCollection(24, 3000, 0x9a71);
-    defer c.deinit();
-    var gate: ScanGate = .{ .cap = exact_scan_cap };
-    var gather: ExactGather = .{ .threshold_bytes = 0, .window_ns = 2 * std.time.ns_per_ms, .gate = &gate };
-    var st: GatherStress = .{ .coll = &c, .gather = &gather, .rounds = 40, .max_jitter_us = 0 };
-    try st.runAll(8, 60_000);
-    try testing.expectEqual(@as(u32, 0), st.mismatches.load(.acquire));
-    try testing.expectEqual(@as(u32, 0), st.fallbacks.load(.acquire));
-    // Non-vacuous: groups larger than one formed, so slices were merged.
-    try testing.expect(st.largest.load(.acquire) > 1);
-    try testing.expect(gather.forming == null);
-    try testing.expectEqual(gate.next.load(.acquire), gate.served.load(.acquire));
-}
-
-test "gather arrivals jittered around a short window neither hang nor change an answer" {
-    // The window edge: a member arriving as the leader closes either joined
-    // before the close (and is scanned) or opens the next group, both under
-    // the mutex. 20 us windows against 0-60 us jitter put many arrivals there.
-    var c = try makeGatherCollection(8, 1500, 0xed6e);
-    defer c.deinit();
-    var gate: ScanGate = .{ .cap = 2 };
-    var gather: ExactGather = .{ .threshold_bytes = 0, .window_ns = 20 * std.time.ns_per_us, .gate = &gate };
-    var st: GatherStress = .{ .coll = &c, .gather = &gather, .rounds = 150, .max_jitter_us = 60 };
-    try st.runAll(8, 60_000);
-    try testing.expectEqual(@as(u32, 0), st.mismatches.load(.acquire));
-    try testing.expectEqual(@as(u32, 0), st.fallbacks.load(.acquire));
-    try testing.expect(gather.forming == null);
-    try testing.expectEqual(gate.next.load(.acquire), gate.served.load(.acquire));
-}
-
-test "a gather of one is today's exact scan, under one gate slot" {
-    var c = try makeGatherCollection(16, 500, 0x0e1);
-    defer c.deinit();
-    var gate: ScanGate = .{ .cap = exact_scan_cap };
-    var gather: ExactGather = .{ .threshold_bytes = 0, .window_ns = 0, .gate = &gate };
-    const s = try GatherTestScratch.init(&c);
-    defer s.deinit();
-    var q: [16]f32 = undefined;
-    for (&q, 0..) |*x, i| x.* = @floatFromInt(@as(i32, @intCast(i % 5)) - 2);
-    var got_store: [10]Candidate = undefined;
-    var got = heap.TopK.init(&got_store, 10);
-    try testing.expectEqual(@as(?u32, 1), gather.search(&c, &q, s.view(), &got));
-    var ref_store: [10]Candidate = undefined;
-    var ref = heap.TopK.init(&ref_store, 10);
-    bruteForce(&c, &q, &ref);
-    try testing.expectEqualSlices(Candidate, ref.finish(), got.finish());
-    try testing.expectEqual(@as(u32, 1), gate.served.load(.acquire));
-
-    // Below the threshold it does nothing at all, which is the caller's cue
-    // to scan the ordinary way.
-    gather.threshold_bytes = std.math.maxInt(usize);
-    var untouched = heap.TopK.init(&got_store, 10);
-    try testing.expectEqual(@as(?u32, null), gather.search(&c, &q, s.view(), &untouched));
-    try testing.expectEqual(@as(usize, 0), untouched.len);
-    try testing.expectEqual(@as(u32, 1), gate.next.load(.acquire));
-}
-
-test "a full gather closes without waiting out its window" {
-    // A window of 30 s: the group must close on its `max_gather`th member,
-    // which wakes the leader, or this test takes the whole window.
-    var c = try makeGatherCollection(8, 400, 0xf011);
-    defer c.deinit();
-    var gate: ScanGate = .{ .cap = 1 };
-    var gather: ExactGather = .{ .threshold_bytes = 0, .window_ns = 30 * std.time.ns_per_s, .gate = &gate };
-    var st: GatherStress = .{ .coll = &c, .gather = &gather, .rounds = 1, .max_jitter_us = 0 };
-    const t0 = monotonicNs();
-    try st.runAll(max_gather, 20_000);
-    try testing.expect(monotonicNs() - t0 < 10 * std.time.ns_per_s);
-    try testing.expectEqual(@as(u32, max_gather), st.largest.load(.acquire));
-    try testing.expectEqual(@as(u32, 0), st.mismatches.load(.acquire));
-    try testing.expectEqual(@as(u32, 1), gate.served.load(.acquire));
-}
-
-test "a gather stays open while its leader waits for a gate slot, and wakes everyone after" {
-    var c = try makeGatherCollection(8, 400, 0x6a7e);
-    defer c.deinit();
-    var gate: ScanGate = .{ .cap = 1 };
-    var gather: ExactGather = .{ .threshold_bytes = 0, .window_ns = 0, .gate = &gate };
-    _ = gate.acquire(); // another scan holds the only slot
-    var st: GatherStress = .{ .coll = &c, .gather = &gather, .rounds = 1, .max_jitter_us = 0 };
-    for (0..3) |t| (try std.Thread.spawn(.{}, GatherStress.run, .{ &st, t })).detach();
-    st.go.store(1, .release);
-    sleepMs(100);
-    try testing.expectEqual(@as(u32, 0), st.done.load(.acquire));
-    gate.release();
-    var waited: u32 = 0;
-    while (st.done.load(.acquire) < 3 and waited < 20_000) : (waited += 10) sleepMs(10);
-    try testing.expectEqual(@as(u32, 3), st.done.load(.acquire));
-    try testing.expectEqual(@as(u32, 3), st.largest.load(.acquire));
-    try testing.expectEqual(@as(u32, 0), st.mismatches.load(.acquire));
-}
-
-test "a query that cannot join the open group falls through instead of waiting" {
-    // Another collection, or a limit past the leader's partial heaps: the
-    // caller scans the ordinary way, and the open group is unaffected.
-    var a = try makeGatherCollection(8, 300, 0xa);
-    defer a.deinit();
-    var b = try makeGatherCollection(8, 300, 0xb);
-    defer b.deinit();
-    var gate: ScanGate = .{ .cap = exact_scan_cap };
-    var gather: ExactGather = .{ .threshold_bytes = 0, .window_ns = 400 * std.time.ns_per_ms, .gate = &gate };
-    var st: GatherStress = .{ .coll = &a, .gather = &gather, .rounds = 1, .max_jitter_us = 0 };
-    (try std.Thread.spawn(.{}, GatherStress.run, .{ &st, 0 })).detach();
-    st.go.store(1, .release);
-    sleepMs(50); // the leader's window is open
-
-    const s = try GatherTestScratch.init(&a);
-    defer s.deinit();
-    var q: [8]f32 = .{ 1, 0, -1, 2, 0, 1, -2, 1 };
-    var store: [2 * GatherTestScratch.part_cap]Candidate = undefined;
-    var other = heap.TopK.init(&store, 5);
-    try testing.expectEqual(@as(?u32, null), gather.search(&b, &q, s.view(), &other));
-    // Wider than every member's partial heap can hold.
-    var wide = heap.TopK.init(&store, GatherTestScratch.part_cap + 1);
-    const big = try testing.allocator.alloc(Candidate, max_gather * (GatherTestScratch.part_cap + 1));
-    defer testing.allocator.free(big);
-    try testing.expectEqual(@as(?u32, null), gather.search(&a, &q, .{ .probe = s.probe, .parts = big }, &wide));
-    // A compatible one joins.
-    var fits = heap.TopK.init(&store, 5);
-    try testing.expectEqual(@as(?u32, 2), gather.search(&a, &q, s.view(), &fits));
-    var ref_store: [5]Candidate = undefined;
-    var ref = heap.TopK.init(&ref_store, 5);
-    bruteForce(&a, &q, &ref);
-    try testing.expectEqualSlices(Candidate, ref.finish(), fits.finish());
-
-    var waited: u32 = 0;
-    while (st.done.load(.acquire) < 1 and waited < 20_000) : (waited += 10) sleepMs(10);
-    try testing.expectEqual(@as(u32, 1), st.done.load(.acquire));
-    try testing.expectEqual(@as(u32, 0), st.mismatches.load(.acquire));
-    try testing.expectEqual(@as(u32, 2), st.largest.load(.acquire));
-}
-
 test "a build links payload blocks for an indexed value past the threshold, unless payload_m is 0" {
     const dim = 8;
     const n = 2000;
@@ -3793,9 +1823,25 @@ test "a build links payload blocks for an indexed value past the threshold, unle
             _ = try c.upsertWithPayload(.{ .num = i }, &v, w.written(), 3);
         }
         try c.createPayloadIndex("k", .keyword);
+        // Each block is linked with the payload lock released, so a payload
+        // write is not held up for the whole phase.
+        const Hook = struct {
+            var blocks: usize = 0;
+            var held: usize = 0;
+            fn f(coll: *Collection) void {
+                blocks += 1;
+                if (coll.payload.index_lock.readers.load(.acquire) != 0) held += 1;
+            }
+        };
+        Hook.blocks = 0;
+        Hook.held = 0;
+        c.payload_link_hook = Hook.f;
         try buildIndex(&c, .serial, 1);
+        c.payload_link_hook = null;
+        try testing.expectEqual(@as(usize, 0), Hook.held);
         const g = publishedGraph(&c).?;
         if (pm == null) {
+            try testing.expectEqual(@as(usize, 40), Hook.blocks);
             var links: usize = 0;
             for (0..n) |i| {
                 for (g.payloadLinks(@intCast(i))) |l| {
@@ -3810,6 +1856,19 @@ test "a build links payload blocks for an indexed value past the threshold, unle
             try testing.expectEqual(@as(usize, 0), g.payload_links.len);
         }
     }
+}
+
+test "a live insert into an m 0 graph leaves the point to the tail" {
+    var c = try makeCollection(8, .euclid, 64);
+    defer c.deinit();
+    c.config.hnsw_m = 0;
+    var prng = std.Random.DefaultPrng.init(0x11fe);
+    const rnd = prng.random();
+    try tu.upsertRandom(&c, rnd, 8, 0, 32);
+    try buildIndex(&c, .serial, 1);
+    try tu.upsertRandom(&c, rnd, 8, 32, 1);
+    liveInsert(&c, 32);
+    try testing.expectEqual(@as(usize, 32), c.graph_count.load(.acquire));
 }
 
 test "m 0 builds no main graph, links each tenant as its own, and a tenant's walk finds its neighbours" {
@@ -3896,6 +1955,20 @@ test "m 0 builds no main graph, links each tenant as its own, and a tenant's wal
     try testing.expect(hits * 100 >= queries * 10 * 95);
 }
 
+test "a multivector overwrite the store refuses leaves the point as it was" {
+    const dim = 8;
+    var c = try Collection.init(testing.allocator, "test", .{ .dim = dim, .metric = .euclid, .capacity = 4, .multivector = true });
+    defer c.deinit();
+    var flat: [2 * dim]f32 = @splat(1);
+    _ = try c.upsertMultiWithPayload(.{ .num = 0 }, &flat, &.{}, 0);
+    const too_many = try testing.allocator.alloc(f32, (c.multi.?.maxCount() + 1) * dim);
+    defer testing.allocator.free(too_many);
+    @memset(too_many, 2);
+    try testing.expectError(Error.CapacityExceeded, c.upsertMultiWithPayload(.{ .num = 0 }, too_many, &.{}, 0));
+    try testing.expectEqualSlices(f32, &flat, c.multi.?.get(0));
+    try testing.expectEqualSlices(f32, flat[0..dim], c.space.row(0));
+}
+
 test "a multivector collection builds and searches its graph by MaxSim" {
     const dim = 8;
     const n = 1500;
@@ -3914,7 +1987,7 @@ test "a multivector collection builds and searches its graph by MaxSim" {
     const stored = c.multi.?.get(7);
     try testing.expectEqual(@as(usize, per_point * dim), stored.len);
     try testing.expectApproxEqAbs(@as(f32, 1), dist.similarity(.dot, stored[dim .. 2 * dim], stored[dim .. 2 * dim]), 1e-5);
-    try testing.expectEqualSlices(f32, stored[0..dim], c.space.rowConst(7));
+    try testing.expectEqualSlices(f32, stored[0..dim], c.space.row(7));
     // A ragged set is refused, a dense vector is a set of one.
     try testing.expectError(Error.DimensionMismatch, c.upsertMultiWithPayload(.{ .num = n }, flat[0 .. dim + 1], &.{}, 0));
     try buildIndex(&c, .parallel, 2);
@@ -4033,12 +2106,12 @@ test "index build flips the collection to Green and search uses the graph" {
 
     // Before the build: no graph, count not indexed.
     try testing.expectEqual(IndexState.absent, c.index_state.load(.acquire));
-    try testing.expectEqual(@as(usize, 0), c.indexed_count);
+    try testing.expectEqual(@as(usize, 0), c.graph_count.load(.acquire));
 
     try buildIndex(&c, .serial, 1);
     try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
     try testing.expectEqual(Status.green, c.status());
-    try testing.expectEqual(@as(usize, n), c.indexed_count);
+    try testing.expectEqual(@as(usize, n), c.graph_count.load(.acquire));
     try testing.expect(c.graph != null);
 
     // And the graph path agrees with brute force on most queries.
@@ -4183,6 +2256,27 @@ test "a point the vacuum left out comes back at the tail; one deleted since, in 
     try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
 }
 
+test "an extension after a vacuum does not count the tombstones the vacuum left out" {
+    var c = try makeCollection(8, .euclid, 4096);
+    defer c.deinit();
+    c.config.vacuum_min_vector_number = 10;
+    var prng = std.Random.DefaultPrng.init(0x7ae);
+    const rnd = prng.random();
+    const n = 200;
+    try tu.upsertRandom(&c, rnd, 8, 0, n);
+    try buildIndex(&c, .parallel, 2);
+    for (0..n / 2) |i| _ = c.delete(.{ .num = i });
+    try buildIndex(&c, .parallel, 2); // the vacuum
+    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+
+    // New points at the tail: the next build extends the vacuumed graph, and
+    // the hundred tombstones it copies are still unlinked, not linked dead.
+    try tu.upsertRandom(&c, rnd, 8, n, n);
+    try buildIndex(&c, .parallel, 2);
+    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+    try testing.expect(!vacuumDue(&c));
+}
+
 test "deleted points are filtered from graph results without disconnecting it" {
     var c = try makeCollection(8, .euclid, 1024);
     defer c.deinit();
@@ -4239,13 +2333,13 @@ test "a write keeps the graph and the pending tail is searched exhaustively" {
 
     try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
     try testing.expect(!needsRebuild(&c));
-    // Green, with `indexed_count < count()`: the tail is served exhaustively
+    // Green, with `graph_count < count()`: the tail is served exhaustively
     // so every answer is complete, which is what Qdrant reports for a small
     // unindexed segment and what bfb's `wait_index` loop needs to see. It was
     // Yellow, and since a tail this size never triggers a rebuild it stayed
     // Yellow forever, so any write after the first build wedged the poll.
     try testing.expectEqual(Status.green, c.status());
-    try testing.expect(c.indexed_count < c.count());
+    try testing.expect(c.graph_count.load(.acquire) < c.count());
 
     // And the tail is found: exhaustive on the tail means recall is unaffected
     // by a point being outside the graph.
@@ -4457,7 +2551,7 @@ test "concurrent upserts do not lose points or cross-wire ids" {
     // Every id resolves, and resolves to *its own* vector.
     for (0..threads * per) |id| {
         const off = c.id_space.lookup(.{ .num = id }) orelse return error.PointLost;
-        const row = c.space.rowConst(off);
+        const row = c.space.row(off);
         try testing.expectEqual(@as(f32, @floatFromInt(id)), row[0]);
     }
 }
@@ -4497,13 +2591,13 @@ test "points upserted during a build are not stranded outside the index" {
 
     // Published, not thrown away: one point is under the ratio.
     try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
-    try testing.expectEqual(@as(usize, n), c.indexed_count);
+    try testing.expectEqual(@as(usize, n), c.graph_count.load(.acquire));
     try testing.expectEqual(@as(usize, n + 1), c.count());
     try testing.expect(!needsRebuild(&c));
-    // Green with `indexed_count < count()`, the same answer as for a write
+    // Green with `graph_count < count()`, the same answer as for a write
     // after publish (see "a write keeps the graph...").
     try testing.expectEqual(Status.green, c.status());
-    try testing.expect(c.indexed_count < c.count());
+    try testing.expect(c.graph_count.load(.acquire) < c.count());
 
     // The point written during the build is found, via the tail scan.
     var scratch = try hnsw.Index.Scratch.init(testing.allocator, 1024, 128);
@@ -4581,7 +2675,7 @@ test "an empty build leaves a state the first upsert can build from" {
     try buildIndex(&c, .serial, 1);
     try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
     try testing.expectEqual(Status.green, c.status());
-    try testing.expectEqual(@as(usize, 1), c.indexed_count);
+    try testing.expectEqual(@as(usize, 1), c.graph_count.load(.acquire));
 }
 
 // =========================================================================
@@ -4636,7 +2730,7 @@ test "§8.3's ingest normalisation follows the storage type, not the metric alon
     var a = v;
     const off = try f.upsert(.{ .num = 1 }, &a);
     try testing.expectEqual(@as(usize, 1), f.normalized_count);
-    try testing.expectApproxEqAbs(@as(f32, 0.6), f.space.rowConst(off)[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.6), f.space.row(off)[0], 1e-6);
 
     // uint8 cosine does not, and cannot: 0.6 would truncate to 0. Qdrant's
     // byte cosine preprocesses with the identity and divides by the norms at
@@ -4844,7 +2938,7 @@ test "a rebuild after an append extends the graph, and an overwrite forces a ful
     defer scratch.deinit(testing.allocator);
     for ([_]u32{ 0, 199, 399, 400, 599 }) |id| {
         var out = heap.TopK.init(&buf, 1);
-        search(&c, c.space.rowConst(id), 64, .approximate, &scratch, &out);
+        search(&c, c.space.row(id), 64, .approximate, &scratch, &out);
         const got = out.finish();
         try testing.expect(got.len == 1);
         try testing.expectEqual(id, got[0].id);
@@ -4895,7 +2989,7 @@ test "the previous graph is served while the collection has stepped aside and wh
     try testing.expectEqual(Status.yellow, c.status());
     // The rows the graph covers are still indexed, and the count says so
     // rather than dropping to zero.
-    try testing.expectEqual(@as(usize, n), c.indexed_count);
+    try testing.expectEqual(@as(usize, n), c.graph_count.load(.acquire));
     // ...and still traverses the graph it had, rather than brute-forcing.
     try testing.expectEqual(SearchPath.graph, choosePath(&c, .approximate, .use));
     var scratch = try hnsw.Index.Scratch.init(testing.allocator, 4096, 128);
@@ -4971,7 +3065,7 @@ test "the previous graph is served while the collection has stepped aside and wh
     t2.join();
     try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
     try testing.expectEqual(Status.green, c.status());
-    try testing.expectEqual(@as(usize, 2 * n), c.indexed_count);
+    try testing.expectEqual(@as(usize, 2 * n), c.graph_count.load(.acquire));
     // Nothing holds the old graph now; the next rebuild's reclaim frees it.
     try buildIndex(&c, .serial, 1);
     try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);
@@ -5343,8 +3437,8 @@ test "an overwrite in the builder's read-to-publish window lands in the publishe
         try testing.expectEqual(moved, c.overwritten_since_build.load(.acquire));
         try testing.expectEqual(moved > 1, needsRebuild(&c));
         try testing.expectEqual(if (moved > 1) Status.yellow else Status.green, c.status());
-        try testing.expectEqual(@as(usize, 0), c.overwrite_log.count());
-        try testing.expect(!c.overwrite_log_active);
+        try testing.expectEqual(@as(usize, 0), c.overwrite_log.rows.count());
+        try testing.expect(!c.overwrite_log.active);
 
         // A build with nothing in the window publishes clean.
         try buildIndex(&c, .serial, 1);
@@ -5403,7 +3497,7 @@ test "a build that cannot quantize publishes neither the graph nor a store over 
             try testing.expectEqual(error.OutOfMemory, e);
             try testing.expectEqual(g0, c.graph.?);
             try testing.expectEqual(s0, c.quant.load(.acquire).?);
-            try testing.expect(!c.overwrite_log_active);
+            try testing.expect(!c.overwrite_log.active);
         }
     }
     try testing.expect(failed_at_least_once);
@@ -5450,7 +3544,7 @@ test "a build outrun by ingest steps aside on its own, per point and not only pe
     try testing.expectEqual(@as(?IndexState, null), c.index_state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic));
     try buildIndex(&c, .serial, 1);
     try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
-    try testing.expectEqual(c.count(), c.indexed_count);
+    try testing.expectEqual(c.count(), c.graph_count.load(.acquire));
     try testing.expectEqual(Status.green, c.status());
 }
 
@@ -5882,7 +3976,7 @@ fn drainWhileSearching(build_prefetch: bool) !void {
     try testing.expect(c.graph.? == g);
     try testing.expectEqual(@as(usize, total), g.count);
     try testing.expectEqual(@as(usize, total), c.graph_count.load(.acquire));
-    try testing.expectEqual(@as(usize, total), c.indexed_count);
+    try testing.expectEqual(@as(usize, total), c.graph_count.load(.acquire));
     try testing.expectEqual(entry, g.entry_point);
     try testing.expectEqual(max_level, g.max_level);
     try testing.expect(!c.drain_running.load(.acquire));

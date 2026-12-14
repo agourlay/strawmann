@@ -178,6 +178,10 @@ jobs:
       - name: Dataset fetcher self-test
         run: scripts/check.py --only 'datasets-self-test'
 
+      # gate: scripts-unit
+      - name: The snowball translator's own tests
+        run: scripts/check.py --only 'scripts-unit'
+
       # The report path is the only thing in the tree with dependencies. They
       # are pinned by bench/uv.lock, and this proves the lock still resolves.
       # gate: report-tooling

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import ClassVar
 from unittest import mock
 
-from harness_fixtures import _reload, _row, _sweep, good_stamp
+from harness_fixtures import _reload, _row, _sweep, fullrun_patch, good_stamp, workloads_patch
 
 from workloads import stamp_hash
 
@@ -244,11 +244,10 @@ class RecallTests(unittest.TestCase):
         # A label not stamped yet takes the harness's own setting.
         (d / "run.json").unlink()
         seen.clear()
-        import workloads
         with mock.patch.object(rc.subprocess, "run", run), \
                 mock.patch.object(rc, "build_filtered_truth", lambda *a: Path("gt")), \
                 mock.patch.object(rc, "stamp", lambda *a, **k: True), \
-                mock.patch.object(workloads, "W12_ACORN", True), \
+                workloads_patch(W12_ACORN=True), \
                 contextlib.redirect_stdout(io.StringIO()):
             rc.sweep("http://x", "lbl", "bench12", 10, grade="sel10", base_n=100)
         self.assertIn("--acorn", seen[0])
@@ -306,7 +305,6 @@ class RecallTests(unittest.TestCase):
                 {"ef": 64, "recall_at_10": 0.93}]}))
             return mock.Mock(returncode=0)
 
-        import workloads
         d = rc.ROOT / "bench/results/lbl"
         d.mkdir(parents=True)
         (d / "run.json").write_text(json.dumps({"engine_comm": "qdrant", "harness": {
@@ -315,7 +313,7 @@ class RecallTests(unittest.TestCase):
                 mock.patch.object(rc, "METRIC", "cosine"), \
                 mock.patch.object(rc.paths, "tests_dir", lambda _: tdir), \
                 mock.patch.object(rc.subprocess, "run", run), \
-                mock.patch.object(workloads, "DATASET", "laion-small-clip"), \
+                workloads_patch(DATASET="laion-small-clip"), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(rc.sweep_tests("http://x", "lbl", 10_000), 0)
         self.assertEqual(seen[0][seen[0].index("--limit-queries") + 1], "5000",
@@ -1869,9 +1867,9 @@ class GraphSeedProvenanceTests(unittest.TestCase):
             arm.mkdir()
             (arm / "server.log").write_text(log_text)
             (arm / "run.json").write_text(json.dumps({"label": label}))
-            with mock.patch.object(fullrun, "RESULTS", Path(d)), \
+            with fullrun_patch(RESULTS=Path(d)), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
-                fullrun.record_graph_quality(label)
+                fullrun.record_graph_quality(label, "sift1m")
             return json.loads((arm / "run.json").read_text()), out.getvalue()
 
     def test_seed_is_carried_into_the_run_record(self):

@@ -82,7 +82,7 @@ def translate_line(line: str, where: str) -> list[str]:
     for pattern, repl in RULES:
         if pattern.match(line):
             return pattern.sub(repl, line).split("\n")
-    raise SystemExit(f"{where}: no rule for {line!r}")
+    raise Untranslatable(f"{where}: no rule for {line!r}")
 
 
 def finish_function(name: str, body: list[str]) -> list[str]:
@@ -110,8 +110,17 @@ def indent(lines: list[str]) -> list[str]:
     return out
 
 
-def main(argv: list[str]) -> int:
-    src = Path(argv[1]).read_text(encoding="utf-8").splitlines()
+class Untranslatable(Exception):
+    """A source line in no shape the translation knows, named by file and line."""
+
+
+def translate(src: list[str], where: str) -> str:
+    """The Zig module for the generated Rust `src`, or `Untranslatable`."""
+    def at(i: int) -> str:
+        if i >= len(src):
+            raise Untranslatable(f"{where}: ends inside a table or function")
+        return src[i]
+
     tables: list[tuple[str, list[tuple[str, int, int]]]] = []
     groupings: list[tuple[str, str]] = []
     functions: list[tuple[str, list[str]]] = []
@@ -122,13 +131,16 @@ def main(argv: list[str]) -> int:
             name, n = m.group(1), int(m.group(2))
             entries = []
             i += 1
-            while src[i].strip() != "];":
+            while at(i).strip() != "];":
                 e = AMONG_ENTRY.match(src[i].strip())
                 if not e:
-                    raise SystemExit(f"line {i + 1}: an among entry with a routine: {src[i]!r}")
+                    raise Untranslatable(
+                        f"{where}:{i + 1}: an among entry with a routine: {src[i]!r}")
                 entries.append((e.group(1), int(e.group(2)), int(e.group(3))))
                 i += 1
-            assert len(entries) == n, name
+            if len(entries) != n:
+                raise Untranslatable(
+                    f"{where}: {name} declares {n} entries and holds {len(entries)}")
             tables.append((name, entries))
         elif m := GROUPING.match(line):
             groupings.append((m.group(1), m.group(2)))
@@ -138,10 +150,12 @@ def main(argv: list[str]) -> int:
             i += 1
             if name == "stem":
                 # `let mut context = &mut Context { b_Y_found: false, i_p2: 0, i_p1: 0, };`
-                assert src[i].strip() == "let mut context = &mut Context {", src[i]
+                if at(i).strip() != "let mut context = &mut Context {":
+                    raise Untranslatable(
+                        f"{where}:{i + 1}: stem does not open with its context: {src[i]!r}")
                 fields = []
                 i += 1
-                while src[i].strip() != "};":
+                while at(i).strip() != "};":
                     k, v = src[i].strip().rstrip(",").split(": ")
                     fields.append(f".{k} = {v}")
                     i += 1
@@ -150,14 +164,14 @@ def main(argv: list[str]) -> int:
                 body.append("const ctx = &context;")
             depth = 1
             while depth > 0:
-                raw = src[i].strip()
+                raw = at(i).strip()
                 i += 1
                 if not raw or raw.startswith("//"):
                     continue
                 depth += raw.count("{") - raw.count("}")
                 if depth == 0:
                     break
-                body += translate_line(raw, f"{argv[1]}:{i}")
+                body += translate_line(raw, f"{where}:{i}")
             functions.append((name, body))
             continue
         i += 1
@@ -192,7 +206,19 @@ def main(argv: list[str]) -> int:
             out += indent(finish_function(name, body))
         out.append("}")
         out.append("")
-    sys.stdout.write("\n".join(out).rstrip("\n") + "\n")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    try:
+        sys.stdout.write(translate(Path(argv[1]).read_text(encoding="utf-8").splitlines(),
+                                   argv[1]))
+    except Untranslatable as e:
+        print(e, file=sys.stderr)
+        return 1
     return 0
 
 

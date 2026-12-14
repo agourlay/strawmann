@@ -1,0 +1,523 @@
+//! §12 phase 2+, `Filter`/`Condition`/`FieldCondition`/`Match`, and the
+//! `Formula` expression, decoded into the payload store's and the formula
+//! evaluator's own types. Split out of `messages.zig`.
+
+const std = @import("std");
+const wire = @import("../wire.zig");
+const payload = @import("../core/payload.zig");
+const formula = @import("../core/formula.zig");
+const text_mod = @import("../text/text.zig");
+const errs = @import("decode_error.zig");
+const Reader = wire.Reader;
+const DecodeError = errs.DecodeError;
+const unimplemented = errs.unimplemented;
+const invalidArgument = errs.invalidArgument;
+
+/// Decode a `Filter { should = 1; must = 2; must_not = 3; MinShould
+/// min_should = 4; }` (VERIFIED, points.proto) into the shape the payload
+/// store evaluates. Borrows the bytes.
+///
+/// Every construct this engine does not evaluate is refused *by name*
+/// rather than ignored: a filter condition the engine skipped would return
+/// points the client asked not to see, which is the silent degradation §1
+/// forbids. Nested `Filter`s in a
+/// `Condition` are flattened one level when they carry only `must`, since
+/// `must(must(a), must(b))` is `must(a, b)`.
+pub fn decodeFilter(bytes: []const u8) DecodeError!payload.Filter {
+    var out = payload.Filter{};
+    var r = Reader.init(bytes);
+    try decodeFilterInto(&r, &out, null);
+    return out;
+}
+
+/// `Formula { Expression expression = 1; map<string, Value> defaults = 2; }`
+/// and its `Expression` oneof (VERIFIED, points.proto at dee95af44), into
+/// `out`. Geo distances and datetimes are refused by name; past 64 nodes,
+/// 16 payload variables or 16 conditions, the formula is refused rather
+/// than cut. What Qdrant refuses when it parses a formula is refused here
+/// alike: an empty list operation, a decay's midpoint or scale out of
+/// range, an expression with no variant.
+pub fn decodeFormula(bytes: []const u8, out: *formula.Formula) DecodeError!void {
+    out.* = .{};
+    var r = Reader.init(bytes);
+    var expression: ?[]const u8 = null;
+    var defaults: [payload.max_conditions + formula.max_scores]struct { key: []const u8, value: []const u8 } = undefined;
+    var n_defaults: usize = 0;
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        switch (t.field) {
+            1 => expression = try r.bytes(),
+            2 => {
+                var entry = try r.nested();
+                var key: []const u8 = &.{};
+                var value: []const u8 = &.{};
+                while (!entry.atEnd()) {
+                    const et = try entry.tag();
+                    switch (et.field) {
+                        1 => key = try entry.bytes(),
+                        2 => value = try entry.bytes(),
+                        else => try entry.skip(et.wire_type),
+                    }
+                }
+                if (n_defaults == defaults.len) return unimplemented("more than 24 formula defaults");
+                defaults[n_defaults] = .{ .key = key, .value = value };
+                n_defaults += 1;
+            },
+            else => try r.skip(t.wire_type),
+        }
+    }
+    out.root = try decodeExpression(expression orelse return invalidArgument("a formula needs an expression"), out, 0);
+    for (defaults[0..n_defaults]) |d| {
+        const number = payload.valueNumber(d.value);
+        if (scoreIndex(d.key)) |i| {
+            if (i < formula.max_scores) out.score_defaults[i] = number;
+            continue;
+        }
+        for (out.var_names[0..out.vars.must_len], 0..) |name, i| {
+            if (std.mem.eql(u8, name, d.key)) out.var_defaults[i] = if (number) |x| .{ .number = x } else .not_number;
+        }
+    }
+}
+
+/// `$score` is `$score[0]`; `$score[i]` is prefetch `i`. Null for a
+/// payload variable.
+fn scoreIndex(name: []const u8) ?usize {
+    if (std.mem.eql(u8, name, "$score")) return 0;
+    if (!std.mem.startsWith(u8, name, "$score[") or !std.mem.endsWith(u8, name, "]")) return null;
+    return std.fmt.parseInt(usize, name["$score[".len .. name.len - 1], 10) catch null;
+}
+
+fn formulaFull() DecodeError {
+    return unimplemented("a formula of more than 64 nodes");
+}
+
+/// `depth` counts the enclosing expressions. Each one adds a node, so an
+/// expression deeper than `formula.max_nodes` is refused as too large before
+/// it recurses: the node cap alone is checked on the way back up, too late
+/// for a chain like `neg(neg(...))` a few hundred KB deep.
+fn decodeExpression(bytes: []const u8, f: *formula.Formula, depth: usize) DecodeError!u16 {
+    if (depth >= formula.max_nodes) return formulaFull();
+    var r = Reader.init(bytes);
+    var result: ?u16 = null;
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        result = switch (t.field) {
+            1 => f.add(.{ .op = .constant, .arg = .{ .constant = try r.float() } }) catch return formulaFull(),
+            2 => try decodeVariable(try r.bytes(), f),
+            3 => blk: {
+                if (f.n_conds == payload.max_conditions) return unimplemented("more than 16 conditions in a formula");
+                const start = f.conds.must_len;
+                var cond = try r.nested();
+                try decodeCondition(&cond, &f.conds, .must);
+                f.cond_start[f.n_conds] = @intCast(start);
+                f.cond_len[f.n_conds] = @intCast(f.conds.must_len - start);
+                f.n_conds += 1;
+                break :blk f.add(.{ .op = .condition, .a = f.n_conds - 1 }) catch return formulaFull();
+            },
+            4 => return unimplemented("geo_distance in a formula"),
+            5, 6 => return unimplemented("datetime in a formula"),
+            7, 8, 21, 22 => blk: {
+                var kids: [formula.max_nodes]u16 = undefined;
+                var n: usize = 0;
+                var sub = try r.nested();
+                while (!sub.atEnd()) {
+                    const st = try sub.tag();
+                    if (st.field != 1) {
+                        try sub.skip(st.wire_type);
+                        continue;
+                    }
+                    if (n == kids.len) return formulaFull();
+                    kids[n] = try decodeExpression(try sub.bytes(), f, depth + 1);
+                    n += 1;
+                }
+                if (n == 0) return invalidArgument("a formula operation over a list needs at least one operand");
+                const start = f.addKids(kids[0..n]) catch return formulaFull();
+                const op: formula.Op = switch (t.field) {
+                    7 => .mult,
+                    8 => .sum,
+                    21 => .max,
+                    else => .min,
+                };
+                break :blk f.add(.{ .op = op, .a = start, .b = @intCast(n) }) catch return formulaFull();
+            },
+            9 => blk: {
+                var sub = try r.nested();
+                var left: ?u16 = null;
+                var right: ?u16 = null;
+                var default: ?f32 = null;
+                while (!sub.atEnd()) {
+                    const st = try sub.tag();
+                    switch (st.field) {
+                        1 => left = try decodeExpression(try sub.bytes(), f, depth + 1),
+                        2 => right = try decodeExpression(try sub.bytes(), f, depth + 1),
+                        3 => default = try sub.float(),
+                        else => try sub.skip(st.wire_type),
+                    }
+                }
+                break :blk f.add(.{
+                    .op = .div,
+                    .a = left orelse return invalidArgument("a formula's div needs `left`"),
+                    .b = right orelse return invalidArgument("a formula's div needs `right`"),
+                    .arg = if (default) |d| .{ .div_default = d } else .none,
+                }) catch return formulaFull();
+            },
+            10, 11, 12, 14, 15, 16, 20 => blk: {
+                const child = try decodeExpression(try r.bytes(), f, depth + 1);
+                const op: formula.Op = switch (t.field) {
+                    10 => .neg,
+                    11 => .abs,
+                    12 => .sqrt,
+                    14 => .exp,
+                    15 => .log10,
+                    16 => .ln,
+                    else => .acosh,
+                };
+                break :blk f.add(.{ .op = op, .a = child }) catch return formulaFull();
+            },
+            13 => blk: {
+                var sub = try r.nested();
+                var base: ?u16 = null;
+                var exponent: ?u16 = null;
+                while (!sub.atEnd()) {
+                    const st = try sub.tag();
+                    switch (st.field) {
+                        1 => base = try decodeExpression(try sub.bytes(), f, depth + 1),
+                        2 => exponent = try decodeExpression(try sub.bytes(), f, depth + 1),
+                        else => try sub.skip(st.wire_type),
+                    }
+                }
+                break :blk f.add(.{
+                    .op = .pow,
+                    .a = base orelse return invalidArgument("a formula's pow needs `base`"),
+                    .b = exponent orelse return invalidArgument("a formula's pow needs `exponent`"),
+                }) catch return formulaFull();
+            },
+            17, 18, 19 => blk: {
+                const op: formula.Op = switch (t.field) {
+                    17 => .exp_decay,
+                    18 => .gauss_decay,
+                    else => .lin_decay,
+                };
+                var sub = try r.nested();
+                var x: ?u16 = null;
+                var target: ?u16 = null;
+                var scale: ?f32 = null;
+                var midpoint: ?f32 = null;
+                while (!sub.atEnd()) {
+                    const st = try sub.tag();
+                    switch (st.field) {
+                        1 => x = try decodeExpression(try sub.bytes(), f, depth + 1),
+                        2 => target = try decodeExpression(try sub.bytes(), f, depth + 1),
+                        3 => scale = try sub.float(),
+                        4 => midpoint = try sub.float(),
+                        else => try sub.skip(st.wire_type),
+                    }
+                }
+                const lambda = formula.decayLambda(op, midpoint, scale) catch |e| return switch (e) {
+                    error.BadMidpoint => invalidArgument(if (op == .lin_decay)
+                        "Linear decay midpoint should be in the range [0.0, 1.0]"
+                    else
+                        "Decay midpoint should be in the range (0.0, 1.0)"),
+                    error.BadScale => invalidArgument("Decay scale should be non-zero positive"),
+                };
+                break :blk f.add(.{
+                    .op = op,
+                    .a = x orelse return invalidArgument("a formula's decay needs `x`"),
+                    .b = target orelse 0,
+                    .arg = .{ .decay = .{ .lambda = lambda, .target = target != null } },
+                }) catch return formulaFull();
+            },
+            else => blk: {
+                try r.skip(t.wire_type);
+                break :blk result;
+            },
+        };
+    }
+    return result orelse invalidArgument("a formula expression with no variant");
+}
+
+/// `$score`, `$score[i]`, or a payload key, read as the JSON path a
+/// filter's key is.
+fn decodeVariable(name: []const u8, f: *formula.Formula) DecodeError!u16 {
+    if (scoreIndex(name)) |i| {
+        return f.add(.{ .op = .score, .a = std.math.cast(u16, i) orelse std.math.maxInt(u16) }) catch formulaFull();
+    }
+    if (std.mem.startsWith(u8, name, "$")) return invalidArgument("a formula variable starting with `$` other than `$score`");
+    if (f.vars.must_len == payload.max_conditions) return unimplemented("more than 16 payload variables in a formula");
+    f.var_names[f.vars.must_len] = name;
+    try addKeyed(&f.vars, .must, .{ .key = name, .match = .{ .is_null = true } });
+    return f.add(.{ .op = .payload, .a = @intCast(f.vars.must_len - 1) }) catch formulaFull();
+}
+
+fn decodeFilterInto(r: *Reader, out: *payload.Filter, forced: ?payload.Filter.Clause) DecodeError!void {
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        const clause: payload.Filter.Clause = switch (t.field) {
+            1 => .should,
+            2 => .must,
+            3 => .must_not,
+            4 => return unimplemented("Filter.min_should"),
+            else => {
+                try r.skip(t.wire_type);
+                continue;
+            },
+        };
+        var cond = try r.nested();
+        // A nested `must` inside a `must` is the same clause; anything else
+        // would need real boolean composition.
+        const target = if (forced) |f| blk: {
+            if (clause != .must) return unimplemented("a nested Filter with should/must_not conditions");
+            break :blk f;
+        } else clause;
+        try decodeCondition(&cond, out, target);
+    }
+}
+
+fn decodeCondition(r: *Reader, out: *payload.Filter, clause: payload.Filter.Clause) DecodeError!void {
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        switch (t.field) {
+            1 => {
+                var fc = try r.nested();
+                try addKeyed(out, clause, try decodeFieldCondition(&fc));
+            },
+            // `IsEmptyCondition { string key = 1; }` and `IsNullCondition`,
+            // the same shape, which Qdrant checks with `check_is_empty` (every
+            // value the path reaches empty) and `check_is_null` (any of them
+            // null), lib/segment/src/common/utils.rs:20. The second is the
+            // `FieldCondition` form set to `true`; the first is that only
+            // where the path reaches one value, so it has its own `Match`.
+            2, 5 => {
+                var kc = try r.nested();
+                const key = try decodeConditionKey(&kc);
+                const m: payload.Match = if (t.field == 2) .all_empty else .{ .is_null = true };
+                try addKeyed(out, clause, .{ .key = key, .match = m });
+            },
+            3 => return unimplemented("has_id conditions"),
+            4 => {
+                if (clause != .must) return unimplemented("a nested Filter under should/must_not");
+                var inner = try r.nested();
+                try decodeFilterInto(&inner, out, .must);
+            },
+            6 => return unimplemented("nested (array element) conditions"),
+            7 => return unimplemented("has_vector conditions"),
+            8 => return unimplemented("slice conditions"),
+            else => try r.skip(t.wire_type),
+        }
+    }
+}
+
+/// `FieldCondition { string key = 1; Match match = 2; Range range = 3;
+/// GeoBoundingBox geo_bounding_box = 4; GeoRadius geo_radius = 5;
+/// ValuesCount values_count = 6; GeoPolygon geo_polygon = 7;
+/// DatetimeRange datetime_range = 8; optional bool is_empty = 9;
+/// optional bool is_null = 10; }` (VERIFIED, qdrant_common.proto).
+///
+/// Which parts count is Qdrant's. The gRPC conversion keeps
+/// `datetime_range` only when `range` is absent (`TryFrom<FieldCondition>`,
+/// lib/api/src/grpc/conversions.rs: both become the one `range` field).
+/// Evaluation then takes `values_count`, else `is_empty`, else `is_null`,
+/// alone, for a present field and a missing one (`FieldCondition::check` and
+/// `check_empty`, condition_checker.rs); only without any of them are
+/// `match` and the range ORed, per element.
+fn decodeFieldCondition(r: *Reader) DecodeError!payload.Condition {
+    var key: ?[]const u8 = null;
+    var match: ?payload.Match = null;
+    var range: ?payload.Range = null;
+    var datetime_raw: ?[]const u8 = null;
+    var values_count: ?payload.ValuesCount = null;
+    var is_empty: ?bool = null;
+    var is_null: ?bool = null;
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        switch (t.field) {
+            1 => key = try r.bytes(),
+            2 => {
+                var m = try r.nested();
+                match = try decodeMatch(&m);
+            },
+            3 => {
+                var rg = try r.nested();
+                range = try decodeRange(&rg);
+            },
+            4, 5, 7 => return unimplemented("geo conditions (§1 non-goal)"),
+            6 => {
+                var vc = try r.nested();
+                values_count = try decodeValuesCount(&vc);
+            },
+            8 => datetime_raw = try r.bytes(),
+            9 => is_empty = try r.boolean(),
+            10 => is_null = try r.boolean(),
+            else => try r.skip(t.wire_type),
+        }
+    }
+    const k = key orelse return invalidArgument("FieldCondition without a key");
+    // Converted, and so validated, only when there is no `range`.
+    var datetime: ?payload.DatetimeRange = null;
+    if (range == null) {
+        if (datetime_raw) |raw| {
+            var dr = Reader.init(raw);
+            datetime = try decodeDatetimeRange(&dr);
+        }
+    }
+    const shape: ?payload.Match = if (values_count) |vc|
+        .{ .values_count = vc }
+    else if (is_empty) |b|
+        .{ .is_empty = b }
+    else if (is_null) |b|
+        .{ .is_null = b }
+    else
+        null;
+    if (shape) |m| return .{ .key = k, .match = m };
+    const ranged: ?payload.Match = if (range) |rg|
+        .{ .range = rg }
+    else if (datetime) |dr|
+        .{ .datetime = dr }
+    else
+        null;
+    // Qdrant's validation asks for at least one condition and accepts
+    // several, ORed (`ValueChecker for FieldCondition`); `or_match` carries
+    // the second.
+    if (match) |m| return .{ .key = k, .match = m, .or_match = ranged };
+    if (ranged) |m| return .{ .key = k, .match = m };
+    return invalidArgument("FieldCondition without a match or any other condition (at least one must be specified)");
+}
+
+/// The key of an `IsEmptyCondition`/`IsNullCondition { string key = 1; }`.
+fn decodeConditionKey(r: *Reader) DecodeError![]const u8 {
+    var key: []const u8 = &.{};
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        if (t.field == 1) key = try r.bytes() else try r.skip(t.wire_type);
+    }
+    return key;
+}
+
+/// Add a decoded condition, its key read as the JSON path Qdrant reads it
+/// as (`json_path_from_proto`, lib/api/src/conversions/json.rs:44, refusing
+/// what does not parse with its message).
+fn addKeyed(out: *payload.Filter, clause: payload.Filter.Clause, c: payload.Condition) DecodeError!void {
+    out.addPath(clause, c) catch |e| return switch (e) {
+        error.TooManyConditions => invalidArgument("more than 16 conditions in one clause"),
+        error.InvalidPath => invalidJsonPath(c.key),
+        error.PathTooLong => unimplemented("a filter with more than 32 JSON path steps over its conditions"),
+    };
+}
+
+threadlocal var path_detail: [160]u8 = undefined;
+
+/// Qdrant's `Invalid json path: '<key>'`, a long key cut short.
+pub fn invalidJsonPath(key: []const u8) DecodeError {
+    const shown = key[0..@min(key.len, 120)];
+    return invalidArgument(std.fmt.bufPrint(&path_detail, "Invalid json path: '{s}'", .{shown}) catch "Invalid json path");
+}
+
+/// The four `optional` bounds `lt = 1; gt = 2; gte = 3; lte = 4;` of a range
+/// message, each read by `readOne` given its wire type, folded into `R`. A
+/// bound is present when it is on the wire, zero included.
+fn decodeBounds(comptime R: type, comptime T: type, r: *Reader, comptime readOne: fn (*Reader, wire.WireType) DecodeError!T) DecodeError!R {
+    var b: [4]?T = .{ null, null, null, null };
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        if (t.field < 1 or t.field > 4) {
+            try r.skip(t.wire_type);
+            continue;
+        }
+        b[t.field - 1] = try readOne(r, t.wire_type);
+    }
+    return R.fromBounds(b[0], b[1], b[2], b[3]);
+}
+
+/// `ValuesCount { optional uint64 lt = 1; optional uint64 gt = 2; optional
+/// uint64 gte = 3; optional uint64 lte = 4; }` (VERIFIED, qdrant_common.proto).
+fn decodeValuesCount(r: *Reader) DecodeError!payload.ValuesCount {
+    return decodeBounds(payload.ValuesCount, u64, r, readCountBound);
+}
+
+fn readCountBound(r: *Reader, wt: wire.WireType) DecodeError!u64 {
+    if (wt != .varint) return invalidArgument("ValuesCount bound is not a uint64");
+    return r.varint();
+}
+
+/// `DatetimeRange { optional google.protobuf.Timestamp lt = 1; gt = 2;
+/// gte = 3; lte = 4; }` (VERIFIED, qdrant_common.proto), each a
+/// `Timestamp { int64 seconds = 1; int32 nanos = 2; }`.
+fn decodeDatetimeRange(r: *Reader) DecodeError!payload.DatetimeRange {
+    return decodeBounds(payload.DatetimeRange, payload.Instant, r, readTimestampBound);
+}
+
+pub fn readTimestampBound(r: *Reader, wt: wire.WireType) DecodeError!payload.Instant {
+    if (wt != .length_delimited) return invalidArgument("DatetimeRange bound is not a Timestamp");
+    var ts = try r.nested();
+    var seconds: i64 = 0;
+    var nanos: i32 = 0;
+    while (!ts.atEnd()) {
+        const tt = try ts.tag();
+        switch (tt.field) {
+            1 => seconds = @bitCast(try ts.varint()),
+            2 => nanos = @bitCast(try ts.varint32()),
+            else => try ts.skip(tt.wire_type),
+        }
+    }
+    // Qdrant's message (`try_date_time_from_proto`).
+    return payload.instantFromTimestamp(seconds, nanos) orelse
+        invalidArgument("Unable to parse timestamp");
+}
+
+/// `Range { optional double lt = 1; optional double gt = 2; optional double
+/// gte = 3; optional double lte = 4; }` (VERIFIED, qdrant_common.proto).
+fn decodeRange(r: *Reader) DecodeError!payload.Range {
+    return decodeBounds(payload.Range, f64, r, readDoubleBound);
+}
+
+fn readDoubleBound(r: *Reader, wt: wire.WireType) DecodeError!f64 {
+    if (wt != .fixed64) return invalidArgument("Range bound is not a double");
+    return r.double();
+}
+
+/// `Match.text`, `phrase` or `text_any`. The query is checked once here
+/// rather than per point: valid UTF-8, and within the bounds `textMatches`
+/// holds on its stack. A token count under the default tokenizer bounds it
+/// under any index's, since stopwords only drop tokens.
+fn decodeTextMatch(query: []const u8, kind: payload.TextKind) DecodeError!payload.TextMatch {
+    if (!std.unicode.utf8ValidateSlice(query)) return invalidArgument("text match is not valid UTF-8");
+    if (query.len > payload.max_text_query_bytes)
+        return unimplemented("a full-text match longer than 2048 bytes");
+    // SAFETY: an allocator's backing store, written before it is read.
+    var scratch: [2048]u8 = undefined;
+    var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
+    var it = text_mod.tokenizer.TokenIterator.init(bfa.allocator(), .{}, query);
+    defer it.deinit();
+    var n: usize = 0;
+    while (it.next() catch return invalidArgument("text match is not valid UTF-8")) |_| n += 1;
+    if (n > payload.max_text_query_tokens)
+        return unimplemented("a full-text match of more than 64 tokens");
+    return .{ .query = query, .kind = kind };
+}
+
+/// `Match { keyword = 1; integer = 2; boolean = 3; text = 4; keywords = 5;
+/// integers = 6; except_integers = 7; except_keywords = 8; phrase = 9;
+/// text_any = 10; prefix = 11; }`.
+fn decodeMatch(r: *Reader) DecodeError!payload.Match {
+    var out: ?payload.Match = null;
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        out = switch (t.field) {
+            1 => .{ .keyword = try r.bytes() },
+            2 => .{ .integer = @bitCast(try r.varint()) },
+            3 => .{ .boolean = try r.boolean() },
+            4 => .{ .text = try decodeTextMatch(try r.bytes(), .all) },
+            9 => .{ .text = try decodeTextMatch(try r.bytes(), .phrase) },
+            10 => .{ .text = try decodeTextMatch(try r.bytes(), .any) },
+            5 => .{ .keywords = try r.bytes() },
+            6 => .{ .integers = try r.bytes() },
+            7, 8 => return unimplemented("except_* matches"),
+            11 => return unimplemented("prefix match"),
+            else => {
+                try r.skip(t.wire_type);
+                continue;
+            },
+        };
+    }
+    return out orelse invalidArgument("Match without a value");
+}

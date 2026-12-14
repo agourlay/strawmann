@@ -23,6 +23,7 @@ from pathlib import Path
 
 import perfstat
 
+import engines
 import procstat
 import provenance
 import workloads
@@ -32,6 +33,21 @@ COMMON = workloads.bfb_common()
 
 #: `0-3,8` as `{0, 1, 2, 3, 8}`.
 cpu_set = provenance.cpus_in
+
+#: Repetitions per arm when a driver is not told: three bound the spread, one
+#: cannot tell a ratio near 1.00x from noise.
+AB_REPS = 3
+
+
+def plan(arms: list[str], reps: int) -> list[tuple[int, str]]:
+    """`(rep, arm)` in run order, the order rotated by one each rep, so no
+    arm always runs first (on a host that drifts over an hour) or always
+    follows the same neighbour."""
+    out = []
+    for rep in range(reps):
+        k = rep % len(arms)
+        out += [(rep + 1, a) for a in arms[k:] + arms[:k]]
+    return out
 
 
 def prepare(dataset: str, client_cpus: str | None) -> None:
@@ -106,30 +122,32 @@ def stop_perf(rec: subprocess.Popen, timeout_s: int) -> None:
 
 def upload_ok(w: workloads.Workload, uri: str, results: Path) -> bool:
     """The session's upload row, said when it fails."""
-    up = workloads.run_one(w, uri, results, COMMON)
+    up = workloads.run_one(workloads.RowRequest(w, uri, results, COMMON))
     if up.status != workloads.Status.ok:
         print(f"upload failed: {up.status}", file=sys.stderr)
         return False
     return True
 
 
-def session(start: Callable[[], object | None], stop: Callable[[object], None],
-            upload: workloads.Workload, uri: str, upload_dir: Path,
-            body: Callable[[], int | None]) -> int:
-    """Start an engine, upload, run `body`, and stop the engine whatever happens.
+def session(engine: engines.Engine, upload: workloads.Workload, uri: str,
+            upload_dir: Path, body: Callable[[], int | None],
+            after: Callable[[], None] | None = None) -> int:
+    """Start `engine`, upload, run `body`, and stop the engine whatever happens.
 
     1 when the engine does not start or the upload fails, else what `body`
-    returns (None for 0). `stop` is not called when the engine never started.
+    returns (None for 0). Neither `engine.stop` nor `after` is called when the
+    engine never started; `after` runs once it has been stopped.
     """
-    engine = start()
-    if engine is None:
+    if engine.start() is None:
         return 1
     try:
         if not upload_ok(upload, uri, upload_dir):
             return 1
         return body() or 0
     finally:
-        stop(engine)
+        engine.stop()
+        if after:
+            after()
 
 
 def run_row(w: workloads.Workload, uri: str, results: Path, warmup: bool = True,
@@ -141,7 +159,8 @@ def run_row(w: workloads.Workload, uri: str, results: Path, warmup: bool = True,
     results.mkdir(parents=True, exist_ok=True)
     warn_other_engines()
     with during or contextlib.nullcontext():
-        res = workloads.run_one(w, uri, results, COMMON, perf="default", warmup=warmup)
+        res = workloads.run_one(workloads.RowRequest(w, uri, results, COMMON,
+                                                       perf="default", warmup=warmup))
     row = dataclasses.asdict(res)
     row.update(perfstat.derive(row))
     return row
@@ -170,3 +189,22 @@ def median_of(rows: list[dict], f) -> float | None:
     """The median of `f` over the rows it gives a figure for."""
     vals = [v for r in rows if (v := f(r)) is not None]
     return statistics.median(vals) if vals else None
+
+
+def measured_by(rows: list[dict], key) -> dict:
+    """The rows that measured a rate, grouped by `key(row)`, in first-seen order."""
+    by: dict = {}
+    for r in rows:
+        if r.get("qps"):
+            by.setdefault(key(r), []).append(r)
+    return by
+
+
+def foreign_of(rows: list[dict]) -> list[str]:
+    """Every distinct foreign-load note the rows carry, sorted."""
+    return sorted({r["foreign"] for r in rows if r.get("foreign")})
+
+
+def cell(v, fmt: str) -> str:
+    """`v` formatted, or `-` where there is no figure: a summary table's cell."""
+    return format(v, fmt) if v is not None else "-"

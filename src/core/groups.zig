@@ -33,10 +33,7 @@ const no_offset = std.math.maxInt(u32);
 
 const Group = struct {
     /// The key: an integer, or `names[start..][0..len]`.
-    is_int: bool,
-    int: i64 = 0,
-    start: u32 = 0,
-    len: u32 = 0,
+    key: union(enum) { integer: i64, string: struct { start: u32, len: u32 } },
     count: u32 = 0,
     best: f32 = 0,
     full: bool = false,
@@ -125,8 +122,8 @@ pub const Scratch = struct {
     }
 
     fn name(self: *const Scratch, g: u32) []const u8 {
-        const grp = self.groups.items[g];
-        return self.names.items[grp.start..][0..grp.len];
+        const k = self.groups.items[g].key.string;
+        return self.names.items[k.start..][0..k.len];
     }
 
     fn isSeen(self: *const Scratch, off: u32) bool {
@@ -154,11 +151,11 @@ pub const Run = struct {
     group_size: usize,
     order: Order,
     state: State = .{ .collecting = collect_rounds },
-    /// This round's key condition: skip full groups, or keep only the
-    /// best ones not yet full. Each of the two key kinds is a condition of
-    /// its own when the set holds that kind, as Qdrant splits its
-    /// `Match::Except` and `Match::Any` (`values_to_any_variants`).
-    filling: bool = false,
+    /// This round's key condition: skip full groups (a collecting round), or
+    /// keep only the best ones not yet full (a filling one). Each of the two
+    /// key kinds is a condition of its own when the set holds that kind, as
+    /// Qdrant splits its `Match::Except` and `Match::Any`
+    /// (`values_to_any_variants`).
     on_strings: bool = false,
     on_integers: bool = false,
     /// Which key kinds the key's payload index holds.
@@ -197,12 +194,11 @@ pub const Run = struct {
                     continue;
                 }
                 self.state = .{ .collecting = left - 1 };
-                self.filling = false;
                 self.round_cands = null;
                 self.on_strings = false;
                 self.on_integers = false;
                 for (self.s.groups.items) |g| if (g.full) {
-                    if (g.is_int) self.on_integers = true else self.on_strings = true;
+                    if (g.key == .integer) self.on_integers = true else self.on_strings = true;
                 };
                 return true;
             },
@@ -212,7 +208,6 @@ pub const Run = struct {
                     continue;
                 }
                 self.state = .{ .filling = left - 1 };
-                self.filling = true;
                 self.on_strings = false;
                 self.on_integers = false;
                 self.rankBest();
@@ -221,7 +216,7 @@ pub const Run = struct {
                     const g = &self.s.groups.items[i];
                     if (g.full) continue;
                     g.fill = true;
-                    if (g.is_int) self.on_integers = true else self.on_strings = true;
+                    if (g.key == .integer) self.on_integers = true else self.on_strings = true;
                 }
                 try self.buildCandidates();
                 return true;
@@ -252,7 +247,10 @@ pub const Run = struct {
         for (s.best.items) |i| {
             const g = s.groups.items[i];
             if (!g.fill) continue;
-            const e: payload.KeyElem = if (g.is_int) .{ .integer = g.int } else .{ .string = s.name(i) };
+            const e: payload.KeyElem = switch (g.key) {
+                .integer => |n| .{ .integer = n },
+                .string => .{ .string = s.name(i) },
+            };
             _ = self.store.keyPostings(self.key.key, self.steps, e, &v);
         }
         if (v.failed) |e| return e;
@@ -284,7 +282,7 @@ pub const Run = struct {
 
             pub fn elem(c: *@This(), e: payload.KeyElem) bool {
                 const s = c.run.s;
-                if (c.run.filling) {
+                if (c.run.state == .filling) {
                     // `Match::Any`: an element of that kind in the set.
                     if (s.lookup(e)) |g| if (g.fill) switch (e) {
                         .string => c.strings = true,
@@ -364,7 +362,7 @@ pub const Run = struct {
                 const gop = try s.ints.getOrPut(self.alloc, n);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = next_index;
-                    try s.groups.append(self.alloc, .{ .is_int = true, .int = n });
+                    try s.groups.append(self.alloc, .{ .key = .{ .integer = n } });
                 }
                 break :blk .{ gop.value_ptr.*, !gop.found_existing };
             },
@@ -372,7 +370,7 @@ pub const Run = struct {
                 if (s.strs.getKeyAdapted(str, StrAdapted{ .s = s })) |found| break :blk .{ found, false };
                 const start: u32 = @intCast(s.names.items.len);
                 try s.names.appendSlice(self.alloc, str);
-                try s.groups.append(self.alloc, .{ .is_int = false, .start = start, .len = @intCast(str.len) });
+                try s.groups.append(self.alloc, .{ .key = .{ .string = .{ .start = start, .len = @intCast(str.len) } } });
                 try s.strs.putContext(self.alloc, next_index, {}, StrCtx{ .s = s });
                 break :blk .{ next_index, true };
             },
@@ -446,7 +444,7 @@ pub const Run = struct {
         // Insertion order is the tie-break, so a stable sort on rank, then
         // score among ranked groups when ordered.
         const Ctx = struct { s: *const Scratch, by_score: bool };
-        std.sort.insertion(Hit, s.hits.items, Ctx{ .s = s, .by_score = self.order == .by_score }, struct {
+        std.sort.block(Hit, s.hits.items, Ctx{ .s = s, .by_score = self.order == .by_score }, struct {
             fn lt(c: Ctx, a: Hit, b: Hit) bool {
                 const ra = c.s.groups.items[a.group].rank;
                 const rb = c.s.groups.items[b.group].rank;
@@ -463,7 +461,10 @@ pub const Run = struct {
     pub fn groupKey(self: *const Run, i: usize) Key {
         const g = self.s.best.items[i];
         const grp = self.s.groups.items[g];
-        return if (grp.is_int) .{ .integer = grp.int } else .{ .string = self.s.name(g) };
+        return switch (grp.key) {
+            .integer => |n| .{ .integer = n },
+            .string => .{ .string = self.s.name(g) },
+        };
     }
 
     /// Group `i`'s hits after `distill`.
@@ -483,7 +484,7 @@ pub const Run = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
-const wire = @import("../proto/wire.zig");
+const wire = @import("../wire.zig");
 
 /// `{ k: <value> }` as a stored blob, the value a string, an integer, or a
 /// list of them.
