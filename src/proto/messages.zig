@@ -1118,7 +1118,10 @@ pub const ScrollPoints = struct {
     limit: u32 = 10,
     /// Borrowed filter bytes; `filter()` decodes them.
     filter_raw: ?[]const u8 = null,
-    with_payload: bool = false,
+    /// Absent, a scroll returns payloads: Qdrant's default
+    /// (`ScrollRequestInternal::default_with_payload`, lib/shard/src/
+    /// scroll.rs at dee95af44), where a query's is none.
+    with_payload: bool = true,
     with_vectors: bool = false,
     has_order_by: bool = false,
     has_shard_key: bool = false,
@@ -3092,7 +3095,7 @@ test "VERIFIED field numbers: the ones that were wrong before checking" {
     }
 }
 
-test "ScrollPoints defaults limit to 10 when absent, and refuses an explicit zero" {
+test "ScrollPoints defaults limit to 10 and payloads on when absent, and refuses an explicit zero" {
     // `optional uint32 limit = 4` with `range(min = 1)`; an explicit 0 used
     // to decode to an empty page that still carried a cursor.
     var buf: [64]u8 = undefined;
@@ -3101,6 +3104,14 @@ test "ScrollPoints defaults limit to 10 when absent, and refuses an explicit zer
     var r = wire.Reader.init(w.written());
     const sp = try ScrollPoints.decode(&r);
     try testing.expectEqual(@as(u32, 10), sp.limit);
+    // And payloads, unless asked not to.
+    try testing.expect(sp.with_payload);
+    var wp = wire.Writer.init(&buf);
+    const sel = try wp.beginNested(6, 1);
+    try wp.writeVarintFieldAlways(1, 0);
+    try wp.endNested(sel);
+    var rp = wire.Reader.init(wp.written());
+    try testing.expect(!(try ScrollPoints.decode(&rp)).with_payload);
 
     var w2 = wire.Writer.init(&buf);
     try w2.writeStringField(1, "s");
