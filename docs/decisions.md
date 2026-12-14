@@ -3216,8 +3216,15 @@ The second of the three features of 2026-12-13.
   queries as 10 groups of 3 by `doc` at one client and saturating, and 5
   groups of 10 by `color` saturating. bfb sends `group_by` from a search
   config through qdrant/bfb#199 (347ba46, stacked on #198), so the rows are
-  refused by name (`BFB_LACKS`) until that lands and the pin moves. A 20k
-  smoke had strawmANN at 1.7x (one client), 2.0x and 1.65x (saturating).
+  refused by name (`BFB_LACKS`) until that lands and the pin moves. The
+  collection takes Qdrant's shipped full-scan threshold (10,000 KB), as W12's
+  does (corrected 2026-12-14): each fill round filters to the best groups'
+  keys, 1% of the points, and at the harness's 10 KB Qdrant walked the graph
+  for it, so on 20,000 points 121 of 200 queries came back with a short group
+  and 558 of 1,705 full groups with farther hits than their nearest; at
+  10,000 KB none did. A first 20k smoke, quoted here as strawmANN at 1.65x to
+  2.0x, ran Qdrant without its graph (the smoke skipped
+  `finish_qdrant_index`) and is withdrawn.
 
 ## Order by, as Qdrant answers it, decided 2026-12-14
 

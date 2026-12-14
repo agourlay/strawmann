@@ -273,6 +273,18 @@ Ranked by what a wrong or missing number costs.
 - **The scan gate test is flaky.** `the scan gate admits in ticket order
   and never more than its cap at once` (core/collection.zig) fails about
   one run in seven on main (6 of 40 at 4c1fb44), `out_of_order` 1.
+- **Qdrant: group-by keeps collecting after its best groups are known.**
+  Profiled 2026-12-14 on W27's shape (sift 20k, `doc` of 1,000, 10 groups
+  of 3): the driver (lib/shard/src/grouping/driver.rs) always runs its five
+  collect rounds unless the best groups fill, but each collect round returns
+  the nearest points not fetched yet, so no group first seen after a round
+  that saw `limit` groups can outrank them. Moving to fill once `limit`
+  groups are seen took a REST replay of the driver from 6 or 7 searches a
+  query to 2 or 3, with the same groups and hits as Qdrant's own answer in
+  200 of 200 queries. Next: prototype it in Qdrant and A/B on a 1M corpus
+  at the shipped threshold (20k sits at it: every collect round scans).
+  The profile also has each search convert its `HasId` exclusion three
+  times (estimate, optimizer cardinality, converter), 4.4%.
 - **Qdrant: an index on a mixed key changes `except` results, and so groups.**
   Found 2026-12-13 by the groups parity check, reduced 2026-12-14: with a
   keyword index on a key, `match: { except: [strings] }` drops every point

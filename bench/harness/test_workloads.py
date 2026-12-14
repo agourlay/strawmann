@@ -5916,6 +5916,9 @@ class FeatureTableTests(unittest.TestCase):
             cmd = [str(a) for a in self.w.command_for(t["W27-upload"], "http://h:6334", out, [])]
             cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
             self.assertIn("    - name: doc\n      type: keyword\n      source: { type: random, cardinality: 1000 }\n", cfg)
+            # Qdrant's shipped threshold, as W12's: at 10 KB a fill round's
+            # filter (a 1% Any) walked the graph and left groups short.
+            self.assertIn(f"    full_scan_threshold: {self.w.W12_FULL_SCAN_THRESHOLD_KB}\n", cfg)
             for wid, groups, line in (("W27-sat", "10", "    group_by: { key: doc, group_size: 3 }\n"),
                                       ("W27-wide", "5", "    group_by: { key: color, group_size: 10 }\n")):
                 cmd = [str(a) for a in self.w.command_for(t[wid], "http://h:6334", out, [])]

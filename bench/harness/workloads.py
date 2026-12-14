@@ -1834,7 +1834,8 @@ def text_variants() -> list[TextVariant]:
 
 
 def config_collection_header(collection: str, indexing_kb: int | None,
-                             hnsw: str | None = None, optimizers: tuple[str, ...] = ()) -> str:
+                             hnsw: str | None = None, optimizers: tuple[str, ...] = (),
+                             full_scan_kb: int | None = None) -> str:
     """The `collection:` lines of a config-path upload, through its
     `optimizers:` block: the settings `collection_settings()` claims for every
     row. Without them bench15 took bfb's on_disk_payload true and Qdrant's
@@ -1842,14 +1843,16 @@ def config_collection_header(collection: str, indexing_kb: int | None,
     `indexing_kb` is the final threshold, None to leave bfb's default.
     `hnsw` replaces `payload_m_config()` under `hnsw:` for a collection that
     sets its own graph (the tenant feature's `m: 0`). `optimizers` adds
-    lines under `optimizers:` (the deletes feature's vacuum thresholds)."""
+    lines under `optimizers:` (the deletes feature's vacuum thresholds).
+    `full_scan_kb` replaces `FULL_SCAN_THRESHOLD_KB` (the groups feature's
+    shipped value)."""
     seg, ceiling = segments(), max_segment_size_kb()
     out = (
         "collection:\n"
         f"  name: {collection}\n"
         f"  on_disk_payload: {ON_DISK_PAYLOAD}\n"
         "  hnsw:\n"
-        f"    full_scan_threshold: {FULL_SCAN_THRESHOLD_KB}\n"
+        f"    full_scan_threshold: {full_scan_kb or FULL_SCAN_THRESHOLD_KB}\n"
         + (payload_m_config() if hnsw is None else hnsw)
     )
     opt = ([f"    default_segment_number: {seg}"] if seg is not None else []) + (
@@ -2129,6 +2132,8 @@ class FeatureSpec:
     memory: str | None = None
     #: Lines under the upload's `optimizers:`, as `key: value`.
     optimizers: tuple[str, ...] = ()
+    #: The upload's `full_scan_threshold` in KB, None for the run's.
+    full_scan_kb: int | None = None
 
 
 def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
@@ -2148,7 +2153,7 @@ def feature_upload_config(spec: FeatureSpec, memory: str | None = None) -> str:
     first = f"    - name: {spec.dense_name}\n      size: {size}\n" if spec.dense_name \
         else f"    - size: {size}\n"
     return (config_collection_header(spec.collection, INDEXING_THRESHOLD_KB, spec.hnsw,
-                                     spec.optimizers)
+                                     spec.optimizers, spec.full_scan_kb)
             + "  vectors:\n"
             + first
             + f"      distance: {distance}\n"
@@ -2688,7 +2693,13 @@ GROUPS_RATIO_POLICY = "grouped results (QueryGroups); no ground truth, no recall
 def groups_table() -> list[Workload]:
     """W27: the corpus's queries grouped by a key of a thousand values (10
     groups of 3) at one client and saturating, and by one of ten (5 groups of
-    10) saturating. bfb sends one `QueryGroups` per query."""
+    10) saturating. bfb sends one `QueryGroups` per query.
+
+    The collection takes Qdrant's shipped full-scan threshold, as W12's does.
+    Each fill round filters to the best groups' keys, 1% of the points by
+    `doc`, and at 10 KB Qdrant walked the graph for it: on 20,000 points 121
+    of 200 queries came back with a short group and 558 of 1,705 full groups
+    with farther hits than their own nearest; at 10,000 KB none did."""
     coll = W27_COLLECTION
     upload = FeatureSpec("groups", "upload", coll, (
         "  fields:\n"
@@ -2697,7 +2708,8 @@ def groups_table() -> list[Workload]:
         "      source: { type: random, cardinality: 1000 }\n"
         "    - name: color\n"
         "      type: keyword\n"
-        "      source: { type: random, cardinality: 10 }\n"), corpus_vectors=True)
+        "      source: { type: random, cardinality: 10 }\n"), corpus_vectors=True,
+        full_scan_kb=W12_FULL_SCAN_THRESHOLD_KB)
 
     def search(key: str, size: int) -> FeatureSpec:
         return FeatureSpec("groups", "search", coll, (
