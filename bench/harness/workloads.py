@@ -1,31 +1,26 @@
 #!/usr/bin/env python3
-"""§4's workload table, W0-W13, as data rather than as shell.
+"""§4's workload table and its runner, as one module callers import and one
+script `fullrun.py` runs.
 
-This replaces `run-w0-w13.sh` and `run-workload.sh`, which both encoded §4's
-table independently, two definitions of the same matrix, free to drift, and
-they had. The table is now a list of `Workload` objects: one definition, read by
-the runner, the comparison and anything else that needs it.
+The code lives in the modules this one re-exports, and nothing is defined
+here but the re-exports and their guard:
 
-Bash was the wrong tool for this. Every real bug in the runner came from
-something bash makes awkward:
+  * leaves, which import nothing of it (`LEAF_MODULES`): `row_schema` (one
+    row of `rows.json`), `workload_types` (what a table row is),
+    `bfb_output` (reading bfb's JSON), `host_load` (load and foreign
+    processes) and `identity` (the stamp keys and their hash);
+  * the split modules, in import order (`SPLIT_MODULES`): `context` (`CTX`,
+    the process-wide run context), `w11`, `bfb_pin`, `qdrant_config` (what
+    both engines are asked for, and the `use_*` that bind a dataset or a
+    policy), `row_args`, `tables_features`, `tables` (§4's table),
+    `commands` (a row's bfb command line), `runner` (one row) and `cli`
+    (this script's command line and `run.json`).
 
-  * `-n` sizes both the upload and the query loop, so search rows need a
-    separate invocation, expressed here as two workloads with a shared
-    collection rather than as duplicated command lines;
-  * bfb reports `rps` (batch requests) and `qps` (queries), and reading the
-    wrong one turned a 2.2x speedup into an apparent 7x regression. The unit is
-    a field here, not a grep;
-  * per-row load tracking, foreign-process detection and JSON parsing are all
-    things `awk` can do and none it does clearly.
-
-`bench/setup.py` is the §7.1 host gate: it reads `/sys` and `/proc` and stamps
-its verdict into every result directory.
-
-Every row also records what the engine cost in storage and I/O, via
-`procstat`: bytes on disk, peak RSS, and block-layer operations and bytes per
-row. `--storage <path>` (or `$STORAGE_DIR`) says where the engine's data lives
-when that cannot be discovered; a qdrant container's bind mount is found
-automatically.
+A name re-exported here is read where it is defined, so rebinding it here
+reaches nothing: `workloads.NAME = x` is refused for a `CTX` name and for any
+name another module defines (`_Module`). Tests patch through
+`harness_fixtures.workloads_patch`. The `CTX` names are still answered as
+`workloads.NAME` (`__getattr__`).
 
 Usage:
     workloads.py list
@@ -89,8 +84,6 @@ from host_load import (  # noqa: F401  re-exported
     _system_busy_s,
     cpu_sample,
     foreign_between,
-    foreign_from_ps,
-    foreign_load,
     load_pct,
     load_per_core_pct,
     poll,
@@ -114,6 +107,11 @@ from workload_types import (  # noqa: F401  re-exported
     Workload,
     flags,
 )
+
+#: The leaf modules this one re-exports names from, which import nothing of
+#: it. A name re-exported from one of them is read there, as a split
+#: module's is.
+LEAF_MODULES = ("bfb_output", "host_load", "identity", "row_schema", "workload_types")
 
 #: The modules split out of this one, in the order they import each other.
 #: Each name this module re-exports from one of them is read there.
@@ -395,17 +393,32 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _bound_in_split(name: str) -> str | None:
-    """The split module that binds `name`, if one does (modules and dunders
-    aside: every module binds those)."""
-    if name.startswith("__"):
+def _defined_elsewhere(name: str) -> str | None:
+    """The module that defines the global `name`, when it is not this one.
+
+    A function or class says where it was defined; any other value (a
+    constant, an instance) is this module's own only for the two names it
+    binds itself, so the rest are re-exports. Modules and dunders aside:
+    every module binds those.
+    """
+    g = globals()
+    if name.startswith("__") or name not in g or isinstance(g[name], types.ModuleType):
         return None
-    return next((m for m in SPLIT_MODULES if name in vars(sys.modules[m])
-                 and not isinstance(vars(sys.modules[m])[name], types.ModuleType)), None)
+    where = getattr(g[name], "__module__", None)
+    if isinstance(where, str):
+        return None if where == __name__ else where
+    if name in _OWN_CONSTANTS:
+        return None
+    return next((m for m in (*LEAF_MODULES, *SPLIT_MODULES) if name in vars(sys.modules[m])),
+                "another module")
+
+
+#: The globals this module binds itself that are neither functions nor classes.
+_OWN_CONSTANTS = frozenset({"LEAF_MODULES", "SPLIT_MODULES", "_IMPORTED", "_OWN_CONSTANTS"})
 
 
 class _Module(types.ModuleType):
-    """Refuses a `setattr` of a name `CTX` holds or a split module binds: it
+    """Refuses a `setattr` of a name `CTX` holds or another module defines: it
     would rebind a global here that the code reading it does not look at, and
     a test patch that did so would pass while the code under test kept the
     real value."""
@@ -414,7 +427,7 @@ class _Module(types.ModuleType):
         if name in Context.NAMES:
             raise AttributeError(f"workloads.{name} is read from context.CTX: set CTX.{name} "
                                  "(in a test, harness_fixtures.workloads_patch)")
-        if (where := _bound_in_split(name)) is not None:
+        if (where := _defined_elsewhere(name)) is not None:
             raise AttributeError(f"workloads.{name} is re-exported from {where}, where it is "
                                  "read: patch every module that binds it "
                                  "(in a test, harness_fixtures.workloads_patch)")

@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import sys
 
-from phases import SESSION
 from run_common import RESULTS, ROOT, say, sh
 
 import workloads
@@ -185,7 +184,7 @@ def unindexed_remainders(label: str, rows: list | None = None) -> list[str]:
 
 
 def session_refusals(labels: list[str], skipped: list[str],
-                     session: str | None = None) -> list[Refusal]:
+                     session: str) -> list[Refusal]:
     """Why this invocation's two labels are not one measurement.
 
     `--skip qdrant` still rendered and published, pairing today's strawmANN arm
@@ -198,7 +197,6 @@ def session_refusals(labels: list[str], skipped: list[str],
     rows already on disk, so there the two labels need only share a session
     with each other.
     """
-    session = session or SESSION
     ran = [e for e in ("strawmann", "qdrant") if e not in skipped]
     if len(ran) == 1:
         gone = "qdrant" if ran == ["strawmann"] else "strawmann"

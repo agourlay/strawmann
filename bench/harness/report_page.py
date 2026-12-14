@@ -5,6 +5,7 @@ theme script, and `build`, which renders one pair into one HTML file.
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import time
@@ -15,6 +16,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from plotly.offline import get_plotlyjs
 
 import compare_row
+from compare_markdown import as_names
 from compare_notes import RESCORE_DIFFER, NoteKind
 from report_charts import (
     chart_branch_mpki,
@@ -151,70 +153,19 @@ def renamed(text: str, names: dict[str, str]) -> str:
     Done once over the rendered page rather than at each of the hundred sites
     that print a label, because the labels also reach the page inside
     `compare.py`'s notes and `report_data`'s sentences, which are shared with
-    renderers that have no display name to use. A label is matched only as a
-    whole token: never inside a path (`bench/results/<label>`) or a longer id.
+    renderers that have no display name to use. The renaming itself is
+    `compare_markdown.as_names`, token-bounded, the one routine.
     """
-    subs = [(re.compile(rf"(?<![\w/.-]){re.escape(lab)}(?![\w-])"), name)
-            for lab, name in names.items() if lab != name]
-    if not subs:
+    if all(lab == name for lab, name in names.items()):
         return text
     # `<code>` and backticked prose too: a label there is part of a command or
     # a path a reader copies (`--strawmann-label sm-dbp1m`), and renaming it
     # breaks the command.
     parts = re.split(f"({re.escape(KEEP_OPEN)}.*?{re.escape(KEEP_CLOSE)}"
                      r"|<code>.*?</code>|`[^`<>]*`)", text, flags=re.DOTALL)
-    out = []
-    for part in parts:
-        p = part
-        if not p.startswith((KEEP_OPEN, "<code>", "`")):
-            for rx, name in subs:
-                p = rx.sub(name, p)
-        out.append(p)
+    out = [p if p.startswith((KEEP_OPEN, "<code>", "`")) else as_names(p, names)
+           for p in parts]
     return "".join(out)
-
-
-# --------------------------------------------------------------------------
-# Charts
-# --------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def build_figures(runs: list[Run], df: pd.DataFrame) -> list[dict]:
@@ -228,7 +179,18 @@ def build_figures(runs: list[Run], df: pd.DataFrame) -> list[dict]:
            chart_query_cost(runs, df), chart_dram_per_query(runs, df),
            chart_tlb_per_query(runs, df), chart_ipc(runs, df),
            chart_branch_mpki(runs, df)]
-    return [c for c in out if c]
+    return [accessible(c) for c in out if c]
+
+
+def accessible(chart: dict) -> dict:
+    """The chart wrapped as one image with a label: its title and the first
+    sentence of its note. A screen reader otherwise met a Plotly SVG of
+    unlabelled paths, or nothing."""
+    note = " ".join(html.unescape(_TAG.sub("", chart.get("note") or "")).split())
+    first = note.split(". ", 1)[0].rstrip(".")
+    label = f'{chart["title"]}. {first}.' if first else chart["title"]
+    return {**chart, "html": (f'<div role="img" aria-label="{html.escape(label)}">'
+                              f'{chart["html"]}</div>')}
 
 
 #: The page's stylesheet, a static file beside the template.
@@ -244,8 +206,6 @@ CSS = "\n" + (HERE / "templates/report.css").read_text()
 #: something sets data-theme, so a chart never disagrees with the page around it.
 THEME_JS = ("\n" + (HERE / "templates/report.js").read_text()).replace(
     "__SERIES_DARK__", json.dumps(SERIES_DARK)).replace("__SERIES__", json.dumps(SERIES))
-
-
 
 
 @dataclass(frozen=True)

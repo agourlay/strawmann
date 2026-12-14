@@ -169,8 +169,12 @@ def maybe_scope(argv: list[str], unit: str) -> list[str]:
     reporting a zero.
     """
     if shutil.which("systemd-run") and os.environ.get("XDG_RUNTIME_DIR"):
-        stop_scope(unit)
-        claim(unit)
+        # Claimed only once a leftover is gone: a scope another live driver
+        # owns stays its, and taking its owner record let this driver's
+        # cleanup stop that driver's engine later. `systemd-run` then refuses
+        # the name, and the start fails rather than stealing it.
+        if stop_scope(unit):
+            claim(unit)
         return ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", *argv]
     return argv
 
@@ -252,6 +256,21 @@ def ports_in_use(ports: Sequence[int], container: str | None = None) -> list[str
                 detail = " ".join(who.split()[-1:]) if rc == 0 else ""
                 busy.append(f"{port}{' ' + detail if detail else ''}")
     return busy
+
+
+def refuse_busy_ports(name: str, ports: Sequence[int]) -> bool:
+    """Whether something already holds one of `ports`, said on stderr.
+
+    Asked by every `Engine.start` before it starts anything: an engine that
+    cannot bind exits (strawmANN) or never comes up (Qdrant), and one that
+    shares the host network with a leftover answers the readiness poll with
+    the *old* engine, so the run measures whatever was already there.
+    """
+    stale = [p for p in ports_in_use(ports) if held_port(p) in ports]
+    if stale:
+        print(f"something still holds {name}'s ports: {'; '.join(stale)}", file=sys.stderr)
+        print("  refusing rather than measuring whatever answers there", file=sys.stderr)
+    return bool(stale)
 
 
 def _terminate(p: subprocess.Popen, timeout: float) -> None:
@@ -411,6 +430,12 @@ class StrawmannNative:
         # figures: Qdrant reported `psi_scope=engine` and strawmANN `shared` in the
         # same report, in a section comparing the two. Wiped before the engine maps
         # anything, so the storage figure is this run's arenas.
+        # Refused before anything is wiped, as `QdrantBinary.start` refuses.
+        if self.scope and not stop_scope(self.scope):
+            print("  refusing to start a second strawmann under its name", file=sys.stderr)
+            return None
+        if refuse_busy_ports(self.name, self.ports):
+            return None
         self.wipe_storage()
         if "--data-dir" in self.argv:
             # The engine does not make it, and a fresh cache root has none.
@@ -581,12 +606,7 @@ class QdrantBinary:
         if not stop_scope(self.scope):
             print("  refusing to start a second Qdrant under its name", file=sys.stderr)
             return None
-        stale = [p for p in ports_in_use(self.ports) if held_port(p) in self.ports]
-        if stale:
-            print(f"something still holds qdrant's ports: {'; '.join(stale)}",
-                  file=sys.stderr)
-            print("  refusing rather than measuring whatever answers there",
-                  file=sys.stderr)
+        if refuse_busy_ports(self.name, self.ports):
             return None
         if self.wipe and not self.wipe_storage():
             return None
@@ -684,6 +704,10 @@ class QdrantDocker:
         if (owner := live_owner(self.container)) is not None:
             print(f"{self.container} belongs to a running driver, pid {owner}; "
                   f"refusing to wipe its storage or start beside it", file=sys.stderr)
+            return None
+        # Host networking: a leftover holding the ports would answer the
+        # readiness poll as if this container had started.
+        if refuse_busy_ports(self.name, self.ports):
             return None
         if not self.wipe_storage():
             return None

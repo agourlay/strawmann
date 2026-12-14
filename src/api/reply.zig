@@ -80,11 +80,15 @@ pub fn pathFailure(e: core.payload.PathError, key: []const u8, too_long: []const
     };
 }
 
+/// A step's answer: its value, or why the request was refused. The one shape
+/// every step that can refuse returns, so a caller hands a refusal up as
+/// `.{ .refused = f }` whatever the step produced.
+pub fn Refusable(comptime T: type) type {
+    return union(enum) { ok: T, refused: QueryFailure };
+}
+
 /// One query's answer: its ranked candidates, or why it was refused.
-pub const Searched = union(enum) {
-    hits: []index.Candidate,
-    refused: QueryFailure,
-};
+pub const Searched = Refusable([]index.Candidate);
 
 pub fn refuse(status: Status, message: []const u8) Searched {
     return .{ .refused = .{ .status = status, .message = message } };

@@ -18,18 +18,17 @@ from report_counters import _faults_cell
 from report_data import Run, describe, pair_rows, ratio_value, row_bracket_s
 from report_noise import load_noise, reps_of
 from report_resources import placements_of
-from report_throughput import CAVEATS, note_span, ratio_class
+from report_throughput import band_label, caveat_span, note_span, ratio_class
 
 # --------------------------------------------------------------------------
 # Per-workload sections: one table each, metric down and engine across
 # --------------------------------------------------------------------------
 
 def _dur(v) -> str:
-    """Microseconds as ms or µs. Named apart from the latency table's `_us`,
-    which returns markup for a missing value: two functions of the same name at
-    module scope means the later one wins, and the earlier one's callers get
-    behaviour they were never written against. That is what put five empty
-    latency rows in every ingest section."""
+    """Microseconds as `compare_markdown.fmt_us` writes them, "-" when missing.
+    Not `report_latency._us`, which returns markup for a missing value: the
+    two sharing one name once put five empty latency rows in every ingest
+    section."""
     return "-" if v is None else compare_markdown.fmt_us(v)
 
 
@@ -122,7 +121,7 @@ WORKLOAD_METRICS: list[tuple[str, object, object, str]] = [
     # A lambda, not the name: the table is built at import and
     # `_pct_of_wall` is defined below it, so the lookup has to wait.
     ("cpu, % of wall", lambda r: _pct_of_wall(r), lambda r: None, "flat"),  # noqa: PLW0108
-    ("waiting for a core", lambda r: (f"{r['runqueue_wait_s'] * 1000:,.1f} ms"
+    ("waiting for a core", lambda r: (compare_markdown.fmt_us(r["runqueue_wait_s"] * 1e6)
                                       if r.get("runqueue_wait_s") is not None else "-"),
      lambda r: r.get("runqueue_wait_s"), "down"),
     ("migrations", lambda r: (f"{r['migrations']:,.0f}"
@@ -175,7 +174,7 @@ def _compare(x, y, direction: str) -> str:
     if 0.98 <= ratio <= 1.02:
         return '<span class="muted">~equal</span>'
     klass = "up" if ratio > 1 else "down"
-    return f'<span class="{klass}">{ratio:,.2f}x</span>'
+    return f'<span class="{klass}">{compare_row.fmt_ratio(ratio)}</span>'
 
 
 def _row_config(rows: list) -> str:
@@ -243,6 +242,8 @@ class _SectionContext(NamedTuple):
     noise: dict
     reps: int | None
     same_placement: bool
+    #: §4's caveats already printed, for `caveat_span`.
+    caveats_shown: dict
 
     @property
     def two(self) -> bool:
@@ -258,7 +259,9 @@ def _section_verdict(wid: str, jr: compare_row.Row | None,
         if ratio_value(rs) is not None:
             klass, v = ratio_class(wid, ratio_value(rs), ctx.noise, ctx.reps)
             tip = f' title="{html.escape(v)}"' if v else ""
-            return f'<span class="wl-ratio {klass}"{tip}>{rs}</span>', (wid, rs, klass)
+            band = f' <span class="wl-band">{b}</span>' if (b := band_label(v)) else ""
+            return (f'<span class="wl-ratio {klass}"{tip}>{rs}</span>{band}',
+                    (wid, rs, klass))
         if rs and rs != "-":
             return f'<span class="wl-ratio muted">{rs}</span>', (wid, rs, "muted")
     return "", (wid, "-", "muted")
@@ -339,7 +342,7 @@ def _metric_rows(rows: list, lead: str, ctx: _SectionContext, comparable: bool) 
     return body
 
 
-def _section_notes(wid: str, jr: compare_row.Row | None) -> str:
+def _section_notes(wid: str, jr: compare_row.Row | None, caveats_shown: dict) -> str:
     """The joined row's notes, each said once, and §4's caveat for the row."""
     notes, seen_notes = [], set()
     if jr is not None:
@@ -353,8 +356,8 @@ def _section_notes(wid: str, jr: compare_row.Row | None) -> str:
                 continue
             seen_notes.add(t)
             notes.append(note_span(n))
-    if wid in CAVEATS:
-        notes.append(f'<span class="caveat">{CAVEATS[wid]}</span>')
+    if caveat := caveat_span(wid, caveats_shown):
+        notes.append(caveat)
     return f'<div class="notes">{" ".join(notes)}</div>' if notes else ""
 
 
@@ -367,8 +370,12 @@ def _workload_section(wid: str, rows: list, jr: compare_row.Row | None,
     # time to refuse, not to ingest 200,000 points; the table printed that
     # as ingesting 6.93x faster. No status of `ok` on both sides, no ratios.
     comparable = ctx.two and all(r and r.get("status") == "ok" for r in rows)
+    # The ratio column is always the first engine's advantage: qps over qps,
+    # but time over time the other way up (`_compare`). A bare column read
+    # 0.83x beside a wall clock the first engine won, so its header says so.
     head = ("<th>metric</th>" + "".join(f'<th class="num">{r.label}</th>' for r in ctx.runs)
-            + ("<th class=\"num\"></th>" if ctx.two else ""))
+            + (f'<th class="num">ratio<span class="sub">above 1: {ctx.runs[0].label} '
+               f'better</span></th>' if ctx.two else ""))
     lead, lead_html, comparable = _lead_row(wid, rows, jr, ctx, comparable)
     body = [lead_html]
     if recall := _recall_row(jr, ctx, comparable):
@@ -382,7 +389,7 @@ def _workload_section(wid: str, rows: list, jr: compare_row.Row | None,
         f'<span class="wl-desc">{describe(wid)}</span> {verdict}</h3>'
         f'{cfg_html}'
         f'<div class="tablewrap"><table><thead><tr>{head}</tr></thead>'
-        f'<tbody>{"".join(body)}</tbody></table></div>{_section_notes(wid, jr)}</section>'
+        f'<tbody>{"".join(body)}</tbody></table></div>{_section_notes(wid, jr, ctx.caveats_shown)}</section>'
     ), index_entry
 
 
@@ -400,7 +407,8 @@ def workload_sections(runs: list[Run], df: pd.DataFrame) -> str:
     ps = placements_of(runs)
     ctx = _SectionContext(
         runs=runs, noise=load_noise(runs), reps=reps_of(runs),
-        same_placement=len(runs) == 2 and len(set(ps)) == 1 and ps[0] is not None)
+        same_placement=len(runs) == 2 and len(set(ps)) == 1 and ps[0] is not None,
+        caveats_shown={})
     joined: dict[str, compare_row.Row] = {r.id: r for r in pair_rows(runs)}
     by = [r.by_id() for r in runs]
 

@@ -107,6 +107,11 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
         if (sparse_opt) |sv| {
             ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
             sparse_n = sv.read(ctx.workspace.sparse_indices, ctx.workspace.sparse_values) catch |e| return decodeErr(req, e);
+            // Refused before anything of the point is written: checked after
+            // the dense row went in, a bad sparse vector left the point with
+            // the new row and payload and the old sparse vector.
+            if (sparseRefusal(ctx.workspace.sparse_indices[0..sparse_n], ctx.workspace.sparse_values[0..sparse_n])) |m|
+                return err(req, .invalid_argument, m);
         }
         if (dense.dim() != coll.config.dim) {
             return err(req, .invalid_argument, "vector dimension does not match collection");
@@ -136,19 +141,19 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
             core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
             else => err(req, .internal, "upsert failed"),
         };
+        // The dense row is in: the point counts as written whatever follows,
+        // so the index is invalidated for it.
+        written += 1;
         // An upsert replaces the whole point: one sent without its sparse
-        // vector no longer has one.
+        // vector no longer has one. Validated above, so only memory can fail.
         if (coll.sparse) |*sp| {
             if (sparse_opt != null) {
                 sp.set(off, ctx.workspace.sparse_indices[0..sparse_n], ctx.workspace.sparse_values[0..sparse_n]) catch |e| return switch (e) {
-                    error.DuplicateIndex => err(req, .invalid_argument, "sparse vector has a duplicate index"),
-                    error.LengthMismatch => err(req, .invalid_argument, "sparse vector indices and values differ in length"),
-                    error.NonFinite => err(req, .invalid_argument, "sparse vector contains a NaN or infinite value"),
                     error.OutOfMemory => err(req, .resource_exhausted, "out of memory indexing a sparse vector"),
+                    error.DuplicateIndex, error.LengthMismatch, error.NonFinite => unreachable,
                 };
             } else sp.clear(off);
-        } else if (sparse_opt != null) return err(req, .invalid_argument, "Wrong input: Not existing vector name");
-        written += 1;
+        } else std.debug.assert(sparse_opt == null);
     }
 
     // §2: "**`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour
@@ -157,6 +162,28 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     // changes only which status we report.
     const status: msg.UpdateStatus = if (up.wait) .completed else .acknowledged;
     return writeOperationResponse(req, out, coll, status);
+}
+
+/// Why `sparse.Space.set` would refuse these pairs, or null: a value that is
+/// not finite, an index twice. Sorts the pairs by index in place, which
+/// `set` does to its own copy anyway.
+fn sparseRefusal(indices: []u32, values: []f32) ?[]const u8 {
+    std.debug.assert(indices.len == values.len);
+    for (values) |v| if (!std.math.isFinite(v)) return "sparse vector contains a NaN or infinite value";
+    const Pairs = struct {
+        idx: []u32,
+        val: []f32,
+        pub fn lessThan(self: @This(), a: usize, b: usize) bool {
+            return self.idx[a] < self.idx[b];
+        }
+        pub fn swap(self: @This(), a: usize, b: usize) void {
+            std.mem.swap(u32, &self.idx[a], &self.idx[b]);
+            std.mem.swap(f32, &self.val[a], &self.val[b]);
+        }
+    };
+    std.sort.pdqContext(0, indices.len, Pairs{ .idx = indices, .val = values });
+    for (1..indices.len) |i| if (indices[i] == indices[i - 1]) return "sparse vector has a duplicate index";
+    return null;
 }
 
 /// `PointsOperationResponse`, with the collection's next operation id.
@@ -214,11 +241,11 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
         return err(req, .unimplemented, "field index types other than keyword, integer, float, datetime and text");
     const built = if (kind == .text) blk: {
         const opts = switch (textIndexOptions(cf.text_params)) {
-            .options => |o| o,
-            .rejected => |rj| return err(req, rj.status, rj.why),
+            .ok => |o| o,
+            .refused => |f| return err(req, f.status, f.message),
         };
         break :blk coll.createPayloadTextIndex(cf.field_name, opts);
-    } else coll.createPayloadIndex(cf.field_name, kind);
+    } else coll.createPayloadIndex(cf.field_name, kind.scalar().?);
     built catch |e| return switch (e) {
         core.collection.Error.IndexKindMismatch => err(req, .invalid_argument, "field is already indexed as another type"),
         core.collection.Error.OutOfMemory => err(req, .resource_exhausted, "out of memory building the payload index"),
@@ -232,13 +259,10 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
 }
 
 /// `textIndexOptions`'s answer: the options to build, or the refusal.
-const TextIndexParse = union(enum) {
-    options: text_mod.tokenizer.Options,
-    rejected: struct { status: Status, why: []const u8 },
-};
+const TextIndexParse = reply_mod.Refusable(text_mod.tokenizer.Options);
 
 fn unsupportedText(why: []const u8) TextIndexParse {
-    return .{ .rejected = .{ .status = .unimplemented, .why = why } };
+    return .{ .refused = .{ .status = .unimplemented, .message = why } };
 }
 
 /// The text index decisions.md (2026-10-07, 2026-12-12) puts in scope, from
@@ -251,10 +275,10 @@ fn unsupportedText(why: []const u8) TextIndexParse {
 /// index computes is refused by name; placement (`on_disk`, `memory`,
 /// `enable_hnsw`) changes neither a score nor a match and is accepted.
 fn textIndexOptions(params: ?msg.TextIndexParams) TextIndexParse {
-    const p = params orelse return .{ .options = .{ .scoring = false } };
+    const p = params orelse return .{ .ok = .{ .scoring = false } };
     switch (p.tokenizer) {
         .word => {},
-        .unknown => return .{ .rejected = .{ .status = .invalid_argument, .why = "unknown tokenizer type" } },
+        .unknown => return .{ .refused = .{ .status = .invalid_argument, .message = "unknown tokenizer type" } },
         else => return unsupportedText("text index tokenizers other than `word`"),
     }
     if (p.scoring) |s| if (s != .bm25) return unsupportedText("text index scoring other than BM25");
@@ -271,7 +295,7 @@ fn textIndexOptions(params: ?msg.TextIndexParams) TextIndexParse {
         if (!std.mem.eql(u8, lang, "english")) return unsupportedText("text index stemmers other than Snowball `english`");
         english_stemmer = true;
     }
-    return .{ .options = .{
+    return .{ .ok = .{
         .lowercase = p.lowercase orelse true,
         .english_stopwords = english_stopwords,
         .english_stemmer = english_stemmer,
@@ -442,20 +466,20 @@ test "allFinite refuses NaN and both infinities, accepts zero and the extremes" 
 
 test "textIndexOptions builds the word/BM25 index and names each refusal with its status" {
     const bm25: msg.TextIndexParams = .{ .tokenizer = .word, .scoring = .bm25 };
-    try testing.expectEqual(text_mod.tokenizer.Options{}, textIndexOptions(bm25).options);
+    try testing.expectEqual(text_mod.tokenizer.Options{}, textIndexOptions(bm25).ok);
     // Without `scoring`, or without params: a filter-only index.
-    try testing.expectEqual(text_mod.tokenizer.Options{ .scoring = false }, textIndexOptions(null).options);
-    try testing.expectEqual(text_mod.tokenizer.Options{ .scoring = false }, textIndexOptions(.{ .tokenizer = .word }).options);
+    try testing.expectEqual(text_mod.tokenizer.Options{ .scoring = false }, textIndexOptions(null).ok);
+    try testing.expectEqual(text_mod.tokenizer.Options{ .scoring = false }, textIndexOptions(.{ .tokenizer = .word }).ok);
     // `phrase_matching` is kept, and `scoring` does not imply it.
-    try testing.expectEqual(text_mod.tokenizer.Options{ .phrase_matching = true }, textIndexOptions(.{ .tokenizer = .word, .scoring = .bm25, .phrase_matching = true }).options);
+    try testing.expectEqual(text_mod.tokenizer.Options{ .phrase_matching = true }, textIndexOptions(.{ .tokenizer = .word, .scoring = .bm25, .phrase_matching = true }).ok);
     const Case = struct { p: ?msg.TextIndexParams, status: Status, why: []const u8 };
     for ([_]Case{
         .{ .p = .{ .tokenizer = .unknown, .scoring = .bm25 }, .status = .invalid_argument, .why = "unknown tokenizer type" },
         .{ .p = .{ .tokenizer = .whitespace, .scoring = .bm25 }, .status = .unimplemented, .why = "text index tokenizers other than `word`" },
         .{ .p = .{ .tokenizer = .word, .scoring = @fromBackingInt(@intCast(1)) }, .status = .unimplemented, .why = "text index scoring other than BM25" },
     }) |c| {
-        const rj = textIndexOptions(c.p).rejected;
-        try testing.expectEqual(c.status, rj.status);
-        try testing.expectEqualStrings(c.why, rj.why);
+        const f = textIndexOptions(c.p).refused;
+        try testing.expectEqual(c.status, f.status);
+        try testing.expectEqualStrings(c.why, f.message);
     }
 }

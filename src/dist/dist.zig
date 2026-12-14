@@ -4,18 +4,25 @@
 //! gets its own directory, its own microbenchmark suite, and its own ISA
 //! matrix."
 //!
-//! The inventory (§6.6.3):
+//! The inventory, as built (§6.6.3 proposed most of it):
 //!
 //! ```
 //! dist/
 //!   dot_f32.zig        @Vector(L, f32), 8 accumulators, @reduce(.Add)
-//!   l2_f32.zig         fused sub+fma, or |a|²+|b|²-2ab on normalised data
-//!   dot_f16.zig        F16C convert vs AVX512-FP16 native
-//!   dot_i8.zig         VNNI / AVX-VNNI / vpmaddubsw fallback, sym + asym
-//!   hamming.zig        vpopcntq / vpshufb-LUT / Harley-Seal
+//!   l2_f32.zig         Euclid as fused sub+fma (never the |a|²+|b|²-2ab
+//!                      expansion, §8.3), and Manhattan
+//!   dot_f16.zig        f16 rows: widen to f32, accumulate in f32
+//!   dot_i8.zig         SQ8 and uint8: vpdpbusd asm on VNNI, portable otherwise
+//!   hamming.zig        binary codes: @popCount, vpopcntq where the target has it
 //!   pq_adc.zig         8-bit scalar LUT (PQ8 ADC)
-//!   norm.zig           ingest-time normalisation
-//!   dispatch.zig       cpuid → vtable, selected once at startup
+//!   simd.zig           vpshufb and vpdpbusd as inline asm
+//!   norm.zig           ingest-time cosine normalisation
+//!   metric.zig         §8.3's score table: kernel and postprocess per metric
+//!   datatype.zig       storage element types and their conversions
+//!   reference.zig      §8.2's strict-order scalar oracle
+//!   common.zig         the comptime lane and accumulator scaffolding
+//!   dispatch.zig       vtable resolved at comptime from -Dforce-isa
+//!   kernel_test.zig    every kernel against the reference
 //! ```
 
 const std = @import("std");
@@ -55,7 +62,7 @@ pub const native = struct {
 ///
 /// Note there is no `cosine` arm: §8.3 says Cosine is normalised at ingest and
 /// therefore *is* dot on the search path. `Metric.kernel()` performs that
-/// collapse, and it is the only place it happens.
+/// collapse; `uint8` cosine, stored raw, divides by the norms in its scorer.
 pub inline fn similarity(k: Kernel, a: []const f32, b: []const f32) f32 {
     return switch (k) {
         .dot => native.dot(a, b),

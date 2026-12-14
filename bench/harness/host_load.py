@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import resource
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -89,45 +88,6 @@ _OUR_SCRIPT_NAMES = setup.OUR_SCRIPT_NAMES
 def _is_ours(cmdline: str) -> bool:
     """`setup.is_ours`, which also knows the calibration run."""
     return setup.is_ours(cmdline, _OUR_SCRIPTS)
-
-
-
-def foreign_from_ps(out: str, threshold: float = 20.0) -> str:
-    """The busy foreign processes in `ps -eo pcpu=,args=` output."""
-    busy = []
-    for line in out.splitlines():
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            continue
-        try:
-            pct = float(parts[0])
-        except ValueError:
-            continue
-        cmd = parts[1].strip()
-        if pct > threshold and not _is_ours(cmd):
-            busy.append(f"{os.path.basename(cmd.split()[0])}({pct:.0f}%)")
-    return " ".join(busy[:8])
-
-
-
-def foreign_load(threshold: float = 20.0) -> str:
-    """Busy processes that are neither the benchmark nor an engine, right now.
-
-    A row measured while something else runs is not comparable to one measured
-    idle, and the difference is invisible in the number. A Qwen inference server
-    at 1008% CPU went unnoticed through an entire table before this existed.
-
-    `ps`'s `pcpu` is a *lifetime* average, so this is a moment's view: the
-    rows use `cpu_sample` / `foreign_between`, which difference `/proc` across
-    the row and see only what ran during it.
-    """
-    try:
-        out = subprocess.run(["ps", "-eo", "pcpu=,args="], capture_output=True,
-                             text=True, timeout=10).stdout
-    except Exception:  # noqa: BLE001  (a moment's view; none is not a failure)
-        return ""
-    return foreign_from_ps(out, threshold)
-
 
 
 @dataclass

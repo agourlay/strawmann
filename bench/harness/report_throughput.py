@@ -26,13 +26,21 @@ W16_CAVEAT = ("filtered search under the dataset's own conditions: each query of
               "is scored against the neighbours the dataset ships under each "
               "condition; bfb's own precision is on the row as a check only")
 
+#: W5's units, said once for the caveat and the method note.
+W5_CAVEAT = ("batched 16: a request carries 16 queries, so qps is about 16 times "
+             "rps (not exactly: qps is the wall rate, rps bfb's median over a "
+             "moving window); the ratio uses qps")
+
 #: Rows that produce a number which should not be read as a like-for-like
 #: comparison, and why. Printing the ratio without this reads as a result.
 CAVEATS = {
     "W0": "d=4 floor: this measures graph traversal and heaps with the distance taken out, "
           "not request plumbing (findings 28: 76% of the server's CPU was HNSW search, "
           "24% kernel; the RPC path is a small remainder)",
-    "W5": "batched 16, so qps and rps differ by 16x; the ratio uses qps",
+    # Not "differ by 16x": qps is the wall rate (queries over duration) and
+    # rps bfb's median of a moving window, so their quotient read 14.1x and
+    # 15.5x beside a sentence that said 16x.
+    "W5": W5_CAVEAT,
     "W9": "brute force over the whole collection, no index involved",
     # "stopped, not measured" described one run and was printed on every one.
     # Qdrant's W12 ran 44 minutes without finishing and was
@@ -86,22 +94,46 @@ def _num_cell(r: pd.Series | None) -> str:
     return f'<td class="num">{r["qps"]:,.0f}{sub}</td>'
 
 
+def band_label(verdict) -> str:
+    """The band a ratio was judged against, short enough to print under it:
+    `±6%`, or `no floor`. Visible, because a tooltip is not there on a touch
+    screen or to a keyboard."""
+    if verdict.band is not None:
+        return f"±{verdict.band * 100:.0f}%"
+    return "no floor" if verdict.kind == VerdictKind.no_floor else ""
+
+
 def ratio_cell(wid: str, rs: str, noise: dict[str, float], reps: int | None) -> str:
-    """One ratio, coloured by its verdict, with the verdict on hover.
+    """One ratio, coloured by its verdict, the band under it, the verdict on
+    hover.
 
     The verdict ("clears the ±6% measured noise floor") was printed under every
     ratio, so the column said the same sentence thirty times and the number was
     the smaller text. A ratio the floor cannot tell from 1 is grey and marked
-    `≈`; the band is in the tooltip for a reader who wants it.
+    `≈`; the band is printed small beneath it, the sentence in the tooltip.
     """
     v = ratio_value(rs)
     if v is None:
         return f'<td class="num muted">{html.escape(rs or "-")}</td>'
     klass, verdict = ratio_class(wid, v, noise, reps)
     tip = f' title="{html.escape(verdict)}"' if verdict else ""
+    band = f'<span class="band">{b}</span>' if (b := band_label(verdict)) else ""
     if klass == "muted":
-        return f'<td class="num muted"{tip}>≈{rs}</td>'
-    return f'<td class="num {klass}"{tip}>{rs}</td>'
+        return f'<td class="num muted"{tip}>≈{rs}{band}</td>'
+    return f'<td class="num {klass}"{tip}>{rs}{band}</td>'
+
+
+def caveat_span(wid: str, shown: dict[str, str]) -> str:
+    """§4's caveat for a row, in full the first time a renderer prints it and
+    as a reference after: W16's paragraph was printed on all five of its rows.
+    `shown` maps a caveat's text to the row that printed it."""
+    text = CAVEATS.get(wid)
+    if not text:
+        return ""
+    if text in shown:
+        return f'<span class="caveat">caveat as {shown[text]}</span>'
+    shown[text] = wid
+    return f'<span class="caveat">{text}</span>'
 
 
 def ratio_class(wid: str, v: float, noise: dict[str, float],
@@ -113,7 +145,11 @@ def ratio_class(wid: str, v: float, noise: dict[str, float],
     verdict = ratio_verdict(wid, v, noise, reps)
     if verdict.undecided:
         return "muted", verdict
-    return ("up" if v >= 1 else "down"), verdict
+    # No floor, no direction: an unjudged 1.00x drew a green up arrow. The
+    # landing page already draws neither for a ratio that prints as 1.00x.
+    if verdict.kind == VerdictKind.no_floor or round(v, 2) == 1:
+        return "plain", verdict
+    return ("up" if v > 1 else "down"), verdict
 
 
 #: The class a note is drawn in, by kind: a contamination warns, a failure
@@ -164,15 +200,19 @@ def short_notes(jr: compare_row.Row | None) -> tuple[list[str], bool]:
                 rescore, mark = True, "<sup>1</sup>"
             out.append(f'<span class="caveat">{html.escape(n.short)}{mark}</span>')
     if jr.refusal and not out:
-        out.append(f'<span class="caveat">{html.escape(jr.refusal.split("; the writer")[0])}</span>')
+        out.append(f'<span class="caveat">{html.escape(jr.refusal)}</span>')
     return out, rescore
 
 
 #: One footnote for every rescoring row, in place of the sentence on each.
-RESCORE_FOOTNOTE = ("<sup>1</sup> Expected, not a defect: strawmANN rescores "
-                    "<code>max(asked, ef)</code> candidates and Qdrant rescores "
-                    "<code>limit</code>, so at equal settings the two are not answering "
-                    "the same question.")
+RESCORE_FOOTNOTE = (f"<sup>1</sup> Expected, not a defect: "
+                    f"{compare_row.RESCORE_REASON}.")
+
+#: What "parity" in a ratio column means, for a table with no room for the
+#: row's own note.
+PARITY_FOOTNOTE = ("<b>parity</b>: the ratio is inside the row's noise band, so the "
+                   "two engines measured no difference, which is not the same as a "
+                   "small one.")
 
 #: `W10-ef128` is one point of the W10 sweep; the family is what the summary
 #: table shows as one row.
@@ -299,6 +339,37 @@ def _pair_banners(a: str, b: str | None) -> str:
     return "".join(f'<div class="banner"><b>{html.escape(bnr)}</b></div>' for bnr in banners)
 
 
+def summary_row_ids(df: pd.DataFrame) -> list[str]:
+    """The rows the summary table shows, in table order: no ingest rows, no
+    W0 floor, no open-loop rows (their throughput is the offer)."""
+    return [w for w in dict.fromkeys(df["id"])
+            if w not in UPLOAD_ROWS and w not in COMPACT_SKIP and not _is_open_loop_id(w)]
+
+
+def chart_row_ids(df: pd.DataFrame) -> list[str]:
+    """The throughput chart's bars: the summary table's rows, a sweep drawn
+    once. A sweep with a base row (`W6`, `W12-sel1`) is that row; one without
+    (`W10`, `W16`) is its point at ef=128, the table's search `ef`, or its
+    middle point. A fixed list drew W0, which is not a search, and left out
+    W12, W14 and W16, h-and-m's largest loss among them."""
+    order = summary_row_ids(df)
+    families: dict[str, list[str]] = {}
+    for w in order:
+        if m := SWEEP_ID.match(w):
+            families.setdefault(m["fam"], []).append(w)
+    out = []
+    for w in order:
+        m = SWEEP_ID.match(w)
+        if not m or len(families[m["fam"]]) == 1:
+            out.append(w)
+            continue
+        pts = families[m["fam"]]
+        if m["fam"] not in order and w == next(
+                (p for p in pts if p.endswith("-ef128")), pts[len(pts) // 2]):
+            out.append(w)
+    return out
+
+
 def compact_throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
     """The throughput table a reader needs: one row per question.
 
@@ -313,8 +384,7 @@ def compact_throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
     noise = load_noise(runs)
     reps = reps_of(runs)
     a, b, joined_rows = _pair_rows(runs)
-    order = [w for w in dict.fromkeys(df["id"])
-             if w not in UPLOAD_ROWS and w not in COMPACT_SKIP and not _is_open_loop_id(w)]
+    order = summary_row_ids(df)
     families: dict[str, list[str]] = {}
     for w in order:
         if m := SWEEP_ID.match(w):
@@ -348,6 +418,9 @@ def compact_throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
     head = _pair_head(a, b, numeric=True)
     top = _pair_banners(a, b)
     foot = (f'<p class="note">{RESCORE_FOOTNOTE}</p>' if any_rescore else "")
+    # The word alone, with no note in this table to say what it means.
+    if any(jr.ratio == "parity" for w, jr in joined_rows.items() if w in order):
+        foot += f'<p class="note">{PARITY_FOOTNOTE}</p>'
     return (f'{top}<div class="tablewrap"><table class="throughput"><thead><tr>{head}</tr>'
             f'</thead><tbody>{"".join(body)}</tbody></table></div>{foot}')
 
@@ -369,6 +442,7 @@ def throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
     top = _pair_banners(a, b)
 
     body = []
+    caveats_shown: dict[str, str] = {}
     for wid in order:
         if wid in UPLOAD_ROWS:
             continue
@@ -392,8 +466,8 @@ def throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
                     notes.append(note_span(note(NoteKind.declined, lab)))
                 elif r["status"] == Status.failed:
                     notes.append(note_span(note(NoteKind.failed, lab)))
-        if wid in CAVEATS:
-            notes.append(f'<span class="caveat">{CAVEATS[wid]}</span>')
+        if caveat := caveat_span(wid, caveats_shown):
+            notes.append(caveat)
 
         if b:
             cells.append(_num_cell(y))
@@ -720,8 +794,8 @@ def _ingest_total_row(runs: list[Run], df: pd.DataFrame) -> str:
     # A floored Time-to-Green is an upper bound, and the footnote says the
     # ratio does not survive it: so no ratio here either.
     ratio = totals[1] / totals[0] if totals[0] and not floored else None
-    tail = (f'<td class="num {"up" if ratio >= 1 else "down"}" '
-            f'title="no noise floor for these rows, so no verdict">{ratio:,.2f}x</td>'
+    # No floor, so no arrow (`ratio_class`): the column header says so.
+    tail = (f'<td class="num">{compare_row.fmt_ratio(ratio)}</td>'
             if ratio else "<td></td>")
     return (f'<tr><td class="wid">{" + ".join(INGEST_SUM)}</td>'
             f'<td class="desc"><b>upload and index, together</b></td>{cells}{tail}</tr>')
@@ -759,9 +833,14 @@ def ingest_table(runs: list[Run], df: pd.DataFrame) -> str:
                   f'{html.escape(runs[0].label)} time</th>' if len(runs) > 1 else "")
     head = ("<th>workload</th><th></th>" + "".join(f"<th>{r.label}</th>" for r in runs)
             + ratio_head)
-    note = ""
+    # Said under the table, not only in the header's tooltip: a touch screen
+    # has no hover.
+    note = (f'<p class="note">{html.escape(runs[1].label)} / {html.escape(runs[0].label)} '
+            f'time: above 1, {html.escape(runs[0].label)} finished sooner. Build times '
+            f'have no noise floor, so no ratio here carries a verdict.</p>'
+            if len(runs) > 1 else "")
     if any_floored:
-        note = (
+        note += (
             f'<p class="note">† at the load generator\'s polling floor. bfb decides a '
             f"collection is Green by polling once a second and requiring three "
             f"consecutive Green replies, having slept a second before the first poll, "

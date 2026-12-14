@@ -172,6 +172,9 @@ def same_qdrant(row: str, conf: str) -> bool:
 
 
 def insert_conformance(db, row):
+    """`tier_reached` is null in `conformance.json` when not even T0 passed;
+    the column records that as `none`, the differ's own spelling for it, so
+    the row ingests as the unlicensed row it is."""
     db.execute(
         """INSERT OR REPLACE INTO conformance
            (hash, dataset, metric, dim, qdrant_version, strawmann_commit, isa_build,
@@ -181,7 +184,7 @@ def insert_conformance(db, row):
         (
             row["hash"], row["dataset"], row["metric"], row["dim"],
             row["qdrant_version"], row["strawmann_commit"], row["isa_build"],
-            row["tier_reached"], int(row["licenses_perf"]),
+            row["tier_reached"] or "none", int(row["licenses_perf"]),
             int(bool(row.get("licenses_comparative", False))),
             row["base_checksum"], row["query_checksum"],
             row.get("max_delta"), row.get("p99_delta"), row.get("detail", ""),

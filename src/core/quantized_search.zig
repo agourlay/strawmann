@@ -228,7 +228,12 @@ pub fn searchQuantized(
     const asked = @max(take, limit);
     const stage1 = @min(if (rescore) @max(asked, ef) else asked, qscratch.candidates.len);
 
-    const idx = hnsw.Index{ .graph = g, .scorer = .of(&q) };
+    // Bounded to this reader's snapshot, as the fp32 path is: with live
+    // insertion the graph can hold nodes past `covered`, and those belong to
+    // the tail scan below, not to the traversal. Without it the quantized path
+    // returns a point twice or not at all, which the differential test against
+    // the exact scan catches.
+    const idx = hnsw.Index{ .graph = g, .scorer = .of(&q), .bound = covered };
     // Stage 1 builds its heap in the *caller's* result buffer, which is the
     // whole backing array rather than `storage[0..limit]`. So the caller's
     // buffer, not `stage1`, is what finally sizes the pool — and a buffer
@@ -261,21 +266,11 @@ pub fn searchQuantized(
     // SAFETY: `admission` fills it whenever the filter it returns points into it.
     var adm: collection.Admission = undefined;
     const filter = collection.admission(coll, req.filter, &adm);
-    // The same bound the fp32 path applies, for the same reason and against the
-    // same two failures: with live insertion the graph can hold nodes past this
-    // query's `covered`, and those belong to its tail scan below, not to its
-    // traversal. Without this the quantized path returns a point twice (it is
-    // in both regions) or not at all (in neither), which the differential test
-    // against the exact scan catches. Costs nothing when the graph holds no
-    // more than `covered`, which is every query with the flag off.
-    // SAFETY: `bounded` fills it whenever the filter it returns points into it.
-    var bnd: collection.Bounded = undefined;
-    const traversal_filter = collection.bounded(filter, covered, @atomicLoad(usize, &g.count, .acquire), &bnd);
     // Tombstones are dropped as candidates are admitted, so stage 1 yields
     // `stage1` *live* candidates rather than `stage1` minus however many
     // happened to be deleted, otherwise oversampling silently buys less than
     // it claims and the rescore stage has fewer rows to choose from.
-    idx.searchFiltered(@max(ef, pool), hnsw_scratch, &cand, traversal_filter);
+    idx.searchFiltered(@max(ef, pool), hnsw_scratch, &cand, filter);
     const found = cand.finish();
 
     var n: usize = 0;

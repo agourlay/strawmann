@@ -1,7 +1,7 @@
 //! `dataset-truth-check`: a bundle's shipped filtered neighbours against
 //! our own fp64 top-k (findings 55).
 
-use crate::{dataset_tests, datasets, differ, oracle};
+use crate::{dataset_tests, datasets, oracle};
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -12,7 +12,8 @@ pub struct DatasetTruthCheckRun {
     /// Check the first N tests only.
     #[arg(long)]
     pub limit_queries: Option<usize>,
-    #[arg(long, value_enum, default_value_t = oracle::Metric::Cosine)]
+    /// Required: no ground truth or dataset descriptor is given to name one.
+    #[arg(long, value_enum)]
     pub metric: oracle::Metric,
 }
 
@@ -37,7 +38,7 @@ pub fn run_dataset_truth_check(a: DatasetTruthCheckRun) -> anyhow::Result<()> {
         recs[0].query.len(),
         base.dim
     );
-    let (eps, src) = differ::tolerance::default_epsilon(m, base.dim);
+    let (eps, src) = crate::score::tolerance::default_epsilon(m, base.dim);
     eprintln!("tie tolerance: {} [{src:?}]", eps.describe());
     let mut base_pre = base.data;
     if m.normalises_at_ingest() {

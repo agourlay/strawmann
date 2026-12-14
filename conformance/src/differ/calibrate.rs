@@ -3,7 +3,7 @@
 
 use crate::common::{read_pair, write_file};
 use crate::engine::{self, SearchOpts};
-use crate::{differ, oracle};
+use crate::oracle;
 use anyhow::Context;
 use std::path::PathBuf;
 
@@ -15,13 +15,14 @@ pub struct CalibrateRun {
     pub strawmann_arms: Vec<PathBuf>,
     #[arg(long, num_args = 1..)]
     pub qdrant_arms: Vec<PathBuf>,
-    #[arg(long, value_enum, default_value_t = oracle::Metric::Cosine)]
+    /// Required: no ground truth or dataset descriptor is given to name one.
+    #[arg(long, value_enum)]
     pub metric: oracle::Metric,
     /// The corpus dimension the cell is for. Required: the old default, 768,
     /// is no corpus's, and a cell filed under it is one nothing looks up.
     #[arg(long)]
     pub dim: usize,
-    #[arg(long, default_value_t = differ::tolerance::DEFAULT_MULTIPLE)]
+    #[arg(long, default_value_t = crate::score::tolerance::DEFAULT_MULTIPLE)]
     pub multiple: f64,
     #[arg(long)]
     pub out: PathBuf,
@@ -45,13 +46,13 @@ pub fn run_calibrate(a: CalibrateRun) -> anyhow::Result<()> {
     eprintln!("strawmann cross-ISA spread: {}", s.describe());
     eprintln!("qdrant    cross-ISA spread: {}", q.describe());
 
-    let eps = differ::tolerance::calibrate(m, dim, q, s, multiple);
+    let eps = crate::score::tolerance::calibrate(m, dim, q, s, multiple);
     println!("{}", eps.describe());
 
     // One cell per run, merged into the document rather than
     // replacing it: writing the table from this single entry wiped
     // every other (metric, dim) row.
-    let table = differ::tolerance::Table {
+    let table = crate::score::tolerance::Table {
         entries: vec![eps.clone()],
     };
     let md = match std::fs::read_to_string(&out) {
@@ -63,7 +64,7 @@ pub fn run_calibrate(a: CalibrateRun) -> anyhow::Result<()> {
     // The mirror in `CALIBRATED` is hand-maintained and has drifted
     // from the document before; the exact entry is printed so it is
     // pasted rather than retyped.
-    println!("add to `CALIBRATED` in conformance/src/differ/tolerance.rs:");
+    println!("add to `CALIBRATED` in conformance/src/score/tolerance.rs:");
     println!("{}", eps.rust_literal());
     Ok(())
 }
@@ -74,7 +75,7 @@ pub fn run_calibrate(a: CalibrateRun) -> anyhow::Result<()> {
 /// Each file holds one arm's scores for the same query set. The spread is the
 /// max pairwise delta per position, which is what §8.4 means by "the
 /// score-delta distribution".
-fn spread_across_arms(paths: &[PathBuf]) -> anyhow::Result<differ::tolerance::Distribution> {
+fn spread_across_arms(paths: &[PathBuf]) -> anyhow::Result<crate::score::tolerance::Distribution> {
     if paths.len() < 2 {
         // One arm cannot disagree with itself; §8.4's whole method needs at
         // least two. Returning an empty distribution would silently produce the
@@ -100,7 +101,10 @@ fn spread_across_arms(paths: &[PathBuf]) -> anyhow::Result<differ::tolerance::Di
 /// The max pairwise delta per position over `arms`, which must all hold the
 /// same positions: a shorter arm used to cut every other arm to its length
 /// with nothing said, measuring the spread over part of the query set.
-fn spread(arms: &[Vec<f64>], paths: &[PathBuf]) -> anyhow::Result<differ::tolerance::Distribution> {
+fn spread(
+    arms: &[Vec<f64>],
+    paths: &[PathBuf],
+) -> anyhow::Result<crate::score::tolerance::Distribution> {
     let len = arms.first().map_or(0, Vec::len);
     for (a, p) in arms.iter().zip(paths) {
         anyhow::ensure!(
@@ -123,7 +127,9 @@ fn spread(arms: &[Vec<f64>], paths: &[PathBuf]) -> anyhow::Result<differ::tolera
         deltas.push(hi - lo);
         mags.push(hi.abs().max(lo.abs()));
     }
-    Ok(differ::tolerance::Distribution::from_samples(deltas, &mags))
+    Ok(crate::score::tolerance::Distribution::from_samples(
+        deltas, &mags,
+    ))
 }
 
 #[derive(clap::Args)]
@@ -134,7 +140,8 @@ pub struct DumpRun {
     pub base: PathBuf,
     #[arg(long)]
     pub queries: PathBuf,
-    #[arg(long, value_enum, default_value_t = oracle::Metric::Cosine)]
+    /// Required: no ground truth or dataset descriptor is given to name one.
+    #[arg(long, value_enum)]
     pub metric: oracle::Metric,
     #[arg(long, default_value_t = 10)]
     pub limit: u64,

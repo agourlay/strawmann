@@ -189,6 +189,65 @@ pub fn fuzzProtoMessages(input: []const u8) void {
         var f: formula.Formula = .{};
         if (msg.decodeFormula(input, &f)) |_| {} else |_| {} // decode errors are the expected outcome
     }
+    // Decode errors are the expected outcome of everything below.
+    _ = msg.decodeFilter(input) catch null;
+    _ = msg.decodeQuantizationConfig(input) catch null;
+    {
+        var r = proto.Reader.init(input);
+        if (msg.QueryPoints.decode(&r)) |q| fuzzQuery(q) else |_| {}
+    }
+    {
+        var r = proto.Reader.init(input);
+        if (msg.QueryPointGroups.decode(&r)) |g| fuzzQuery(g.query) else |_| {}
+    }
+    {
+        var r = proto.Reader.init(input);
+        if (msg.CreateCollection.decode(&r)) |cc| {
+            if (cc.quantization_raw) |raw| _ = msg.decodeQuantizationConfig(raw) catch null;
+            if (cc.vectorParams()) |p| if (p.quantization_raw) |raw| {
+                _ = msg.decodeQuantizationConfig(raw) catch null;
+            };
+        } else |_| {}
+    }
+    {
+        var r = proto.Reader.init(input);
+        if (msg.ScrollPoints.decode(&r)) |sp| _ = sp.filter() catch null else |_| {}
+    }
+    {
+        var r = proto.Reader.init(input);
+        _ = msg.CreateFieldIndexCollection.decode(&r) catch null;
+    }
+    {
+        var r = proto.Reader.init(input);
+        _ = msg.TextIndexParams.decode(&r) catch null;
+    }
+    {
+        var r = proto.Reader.init(input);
+        if (msg.DeletePoints.decode(&r)) |dp| drainIds(dp.idIterator()) else |_| {}
+    }
+    {
+        var r = proto.Reader.init(input);
+        if (msg.SetPayloadPoints.decode(&r)) |sp| drainIds(sp.idIterator()) else |_| {}
+    }
+}
+
+/// A decoded query's filter and every prefetch stage, with its own filter.
+fn fuzzQuery(q: proto.messages.QueryPoints) void {
+    _ = q.filter() catch null;
+    for (0..q.prefetch_len) |i| {
+        const stage = q.prefetchStage(i) catch continue;
+        _ = stage.filter() catch null;
+    }
+}
+
+/// Every id of a selector, bounded so a self-referential frame cannot loop.
+fn drainIds(it_in: proto.messages.SetPayloadPoints.IdIterator) void {
+    var it = it_in;
+    var n: usize = 0;
+    while (it.next() catch null) |_| {
+        n += 1;
+        if (n > 4096) break;
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -404,6 +463,252 @@ test "fuzz: mutations of a valid request stay safe" {
         }
         fuzzProtoMessages(mutated[0..seed.len]);
     }
+}
+
+/// `Filter { must = 2 }` with a keyword, a full-text and a range condition.
+fn writeSeedFilter(w: *proto.Writer, field: u32) !void {
+    const f = try w.beginNested(field, 2);
+    {
+        const c = try w.beginNested(2, 2);
+        const fc = try w.beginNested(1, 2);
+        try w.writeStringField(1, "k");
+        const m = try w.beginNested(2, 2);
+        try w.writeStringField(1, "a");
+        try w.endNested(m);
+        try w.endNested(fc);
+        try w.endNested(c);
+    }
+    {
+        const c = try w.beginNested(2, 2);
+        const fc = try w.beginNested(1, 2);
+        try w.writeStringField(1, "t");
+        const m = try w.beginNested(2, 2);
+        try w.writeStringField(4, "hello world");
+        try w.endNested(m);
+        try w.endNested(fc);
+        try w.endNested(c);
+    }
+    {
+        const c = try w.beginNested(2, 2);
+        const fc = try w.beginNested(1, 2);
+        try w.writeStringField(1, "n[].x");
+        const rg = try w.beginNested(3, 2);
+        try w.writeDoubleField(1, 4.5);
+        try w.writeDoubleField(3, -1);
+        try w.endNested(rg);
+        try w.endNested(fc);
+        try w.endNested(c);
+    }
+    try w.endNested(f);
+}
+
+/// `Query { nearest = 1 { dense = 2 } }` at `field`.
+fn writeSeedNearest(w: *proto.Writer, field: u32) !void {
+    const q = try w.beginNested(field, 2);
+    const nearest = try w.beginNested(1, 2);
+    const dv = try w.beginNested(2, 2);
+    try w.writePackedFloats(1, &[_]f32{ 1, 2, 3, 4 });
+    try w.endNested(dv);
+    try w.endNested(nearest);
+    try w.endNested(q);
+}
+
+/// `PointsSelector { points = 1 { ids = [7, 9] } }` at `field`.
+fn writeSeedIds(w: *proto.Writer, field: u32) !void {
+    const sel = try w.beginNested(field, 2);
+    const list = try w.beginNested(1, 2);
+    for ([_]u64{ 7, 9 }) |id| {
+        const pid = try w.beginNested(1, 2);
+        try w.writeVarintField(1, id);
+        try w.endNested(pid);
+    }
+    try w.endNested(list);
+    try w.endNested(sel);
+}
+
+/// Valid encodings of every message `fuzzProtoMessages` decodes past a
+/// first level: a filter, a fused query with prefetch stages, a groups
+/// query, a create with quantization and a sparse space, a scroll by
+/// `order_by`, a text field index, a delete and a set-payload.
+fn writeSeeds(bufs: *[9][512]u8) ![9][]const u8 {
+    var out: [9][]const u8 = undefined;
+    {
+        var w = proto.Writer.init(&bufs[0]);
+        try writeSeedFilter(&w, 1);
+        // The filter's own bytes, without the field around it.
+        var r = proto.Reader.init(w.written());
+        _ = try r.tag();
+        out[0] = try r.bytes();
+    }
+    {
+        var w = proto.Writer.init(&bufs[1]);
+        try w.writeStringField(1, "c");
+        for (0..2) |_| {
+            const pf = try w.beginNested(2, 2);
+            try writeSeedNearest(&w, 2);
+            try writeSeedFilter(&w, 4);
+            try w.writeVarintField(7, 10);
+            try w.endNested(pf);
+        }
+        const q = try w.beginNested(3, 2);
+        try w.writeVarintFieldAlways(6, 1); // DBSF
+        try w.endNested(q);
+        try w.writeVarintField(8, 5);
+        out[1] = w.written();
+    }
+    {
+        var w = proto.Writer.init(&bufs[2]);
+        try w.writeStringField(1, "c");
+        try writeSeedNearest(&w, 3);
+        try writeSeedFilter(&w, 5);
+        try w.writeVarintField(11, 3);
+        try w.writeVarintField(12, 2);
+        try w.writeStringField(13, "k");
+        out[2] = w.written();
+    }
+    {
+        var w = proto.Writer.init(&bufs[3]);
+        try w.writeStringField(1, "c");
+        const hc = try w.beginNested(4, 2);
+        try w.writeVarintField(1, 16);
+        try w.writeVarintField(6, 8);
+        try w.endNested(hc);
+        const vc = try w.beginNested(10, 2);
+        const vp = try w.beginNested(1, 2);
+        try w.writeVarintField(1, 4);
+        try w.writeVarintField(2, 1);
+        const vq = try w.beginNested(4, 2);
+        const sq = try w.beginNested(1, 2);
+        try w.writeVarintField(1, 1);
+        try w.writeFloatField(2, 0.99);
+        try w.endNested(sq);
+        try w.endNested(vq);
+        try w.endNested(vp);
+        try w.endNested(vc);
+        const svc = try w.beginNested(16, 2);
+        const se = try w.beginNested(1, 2);
+        try w.writeStringField(1, "s");
+        const sp = try w.beginNested(2, 2);
+        try w.writeVarintField(2, 1);
+        try w.endNested(sp);
+        try w.endNested(se);
+        try w.endNested(svc);
+        const qc = try w.beginNested(14, 2);
+        const bq = try w.beginNested(3, 2);
+        try w.writeVarintField(2, 1);
+        const qe = try w.beginNested(3, 2);
+        try w.writeVarintField(4, 1);
+        try w.endNested(qe);
+        try w.endNested(bq);
+        try w.endNested(qc);
+        out[3] = w.written();
+    }
+    {
+        var w = proto.Writer.init(&bufs[4]);
+        try w.writeStringField(1, "c");
+        try writeSeedFilter(&w, 2);
+        try w.writeVarintField(4, 10);
+        const ob = try w.beginNested(10, 2);
+        try w.writeStringField(1, "n");
+        try w.writeVarintField(2, 1);
+        const sf = try w.beginNested(3, 2);
+        try w.writeDoubleField(1, 1.5);
+        try w.endNested(sf);
+        try w.endNested(ob);
+        out[4] = w.written();
+    }
+    {
+        var w = proto.Writer.init(&bufs[5]);
+        try w.writeStringField(1, "c");
+        try w.writeStringField(3, "t");
+        try w.writeVarintFieldAlways(4, 2);
+        const params = try w.beginNested(5, 2);
+        const tp = try w.beginNested(1, 2);
+        try w.writeVarintField(1, 2);
+        try w.writeBoolField(2, true);
+        try w.writeBoolField(7, true);
+        try w.endNested(tp);
+        try w.endNested(params);
+        out[5] = w.written();
+    }
+    {
+        var w = proto.Writer.init(&bufs[6]);
+        try w.writeStringField(1, "c");
+        try writeSeedIds(&w, 3);
+        out[6] = w.written();
+    }
+    {
+        var w = proto.Writer.init(&bufs[7]);
+        try w.writeStringField(1, "c");
+        const entry = try w.beginNested(3, 2);
+        try w.writeStringField(1, "k");
+        const v = try w.beginNested(2, 2);
+        try w.writeStringField(3, "a");
+        try w.endNested(v);
+        try w.endNested(entry);
+        try writeSeedIds(&w, 5);
+        out[7] = w.written();
+    }
+    {
+        var w = proto.Writer.init(&bufs[8]);
+        const tq = try w.beginNested(4, 2);
+        try w.writeVarintFieldAlways(2, 1);
+        try w.writeVarintField(3, 2);
+        try w.endNested(tq);
+        out[8] = w.written();
+    }
+    return out;
+}
+
+test "fuzz: mutations of every decoder's valid seed stay safe" {
+    // Filters, prefetch stages, groups queries, creates, ordered scrolls,
+    // field indexes, deletes, set-payloads and quantization configs had no
+    // seed: random bytes almost never reach past their first field.
+    var bufs: [9][512]u8 = undefined;
+    const seeds = try writeSeeds(&bufs);
+    // Each seed decodes as what it was written for, or the mutations would
+    // start from a refusal and test nothing deeper.
+    try checkSeeds(seeds);
+    var prng = std.Random.DefaultPrng.init(0x5eed5);
+    const rnd = prng.random();
+    var mutated: [512]u8 = undefined;
+    for (seeds) |seed| {
+        fuzzProtoMessages(seed);
+        for (0..2000) |_| {
+            @memcpy(mutated[0..seed.len], seed);
+            const flips = 1 + rnd.uintLessThan(usize, 4);
+            for (0..flips) |_| mutated[rnd.uintLessThan(usize, seed.len)] = rnd.int(u8);
+            // Sometimes cut short as well, so truncated lengths are reached.
+            const len = if (rnd.boolean()) seed.len else rnd.uintLessThan(usize, seed.len + 1);
+            fuzzProtoMessages(mutated[0..len]);
+        }
+    }
+}
+
+fn checkSeeds(seeds: [9][]const u8) !void {
+    const msg = proto.messages;
+    const t = std.testing;
+    try t.expect(!(try msg.decodeFilter(seeds[0])).isEmpty());
+    var r = proto.Reader.init(seeds[1]);
+    const q = try msg.QueryPoints.decode(&r);
+    try t.expectEqual(@as(usize, 2), q.prefetch_len);
+    try t.expect((try (try q.prefetchStage(1)).filter()) != null);
+    r = proto.Reader.init(seeds[2]);
+    try t.expect((try (try msg.QueryPointGroups.decode(&r)).query.filter()) != null);
+    r = proto.Reader.init(seeds[3]);
+    const cc = try msg.CreateCollection.decode(&r);
+    try t.expect((try msg.decodeQuantizationConfig(cc.quantization_raw.?)).mode == .binary);
+    try t.expect((try msg.decodeQuantizationConfig(cc.vectorParams().?.quantization_raw.?)).mode == .scalar);
+    r = proto.Reader.init(seeds[4]);
+    const sp = try msg.ScrollPoints.decode(&r);
+    try t.expect(sp.order_by != null and (try sp.filter()) != null);
+    r = proto.Reader.init(seeds[5]);
+    try t.expect((try msg.CreateFieldIndexCollection.decode(&r)).text_params != null);
+    r = proto.Reader.init(seeds[6]);
+    try t.expect((try msg.DeletePoints.decode(&r)).ids_raw != null);
+    r = proto.Reader.init(seeds[7]);
+    try t.expect((try msg.SetPayloadPoints.decode(&r)).ids_raw != null);
+    try t.expect((try msg.decodeQuantizationConfig(seeds[8])).mode == .turbo);
 }
 
 // -------------------------------------------------------------------------

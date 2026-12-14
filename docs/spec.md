@@ -69,7 +69,7 @@ These are the non-obvious bits that make the difference between "bfb connects" a
 - **`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour it as "visible to subsequent reads", not as "fsynced".
 - **Errors.** bfb has `--retry` and `--ignore-errors`; do not rely on them. Return proper gRPC status codes in trailers, with `grpc-message` set, so failures are legible rather than showing up as timeouts.
 
-*As built* (`src/api/handlers.zig`, `src/proto/messages.zig`; each has an e2e test):
+*As built* (`src/api/`, `src/proto/`; each has an e2e test):
 
 - `QueryBatch` with `limit + offset > 4096` (`Workspace.max_limit`, the preallocated result heap) is `INVALID_ARGUMENT`, not a silent clamp; a response that would not fit the per-worker response buffer is `RESOURCE_EXHAUSTED` naming the remedy.
 - `Scroll` `limit` of 0 or above `u32` is `INVALID_ARGUMENT`; absent is 10 (Qdrant's default); the page is capped at 4096.
@@ -368,7 +368,7 @@ Fast-path requirements:
 ### 6.3 Threading and placement
 
 - One I/O thread per core in the I/O set, `SO_REUSEPORT` for connection-level distribution.
-- Query execution: fixed worker pool, one query per worker (no intra-query parallelism except for exact search, which splits the scan by range). A `QueryBatch` is one *request* but n queries: it is fanned out across the pool as sub-requests on the same queue and completed by whichever worker finishes last (`handlers.BatchJob`, findings 27); a batch of one, or one too large for the room its stream has, runs on the dequeuing worker.
+- Query execution: fixed worker pool, one query per worker (no intra-query parallelism except for exact search, which splits the scan by range). A `QueryBatch` is one *request* but n queries: it is fanned out across the pool as sub-requests on the same queue and completed by whichever worker finishes last (`batch.BatchJob`, findings 27); a batch of one, or one too large for the room its stream has, runs on the dequeuing worker.
 - Explicit CPU pinning for every thread, configurable, defaulting to a NUMA-local layout.
 - NUMA: phase 1 assumes single socket and *says so*. Phase 7 investigates per-node replication of the vector arena, worth measuring, since read-only replication trades memory for the elimination of cross-socket traffic, and vector search is the ideal candidate for it.
 - No allocation on the query path. Per-worker preallocated: visited set, candidate heap, result heap, rescore buffer, distance scratch.
@@ -506,7 +506,7 @@ Common requirements:
 - ≥8 independent accumulators for f32 (FMA latency 4, two ports → 8 in flight to saturate). Verify the compiler actually kept them in registers by reading the disassembly, this is exactly the kind of thing that silently regresses on a toolchain bump.
 - Explicit `@prefetch(ptr, .{ .rw = .read, .locality = 3, .cache = .data })` on neighbour vectors per §6.5, with the prefetch distance tuned per encoding.
 - Every kernel is benchmarked **hot (L1-resident) and cold (random over the full arena)**. The gap between those two numbers is the memory story of §5 made concrete; the hot number is the pure SIMD result.
-- Disassembly of each hot loop is checked into `docs/asm/` and diffed by `bench/isa/dump_asm.py --check` (a manual step; no CI or `scripts/check.py` step runs it). A silent change in vectorisation is a regression even if the wall-clock didn't move on the current host.
+- Disassembly of each hot loop is checked into `docs/asm/` and diffed by `bench/isa/dump_asm.py --check` (the `asm-current` gate step, in CI too). A silent change in vectorisation is a regression even if the wall-clock didn't move on the current host.
 
 #### 6.6.4 Frequency licensing, the trap
 
@@ -754,9 +754,9 @@ CI: metamorphic + T0 + T1 on a 100k slice per commit; full T0-T4 against the pin
 strawmann/
   build.zig, build.zig.zon
   src/
-    main.zig, root.zig, lock.zig, sysinfo.zig
+    main.zig, root.zig, lock.zig, sysinfo.zig, threads.zig, parallel.zig, wire.zig
     net/      epoll loop, native h2 + hpack, grpc framing, fuzzers (fuzz.zig)
-    proto/    hand-written codecs (wire.zig, messages.zig)
+    proto/    hand-written codecs (messages.zig, filter.zig, collection_config.zig; wire.zig sits in src/)
     api/      RPC handlers, request validation, status mapping, e2e tests
     core/     collection, ids, storage arenas (placements), persist, quantized store
     index/    hnsw build, hnsw search, brute force, visited, heaps
@@ -776,7 +776,7 @@ strawmann/
     src/datasets/       fbin/fvecs/parquet readers
     datasets/           datasets.json + datasets.py (fetch, verify, convert)
   scripts/    check.py (the gate), doctor.py
-  docs/asm/   checked-in disassembly of every hot loop, diffed by dump_asm.py --check (manual)
+  docs/asm/   checked-in disassembly of every hot loop, diffed by dump_asm.py --check (gate step asm-current)
   docs/       this spec, the cost model, results
 ```
 
@@ -840,7 +840,7 @@ Each milestone has an exit criterion that is a *measurement*, not a feature.
 | Measuring on a noisy or thermally throttled host | high | `bench/setup.py` gates every run; interleaved A/B; discard high-spread runs |
 | Zig version churn breaking builds mid-project | moderate | pin the toolchain; upgrade deliberately with a full re-baseline |
 | AVX-512 frequency licensing makes single-host ISA conclusions wrong | high on pre-Ice-Lake Intel, low on Zen 5 / Granite Rapids | never conclude from one machine (§7.5); log effective frequency on every run; report per-microarchitecture |
-| LLVM quietly splits 512-bit ops, or fails to contract FMA, or spills accumulators | moderate, and invisible without checking | disassembly checked into `docs/asm/` and diffed by `dump_asm.py --check` (manual, not in CI); `fp_arith_inst_retired.*_packed_single` counters confirm executed width; `llvm-mca` cross-check |
+| LLVM quietly splits 512-bit ops, or fails to contract FMA, or spills accumulators | moderate, and invisible without checking | disassembly checked into `docs/asm/` and diffed by `dump_asm.py --check` (gate step `asm-current`, in CI); `fp_arith_inst_retired.*_packed_single` counters confirm executed width; `llvm-mca` cross-check |
 | Reassociation under `.optimized` float mode changes scores enough to move recall | low but real | correctness harness compares against a strict-order reference with an explicit tolerance; recall measured per ISA build, not assumed constant across them |
 | Determinism requirement conflicts with the fastest parallel HNSW build | real, and discovered late is expensive | decided up front in §8.7: checksum-stable builds per (seed, thread count) as default, slow deterministic mode for conformance; priced into the M3 design. Outcome: the parallel build is not checksum-stable and the serial mode is not wired to a flag (decisions.md) |
 | Chasing bit-exactness with Qdrant and burning weeks on it | moderate, it is a seductive goal | §8.1 states plainly that it is impossible; ε is calibrated from measured cross-ISA variance (§8.4), including Qdrant's own |

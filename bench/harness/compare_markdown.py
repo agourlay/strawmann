@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from typing import NamedTuple
 
@@ -21,7 +22,7 @@ from compare_licence import (
     dataset_spec_of,
     engine_kind,
     env_mismatch,
-    floor_covers,
+    floor_refused,
     gate_of,
     licence,
     read_json,
@@ -29,7 +30,8 @@ from compare_licence import (
     stale_reasons,
     tier_passed,
 )
-from compare_row import RECALL_TOL, joined, purpose_of
+from compare_notes import Note
+from compare_row import RECALL_TOL, fmt_ratio, joined, purpose_of
 
 
 def scope_line(a_label: str, b_label: str) -> str:
@@ -83,8 +85,11 @@ def latency_cell(row: dict, which: str = "client") -> str:
 
 
 def fmt_us(v: float) -> str:
-    """A latency in microseconds, as ms from 1,000 µs and µs below: the one
-    format. Three copies differed on the thousands separator."""
+    """A latency in microseconds: s from one second, ms from 1,000 µs, µs
+    below. The one format: three copies differed on the thousands separator,
+    and without seconds a stalled row read "414,424.2 ms"."""
+    if v >= 1_000_000:
+        return f"{v / 1_000_000:,.2f} s"
     return f"{v / 1000:,.2f} ms" if v >= 1000 else f"{v:,.0f} µs"
 
 
@@ -105,7 +110,7 @@ def detail_rows(a_label: str, b_label: str, a: dict[str, dict], b: dict[str, dic
         lb = b[r.id].get("latency", {}) or {}
         yield {
             "id": r.id,
-            "a_qps": r.sa, "b_qps": r.sb, "ratio": r.ratio, "notes": r.note_text,
+            "a_qps": r.sa, "b_qps": r.sb, "ratio": r.ratio, "notes": r.notes,
             "a_lat": latency_cell(la), "b_lat": latency_cell(lb),
             "a_recall": recall_cell(r.rec_a), "b_recall": recall_cell(r.rec_b),
             "ef": a[r.id].get("ef"),
@@ -117,10 +122,6 @@ def detail_rows(a_label: str, b_label: str, a: dict[str, dict], b: dict[str, dic
 #: label, so a document that says strawmANN throughout had a column headed
 #: `strawmann`.
 DISPLAY = {"strawmann": "strawmANN", "qdrant": "Qdrant"}
-
-
-def display_name(label: str) -> str:
-    return DISPLAY.get(label.lower(), label)
 
 
 def prose_names(a_label: str, b_label: str) -> dict[str, str]:
@@ -135,10 +136,16 @@ def prose_names(a_label: str, b_label: str) -> dict[str, str]:
 
 
 def as_names(text: str, names: dict[str, str]) -> str:
-    """`text` with each label replaced by its prose name."""
+    """`text` with each label replaced by its prose name.
+
+    The one renaming routine (`report_page.renamed` calls it outside the
+    regions it keeps). A label is matched only as a whole token: never inside
+    a path (`bench/results/<label>`) or a longer id, where a plain replace
+    renamed `sm` inside `sm-sift`.
+    """
     for lab, name in names.items():
         if lab != name:
-            text = text.replace(lab, name)
+            text = re.sub(rf"(?<![\w/.-]){re.escape(lab)}(?![\w-])", name, text)
     return text
 
 
@@ -151,6 +158,7 @@ def environment_note(a_label: str, b_label: str,
     context. Markdown gets a sentence; the text table keeps the columns.
     """
     parts = []
+    names = prose_names(a_label, b_label)
     for lbl, rows in ((a_label, a), (b_label, b)):
         peak = max((r["load_start"] for r in rows.values()), default=0)
         dirty = [r["id"] for r in rows.values() if r.get("foreign")]
@@ -167,7 +175,7 @@ def environment_note(a_label: str, b_label: str,
         # runs 78 threads to strawmANN's 9 — its own threads, not someone
         # else's. Foreign load is measured separately and per row, by the
         # `/proc` sampler that excludes `_OURS`, and lands in `foreign`.
-        s = (f"**{display_name(lbl)}**: §7.1 gate {gate_of(lbl)}, peak system "
+        s = (f"**{names[lbl]}**: §7.1 gate {gate_of(lbl)}, peak system "
              f"load {peak}% per core (the one-minute load average over every "
              f"core; all processes, this engine included)"
              f"{span}")
@@ -262,7 +270,8 @@ def relevance_block(a_label: str, b_label: str) -> list[str]:
     if not rel:
         return []
     fmt = lambda x: "-" if x is None else f"{x:.4f}"
-    a_name, b_name = display_name(a_label), display_name(b_label)
+    names = prose_names(a_label, b_label)
+    a_name, b_name = names[a_label], names[b_label]
     lede = ("**Relevance against the corpus's judgements.** nDCG@10 and MRR@10 of each "
             "variant's results against the corpus's qrels: what BM25 itself is worth here. "
             "Reported beside recall@10 and not ratioed or gated, since engines that agree "
@@ -285,11 +294,9 @@ def storage_and_io(a_label: str, b_label: str,
     """What each engine stored and how much I/O it did, as lines.
 
     Separate from the throughput table rather than four more columns on it,
-    because it answers a different question and one of the two engines is
-    expected to score zero on half of it: strawmann holds everything in RAM and
-    the server never calls `persist`, so a table showing only queries per
-    second charges Qdrant for durability strawmann does not provide and reports
-    the difference as speed.
+    because it answers a different question: the two engines hold and write
+    very different amounts for the same collection, and a table showing only
+    queries per second reports what that buys and costs as speed.
 
     Counts are not ratioed across engines when they come from different
     interfaces. `/proc/<pid>/io` counts syscalls and cgroup `io.stat` counts
@@ -338,7 +345,8 @@ def storage_and_io(a_label: str, b_label: str,
                 ("syscall writes (all fds)", "syscall_writes", procstat.human_count)]
 
     if markdown:
-        out = [f"| | {display_name(a_label)} | {display_name(b_label)} |",
+        names = prose_names(a_label, b_label)
+        out = [f"| | {names[a_label]} | {names[b_label]} |",
                "|---|--:|--:|"]
         for name, key, fmt in disk:
             out.append(f"| {name} | {fmt(ta[key])} | {fmt(tb[key])} |")
@@ -482,8 +490,6 @@ def new_comparison_doc(dataset: str) -> str:
             f"{begin}\n{end}\n")
 
 
-
-
 class Markers(NamedTuple):
     """The comment pair a generated block sits between.
 
@@ -537,30 +543,33 @@ def unbanded_banner(a_label: str, b_label: str) -> list[str]:
     meta = read_noise_meta(a_label, b_label)
     if not meta.get("rsd"):
         return []
-    out = []
-    ds = dataset_spec_of(a_label, b_label).get("name")
-    floor_ds = meta.get("dataset")
-    if ds and floor_ds and ds != floor_ds:
-        out.append(f"NO NOISE FLOOR for {ds}: the measured spread on disk is "
-                   f"{floor_ds}'s, and run-to-run spread does not carry between corpora, "
-                   f"so no ratio below is banded. A ratio near 1.0 here has not been "
-                   f"shown to be a difference, nor shown not to be.")
-    # The same sentence about the other axis. Said separately because the fixes
-    # are different: another corpus needs a floor for this corpus, another
-    # engine needs `--reps N` (which folds each arm's own spread) or a floor
-    # measured on the engine that is missing.
-    covers = floor_covers(meta, a_label, b_label)
-    if covers is not True:
-        arms = meta.get("arms")
-        whose = (f"the measured spread on disk is {', '.join(arms)}'s alone" if arms
-                 else "the measured spread on disk does not record which engine it "
-                      "was measured on, and a floor is always one engine's: "
-                      "`measure_noise` reads one label's repetitions")
-        out.append(f"NO NOISE FLOOR for this pair: {whose}. Run-to-run spread does "
-                   f"not carry between engines, so no ratio below is banded. "
-                   f"Findings 38: on W3 this floor reads 0.46% while Qdrant's own "
-                   f"spread over twelve runs is 13.16%, 934 to 1,806 qps.")
-    return out
+    # One gate, `floor_refused`, as `parity_band` and the report page ask it;
+    # each reason has its own sentence because the fixes differ: another
+    # corpus needs a floor for this corpus, another environment a floor
+    # measured under this one, another engine `--reps N` (which folds each
+    # arm's own spread) or a floor measured on the engine that is missing.
+    match floor_refused(meta, a_label, b_label):
+        case "dataset":
+            ds = dataset_spec_of(a_label, b_label).get("name")
+            return [(f"NO NOISE FLOOR for {ds}: the measured spread on disk is "
+                     f"{meta.get('dataset')}'s, and run-to-run spread does not carry "
+                     f"between corpora, so no ratio below is banded. A ratio near 1.0 "
+                     f"here has not been shown to be a difference, nor shown not to be.")]
+        case "env":
+            return [("NO NOISE FLOOR for this pair: the measured spread on disk was "
+                     "measured under another environment hash (SMT, governor, "
+                     "isolation: findings 46), so no ratio below is banded.")]
+        case "engine":
+            arms = meta.get("arms")
+            whose = (f"the measured spread on disk is {', '.join(arms)}'s alone" if arms
+                     else "the measured spread on disk does not record which engine it "
+                          "was measured on, and a floor is always one engine's: "
+                          "`measure_noise` reads one label's repetitions")
+            return [(f"NO NOISE FLOOR for this pair: {whose}. Run-to-run spread does "
+                     f"not carry between engines, so no ratio below is banded. "
+                     f"Findings 38: on W3 this floor reads 0.46% while Qdrant's own "
+                     f"spread over twelve runs is 13.16%, 934 to 1,806 qps.")]
+    return []
 
 
 def engine_name(label: str) -> str:
@@ -641,7 +650,7 @@ def unsettled(anchor: dict) -> str:
     band = anchor.get("band")
     if band is None or not (band.low <= 1.0 <= band.high):
         return ""
-    return f" ({band.low:,.2f}x to {band.high:,.2f}x, not a measured lead)"
+    return f" ({fmt_ratio(band.low)} to {fmt_ratio(band.high)}, not a measured lead)"
 
 
 def anchor_tail(best: dict, top: dict, low: dict) -> str:
@@ -649,9 +658,9 @@ def anchor_tail(best: dict, top: dict, low: dict) -> str:
     false when the best *is* the top: sm/qd-hnm-perf-1109 read `best at recall
     0.9989, falling to 2.22x at 0.9989` and never named its low, 1.70x."""
     if best is top:
-        return (f", the top of the curve; lowest {low['ratio']:,.2f}x "
+        return (f", the top of the curve; lowest {fmt_ratio(low['ratio'])} "
                 f"at {low['recall']:.4f}{unsettled(low)}")
-    return f", falling to {top['ratio']:,.2f}x at {top['recall']:.4f}{unsettled(top)}"
+    return f", falling to {fmt_ratio(top['ratio'])} at {top['recall']:.4f}{unsettled(top)}"
 
 
 def matched_line(a_label: str, b_label: str) -> str | None:
@@ -687,7 +696,7 @@ def matched_line(a_label: str, b_label: str) -> str | None:
     # anchor, so "1.48x to 2.12x" and "narrowing to 1.48x" said the same thing
     # twice and neither said that the frontier falls where recall is tightest.
     return (f"at equal recall (§7.4's comparison, not equal ef): "
-            f"{best['ratio']:,.2f}x at recall {best['recall']:.4f}{unsettled(best)}"
+            f"{fmt_ratio(best['ratio'])} at recall {best['recall']:.4f}{unsettled(best)}"
             f"{anchor_tail(best, top, low)}, over {n} anchors")
 
 
@@ -738,19 +747,19 @@ def header_block(a_label: str, b_label: str,
     return "```\n" + "\n".join(lines) + "\n```"
 
 
-def md_note(notes: str) -> str:
-    """A row's bracketed notes as one markdown cell.
+def md_note(notes: list[Note]) -> str:
+    """A row's notes as one markdown cell, "; " between two of them.
 
-    Notes are bracketed and joined by a space. The brackets are dropped for
-    the table, so the boundary between two notes becomes "; " first, or
-    dbpedia 1110's W7 read "...is not a noise band one pass apart, ...".
+    Joined from the typed notes, not from their bracketed text: stripping
+    every bracket from that string took the brackets a note's own sentence
+    carried with them.
     """
-    return notes.replace("] [", "; ").replace("[", "").replace("]", "")
+    return "; ".join(n.text for n in notes)
 
 
 def full_block(a_label: str, b_label: str,
                a: dict[str, dict], b: dict[str, dict]) -> str:
-    """The full W0-W13 markdown table `docs/comparison-<dataset>.md` embeds.
+    """The full markdown table, every row, that `docs/comparison-<dataset>.md` embeds.
 
     The prose around it discusses runs that are now history (the W11 fix was
     measured at 7,260 qps, and that number stays in the narrative because it is

@@ -37,9 +37,7 @@ pub enum Scope {
     AnnSearch,
 }
 
-#[derive(
-    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub enum Tier {
     T0Wire,
     T1ExactValue,

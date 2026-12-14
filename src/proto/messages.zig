@@ -34,7 +34,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wire = @import("../wire.zig");
-const payload = @import("../core/payload.zig");
+// The two core files a filter decodes into, not the `payload` facade
+// (which brings the store, the field indexes and their locks with it).
+// `OrderValue` is in value.zig too.
+const value_mod = @import("../core/value.zig");
+const cfilter = @import("../core/filter.zig");
 const filter = @import("filter.zig");
 const Reader = wire.Reader;
 const Writer = wire.Writer;
@@ -448,7 +452,7 @@ pub const RepeatedField = struct {
 
     /// Pass over `n` entries by their length, without decoding them: reaching
     /// entry `i` costs `i` length reads rather than `i` decodes, which is
-    /// what keeps a fanned-out batch linear (`api.handlers` `BatchJob`).
+    /// what keeps a fanned-out batch linear (`api/batch.zig` `BatchJob`).
     pub fn skip(self: *RepeatedField, n: usize) DecodeError!void {
         var left = n;
         while (left > 0 and !self.r.atEnd()) {
@@ -522,15 +526,6 @@ pub const decodeFormula = filter.decodeFormula;
 pub const invalidJsonPath = filter.invalidJsonPath;
 const readTimestampBound = filter.readTimestampBound;
 
-/// `UpsertPoints { string collection_name = 1; bool wait = 2;
-///                 repeated PointStruct points = 3; WriteOrdering ordering = 4;
-///                 ShardKeySelector shard_key_selector = 5; }`
-///
-/// Points are **not** decoded eagerly into a list. `points_raw` is the
-/// remaining frame bytes and the handler iterates them, decoding each point
-/// straight into the arena, §6.2: "Upsert decode writes **directly into final
-/// storage**, the point's vector lands in `vectors.bin`'s mapped arena, not in
-/// an intermediate `Vec<f32>`."
 /// §12 phase 2: `ScrollPoints`.
 ///
 /// Field numbers verified against qdrant-client 1.19's generated `qdrant.rs`
@@ -601,7 +596,7 @@ pub const ScrollPoints = struct {
     }
 
     /// As `QueryPoints.filter`.
-    pub fn filter(self: ScrollPoints) DecodeError!?payload.Filter {
+    pub fn filter(self: ScrollPoints) DecodeError!?cfilter.Filter {
         const raw = self.filter_raw orelse return null;
         if (raw.len == 0) return null;
         const f = try decodeFilter(raw);
@@ -609,7 +604,6 @@ pub const ScrollPoints = struct {
     }
 };
 
-/// §12 phase 2: `ScrollResponse{next_page_offset=1, result=2, time=3}`.
 /// `OrderBy { string key = 1; optional Direction direction = 2; optional
 /// StartFrom start_from = 3; }`, `enum Direction { Asc = 0; Desc = 1; }` and
 /// `StartFrom { oneof value { double float = 1; int64 integer = 2;
@@ -622,7 +616,7 @@ pub const ScrollPoints = struct {
 pub const OrderBy = struct {
     key: []const u8 = &.{},
     desc: bool = false,
-    start: ?payload.OrderValue = null,
+    start: ?value_mod.OrderValue = null,
 
     pub fn decode(r: *Reader) DecodeError!OrderBy {
         var out: OrderBy = .{};
@@ -640,7 +634,7 @@ pub const OrderBy = struct {
                             2 => out.start = .{ .int = @bitCast(try sub.varint()) },
                             3 => out.start = .{ .int = micros(try readTimestampBound(&sub, st.wire_type)) },
                             4 => {
-                                const at = payload.parseDatetime(try sub.bytes()) orelse
+                                const at = value_mod.parseDatetime(try sub.bytes()) orelse
                                     return invalidArgument("Malformed datetime");
                                 out.start = .{ .int = micros(at) };
                             },
@@ -654,14 +648,14 @@ pub const OrderBy = struct {
         return out;
     }
 
-    fn micros(at: payload.Instant) i64 {
+    fn micros(at: value_mod.Instant) i64 {
         return at.secs *% 1_000_000 +% at.micros;
     }
 };
 
 /// `OrderValue { oneof variant { int64 int = 1; double float = 2; } }` as
 /// field `field`. Always written, zero included: it is a oneof.
-pub fn writeOrderValue(w: *Writer, field: u32, v: payload.OrderValue) Writer.Error!void {
+pub fn writeOrderValue(w: *Writer, field: u32, v: value_mod.OrderValue) Writer.Error!void {
     const n = try w.beginNested(field, 1);
     switch (v) {
         .int => |x| try w.writeVarintFieldAlways(1, @bitCast(x)),
@@ -677,6 +671,8 @@ pub fn writeOrderValue(w: *Writer, field: u32, v: payload.OrderValue) Writer.Err
 /// ten-byte varint.
 pub const order_value_max = 2 + 11;
 
+/// One row of `ScrollResponse{next_page_offset=1, result=2, time=3}`, §12
+/// phase 2.
 pub const RetrievedPoint = struct {
     id: PointId,
     /// The point's framed payload blob (`payload.Store.get`), re-tagged as
@@ -684,7 +680,7 @@ pub const RetrievedPoint = struct {
     payload: []const u8 = &.{},
     /// `optional OrderValue order_value = 6`: the value an `order_by` page
     /// ordered the point by.
-    order_value: ?payload.OrderValue = null,
+    order_value: ?value_mod.OrderValue = null,
 
     pub fn encode(self: RetrievedPoint, w: *Writer) Writer.Error!void {
         const n = try w.beginNested(1, 2);
@@ -698,7 +694,7 @@ pub const RetrievedPoint = struct {
 /// Write a stored blob's entries as the map field `field`: one
 /// length-delimited entry per stored entry, bytes as they arrived.
 pub fn writePayloadEntries(w: *Writer, field: u32, blob: []const u8) Writer.Error!void {
-    var it = payload.BlobIterator.init(blob);
+    var it = value_mod.BlobIterator.init(blob);
     while (it.next()) |entry| {
         try w.tag(field, .length_delimited);
         try w.varint(entry.len);
@@ -712,6 +708,15 @@ pub fn payloadEncodedBound(blob: []const u8) usize {
     return 2 * blob.len;
 }
 
+/// `UpsertPoints { string collection_name = 1; bool wait = 2;
+///                 repeated PointStruct points = 3; WriteOrdering ordering = 4;
+///                 ShardKeySelector shard_key_selector = 5; }`
+///
+/// Points are **not** decoded eagerly into a list. `points_raw` is the
+/// remaining frame bytes and the handler iterates them, decoding each point
+/// straight into the arena, §6.2: "Upsert decode writes **directly into final
+/// storage**, the point's vector lands in `vectors.bin`'s mapped arena, not in
+/// an intermediate `Vec<f32>`."
 pub const UpsertPoints = struct {
     collection_name: []const u8 = &.{},
     /// §2: "**`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour
@@ -1207,7 +1212,7 @@ pub const QueryPoints = struct {
 
     /// The query's filter, or null for none. An empty `Filter{}` is no
     /// filter, as Qdrant reads it, and so is one whose clauses are all empty.
-    pub fn filter(self: QueryPoints) DecodeError!?payload.Filter {
+    pub fn filter(self: QueryPoints) DecodeError!?cfilter.Filter {
         const raw = self.filter_raw orelse return null;
         if (raw.len == 0) return null;
         const f = try decodeFilter(raw);
@@ -1660,7 +1665,7 @@ pub const ScoredPoint = struct {
     /// As `RetrievedPoint.payload`; `with_payload` fills it.
     payload: []const u8 = &.{},
     /// `optional OrderValue order_value = 8`, an `order_by` query's.
-    order_value: ?payload.OrderValue = null,
+    order_value: ?value_mod.OrderValue = null,
 
     pub fn encode(self: ScoredPoint, w: *Writer) Writer.Error!void {
         // `maxEncodedSize` is a *promise* the batch sizer in `api/search.zig`
@@ -1765,3 +1770,5 @@ pub const VectorParams = collection_config.VectorParams;
 pub const SparseVectorEntry = collection_config.SparseVectorEntry;
 pub const HnswConfigDiff = collection_config.HnswConfigDiff;
 pub const CreateCollection = collection_config.CreateCollection;
+pub const QuantSpec = collection_config.QuantSpec;
+pub const decodeQuantizationConfig = collection_config.decodeQuantizationConfig;

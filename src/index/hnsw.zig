@@ -16,33 +16,10 @@
 //! address, which means the neighbour ids arrive in one or two cache lines and
 //! the vector prefetches can be issued immediately.
 //!
-//! ## Build
+//! ## Build and determinism
 //!
-//! §6.5: "Bulk, post-ingest, all cores. Triggered when a collection transitions
-//! out of the ingest phase (status `Yellow` → build → `Green`, which is exactly
-//! what bfb's poll loop wants)." §2 explains why this is legitimate rather than
-//! a shortcut: bfb polls `collection_info` and waits for Green, so there is no
-//! requirement to index concurrently with ingest.
-//!
-//! ## Determinism
-//!
-//! §8.7 is the hard constraint on the build:
-//!
-//!   "**Reproducible graph builds.** This is the hard one: a lock-based
-//!    parallel build with neighbour lists mutated in arrival order produces a
-//!    thread-count-dependent graph. Options, in preference order: (a)
-//!    deterministic build order with parallelism only inside each insertion's
-//!    candidate search, (b) accept nondeterminism but checksum the resulting
-//!    graph and require the checksum to be stable for a given (seed, thread
-//!    count, dataset), (c) a slow deterministic build mode used only for
-//!    conformance. Pick (b) as the default with (c) available."
-//!
-//! Both (b) and (c) are implemented. `buildSerial` is (c): insertion in
-//! ascending offset order, single-threaded, bit-reproducible for a given seed
-//! regardless of anything else. `buildParallel` is (b): work is partitioned by
-//! node and neighbour lists are mutated under per-node locks, so the graph
-//! depends on thread count, and `checksum` exists precisely so that dependence
-//! can be asserted stable rather than hoped for.
+//! `build.zig` has both: the bulk post-ingest build, and §8.7's two modes
+//! (`buildSerial`, bit-reproducible, and `buildParallel`, checksum-stable).
 
 const std = @import("std");
 const heap = @import("../heap.zig");
@@ -60,13 +37,11 @@ pub const Graph = graph.Graph;
 pub const assignLevel = graph.assignLevel;
 pub const assignLevelKey = graph.assignLevelKey;
 pub const level_cap = graph.level_cap;
-pub const ScoreFn = graph_walk.ScoreFn;
+const ScoreFn = graph_walk.ScoreFn;
 pub const PrefetchFn = graph_walk.PrefetchFn;
 pub const Scorer = graph_walk.Scorer;
 pub const Walk = graph_walk.Walk;
 pub const selectNeighboursHeuristic = select.selectNeighboursHeuristic;
-pub const selectNeighbours = select.selectNeighbours;
-pub const keep_pruned_default = select.keep_pruned_default;
 
 /// The query path's scorer adapter for `Walk`: a prepared query, filtered and
 /// two-hop walks, and the reader's `bound`.
@@ -172,8 +147,6 @@ pub const Index = struct {
         out.reset(ef);
         self.walk(scratch).searchLayer(scratch.frontier, entries, level, out, filter);
     }
-
-    pub const bridge_width = graph_walk.bridge_width;
 
     pub const Filter = graph_walk.Filter;
 
@@ -458,6 +431,39 @@ test "searchFrom starts where it is told and ignores the entry point" {
     out = heap.TopK.init(&buf, 1);
     idx.searchFrom(2, 4, &scratch, &out);
     try testing.expectEqual(@as(u32, 3), out.finish()[0].id);
+}
+
+test "an entry point past the reader's bound is walked through, not returned" {
+    // A live insert promotes the entry point before it publishes the count
+    // (`build.insertLive`): a reader whose snapshot is 3 starts on node 3,
+    // which its tail scan also returns. Node 3 is the best, linked to 2.
+    const Ctx = struct {
+        pub fn score(_: *const anyopaque, node: u32) f32 {
+            return @floatFromInt(node);
+        }
+    };
+    var g = try Graph.init(testing.allocator, Params.fromM(4, 8, 1), 4);
+    defer g.deinit();
+    g.count = 4;
+    g.entry_point = 3;
+    g.level0Slice(0)[0] = 1;
+    g.level0Slice(1)[0] = 0;
+    g.level0Slice(1)[1] = 2;
+    g.level0Slice(2)[0] = 1;
+    g.level0Slice(2)[1] = 3;
+    g.level0Slice(3)[0] = 2;
+
+    const ctx: u8 = 0;
+    const idx = Index{ .graph = &g, .scorer = .{ .ctx = @ptrCast(&ctx), .call = Ctx.score }, .bound = 3 };
+    var scratch = try Index.Scratch.init(testing.allocator, 4, 8);
+    defer scratch.deinit(testing.allocator);
+    var buf: [4]Candidate = undefined;
+    var out = heap.TopK.init(&buf, 4);
+    idx.search(4, &scratch, &out);
+    const got = out.finish();
+    try testing.expectEqual(@as(usize, 3), got.len);
+    for (got) |c| try testing.expect(c.id < 3);
+    try testing.expectEqual(@as(u32, 2), got[0].id);
 }
 
 test {

@@ -80,7 +80,6 @@ def storage_rows_table(runs: list[Run]) -> str:
             f'<tbody>{"".join(body)}</tbody></table></div>')
 
 
-
 def _cell(row: dict, key: str, scale: float = 1.0, unit: str = "",
           digits: int = 0) -> tuple[str, bool]:
     """One scheduler cell, and whether the row had the figure at all.
@@ -92,7 +91,6 @@ def _cell(row: dict, key: str, scale: float = 1.0, unit: str = "",
     if v is None:
         return "-", False
     return f"{v * scale:,.{digits}f}{unit}", True
-
 
 
 def _faults_cell(row: dict) -> tuple[str, bool]:
@@ -108,7 +106,6 @@ def _faults_cell(row: dict) -> tuple[str, bool]:
         return "-", False
     fmt = lambda v: "?" if v is None else f"{v:,.0f}"
     return f"{fmt(minor)} / {fmt(major)}", True
-
 
 
 def _switches_cell(row: dict) -> tuple[str, bool]:
@@ -136,7 +133,6 @@ def _switches_cell(row: dict) -> tuple[str, bool]:
     return f"{fmt(vol)} / {fmt(invol)}", True
 
 
-
 def _threads_cell(row: dict) -> tuple[str, bool]:
     """Live threads at the end of the row, and how much of it they account for.
 
@@ -157,12 +153,13 @@ def _threads_cell(row: dict) -> tuple[str, bool]:
             # Threads retired mid-row, but the sampler banked their counters,
             # so the columns are complete: a red 0% beside a printed run-queue
             # figure read as a contradiction (Qdrant's W15 on 1014).
-            text += (f' <span title="threads exited mid-row; the sampler banked their '
-                     f'counters, so the columns are complete">{cov:.0%} (banked)</span>')
+            # Said in the cell, not only on hover, and without the
+            # sampler's word for it ("banked").
+            text += f' <span>{cov:.0%} (exited threads counted)</span>'
+
         else:
             text += f' <span class="warn">{cov:.0%}</span>'
     return text, True
-
 
 
 def scheduler_rows_table(runs: list[Run]) -> str:
@@ -207,7 +204,6 @@ def scheduler_rows_table(runs: list[Run]) -> str:
                                  "migrations", "faults min/maj", "threads"], cells, _by_id)
 
 
-
 def _psi_pair_cell(row: dict, prefix: str) -> tuple[str, bool]:
     """One resource's `some` and `full` stall seconds, together.
 
@@ -228,7 +224,6 @@ def _psi_pair_cell(row: dict, prefix: str) -> tuple[str, bool]:
         return "-", False
     fmt = lambda v: "?" if v is None else f"{v * 1000:,.0f}"
     return f"{fmt(some)} / {fmt(full)} ms", True
-
 
 
 def psi_scopes(runs: list[Run]) -> dict[str, str]:
@@ -258,7 +253,6 @@ def psi_scopes(runs: list[Run]) -> dict[str, str]:
     return out
 
 
-
 def _engine_grouped(runs: list[Run], cols: list[str], body: list[str],
                     first: str = "workload") -> str:
     """A per-row table whose columns repeat once per engine, headed that way:
@@ -278,7 +272,6 @@ def _engine_grouped(runs: list[Run], cols: list[str], body: list[str],
                            for _ in runs for i, c in enumerate(cols)) + "</tr>"
     return (f'<div class="tablewrap"><table class="grouped"><thead>{top}{sub}</thead>'
             f'<tbody>{"".join(body)}</tbody></table></div>')
-
 
 
 def stalls_rows_table(runs: list[Run]) -> str:
@@ -313,7 +306,6 @@ def stalls_rows_table(runs: list[Run]) -> str:
                                  "io some/full", "memory some/full"], cells)
 
 
-
 def perf_arms(runs: list[Run]) -> dict[str, str]:
     """Which hardware-counter set each run was actually measured with.
 
@@ -343,7 +335,6 @@ def perf_arms(runs: list[Run]) -> dict[str, str]:
     return out
 
 
-
 def perf_refusals(runs: list[Run]) -> list[str]:
     """Arms that were asked for counters and produced none, with the reason.
 
@@ -363,14 +354,12 @@ def perf_refusals(runs: list[Run]) -> list[str]:
     return out
 
 
-
 def _perf_cell(row: dict, key: str, digits: int = 2, unit: str = "") -> tuple[str, bool]:
     """One derived hardware figure, from `perfstat.derive`."""
     v = perfstat.derive(row).get(key)
     if v is None:
         return "-", False
     return f"{v:,.{digits}f}{unit}", True
-
 
 
 def _per_query_cell(row: dict, key: str, digits: int = 0,
@@ -394,7 +383,6 @@ def _per_query_cell(row: dict, key: str, digits: int = 0,
     return f"{v * scale:,.{digits}f}{unit}", True
 
 
-
 def _freq_cell(row: dict) -> tuple[str, bool]:
     """Effective frequency, and the ratio to nominal that §7.5 is defined on.
 
@@ -412,7 +400,6 @@ def _freq_cell(row: dict) -> tuple[str, bool]:
     if ghz is None:
         return f'{ratio:.3f}<span class="sub">x nominal</span>', True
     return f'{ghz:,.2f}<span class="sub">{ratio:.3f}x nominal</span>', True
-
 
 
 def hardware_rows_table(runs: list[Run]) -> str:
@@ -467,7 +454,6 @@ def hardware_rows_table(runs: list[Run]) -> str:
     return table + note
 
 
-
 def _c2c_fills(row: dict) -> float | None:
     """Demand fills served from another core's cache, however far away.
 
@@ -484,7 +470,6 @@ def _c2c_fills(row: dict) -> float | None:
                                   "perf_fills_far_cache")]
     got = [v for v in parts if v is not None]
     return sum(got) if got else None
-
 
 
 def sharing_rows_table(runs: list[Run]) -> str:
@@ -512,7 +497,6 @@ def sharing_rows_table(runs: list[Run]) -> str:
 
     return _counter_table(runs, ["cache-to-cache fills/query", "of all fills"], cells,
                           _by_id)
-
 
 
 def perf_crosscheck(runs: list[Run]) -> list[str]:

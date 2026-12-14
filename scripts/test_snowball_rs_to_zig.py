@@ -8,7 +8,10 @@ pin the translation's own rules and its refusals, offline.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -78,7 +81,21 @@ class TranslateTests(unittest.TestCase):
         with self.assertRaisesRegex(s.Untranslatable, "ends inside"):
             s.translate(FN[:3], "english.rs")
 
+    def test_a_malformed_context_field_is_refused_with_its_place(self):
+        bad = [*STEM[:2], "        b_Y_found false,", *STEM[3:]]
+        with self.assertRaisesRegex(s.Untranslatable, r"english\.rs:3: a context field"):
+            s.translate(bad, "english.rs")
+
     def test_main_reports_a_refusal_and_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "english.rs"
+            src.write_text("\n".join([*FN[:2], "    env.do_something_new();", *FN[2:]]))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(s.main(["snowball_rs_to_zig.py", str(src)]), 1)
+        self.assertIn("english.rs:3: no rule for", err.getvalue())
+
+    def test_main_without_a_source_prints_usage_and_exits_2(self):
         self.assertEqual(s.main(["snowball_rs_to_zig.py"]), 2)
 
 

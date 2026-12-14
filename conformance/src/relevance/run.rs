@@ -3,7 +3,7 @@
 
 use crate::common::{read_vectors, resolve_metric, write_json};
 use crate::engine::{self, Filters, SearchOpts};
-use crate::{dataset_tests, datasets, differ, oracle, relevance};
+use crate::{dataset_tests, datasets, oracle, relevance};
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 
@@ -449,7 +449,7 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
     // dot, euclid and manhattan scale with vector magnitude. Passing the
     // bare f64 through made it absolute for all four, so on euclid the
     // tie clause never fired.
-    let (eps, eps_source) = differ::tolerance::resolve_epsilon(m, b.dim, r.epsilon);
+    let (eps, eps_source) = crate::score::tolerance::resolve_epsilon(m, b.dim, r.epsilon);
     eprintln!("tie tolerance: {}", eps_source.line(&eps));
     // §4.3's tie clause judged on the oracle's own fp64 score of each
     // returned point, not on the score the engine reported for it.

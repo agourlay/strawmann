@@ -20,7 +20,7 @@ pub const PredicateState = struct {
 };
 
 /// The request's predicate ANDed with a group query's round filter
-/// (`core.groups.Run.admits`), which `Workspace.group_gate` holds while a
+/// (`core.groups.Run.admits`), which `PredicateState.gated` holds while a
 /// `QueryGroups` runs.
 const GatedCtx = struct {
     inner: ?index.hnsw.Index.Filter,

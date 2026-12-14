@@ -223,7 +223,7 @@ pub fn writeResponseHeaders(out: *h2.OutBuf, stream_id: u31) !void {
 /// END_STREAM lives here, not on the DATA frame, that is what makes it a
 /// trailer rather than a second header block.
 pub fn writeTrailers(out: *h2.OutBuf, stream_id: u31, status: Status, message: []const u8) !void {
-    var hb: [512]u8 = undefined;
+    var hb: [max_message + 256]u8 = undefined;
     const n = try writeStatus(&hb, status, message);
     try out.frame(.headers, h2.Flags.end_headers | h2.Flags.end_stream, stream_id, hb[0..n]);
 }
@@ -238,8 +238,8 @@ fn writeStatus(hb: []u8, status: Status, message: []const u8) !usize {
         // ASCII identifiers and short English phrases, so the encoder below
         // only has to handle the characters that actually appear; anything
         // outside the safe set is escaped rather than passed through.
-        var enc: [256]u8 = undefined;
-        const encoded = percentEncode(&enc, message);
+        var enc: [max_message]u8 = undefined;
+        const encoded = encodeMessage(&enc, message);
         n += try hpack.Encoder.writeHeader(hb[n..], "grpc-message", encoded);
     }
     return n;
@@ -252,7 +252,7 @@ fn writeStatus(hb: []u8, status: Status, message: []const u8) !usize {
 /// would be wrong and tonic would surface it as a transport failure instead of
 /// the gRPC error we meant.
 pub fn writeError(out: *h2.OutBuf, stream_id: u31, status: Status, message: []const u8) !void {
-    var hb: [512]u8 = undefined;
+    var hb: [max_message + 256]u8 = undefined;
     var n: usize = 0;
     n += try hpack.Encoder.writeHeader(hb[n..], ":status", "200");
     n += try hpack.Encoder.writeHeader(hb[n..], "content-type", "application/grpc");
@@ -302,11 +302,45 @@ pub fn percentDecode(out: []u8, s: []const u8) []const u8 {
     return out[0..n];
 }
 
+/// The most encoded bytes a `grpc-message` carries. Qdrant's refusals run
+/// long (an `order_by` key's is some 250 bytes before the key), and the
+/// header block, under a frame header, stays inside `OutBuf.reserve`.
+pub const max_message = 512;
+
+/// The bytes `percentEncode` writes for `s` given room for all of them.
+fn encodedLen(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |c| n += if (c >= 0x20 and c <= 0x7e and c != '%') 1 else 3;
+    return n;
+}
+
+/// `message` percent-encoded into `out`: whole when it fits, otherwise cut
+/// after the last whole UTF-8 character that leaves room for `...`, so the
+/// reader can tell the text was cut and never sees half a character.
+fn encodeMessage(out: []u8, message: []const u8) []const u8 {
+    if (encodedLen(message) <= out.len) return percentEncode(out, message);
+    const ellipsis = "...";
+    std.debug.assert(out.len >= ellipsis.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < message.len) {
+        const len = std.unicode.utf8ByteSequenceLength(message[i]) catch 1;
+        const end = @min(i + len, message.len);
+        const w = encodedLen(message[i..end]);
+        if (n + w + ellipsis.len > out.len) break;
+        n += w;
+        i = end;
+    }
+    const enc = percentEncode(out, message[0..i]);
+    @memcpy(out[enc.len..][0..ellipsis.len], ellipsis);
+    return out[0 .. enc.len + ellipsis.len];
+}
+
 /// Percent-encode per the gRPC `Status-Message` rule: bytes outside
 /// `0x20..0x7E` minus `%` are escaped as `%XX`.
 ///
-/// The output is truncated to `out.len` (256 bytes from `writeError`, which
-/// bounds the trailers-only frame). Truncation is deliberate and always falls
+/// The output is truncated to `out.len` (`encodeMessage` only asks for what
+/// fits, and cuts on a character with an ellipsis). Truncation is deliberate and always falls
 /// on an escape boundary: an escape is written only when all three bytes fit,
 /// so the client never sees a dangling `%C` and `percentDecode` never has to
 /// guess. A message with many non-ASCII bytes therefore loses its tail, which
@@ -500,7 +534,7 @@ test "grpc-message percent-encodes unsafe bytes" {
 
 test "a truncated grpc-message never ends in a partial escape" {
     // A message of section signs (two non-ASCII bytes each, six encoded
-    // bytes) overflows the 256-byte grpc-message budget. The cut must fall
+    // bytes) overflows a grpc-message budget. The cut must fall
     // between escapes, whatever the buffer size, or a conformant client
     // decoding the header sees a malformed `%XX`.
     const msg = std.mem.asBytes(&@as([100][2]u8, @splat("§".*)));
@@ -526,6 +560,26 @@ test "a truncated grpc-message never ends in a partial escape" {
     // nothing after it is written, so the output is a prefix of the encoding.
     var small: [5]u8 = undefined;
     try testing.expectEqualStrings("a%C2", percentEncode(&small, "a§b"));
+}
+
+test "a long grpc-message is cut on a character, with an ellipsis" {
+    // It was cut at 256 encoded bytes: Qdrant's order_by refusal lost its
+    // tail for any key over about 54 characters.
+    const order_by = "No range index for `order_by` key: `" ++ &@as([120]u8, @splat('k')) ++ "`. Please create one to use `order_by`. Check https://qdrant.tech/documentation/concepts/indexing/#payload-index to see which payload schemas support Range conditions";
+    var buf: [max_message]u8 = undefined;
+    try testing.expectEqualStrings(order_by, encodeMessage(&buf, order_by));
+
+    // Past the limit: a whole number of characters, then `...`.
+    const long = "a" ++ std.mem.asBytes(&@as([300][2]u8, @splat("§".*)));
+    const enc = encodeMessage(&buf, long);
+    try testing.expect(enc.len <= max_message);
+    try testing.expect(std.mem.endsWith(u8, enc, "..."));
+    var dec: [max_message]u8 = undefined;
+    const d = percentDecode(&dec, enc[0 .. enc.len - 3]);
+    try testing.expect(std.unicode.utf8ValidateSlice(d));
+    try testing.expect(std.mem.startsWith(u8, long, d));
+    // Nothing more would have fit: another `§` is six encoded bytes.
+    try testing.expect(enc.len + 6 > max_message);
 }
 
 test "every status code has distinct text matching its number" {

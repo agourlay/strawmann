@@ -7,7 +7,7 @@ use crate::report::{connect_both, text_row_json, text_tier_line};
 use crate::{engine, relevance, text};
 use std::path::{Path, PathBuf};
 use text::text_licenses;
-/// One line of the text conformance row.
+// `TextTier` is one line of the text conformance row.
 use text::{Outcome as TextOutcome, TierOutcome as TextTier};
 
 /// The corpus, the queries and the BM25 settings every text command takes.
@@ -209,8 +209,6 @@ fn check_bm25_params(k1: f64, b: f64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The parity filter of a text collection: `parity == value`
-/// (`engine::TEXT_PARITY_KEY`).
 /// A collection `--skip-upload` may score against the whole corpus's truth:
 /// one holding every document. A previous `text-differ` ends with "M delete
 /// then compare", which leaves a tenth of the points gone, and a second run
@@ -224,6 +222,8 @@ fn check_reusable(label: &str, held: u64, docs: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The parity filter of a text collection: `parity == value`
+/// (`engine::TEXT_PARITY_KEY`).
 fn parity_filter(value: &str) -> qdrant_client::qdrant::Filter {
     qdrant_client::qdrant::Filter::must([qdrant_client::qdrant::Condition::matches(
         engine::TEXT_PARITY_KEY,
@@ -612,7 +612,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
     }
     tiers.push(TextTier {
         tier: "T0 refusal statuses",
-        engine: "both".into(),
+        engine: text::TierEngine::Both,
         outcome: TextOutcome::of(statuses[0] == statuses[1] && statuses[0].0 != 0 && statuses[0].1 != 0),
         detail: format!(
             "no `using`: strawmann {} qdrant {}; field without a text index: strawmann {} qdrant {}",
@@ -629,12 +629,13 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
             .await?;
         let (max_rel, rank, nm) =
             text_tiers(&index, &queries, &truth.hits, &got, a.text.k1, a.text.b, &a);
-        if eng.kind().await? == engine::EngineKind::Strawmann {
+        let side = text::TierEngine::from(eng.kind().await?);
+        if side == text::TierEngine::Strawmann {
             strawmann_max_rel = max_rel;
         }
         tiers.push(TextTier {
             tier: "T1 score value",
-            engine: eng.label.clone(),
+            engine: side,
             outcome: TextOutcome::of(max_rel <= a.value_epsilon && nm == 0),
             detail: format!(
                 "max relative |Δscore| {max_rel:.3e} (ε {:.0e}); {nm} points hold no query term",
@@ -643,7 +644,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         });
         tiers.push(TextTier {
             tier: "T2 tie-aware rank",
-            engine: eng.label.clone(),
+            engine: side,
             outcome: TextOutcome::of(rank == 0),
             detail: format!(
                 "{rank} of {} queries outside the truth's score sequence",
@@ -679,6 +680,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
     let b0 = oracle(2.0, 0.0, None);
     let k0 = oracle(0.0, a.text.b, None);
     for eng in &engines {
+        let side = text::TierEngine::from(eng.kind().await?);
         let lim = a.limit as u64;
         let runs = [
             (
@@ -718,7 +720,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
             let (max_rel, rank, nm) = text_tiers(&index, &mq, want, &got, kk, bb, &a);
             tiers.push(TextTier {
                 tier: name,
-                engine: eng.label.clone(),
+                engine: side,
                 outcome: TextOutcome::of(max_rel <= a.value_epsilon && rank == 0 && nm == 0),
                 detail: format!(
                     "{rank} of {} queries off, max relative |Δscore| {max_rel:.3e}",
@@ -750,10 +752,11 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         let (max_rel, rank, nm) =
             text_tiers(&after, &mq, &after_truth, &got, a.text.k1, a.text.b, &a);
         let pass = max_rel <= a.value_epsilon && rank == 0 && nm == 0;
-        let reported = eng.kind().await? == engine::EngineKind::Qdrant;
+        let side = text::TierEngine::from(eng.kind().await?);
+        let reported = side == text::TierEngine::Qdrant;
         tiers.push(TextTier {
             tier: "M delete then compare",
-            engine: eng.label.clone(),
+            engine: side,
             outcome: if reported {
                 TextOutcome::Reported
             } else {

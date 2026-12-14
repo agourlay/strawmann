@@ -510,4 +510,44 @@ mod tests {
         assert_eq!(oracle::Metric::parse("l1"), Some(oracle::Metric::Manhattan));
         assert_eq!(oracle::Metric::parse("Euclid"), None);
     }
+
+    #[test]
+    fn a_command_with_no_truth_or_descriptor_requires_metric() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["conformance"].iter().chain(args));
+        let without = [
+            &["dump-scores", "--base", "b", "--queries", "q", "--out", "o"][..],
+            &["calibrate", "--dim", "8", "--out", "o"],
+            &["dataset-truth-check", "--dataset-dir", "d"],
+            &[
+                "filtered-truth",
+                "--collection",
+                "c",
+                "--values",
+                "x",
+                "--base",
+                "b",
+                "--queries",
+                "q",
+                "--out",
+                "o",
+            ],
+        ];
+        for args in without {
+            let e = parse(args)
+                .err()
+                .expect("parsed without --metric")
+                .to_string();
+            assert!(e.contains("--metric"), "{args:?}: {e}");
+            let with: Vec<&str> = args.iter().copied().chain(["--metric", "dot"]).collect();
+            assert!(parse(&with).is_ok(), "{with:?}");
+        }
+        // `oracle` may take it from `--dataset`'s descriptor instead, at run time.
+        let Command::Oracle(o) = parse(&["oracle", "--base", "b", "--queries", "q", "--out", "o"])
+            .unwrap()
+            .command
+        else {
+            panic!("parsed as another command")
+        };
+        assert_eq!(o.metric, None);
+    }
 }

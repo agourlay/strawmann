@@ -179,12 +179,11 @@ def latency_table(runs: list[Run], which: str = "client") -> str:
         # `workloads.LoadMode`, not the strings it spells. The enum has existed
         # since the field did and this was the one consumer still comparing
         # literals, so a rename there would have left these silently matching
-        # nothing and every pill blank.
-        pill = ('<span class="pill">closed loop</span>'
-                if mode == workloads.LoadMode.closed_loop
-                else '<span class="pill ok">open loop</span>'
-                if mode == workloads.LoadMode.open_loop
-                else "")
+        # nothing and every pill blank. Only the exception is marked: a
+        # `closed loop` pill on every other row said it forty times, and the
+        # lede says it once.
+        pill = ('<span class="pill ok">open loop</span>'
+                if mode == workloads.LoadMode.open_loop else "")
         # A client p50 far above the server's means the row is measuring the
         # load generator. Only flagged on the *open-loop* rows: a closed loop
         # is supposed to queue, that is what `-p 64` asks for, and W4's 8x gap

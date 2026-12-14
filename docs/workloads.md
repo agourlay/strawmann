@@ -452,7 +452,7 @@ picks it by the filter's estimated cardinality against `full_scan_threshold`
 (`read_view/dispatch.rs`, verified in source; `decisions.md`): below it,
 `search_vectors_plain` scores the matching points; above it, the graph is
 traversed under the filter. strawmANN compares the two costs directly from the
-exact count its index gives (`handlers.filteredPlan`): it scans the matching
+exact count its index gives (`plan.filteredPlan`): it scans the matching
 set when that is cheaper than the walk, and above a selectivity of `1/m0`
 walks ACORN-1 style, hopping through rejected neighbours without scoring them
 (15bddf7). Either way which path a query takes is a function of its
@@ -732,7 +732,7 @@ now exists and the test client uses it.
 ## 5. Not added, but noted
 
 **`--shard-key`** on search/query/scroll (#159) is sharding, a §1 non-goal. It
-must keep returning `UNIMPLEMENTED`; `src/api/handlers.zig` should be checked
+must keep returning `UNIMPLEMENTED`; `src/proto/messages.zig` should be checked
 against the 1.19 field number before any run that might set it.
 
 ## 5b. What running them actually taught

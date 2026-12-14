@@ -498,9 +498,43 @@ impl Bm25Truth {
 #[derive(Clone, Debug)]
 pub struct TierOutcome {
     pub tier: &'static str,
-    pub engine: String,
+    pub engine: TierEngine,
     pub outcome: Outcome,
     pub detail: String,
+}
+
+/// Which engine a text tier judged, from its `EngineKind` rather than the
+/// label it was connected under, or both at once (T0's statuses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TierEngine {
+    Strawmann,
+    Qdrant,
+    Both,
+}
+
+impl TierEngine {
+    /// The spelling the row, the console and the hash use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TierEngine::Strawmann => "strawmann",
+            TierEngine::Qdrant => "qdrant",
+            TierEngine::Both => "both",
+        }
+    }
+
+    /// Whether the tier counts for strawmANN's licence.
+    pub fn includes_strawmann(self) -> bool {
+        matches!(self, TierEngine::Strawmann | TierEngine::Both)
+    }
+}
+
+impl From<crate::engine::EngineKind> for TierEngine {
+    fn from(k: crate::engine::EngineKind) -> TierEngine {
+        match k {
+            crate::engine::EngineKind::Strawmann => TierEngine::Strawmann,
+            crate::engine::EngineKind::Qdrant => TierEngine::Qdrant,
+        }
+    }
 }
 
 /// How a text tier came out. Two booleans spelled four states, one of which
@@ -543,7 +577,7 @@ impl serde::Serialize for TierOutcome {
         let (passed, skipped) = self.outcome.wire();
         Wire {
             tier: self.tier,
-            engine: &self.engine,
+            engine: self.engine.as_str(),
             passed,
             skipped,
             detail: &self.detail,
@@ -593,7 +627,7 @@ impl TextConformanceRow<'_> {
                 .filter(|t| {
                     t.tier == name
                         && t.outcome != Outcome::Reported
-                        && (t.engine == "strawmann" || t.engine == "both")
+                        && t.engine.includes_strawmann()
                 })
                 .peekable();
             if ran.peek().is_none() || !ran.all(|t| t.outcome == Outcome::Pass) {
@@ -658,7 +692,7 @@ impl TextConformanceRow<'_> {
         h.write(&(self.tiers.len() as u64).to_le_bytes());
         for t in self.tiers {
             h.write_str(t.tier);
-            h.write_str(&t.engine);
+            h.write_str(t.engine.as_str());
             let (passed, skipped) = t.outcome.wire();
             h.write(&[u8::from(passed), u8::from(skipped)]);
         }
@@ -858,10 +892,10 @@ impl Bm25Index {
 mod tests {
     use super::*;
 
-    fn outcome(tier: &'static str, engine: &str, pass: bool) -> TierOutcome {
+    fn outcome(tier: &'static str, engine: TierEngine, pass: bool) -> TierOutcome {
         TierOutcome {
             tier,
-            engine: engine.into(),
+            engine,
             outcome: Outcome::of(pass),
             detail: String::new(),
         }
@@ -888,10 +922,10 @@ mod tests {
     #[test]
     fn a_text_row_licenses_perf_from_strawmanns_t1_and_named_builds() {
         let full = [
-            outcome("T0 refusal statuses", "both", true),
-            outcome("T1 score value", "strawmann", true),
-            outcome("T2 tie-aware rank", "strawmann", true),
-            outcome("T1 score value", "qdrant", false),
+            outcome("T0 refusal statuses", TierEngine::Both, true),
+            outcome("T1 score value", TierEngine::Strawmann, true),
+            outcome("T2 tie-aware rank", TierEngine::Strawmann, true),
+            outcome("T1 score value", TierEngine::Qdrant, false),
         ];
         let r = row(&full);
         assert_eq!(r.tier_reached(), Some("T2 tie-aware rank"));
@@ -901,17 +935,17 @@ mod tests {
         );
 
         let t2_failed = [
-            outcome("T0 refusal statuses", "both", true),
-            outcome("T1 score value", "strawmann", true),
-            outcome("T2 tie-aware rank", "strawmann", false),
+            outcome("T0 refusal statuses", TierEngine::Both, true),
+            outcome("T1 score value", TierEngine::Strawmann, true),
+            outcome("T2 tie-aware rank", TierEngine::Strawmann, false),
         ];
         assert_eq!(row(&t2_failed).tier_reached(), Some("T1 score value"));
         assert!(row(&t2_failed).licenses_perf());
 
         let t1_failed = [
-            outcome("T0 refusal statuses", "both", true),
-            outcome("T1 score value", "strawmann", false),
-            outcome("T2 tie-aware rank", "strawmann", true),
+            outcome("T0 refusal statuses", TierEngine::Both, true),
+            outcome("T1 score value", TierEngine::Strawmann, false),
+            outcome("T2 tie-aware rank", TierEngine::Strawmann, true),
         ];
         assert_eq!(row(&t1_failed).tier_reached(), Some("T0 refusal statuses"));
         assert!(!row(&t1_failed).licenses_perf());
@@ -923,8 +957,8 @@ mod tests {
 
     #[test]
     fn a_text_rows_hash_moves_with_every_outcome_and_build() {
-        let pass = [outcome("T1 score value", "strawmann", true)];
-        let fail = [outcome("T1 score value", "strawmann", false)];
+        let pass = [outcome("T1 score value", TierEngine::Strawmann, true)];
+        let fail = [outcome("T1 score value", TierEngine::Strawmann, false)];
         let base = row(&pass).hash();
         // The value itself: rows already published carry it. Rows before
         // 2026-12-14 carry 0xc275_a308_e400_f11b, from before the strings

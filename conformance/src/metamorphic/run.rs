@@ -1,15 +1,15 @@
 //! §8.6's properties, driven against both engines by `differ`.
 
 use crate::differ;
-use crate::differ::metamorphic_tier;
 use crate::engine::{self, SearchOpts};
 use crate::report::query_first;
 use crate::{datasets, metamorphic, oracle};
 
+/// §8.6's properties, run against both engines.
+///
 /// §8.6: "Each is asserted against strawmann alone, and the interesting ones
 /// against Qdrant too - a property that holds for one engine and not the other
 /// is a finding."
-/// §8.6's properties, run against both engines.
 ///
 /// Six of the seven §8.6 lists; filter subsetting is phase 3 and not
 /// implemented.
@@ -32,7 +32,7 @@ pub async fn run_metamorphic(
     queries: &datasets::Vectors,
     limit: usize,
     m: oracle::Metric,
-    eps: &differ::tolerance::Epsilon,
+    eps: &crate::score::tolerance::Epsilon,
 ) -> anyhow::Result<differ::TierResult> {
     println!();
     println!("§8.6 metamorphic properties:");
@@ -164,4 +164,98 @@ pub async fn run_metamorphic(
         println!("{line}");
     }
     Ok(tier)
+}
+
+/// §8.6's verdict as a tier, from each engine's properties in the same order,
+/// with the console lines that explain it. `passed` is strawmANN's side: a
+/// property Qdrant fails is a finding, in the detail.
+fn metamorphic_tier(
+    strawmann: &[metamorphic::PropertyResult],
+    qdrant: &[metamorphic::PropertyResult],
+) -> (Vec<String>, differ::TierResult) {
+    let mut console: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut strawmann_failed: Vec<String> = Vec::new();
+    for (i, p) in strawmann.iter().enumerate() {
+        let q = &qdrant[i];
+        let c = metamorphic::Comparison {
+            property: p.name,
+            strawmann: p.held,
+            qdrant: q.held,
+        };
+        console.push(format!("  {}", c.describe()));
+        if !p.held {
+            console.push(format!("    strawmann: {}", p.detail));
+            strawmann_failed.push(format!("{}: {}", p.name, p.detail));
+        }
+        if !q.held {
+            console.push(format!("    qdrant:    {}", q.detail));
+        }
+        lines.push(format!(
+            "{}={}/{}",
+            p.name,
+            if p.held { "ok" } else { "FAIL" },
+            if q.held { "ok" } else { "FAIL" }
+        ));
+    }
+    let tier = differ::TierResult {
+        advisory: false,
+        tier: differ::Tier::Metamorphic,
+        passed: strawmann_failed.is_empty(),
+        detail: format!(
+            "{} properties (strawmann/qdrant): {}{}",
+            strawmann.len(),
+            lines.join(", "),
+            if strawmann_failed.is_empty() {
+                String::new()
+            } else {
+                format!("; strawmann violated: {}", strawmann_failed.join("; "))
+            }
+        ),
+        distribution: None,
+    };
+    (console, tier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::differ::Tier;
+
+    fn prop(name: &'static str, held: bool) -> metamorphic::PropertyResult {
+        metamorphic::PropertyResult {
+            name,
+            held,
+            detail: format!("{name} detail"),
+        }
+    }
+
+    #[test]
+    fn the_metamorphic_tier_passes_on_strawmann_alone() {
+        // Qdrant failing a property is a finding, not a failure of the row.
+        let (console, t) = metamorphic_tier(
+            &[prop("a", true), prop("b", true)],
+            &[prop("a", true), prop("b", false)],
+        );
+        assert!(t.passed);
+        assert_eq!(t.tier, Tier::Metamorphic);
+        assert!(!t.advisory && t.distribution.is_none());
+        assert_eq!(
+            t.detail,
+            "2 properties (strawmann/qdrant): a=ok/ok, b=ok/FAIL"
+        );
+        assert_eq!(console.len(), 3);
+        assert_eq!(console[2], "    qdrant:    b detail");
+    }
+
+    #[test]
+    fn a_strawmann_violation_fails_the_metamorphic_tier_and_says_which() {
+        let (console, t) = metamorphic_tier(&[prop("a", false)], &[prop("a", true)]);
+        assert!(!t.passed);
+        assert_eq!(
+            t.detail,
+            "1 properties (strawmann/qdrant): a=FAIL/ok; strawmann violated: a: a detail"
+        );
+        assert_eq!(console[1], "    strawmann: a detail");
+    }
 }

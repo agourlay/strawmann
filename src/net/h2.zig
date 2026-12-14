@@ -325,6 +325,10 @@ pub const Connection = struct {
     usable_streams: usize = 0,
 
     preface_seen: bool = false,
+    /// The peer's first SETTINGS frame arrived. RFC 9113 §3.4: the client
+    /// preface is the magic *and* that frame, so until it is in the server
+    /// still holds the connection to its preface timeout.
+    settings_seen: bool = false,
     goaway_sent: bool = false,
     /// The peer sent GOAWAY. RFC 9113 §6.8: it still expects responses on
     /// the streams already open, but is going away, so any stream it opens
@@ -643,6 +647,7 @@ pub const Connection = struct {
             return;
         }
         if (h.length % 6 != 0) return Error.FrameSizeError;
+        self.settings_seen = true;
 
         var i: usize = 0;
         while (i + 6 <= payload.len) : (i += 6) {

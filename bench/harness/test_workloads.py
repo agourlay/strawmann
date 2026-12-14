@@ -707,15 +707,15 @@ class WorkloadTests(unittest.TestCase):
                          {"quantization_oversampling": None, "quantization_rescore": None})
 
     def test_foreign_load_sees_a_foreign_python_and_not_the_harness(self):
-        ps = ("95.0 /usr/bin/python3 train.py --epochs 3\n"
-              "80.0 python3 /home/x/strawmann/bench/harness/workloads.py run http://l qdrant\n"
-              "50.0 uv run --project bench /home/x/strawmann/bench/harness/report.py lbl\n"
-              "30.0 /usr/bin/python3 /home/x/strawmann/bench/setup.py check\n"
-              "99.0 /home/x/strawmann/zig-out/isa/avx512/strawmann-avx512 --port 6334\n"
-              "88.0 ./qdrant --uri x\n"
-              "70.0 rustc --crate-name foo\n"
-              " 0.5 /usr/bin/python3 idle.py\n")
-        self.assertEqual(self.w.foreign_from_ps(ps), "python3(95%) rustc(70%)")
+        ours = ("python3 /home/x/strawmann/bench/harness/workloads.py run http://l qdrant",
+                "uv run --project bench /home/x/strawmann/bench/harness/report.py lbl",
+                "/usr/bin/python3 /home/x/strawmann/bench/setup.py check",
+                "/home/x/strawmann/zig-out/isa/avx512/strawmann-avx512 --port 6334",
+                "./qdrant --uri x")
+        for cmd in ours:
+            self.assertTrue(self.w._is_ours(cmd), cmd)
+        for cmd in ("/usr/bin/python3 train.py --epochs 3", "rustc --crate-name foo"):
+            self.assertFalse(self.w._is_ours(cmd), cmd)
         # bench/setup.py applies the same rule.
         setup = importlib.import_module("setup")
         self.assertFalse(setup.is_ours("/usr/bin/python3 train.py"))
@@ -1935,6 +1935,18 @@ class FullrunRowInvocationTests(FullrunCase):
     def test_the_rows_are_asked_to_re_run_when_they_come_in_short(self):
         self.assertIn("--min-duration", self._argv())
 
+    def test_the_session_is_the_run_configs(self):
+        """It was `phases.SESSION`, fixed when the module was imported."""
+        seen = []
+        with fullrun_patch(settle=lambda *_a, **_k: None), \
+                mock.patch.object(self.f.subprocess, "run",
+                                  lambda argv, **_: seen.append(argv) or mock.Mock(returncode=0)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.f.run_workloads(self.f.RunConfig(client_cpus="0-3", session="s1"),
+                                 "http://l", "lbl", None)
+        self.assertEqual(seen[0][seen[0].index("--session") + 1], "s1")
+        self.assertNotEqual(self.f.RunConfig().session, "")
+
     def _prev_pair(self, perf_set, sm_qps=9000.0, qd_qps=3484.0, **meta):
         """A previous run of two labels on this machine, with a perf setting."""
         for lbl, qps in (("prev-sm", sm_qps), ("prev-qd", qd_qps)):
@@ -1943,19 +1955,37 @@ class FullrunRowInvocationTests(FullrunCase):
             (d / "rows.json").write_text(json.dumps(
                 [{"id": self.f.workloads.SATURATION_ROW, "qps": qps}]))
             (d / "run.json").write_text(json.dumps(
-                {"perf_set": perf_set, "profile": str(self.f.RunConfig().segment_policy),
+                {"perf_set": perf_set, "harness": {"collection": {
+                    "segment_policy": str(self.f.RunConfig().segment_policy)}},
                  "memory_vectors_requested": str(self.f.RunConfig().placement), **meta}))
 
     def test_auto_refuses_a_reference_under_other_segments_or_placement(self):
         """W4's saturation moves with the segment policy and the residency as
         it does with perf, and `auto` compared perf alone."""
         prev = ["prev-sm", "prev-qd"]
-        for meta in ({"profile": "some-other-policy"}, {"memory_vectors_requested": "other"}):
+        for meta in ({"harness": {"collection": {"segment_policy": "other"}}},
+                     {"memory_vectors_requested": "other"}):
             self._prev_pair(perf_set="default", **meta)
             with contextlib.redirect_stdout(io.StringIO()) as out, \
                     self.assertRaises(ValueError):
                 self.f.resolve_rps_reference("auto", prev, self.f.RunConfig(perf_set="default"))
             self.assertIn("ignoring", out.getvalue())
+
+    def test_a_run_json_as_cli_writes_it_reads_back_as_this_runs_setting(self):
+        """`auto` read the segment policy from `profile`, the host measurement
+        profile (`as-deployed`, `isolated`), and refused every previous pair.
+        The run.json fields here are the ones `cli` writes: `profile`,
+        `perf_set`, `memory_vectors_requested` and the `harness_stamp()`."""
+        f, w, ref = self.f, self.w, importlib.import_module("reference")
+        for policy in w.SegmentPolicy:
+            with workloads_patch(SEGMENT_POLICY=policy):
+                cfg = f.RunConfig(perf_set="default", segment_policy=str(policy))
+                meta = self.f.ROOT / "run.json"
+                meta.write_text(json.dumps({
+                    "profile": "as-deployed", "perf_set": "default",
+                    "memory_vectors_requested": str(cfg.placement),
+                    "harness": w.harness_stamp()}))
+                self.assertEqual(ref.setting_of(meta), (True, ref.run_setting(cfg)), policy)
 
     def test_auto_refuses_a_reference_measured_under_a_different_instrument(self):
         """`--perf` costs throughput, so a perf-less run's saturation is high
@@ -2164,7 +2194,8 @@ class FullrunRowInvocationTests(FullrunCase):
             (d / "rows.json").write_text(json.dumps(
                 [{"id": f.workloads.SATURATION_ROW, "qps": qps}]))
             (d / "run.json").write_text(json.dumps(
-                {"perf_set": "default", "profile": str(f.RunConfig().segment_policy),
+                {"perf_set": "default", "harness": {"collection": {
+                    "segment_policy": str(f.RunConfig().segment_policy)}},
                  "memory_vectors_requested": str(f.RunConfig().placement)}))
         cfg = f.RunConfig(perf_set="default")
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -2262,6 +2293,8 @@ class FullrunRowInvocationTests(FullrunCase):
         with mock.patch.object(f.subprocess, "Popen", Silent), \
                 mock.patch.object(f.time, "sleep", lambda s: None), \
                 mock.patch.object(f.engines, "maybe_scope", lambda argv, scope: argv), \
+                mock.patch.object(f.engines, "stop_scope", lambda scope: True), \
+                mock.patch.object(f.engines, "ports_in_use", lambda ports: []), \
                 mock.patch.object(f.engines, "wipe_strawmann_storage", lambda: None), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
@@ -2897,11 +2930,11 @@ class RunEstimateTests(FullrunCase):
         equal-work under the other name and the stamp could not tell."""
         f = self.f
         w = importlib.import_module("workloads")
-        with workloads_patch(SEGMENT_POLICY=w.SegmentPolicy.equal_work):
-            self.assertEqual(f.qdrant_segment_env(),
-                             {"QDRANT__STORAGE__OPTIMIZERS__DEFAULT_SEGMENT_NUMBER": "1"})
-        with workloads_patch(SEGMENT_POLICY=w.SegmentPolicy.as_deployed):
-            self.assertEqual(f.qdrant_segment_env(), {})
+        self.assertEqual(f.qdrant_segment_env(str(w.SegmentPolicy.equal_work)),
+                         {"QDRANT__STORAGE__OPTIMIZERS__DEFAULT_SEGMENT_NUMBER": "1"})
+        self.assertEqual(f.qdrant_segment_env(str(w.SegmentPolicy.as_deployed)), {})
+        engine = f.qdrant_engine("0-3", None, str(w.SegmentPolicy.as_deployed))
+        self.assertEqual(engine.env, {})
 
     def test_a_folded_label_is_not_a_measurement_of_an_arm(self):
         """`sm-dbp1m` holds the medians of three passes under one pass's
@@ -3291,6 +3324,39 @@ class WorkloadsPatchTests(unittest.TestCase):
                 mock.patch.object(workloads, "upload_n", lambda: 1):
             pass
 
+    def test_a_plain_setattr_of_a_leaf_modules_name_is_refused(self):
+        """Seventeen names re-exported from the leaf modules (`host_load`,
+        `identity`, ...) were neither refused nor forwarded."""
+        for name in ("foreign_between", "STAMP_KEYS", "Gate", "PERCENTILES"):
+            with self.assertRaises(AttributeError, msg=name), \
+                    mock.patch.object(workloads, name, None):
+                pass
+
+    def test_a_patch_of_a_leaf_modules_name_reaches_its_module(self):
+        import host_load
+        with workloads_patch(FOREIGN_BUDGET_CORES=99):
+            self.assertEqual(host_load.FOREIGN_BUDGET_CORES, 99)
+        self.assertNotEqual(host_load.FOREIGN_BUDGET_CORES, 99)
+
+    def test_a_dataset_patch_moves_what_follows_from_it(self):
+        """`DATASET` patched on `CTX` alone kept the old corpus's width,
+        distance and creation flags."""
+        before = (workloads.DIM, workloads.METRIC, list(workloads.CREATE),
+                  os.environ.get("STRAWMANN_DATASET"))
+        with workloads_patch(DATASET="scifact"):
+            self.assertEqual(workloads.DIM, workloads.paths.dim("scifact"))
+            self.assertEqual(workloads.CREATE[:2], ["--distance", workloads.METRIC])
+            self.assertEqual(os.environ["STRAWMANN_DATASET"], "scifact")
+        with workloads_patch(METRIC="Manhattan"):
+            self.assertEqual(workloads.CREATE[:2], ["--distance", "Manhattan"])
+        self.assertEqual((workloads.DIM, workloads.METRIC, list(workloads.CREATE),
+                          os.environ.get("STRAWMANN_DATASET")), before)
+
+    def test_a_fullrun_patch_reaches_the_engines(self):
+        import engines
+        with fullrun_patch(ports_in_use=lambda *_a, **_k: ["x"]):
+            self.assertEqual(engines.ports_in_use([1]), ["x"])
+
     def test_a_name_no_module_binds_is_an_error(self):
         with self.assertRaises(AttributeError), workloads_patch(NO_SUCH_NAME=1):
             pass
@@ -3450,6 +3516,25 @@ class NightrunTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_print_ref_resolves_as_the_run_does(self):
+        """`--print-ref` asked `auto` directly, so a BM25 night printed a
+        refusal for a reference its run never takes."""
+        asked = []
+
+        def resolve(arg, labels, cfg):
+            asked.append((arg, cfg.dataset, cfg.perf_set, cfg.segment_policy))
+            return 1234.0
+
+        with fullrun_patch(resolve_rps_reference=resolve), \
+                mock.patch.dict(os.environ, {"RPS_REFERENCE": ""}):
+            self.assertIsNone(self.n.run_reference("scifact", ["sm-a-1201", "qd-a-1201"]))
+            self.assertEqual(asked, [])
+            self.assertEqual(self.n.run_reference("sift1m", ["sm-a-1201", "qd-a-1201"]), 1234.0)
+            self.assertEqual(asked, [("auto", "sift1m", "default", "equal-work")])
+            os.environ["RPS_REFERENCE"] = "3000"
+            self.n.run_reference("scifact", ["sm-a-1201", "qd-a-1201"])
+            self.assertEqual(asked[-1][0], "3000")
 
     def test_dirty_names_code_changes_and_counts_documents_apart(self):
         """1012's sift1m logged `dirty=5`: the chain's own comparison pages,
@@ -4564,13 +4649,22 @@ class PlannerCalibrationTests(unittest.TestCase):
         self.assertNotIn("W12-upload", cmd[cmd.index("--rows"):])
 
     def test_qdrant_build_ab_caps_the_settle(self):
+        """Passed to each settle, not assigned to `gate` for the process."""
         gate = importlib.import_module("gate")
         ab = importlib.import_module("qdrant_build_ab")
-        with fullrun_patch(SETTLE_TIMEOUT_S=300.0), \
-                contextlib.redirect_stderr(io.StringIO()):
-            ab.main(["x", "--server-cpus", "4-11", "--client-cpus", "0-3",
-                     "--arm", "a=/nonexistent/qdrant", "--settle-timeout", "20"])
-            self.assertEqual(gate.SETTLE_TIMEOUT_S, 20.0)
+        seen = []
+        args = types.SimpleNamespace(rows=["W3"], reps=1, upload="W2", server_cpus="4-11",
+                                     settle_timeout=20.0)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ab.fullrun, "settle", lambda _w, t: seen.append(t)), \
+                mock.patch.object(ab.fullrun, "qdrant_engine", lambda *_a: None), \
+                mock.patch.object(ab.fullrun, "say", lambda *_a: None), \
+                mock.patch.object(ab.commit_ab, "measure", lambda *_a: {}), \
+                mock.patch.object(ab.ab_common, "session",
+                                  lambda _e, _u, _uri, _r, body: body()):
+            self.assertEqual(ab.run_sessions(args, Path(tmp), {"a": Path("/x/qdrant")}, []), 0)
+        self.assertEqual(seen, [20.0])
+        self.assertEqual(gate.SETTLE_TIMEOUT_S, 300)
 
 
 class RunContextTests(unittest.TestCase):
@@ -5704,6 +5798,18 @@ class DumpAsmEncodingTests(unittest.TestCase):
         self.assertEqual(k.count("vfmadd"), 1)
         self.assertEqual(k.insns(), 5)
 
+    def test_check_skips_against_a_different_objdump(self):
+        """binutils changes its listing format between releases: a byte diff
+        against another objdump reports formatting, not vectorisation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.assertIsNone(self.mod.version_mismatch(out, "objdump 2.42"))
+            (out / self.mod.VERSION_FILE).write_text("objdump 2.47\n")
+            self.assertIsNone(self.mod.version_mismatch(out, "objdump 2.47"))
+            why = self.mod.version_mismatch(out, "objdump 2.42")
+            self.assertIn("2.47", why)
+            self.assertIn("2.42", why)
+
     def test_the_vex_form_and_other_arms_pass(self):
         ok = self.mod.Kernel("avx2-vnni", "sm_dot_u8i8", ["{vex} vpdpbusd ymm2,ymm4,ymm8"])
         evex = self.mod.Kernel("avx512-vnni", "sm_dot_u8i8", ["vpdpbusd zmm2,zmm4,zmm8"])
@@ -6277,12 +6383,57 @@ class EngineOwnerTests(FullrunCase):
     def test_qdrant_start_refuses_beside_a_live_drivers_container(self):
         parent = os.getppid()
         self.own(self.f.QDRANT_CONTAINER, parent, self.e._proc_start(parent))
-        engine = self.f.qdrant_engine("0-3", None)
+        engine = self.f.qdrant_engine("0-3", None, "equal-work")
         with mock.patch.object(engine, "wipe_storage",
                                lambda: self.fail("wiped a live run's storage")), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertIsNone(engine.start())
         self.assertFalse([a for a in self.calls if a[:2] == ["docker", "rm"]])
+
+    def test_a_scope_another_driver_owns_is_not_claimed(self):
+        """An A/B started during a night took the night's owner record, and its
+        cleanup could then kill the night's engine."""
+        e, parent = self.e, os.getppid()
+        self.own(e.STRAWMANN_SCOPE, parent, e._proc_start(parent))
+        with contextlib.redirect_stderr(io.StringIO()):
+            e.maybe_scope(["x"], e.STRAWMANN_SCOPE)
+        self.assertEqual(e.live_owner(e.STRAWMANN_SCOPE), parent)
+
+    def test_strawmann_start_refuses_beside_a_live_drivers_scope(self):
+        e, parent = self.e, os.getppid()
+        self.own(e.STRAWMANN_SCOPE, parent, e._proc_start(parent))
+        engine = self.f.strawmann_engine(self.f.RunConfig(server_cpus="0-3"), 6334,
+                                         Path(self.tmp.name) / "log", 2, 1000)
+        with mock.patch.object(engine, "wipe_storage",
+                               lambda: self.fail("wiped a live run's arenas")), \
+                mock.patch.object(e.subprocess, "Popen", lambda *a, **k: self.fail("started")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(engine.start())
+
+
+class EngineBusyPortTests(FullrunCase):
+    """Only `QdrantBinary.start` refused busy ports: the container (host
+    network) and strawmANN started against whatever already held them."""
+
+    def test_every_engine_refuses_a_port_something_holds(self):
+        f, e = self.f, self.f.engines
+        binary = Path(self.tmp.name) / "qdrant"
+        binary.write_text("")
+        log = Path(self.tmp.name) / "log"
+        for engine in (f.strawmann_engine(f.RunConfig(server_cpus="0-3"), 6334, log, 2, 1000),
+                       e.QdrantBinary(binary, "0-3", 6334, 6333, Path(self.tmp.name), log),
+                       e.QdrantDocker("img", "c", Path(self.tmp.name))):
+            with mock.patch.object(e, "stop_scope", lambda _u: True), \
+                    mock.patch.object(e, "live_owner", lambda _n: None), \
+                    mock.patch.object(e, "sh", lambda *a, **k: self.fail("ran a command")), \
+                    mock.patch.object(engine, "wipe_storage", lambda: self.fail("wiped")), \
+                    mock.patch.object(e, "ports_in_use", lambda ports: [f"{ports[0]} pid=1"]), \
+                    mock.patch.object(e.subprocess, "Popen", lambda *a, **k: self.fail("ran")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                if isinstance(engine, e.QdrantDocker):
+                    engine.remove = lambda: None
+                self.assertIsNone(engine.start(), engine.name)
+            self.assertIn("refusing rather than measuring", err.getvalue())
 
 
 class IsaSweepStaleRepsTests(unittest.TestCase):
@@ -6321,7 +6472,7 @@ class QdrantBinaryLogFdTests(FullrunCase):
         handles = []
         binary = Path(self.tmp.name) / "qdrant"
         binary.write_text("")
-        engine = f.qdrant_engine("0-3", binary)
+        engine = f.qdrant_engine("0-3", binary, "equal-work")
         with mock.patch.object(e, "stop_scope", lambda _u: True), \
                 mock.patch.object(e, "ports_in_use", lambda _p: []), \
                 mock.patch.object(engine, "wipe_storage", lambda: True), \

@@ -11,6 +11,7 @@ import glob
 import json
 import re
 import sys
+from pathlib import Path
 
 from estimate import iso
 from run_common import RESULTS, ROOT
@@ -50,6 +51,38 @@ def startup_rps_reference(arg: str | None, labels: list[str],
         return None
 
 
+def run_setting(cfg: RunConfig) -> tuple:
+    """What a W4 saturation depends on besides the code, for this run.
+
+    `perf_set` is "" for a run that attached nothing and the config's is None
+    for the same state, so they are spelled alike here. The segment policy and
+    the placement as well: each moves W4's saturation as much as perf does.
+    Not the oversampling policy, which only quantized rows carry and W4 is not
+    one.
+    """
+    return (cfg.perf_set or None, str(cfg.segment_policy), str(cfg.placement))
+
+
+def setting_of(meta: Path) -> tuple[bool, tuple]:
+    """`run_setting` as the run that wrote `meta` (a `run.json`) recorded it.
+
+    Returns whether the setting is *known* alongside it: a missing `run.json`
+    is no evidence rather than evidence perf was off. Both disqualify the
+    reference; only the sentence differs. The segment policy is the one
+    `cli` stamps under `harness.collection`, not the top-level `profile`,
+    which is the host measurement profile (`as-deployed`, `isolated`).
+    """
+    if not meta.exists():
+        return False, ()
+    try:
+        doc = json.loads(meta.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False, ()
+    collection = ((doc.get("harness") or {}).get("collection") or {})
+    return True, ((doc.get("perf_set") or "") or None, collection.get("segment_policy"),
+                  doc.get("memory_vectors_requested"))
+
+
 def resolve_rps_reference(arg: str | None, labels: list[str],
                           cfg: RunConfig) -> float | None:
     """The saturation both open-loop arms are a fraction of, or None.
@@ -80,25 +113,7 @@ def resolve_rps_reference(arg: str | None, labels: list[str],
             return float(arg)
         except (TypeError, ValueError):
             raise ValueError(f"{arg!r} is not a number or `auto`") from None
-    #: `perf_set` is "" for a run that attached nothing and the global is None
-    #: for the same state, so they are spelled alike here. Returns whether the
-    #: setting is *known* alongside it: a missing `run.json` is no evidence
-    #: rather than evidence perf was off. Both disqualify the reference; only
-    #: the sentence differs. The segment policy and the placement as well:
-    #: each moves W4's saturation as much as perf does. Not the oversampling
-    #: policy, which only quantized rows carry and W4 is not one.
-    def setting_of(label: str) -> tuple[bool, tuple]:
-        meta = ROOT / "bench/results" / label / "run.json"
-        if not meta.exists():
-            return False, ()
-        try:
-            doc = json.loads(meta.read_text())
-        except (OSError, json.JSONDecodeError):
-            return False, ()
-        return True, ((doc.get("perf_set") or "") or None, doc.get("profile"),
-                      doc.get("memory_vectors_requested"))
-
-    here = (cfg.perf_set, str(cfg.segment_policy), str(cfg.placement))
+    here = run_setting(cfg)
 
     def spell(setting: tuple) -> str:
         perf, policy, placement = setting
@@ -124,7 +139,7 @@ def resolve_rps_reference(arg: str | None, labels: list[str],
         qps = (got.get(workloads.SATURATION_ROW) or {}).get("qps")
         if not (isinstance(qps, (int, float)) and qps > 0):
             continue
-        known, was = setting_of(label)
+        known, was = setting_of(ROOT / "bench/results" / label / "run.json")
         if not known or was != here:
             wrong_instrument[label] = (known, was, float(qps))
             continue

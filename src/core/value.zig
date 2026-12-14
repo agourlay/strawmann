@@ -125,6 +125,11 @@ fn orderedCmp(a: f64, b: f64) std.math.Order {
     return std.math.order(a, b);
 }
 
+/// An order value as Qdrant reports it (`OrderValue`): an integer field's
+/// and a datetime field's (microseconds) are integers, a float field's
+/// doubles.
+pub const OrderValue = union(enum) { int: i64, float: f64 };
+
 /// A UTC instant at Qdrant's precision. Qdrant truncates every datetime it
 /// compares to whole microseconds, a payload string and a filter bound alike
 /// (`From<DateTime<Utc>> for DateTimeWrapper`, `trunc_subsecs(6)`,
@@ -290,25 +295,15 @@ const Shape = struct { count: usize, empty: bool, has_null: bool };
 /// Null on malformed bytes, which then match no shape condition, as a
 /// malformed value matches no value condition in `valueMatchesAt`.
 pub fn valueShape(value: []const u8) ?Shape {
-    const k = valueKind(value) orelse return null;
-    switch (k.kind) {
-        0, value_null => return .{ .count = 0, .empty = true, .has_null = true },
-        value_list => {
+    switch (decode(value) catch return null) {
+        .null => return .{ .count = 0, .empty = true, .has_null = true },
+        .list => |body| {
             var n: usize = 0;
             var has_null = false;
-            var r = wire.Reader.init(k.body);
-            while (!r.atEnd()) {
-                const t = r.tag() catch return null;
-                if (t.field != 1 or t.wire_type != .length_delimited) {
-                    r.skip(t.wire_type) catch return null;
-                    continue;
-                }
-                const elem = r.bytes() catch return null;
+            var it = Elems.init(body);
+            while (it.next() catch return null) |elem| {
                 n += 1;
-                if (!has_null) {
-                    const ek = valueKind(elem) orelse return null;
-                    has_null = ek.kind == 0 or ek.kind == value_null;
-                }
+                if (!has_null) has_null = (decode(elem) catch return null) == .null;
             }
             return .{ .count = n, .empty = n == 0, .has_null = has_null };
         },
@@ -316,30 +311,81 @@ pub fn valueShape(value: []const u8) ?Shape {
     }
 }
 
-/// A `Value`'s `kind`: the last oneof member on the wire, protobuf's rule
-/// for a oneof set more than once, with the bytes of a length-delimited
-/// one. Kind 0 is none set, which Qdrant reads as JSON null (`proto_to_json`,
-/// lib/api/src/conversions/json.rs: no `kind` is `Value::default()`).
-pub fn valueKind(value: []const u8) ?struct { kind: u32, body: []const u8 } {
+/// A `Value` as Qdrant's decoder (prost) reads it: the last oneof member on
+/// the wire wins, a member under a wire type its field does not have makes
+/// the whole value malformed (`check_wire_type`), and an unknown field is
+/// skipped. No member set is JSON null (`proto_to_json`,
+/// lib/api/src/conversions/json.rs: no `kind` is `Value::default()`). A
+/// struct or a list is its body's bytes. Every reader of a `Value` goes
+/// through here, so they all agree on what it holds. Where prost would
+/// merge a struct or a list set twice, this keeps the last one.
+pub const Decoded = union(enum) {
+    null,
+    double: f64,
+    integer: i64,
+    string: []const u8,
+    boolean: bool,
+    @"struct": []const u8,
+    list: []const u8,
+};
+
+pub fn decode(value: []const u8) wire.Error!Decoded {
     var r = wire.Reader.init(value);
-    var kind: u32 = 0;
-    var body: []const u8 = &.{};
+    var out: Decoded = .null;
     while (!r.atEnd()) {
-        const t = r.tag() catch return null;
-        if (t.field < value_null or t.field > value_list) {
-            r.skip(t.wire_type) catch return null;
-            continue;
-        }
-        kind = t.field;
-        if (t.wire_type == .length_delimited) {
-            body = r.bytes() catch return null;
-        } else {
-            body = &.{};
-            r.skip(t.wire_type) catch return null;
-        }
+        const t = try r.tag();
+        const want: wire.WireType = switch (t.field) {
+            value_null, value_integer, value_bool => .varint,
+            value_double => .fixed64,
+            value_string, value_struct, value_list => .length_delimited,
+            else => {
+                try r.skip(t.wire_type);
+                continue;
+            },
+        };
+        if (t.wire_type != want) return error.InvalidWireType;
+        out = switch (t.field) {
+            value_null => blk: {
+                _ = try r.varint();
+                break :blk .null;
+            },
+            value_double => .{ .double = try r.double() },
+            value_integer => .{ .integer = @bitCast(try r.varint()) },
+            value_string => .{ .string = try r.bytes() },
+            value_bool => .{ .boolean = try r.boolean() },
+            value_struct => .{ .@"struct" = try r.bytes() },
+            value_list => .{ .list = try r.bytes() },
+            else => unreachable,
+        };
     }
-    return .{ .kind = kind, .body = body };
+    return out;
 }
+
+/// The elements of a `ListValue { repeated Value values = 1; }`, or the
+/// entries of a `Struct { map<string, Value> fields = 1; }`: every field 1.
+/// One rule for every walk, prost's: another field is skipped, and field 1
+/// under a wire type other than length-delimited makes the whole value
+/// malformed.
+pub const Elems = struct {
+    r: wire.Reader,
+
+    pub fn init(body: []const u8) Elems {
+        return .{ .r = wire.Reader.init(body) };
+    }
+
+    pub fn next(self: *Elems) wire.Error!?[]const u8 {
+        while (!self.r.atEnd()) {
+            const t = try self.r.tag();
+            if (t.field != 1) {
+                try self.r.skip(t.wire_type);
+                continue;
+            }
+            if (t.wire_type != .length_delimited) return error.InvalidWireType;
+            return try self.r.bytes();
+        }
+        return null;
+    }
+};
 
 /// One element a group-by path reaches, as Qdrant's `GroupsAggregator`
 /// (lib/shard/src/grouping/aggregator.rs) reads it: each value at the path,
@@ -349,101 +395,53 @@ pub fn valueKind(value: []const u8) ?struct { kind: u32, body: []const u8 } {
 /// apart (`check_match`, condition_checker.rs).
 pub const KeyElem = union(enum) { string: []const u8, integer: i64, null, other };
 
-/// A scalar `Value` as a `KeyElem`; the last kind on the wire wins.
+/// A `Value` as a `KeyElem`; malformed is `other`.
 pub fn keyElem(value: []const u8) KeyElem {
-    var r = wire.Reader.init(value);
-    var out: KeyElem = .null;
-    while (!r.atEnd()) {
-        const t = r.tag() catch return .other;
-        switch (t.field) {
-            value_integer => out = .{ .integer = @bitCast(r.varint() catch return .other) },
-            value_string => out = .{ .string = r.bytes() catch return .other },
-            value_null => {
-                r.skip(t.wire_type) catch return .other;
-                out = .null;
-            },
-            value_double, value_bool, value_struct, value_list => {
-                r.skip(t.wire_type) catch return .other;
-                out = .other;
-            },
-            else => r.skip(t.wire_type) catch return .other,
-        }
-    }
-    return out;
+    return switch (decode(value) catch return .other) {
+        .integer => |v| .{ .integer = v },
+        .string => |v| .{ .string = v },
+        .null => .null,
+        else => .other,
+    };
 }
 
 /// A `Value`'s number, an integer read as `f64` (`as_f64`); null for any
-/// other kind.
+/// other kind, and for a malformed value.
 pub fn valueNumber(value: []const u8) ?f64 {
-    return scalarNumber(value);
+    return switch (decode(value) catch return null) {
+        .integer => |v| @floatFromInt(v),
+        .double => |v| v,
+        else => null,
+    };
 }
 
-pub fn scalarNumber(value: []const u8) ?f64 {
-    var r = wire.Reader.init(value);
-    var out: ?f64 = null;
-    while (!r.atEnd()) {
-        const t = r.tag() catch return null;
-        switch (t.field) {
-            value_integer => {
-                const v: i64 = @bitCast(r.varint() catch return null);
-                out = @floatFromInt(v);
-            },
-            value_double => {
-                // Malformed, as in `valueMatchesAt` and `Field.addDouble`.
-                if (t.wire_type != .fixed64) return null;
-                out = r.double() catch return null;
-            },
-            value_null, value_string, value_bool, value_struct, value_list => {
-                r.skip(t.wire_type) catch return null;
-                out = null;
-            },
-            else => r.skip(t.wire_type) catch return null,
-        }
-    }
-    return out;
-}
+/// The scalars of a `Value`, and of each element of a list it holds: one
+/// level, since a list of lists is not a field's values, so a list inside
+/// an element is skipped. A struct or a null is yielded for the caller to
+/// skip. A malformed element is an error after the elements before it.
+pub const Scalars = struct {
+    top: ?Decoded,
+    list: ?Elems = null,
 
-/// The scalar arms of a `Value`, and of each element of a list it holds:
-/// one level, since a list of lists is not a field's values, so a list
-/// inside an element is skipped. `next` leaves `r` at the arm's payload,
-/// which the caller reads or skips before it calls again.
-pub const ValueArms = struct {
-    top: wire.Reader,
-    list: ?wire.Reader = null,
-    elem: ?wire.Reader = null,
-
-    pub const Arm = struct { tag: wire.Tag, r: *wire.Reader };
-
-    pub fn init(value: []const u8) ValueArms {
-        return .{ .top = wire.Reader.init(value) };
+    pub fn init(value: []const u8) wire.Error!Scalars {
+        const d = try decode(value);
+        return switch (d) {
+            .list => |body| .{ .top = null, .list = Elems.init(body) },
+            else => .{ .top = d },
+        };
     }
 
-    pub fn next(self: *ValueArms) wire.Error!?Arm {
-        while (true) {
-            if (self.elem) |*e| {
-                if (!e.atEnd()) {
-                    const t = try e.tag();
-                    if (t.field != value_list) return .{ .tag = t, .r = e };
-                    try e.skip(t.wire_type);
-                    continue;
-                }
-                self.elem = null;
-            }
-            if (self.list) |*l| {
-                if (!l.atEnd()) {
-                    const lt = try l.tag();
-                    if (lt.field == 1) {
-                        self.elem = wire.Reader.init(try l.bytes());
-                    } else try l.skip(lt.wire_type);
-                    continue;
-                }
-                self.list = null;
-            }
-            if (self.top.atEnd()) return null;
-            const t = try self.top.tag();
-            if (t.field != value_list) return .{ .tag = t, .r = &self.top };
-            self.list = try self.top.nested();
+    pub fn next(self: *Scalars) wire.Error!?Decoded {
+        if (self.top) |d| {
+            self.top = null;
+            return d;
         }
+        const l = if (self.list) |*l| l else return null;
+        while (try l.next()) |elem| {
+            const d = try decode(elem);
+            if (d != .list) return d;
+        }
+        return null;
     }
 };
 
@@ -605,3 +603,261 @@ pub const len_bits = 24;
 pub const len_mask: u64 = (1 << len_bits) - 1;
 
 pub const max_blob = len_mask;
+
+// -------------------------------------------------------------------------
+// Tests
+// -------------------------------------------------------------------------
+
+const filter_mod = @import("filter.zig");
+const Filter = filter_mod.Filter;
+const store_mod = @import("store.zig");
+const Store = store_mod.Store;
+const pt = @import("payload_testing.zig");
+const keywordFilter = pt.keywordFilter;
+const mapBytes = pt.mapBytes;
+const rangeFilter = pt.rangeFilter;
+const rawEntry = pt.rawEntry;
+const testing = std.testing;
+const value_mod = @import("value.zig");
+
+test "a range folds its bounds into Qdrant's OrderedFloat order" {
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    // Inclusive and exclusive ends.
+    const gt = Range.fromBounds(null, 1, null, null);
+    try testing.expect(!gt.contains(1));
+    try testing.expect(gt.contains(1.0000001));
+    const gte = Range.fromBounds(null, null, 1, null);
+    try testing.expect(gte.contains(1));
+    try testing.expect(!gte.contains(0.999));
+    const lt = Range.fromBounds(2, null, null, null);
+    try testing.expect(!lt.contains(2));
+    try testing.expect(lt.contains(1.999));
+    const lte = Range.fromBounds(null, null, null, 2);
+    try testing.expect(lte.contains(2));
+    try testing.expect(!lte.contains(2.001));
+    // Combined: the strictest of each side holds, whichever order they came.
+    const both = Range.fromBounds(5, 1, 1, 6);
+    try testing.expect(!both.contains(1));
+    try testing.expect(both.contains(4.5));
+    try testing.expect(!both.contains(5));
+    const looser_strict = Range.fromBounds(null, 0, 1, null);
+    try testing.expect(looser_strict.contains(1));
+    // An empty interval admits nothing.
+    try testing.expect(!Range.fromBounds(1, 2, null, null).contains(1.5));
+    // No bounds: every number, infinities included, as `check_range` with
+    // every bound `None`.
+    const all = Range{};
+    try testing.expect(all.contains(-inf));
+    try testing.expect(all.contains(inf));
+    try testing.expect(all.contains(0));
+    // A NaN value never matches; a NaN bound is OrderedFloat's maximum.
+    try testing.expect(!all.contains(nan));
+    try testing.expect(Range.fromBounds(nan, null, null, null).contains(1e300));
+    try testing.expect(!Range.fromBounds(null, nan, null, null).contains(inf));
+    try testing.expect(!Range.fromBounds(null, null, nan, null).contains(inf));
+    // `-0.0 == 0.0`.
+    try testing.expect(!Range.fromBounds(null, 0.0, null, null).contains(-0.0));
+    try testing.expect(Range.fromBounds(null, null, -0.0, null).contains(0.0));
+}
+
+test "a datetime string parses to Qdrant's instant in the forms it accepts, and to null otherwise" {
+    try testing.expectEqual(@as(i64, 0), daysFromCivil(1970, 1, 1));
+    try testing.expectEqual(@as(i64, -1), daysFromCivil(1969, 12, 31));
+    try testing.expectEqual(@as(i64, 11017), daysFromCivil(2000, 3, 1));
+    const midnight: i64 = 1_704_067_200; // 2024-01-01T00:00:00Z
+    const Case = struct { s: []const u8, want: ?Instant };
+    const at = struct {
+        fn f(secs: i64, micros: u32) ?Instant {
+            return .{ .secs = secs, .micros = micros };
+        }
+    }.f;
+    const cases = [_]Case{
+        // The naive forms are UTC.
+        .{ .s = "2024-01-01", .want = at(midnight, 0) },
+        .{ .s = "2024-01-01T10:20", .want = at(midnight + 37_200, 0) },
+        .{ .s = "2024-01-01 10:20", .want = at(midnight + 37_200, 0) },
+        .{ .s = "2024-01-01T10:20:30", .want = at(midnight + 37_230, 0) },
+        .{ .s = "2024-01-01 10:20:30.5", .want = at(midnight + 37_230, 500_000) },
+        // Fraction digits past six are truncated, not rounded.
+        .{ .s = "2024-01-01T10:20:30.1234567", .want = at(midnight + 37_230, 123_456) },
+        .{ .s = "2024-01-01T10:20:30.9999999999Z", .want = at(midnight + 37_230, 999_999) },
+        // Offsets: the instant is UTC.
+        .{ .s = "2024-01-01T10:20:30Z", .want = at(midnight + 37_230, 0) },
+        .{ .s = "2024-01-01t10:20:30z", .want = at(midnight + 37_230, 0) },
+        .{ .s = "2024-01-01T01:00:00+01:00", .want = at(midnight, 0) },
+        .{ .s = "2023-12-31 22:30:00-0130", .want = at(midnight, 0) },
+        .{ .s = "2024-01-01T05:00:00+05", .want = at(midnight, 0) },
+        .{ .s = "2024-01-01t01:00:00+0100", .want = at(midnight, 0) },
+        .{ .s = "2024-01-01T00:00:00+23:59", .want = at(midnight - 86_340, 0) },
+        // A leap second sorts after :59.999999 and before the next minute.
+        .{ .s = "2016-12-31T23:59:60Z", .want = at(1_483_228_799, 1_000_000) },
+        .{ .s = "2016-12-31 23:59:60.25", .want = at(1_483_228_799, 1_250_000) },
+        // Calendar checks.
+        .{ .s = "2024-02-29", .want = at(daysFromCivil(2024, 2, 29) * 86_400, 0) },
+        .{ .s = "2000-02-29", .want = at(daysFromCivil(2000, 2, 29) * 86_400, 0) },
+        .{ .s = "2023-02-29", .want = null },
+        .{ .s = "1900-02-29", .want = null },
+        .{ .s = "2024-04-31", .want = null },
+        .{ .s = "2024-13-01", .want = null },
+        .{ .s = "2024-00-10", .want = null },
+        .{ .s = "2024-01-01T24:00:00", .want = null },
+        .{ .s = "2024-01-01T10:60", .want = null },
+        .{ .s = "2024-01-01T10:20:61", .want = null },
+        // Not forms Qdrant accepts: an offset without seconds, a naive time
+        // with a lowercase `t`, `+HH` after a lowercase `t`, an empty
+        // fraction, an offset of a day or more, trailing bytes.
+        .{ .s = "2024-01-01T10:20Z", .want = null },
+        .{ .s = "2024-01-01t10:20:30", .want = null },
+        .{ .s = "2024-01-01t10:20:30+01", .want = null },
+        .{ .s = "2024-01-01T10:20:30.", .want = null },
+        .{ .s = "2024-01-01T10:20:30+24:00", .want = null },
+        .{ .s = "2024-01-01T10:20:30+01:60", .want = null },
+        .{ .s = "2024-01-01T10:20:30+1", .want = null },
+        .{ .s = "2024-01-01T10:20:30Zx", .want = null },
+        .{ .s = "2024-01-01x", .want = null },
+        // Forms chrono takes that this does not (doc comment): never a match.
+        .{ .s = "2024-01-01T10:20:30 Z", .want = null },
+        .{ .s = "2024-01-01T10:20:30UTC", .want = null },
+        .{ .s = " 2024-01-01", .want = null },
+        .{ .s = "+12024-01-01", .want = null },
+        .{ .s = "keyword", .want = null },
+        .{ .s = "", .want = null },
+    };
+    for (cases) |c| {
+        const got = parseDatetime(c.s);
+        testing.expectEqual(c.want, got) catch |e| {
+            std.debug.print("parsing \"{s}\"\n", .{c.s});
+            return e;
+        };
+    }
+}
+
+test "a Timestamp bound is read as Qdrant reads it: microseconds, leap seconds, chrono's range" {
+    try testing.expectEqual(Instant{ .secs = 10, .micros = 123_456 }, instantFromTimestamp(10, 123_456_789).?);
+    // A negative `nanos` is 0.
+    try testing.expectEqual(Instant{ .secs = 10, .micros = 0 }, instantFromTimestamp(10, -5).?);
+    // A leap second only on second 59, and below two seconds.
+    try testing.expectEqual(Instant{ .secs = 59, .micros = 1_500_000 }, instantFromTimestamp(59, 1_500_000_000).?);
+    try testing.expectEqual(Instant{ .secs = -1, .micros = 1_000_000 }, instantFromTimestamp(-1, 1_000_000_000).?);
+    try testing.expect(instantFromTimestamp(58, 1_000_000_000) == null);
+    try testing.expect(instantFromTimestamp(59, 2_000_000_000) == null);
+    // `NaiveDate::MIN` is -262143-01-01 (chrono's own serde test).
+    try testing.expect(instantFromTimestamp(timestamp_min_secs, 0) != null);
+    try testing.expect(instantFromTimestamp(timestamp_min_secs - 1, 0) == null);
+    try testing.expect(instantFromTimestamp(timestamp_max_secs, 0) != null);
+    try testing.expect(instantFromTimestamp(timestamp_max_secs + 1, 0) == null);
+    try testing.expectEqual(@as(i64, 86_399), @mod(timestamp_max_secs, 86_400));
+}
+
+test "a double under the wrong wire type makes the value malformed for every reader" {
+    // Qdrant's decoder refuses `double_value` under any wire type but fixed64
+    // (prost `check_wire_type`), so the whole `Value` is malformed: no number,
+    // no match on any arm, and an indexed field refuses it.
+    var store = try Store.init(testing.allocator, 2);
+    defer store.deinit(testing.allocator);
+    var vb: [32]u8 = undefined;
+    var vw = wire.Writer.init(&vb);
+    try vw.tag(value_double, .varint);
+    try vw.varint(3);
+    try vw.writeStringField(value_string, "a");
+    const value = vw.written();
+    try testing.expectEqual(@as(?f64, null), valueNumber(value));
+    var e: [64]u8 = undefined;
+    var ew = wire.Writer.init(&e);
+    try ew.writeStringField(entry_key, "x");
+    try ew.tag(entry_value, .length_delimited);
+    try ew.varint(value.len);
+    try ew.raw(value);
+    var m: [128]u8 = undefined;
+    try store.set(testing.allocator, 0, mapBytes(&m, &.{ew.written()}), 3);
+    try testing.expect(!store.matches(0, &rangeFilter("x", .{})));
+    try testing.expect(!store.matches(0, &keywordFilter("x", "a")));
+    try store.createIndex(testing.allocator, "y", .float, 1);
+    var e2: [64]u8 = undefined;
+    var ew2 = wire.Writer.init(&e2);
+    try ew2.writeStringField(entry_key, "y");
+    try ew2.tag(entry_value, .length_delimited);
+    try ew2.varint(value.len);
+    try ew2.raw(value);
+    try testing.expectError(error.InvalidWireType, store.set(testing.allocator, 1, mapBytes(&m, &.{ew2.written()}), 3));
+}
+
+test "an integer, string or bool under the wrong wire type makes the value malformed for every reader" {
+    // prost refuses each the way it refuses a double (`check_wire_type`):
+    // no number, no key, no match on any arm, and an indexed field refuses it.
+    const Case = struct { field: u32, wt: wire.WireType };
+    const cases = [_]Case{
+        .{ .field = value_integer, .wt = .length_delimited },
+        .{ .field = value_string, .wt = .varint },
+        .{ .field = value_bool, .wt = .fixed64 },
+    };
+    for (cases) |cs| {
+        var vb: [32]u8 = undefined;
+        var vw = wire.Writer.init(&vb);
+        try vw.tag(cs.field, cs.wt);
+        switch (cs.wt) {
+            .varint => try vw.varint(7),
+            .fixed64 => try vw.fixed64(7),
+            else => try vw.writeStringField(1, "a"),
+        }
+        try vw.writeStringField(value_string, "a");
+        const value = vw.written();
+        try testing.expectEqual(@as(?f64, null), valueNumber(value));
+        try testing.expect(value_mod.keyElem(value) == .other);
+        try testing.expect(value_mod.valueShape(value) == null);
+
+        var store = try Store.init(testing.allocator, 2);
+        defer store.deinit(testing.allocator);
+        var m: [128]u8 = undefined;
+        var e: [64]u8 = undefined;
+        try store.set(testing.allocator, 0, mapBytes(&m, &.{rawEntry(&e, "x", value)}), 3);
+        try testing.expect(!store.matches(0, &keywordFilter("x", "a")));
+        var bf = Filter{};
+        try bf.add(.must, .{ .key = "x", .match = .{ .boolean = true } });
+        try testing.expect(!store.matches(0, &bf));
+        try store.createIndex(testing.allocator, "y", .keyword, 1);
+        try testing.expectError(error.InvalidWireType, store.set(testing.allocator, 1, mapBytes(&m, &.{rawEntry(&e, "y", value)}), 3));
+    }
+}
+
+test "a value setting its oneof twice is its last member for every reader, as prost keeps it" {
+    // `string_value: "a"` then `integer_value: 5`: an integer, and only one.
+    var vb: [32]u8 = undefined;
+    var vw = wire.Writer.init(&vb);
+    try vw.writeStringField(value_string, "a");
+    try vw.writeVarintFieldAlways(value_integer, 5);
+    const value = vw.written();
+    try testing.expectEqual(@as(?f64, 5), valueNumber(value));
+    try testing.expectEqual(@as(i64, 5), value_mod.keyElem(value).integer);
+
+    var store = try Store.init(testing.allocator, 2);
+    defer store.deinit(testing.allocator);
+    var m: [128]u8 = undefined;
+    var e: [64]u8 = undefined;
+    try store.set(testing.allocator, 0, mapBytes(&m, &.{rawEntry(&e, "x", value)}), 3);
+    try testing.expect(!store.matches(0, &keywordFilter("x", "a")));
+    var inf = Filter{};
+    try inf.add(.must, .{ .key = "x", .match = .{ .integer = 5 } });
+    try testing.expect(store.matches(0, &inf));
+
+    // An index holds the integer alone.
+    try store.createIndex(testing.allocator, "y", .keyword, 1);
+    try store.set(testing.allocator, 1, mapBytes(&m, &.{rawEntry(&e, "y", value)}), 3);
+    try testing.expectEqual(@as(usize, 0), store.field("y").?.index.keyword.count());
+
+    // A list then a string: the string, not the list's elements.
+    var lb: [64]u8 = undefined;
+    var lw = wire.Writer.init(&lb);
+    const list = try lw.beginNested(value_list, 1);
+    const el = try lw.beginNested(1, 1);
+    try lw.writeStringField(value_string, "b");
+    try lw.endNested(el);
+    try lw.endNested(list);
+    try lw.writeStringField(value_string, "c");
+    const lv = lw.written();
+    try store.set(testing.allocator, 0, mapBytes(&m, &.{rawEntry(&e, "x", lv)}), 3);
+    try testing.expect(!store.matches(0, &keywordFilter("x", "b")));
+    try testing.expect(store.matches(0, &keywordFilter("x", "c")));
+    try testing.expectEqual(@as(usize, 1), value_mod.valueShape(lv).?.count);
+}

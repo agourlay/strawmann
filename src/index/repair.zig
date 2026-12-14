@@ -36,7 +36,7 @@ pub fn flood(alloc: std.mem.Allocator, g: *const Graph, level: u8, seen: []bool,
 /// anyway, was never repaired, and seeded false reachability for its own
 /// out-neighbours. At M=16 that exempted a sixteenth of the collection from
 /// a pass whose doc promised every unreachable node.
-pub fn descentSeeds(alloc: std.mem.Allocator, g: *const Graph, seen: []bool, queue: *std.ArrayList(u32)) !void {
+fn descentSeeds(alloc: std.mem.Allocator, g: *const Graph, seen: []bool, queue: *std.ArrayList(u32)) !void {
     const n = g.count;
     if (g.entry_point == empty_neighbour or g.entry_point >= n) return;
     // Reached at the level above, starting from the entry point alone.
@@ -82,7 +82,7 @@ pub fn descentSeeds(alloc: std.mem.Allocator, g: *const Graph, seen: []bool, que
 ///
 /// Not, on that evidence, why those builds' recall differs. findings 34
 /// measures that spread at 0.00288 of recall@10 at `ef` 512, and sixteen
-/// orphans account for 0.0000145 of it — two hundred times too small. Both
+/// orphans account for 0.0000145 of it, two hundred times too small. Both
 /// numbers move with the thread interleaving; neither causes the other.
 ///
 /// Worth doing anyway, on its own merits. An unreachable node is a *hard*
@@ -93,8 +93,8 @@ pub fn descentSeeds(alloc: std.mem.Allocator, g: *const Graph, seen: []bool, que
 ///
 /// The repair is cheap because the population is tiny: walk the graph once,
 /// and for each node nothing reached, link it from a node that did. The donor
-/// is one of the orphan's own out-neighbours where possible — it is nearby by
-/// construction, so the edge is a short one and does not distort the graph —
+/// is one of the orphan's own out-neighbours where possible (it is nearby by
+/// construction, so the edge is a short one and does not distort the graph),
 /// preferring one with a free slot so no *other* edge is evicted to make room.
 /// Falling back to the entry point guarantees termination when an orphan has no
 /// usable out-edge.

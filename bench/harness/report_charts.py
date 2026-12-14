@@ -40,6 +40,7 @@ from report_data import (
     run_meta_tag,
     segment_note,
 )
+from report_throughput import chart_row_ids
 
 #: Tick labels for an axis whose values run into the thousands: `41901` reads
 #: as `40k`. d3's SI format, which is what plotly's `tickformat` speaks.
@@ -175,12 +176,8 @@ def refused_ids(runs: list[Run]) -> dict[str, str]:
     return {wid: why for wid, why in joined_verdicts(runs).items() if why}
 
 def chart_throughput(runs: list[Run], df: pd.DataFrame) -> dict | None:
-    import workloads
-    # A text corpus runs W15 alone (`workloads.text_table`), whose search rows
-    # are none of the vector ones: the chart drew an empty frame for them.
-    wanted = ["W0", "W3", "W4", "W5", "W6", "W7", "W8", "W9", "W11", "W13",
-              *(w.id for w in workloads.text_table() if not w.upload_only)]
-    present = [w for w in wanted if w in set(df["id"])]
+    # The summary table's rows, not a fixed list (`chart_row_ids`).
+    present = chart_row_ids(df)
     if not present:
         return None
     refused = refused_ids(runs)

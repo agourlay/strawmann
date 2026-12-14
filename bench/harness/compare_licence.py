@@ -571,8 +571,9 @@ def env_matches(meta: dict, a_label: str, b_label: str) -> bool:
                    for h in (env_hash_of(a_label), env_hash_of(b_label)))
 
 
-def engine_of(label: str) -> str | None:
-    """The engine a label measured, from its `run.json`."""
+def engine_comm_of(label: str) -> str | None:
+    """The process name (`engine_comm`) a label's `run.json` recorded, which
+    is how a noise floor names its arms. `engine_kind` is the engine."""
     return read_json(label, "run.json").get("engine_comm")
 
 
@@ -596,7 +597,7 @@ def floor_covers(meta: dict, a_label: str, b_label: str) -> bool | None:
     arms = meta.get("arms")
     if not arms:
         return None
-    want = {engine_of(a_label) or a_label, engine_of(b_label) or b_label}
+    want = {engine_comm_of(a_label) or a_label, engine_comm_of(b_label) or b_label}
     return want.issubset(set(arms))
 
 
@@ -615,8 +616,8 @@ def engine_kind(meta: dict) -> str | None:
 
     The process name first (normalised: a renamed Qdrant build is Qdrant),
     then the block the run carries for its engine. Three rules (the process
-    name here, the block in `report_data`, the label itself in
-    `display_name`) disagreed on a label that was neither name.
+    name here, the block in `report_data`, the label itself in a
+    since removed `display_name`) disagreed on a label that was neither name.
     """
     comm = str(meta.get("engine_comm") or "")
     for name in ("qdrant", "strawmann"):

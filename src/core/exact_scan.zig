@@ -755,3 +755,198 @@ test "a query that cannot join the open group falls through instead of waiting" 
     try testing.expectEqual(@as(u32, 0), st.mismatches.load(.acquire));
     try testing.expectEqual(@as(u32, 2), st.largest.load(.acquire));
 }
+
+// -------------------------------------------------------------------------
+// Tests
+// -------------------------------------------------------------------------
+
+const dist = @import("../dist/dist.zig");
+const tu = @import("../testing_util.zig");
+
+test "brute force finds the true nearest neighbours" {
+    var c = try makeCollection(8, .euclid, 128);
+    defer c.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0xb0f);
+    const rnd = prng.random();
+    const n = 100;
+    try tu.upsertRandom(&c, rnd, 8, 0, n);
+
+    var q: [8]f32 = undefined;
+    for (&q) |*x| x.* = rnd.floatNorm(f32);
+
+    var top_storage: [10]Candidate = undefined;
+    var top = heap.TopK.init(&top_storage, 10);
+    bruteForce(&c, &q, &top);
+    const got = top.finish();
+
+    // Cross-check against an independent full scan.
+    var all: [n]Candidate = undefined;
+    for (0..n) |i| {
+        all[i] = .{
+            .id = @intCast(i),
+            .score = dist.similarity(.euclid, &q, c.space.row(@intCast(i))),
+        };
+    }
+    std.mem.sort(Candidate, &all, {}, Candidate.betterFirst);
+
+    try testing.expectEqual(@as(usize, 10), got.len);
+    for (0..10) |i| try testing.expectEqual(all[i].id, got[i].id);
+}
+
+test "brute force is invariant to how the range is partitioned" {
+    // §6.5 partitions the exact scan across threads. §8.7 requires the result
+    // be identical regardless of thread count, which holds because the heap's
+    // total order does not depend on arrival order.
+    var c = try makeCollection(16, .dot, 256);
+    defer c.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x9a97);
+    const rnd = prng.random();
+    const n = 200;
+    for (0..n) |i| {
+        var v: [16]f32 = undefined;
+        // Deliberately quantised values so ties are common.
+        for (&v) |*x| x.* = @floatFromInt(rnd.uintLessThan(u8, 3));
+        _ = try c.upsert(.{ .num = i }, &v);
+    }
+    var q: [16]f32 = undefined;
+    for (&q) |*x| x.* = @floatFromInt(rnd.uintLessThan(u8, 3));
+
+    var s1: [10]Candidate = undefined;
+    var whole = heap.TopK.init(&s1, 10);
+    bruteForce(&c, &q, &whole);
+    const expect = whole.finish();
+
+    // Now the same scan in four ranges, merged.
+    for ([_]usize{ 2, 3, 4, 7 }) |parts| {
+        var s2: [10]Candidate = undefined;
+        var merged = heap.TopK.init(&s2, 10);
+        const chunk = (n + parts - 1) / parts;
+        var start: u32 = 0;
+        while (start < n) : (start += @intCast(chunk)) {
+            const end: u32 = @min(@as(u32, n), start + @as(u32, @intCast(chunk)));
+            var sub_storage: [10]Candidate = undefined;
+            var sub = heap.TopK.init(&sub_storage, 10);
+            bruteForceRange(&c, &q, start, end, &sub);
+            for (sub.finish()) |cand| merged.push(cand);
+        }
+        const got = merged.finish();
+        for (expect, got) |e, g| {
+            try testing.expectEqual(e.id, g.id);
+            try testing.expectEqual(e.score, g.score);
+        }
+    }
+}
+
+test "only an exact scan past the cache-sized regime waits for a slot" {
+    // dbpedia-openai-1m's 6.1 GB scans are capped; sift1m's 0.5 GB and
+    // h-and-m's 0.86 GB are not, where a cap measured slower.
+    try testing.expect(exactScanCapped(990_000 * 1536 * 4));
+    try testing.expect(!exactScanCapped(1_000_000 * 128 * 4));
+    try testing.expect(!exactScanCapped(105_100 * 2048 * 4));
+    try testing.expect(!exactScanCapped(0));
+}
+
+test "a gathered scan returns exactly what the same queries return one at a time" {
+    // The property the gather rests on: reading a row once for K queries must
+    // not change any of their answers. Randomised rather than crafted, because
+    // the failure mode is an indexing slip that shows on one arrival order.
+    const dim = 16;
+    var c = try makeCollection(dim, .euclid, 2048);
+    defer c.deinit();
+    var prng = std.Random.DefaultPrng.init(0x9A7E);
+    const rnd = prng.random();
+    const n = 700;
+    try tu.upsertRandom(&c, rnd, dim, 0, n);
+    // A tombstone among the data, since the gather skips them once per row and
+    // the single-query scan skips them per query: the two must still agree.
+    _ = c.delete(.{ .num = 3 });
+    _ = c.delete(.{ .num = 404 });
+
+    const stride = probeScratchStride(&c);
+    const scratch = try testing.allocator.alignedAlloc(u8, .fromByteUnits(Probe.buffer_align), max_gather * stride);
+    defer testing.allocator.free(scratch);
+
+    const k = 10;
+    for (1..max_gather + 1) |batch| {
+        var qs: [max_gather][dim]f32 = undefined;
+        var q_slices: [max_gather][]const f32 = undefined;
+        for (0..batch) |i| {
+            for (&qs[i]) |*x| x.* = rnd.floatNorm(f32);
+            q_slices[i] = &qs[i];
+        }
+
+        var gathered_store: [max_gather][k]Candidate = undefined;
+        var gathered: [max_gather]heap.TopK = undefined;
+        var gathered_ptrs: [max_gather]*heap.TopK = undefined;
+        for (0..batch) |i| {
+            gathered[i] = heap.TopK.init(&gathered_store[i], k);
+            gathered_ptrs[i] = &gathered[i];
+        }
+        bruteForceRangeMulti(&c, q_slices[0..batch], 0, @intCast(c.id_space.count()), null, scratch, gathered_ptrs[0..batch]);
+
+        for (0..batch) |i| {
+            var one_store: [k]Candidate = undefined;
+            var one = heap.TopK.init(&one_store, k);
+            bruteForce(&c, q_slices[i], &one);
+            const want = one.finish();
+            const got = gathered[i].finish();
+            try testing.expectEqual(want.len, got.len);
+            for (want, got) |w, g| {
+                try testing.expectEqual(w.id, g.id);
+                try testing.expectEqual(w.score, g.score);
+            }
+        }
+    }
+}
+
+test "a gathered scan honours a filter the same way one query at a time does" {
+    const dim = 8;
+    var c = try makeCollection(dim, .euclid, 1024);
+    defer c.deinit();
+    var prng = std.Random.DefaultPrng.init(0x1234);
+    const rnd = prng.random();
+    try tu.upsertRandom(&c, rnd, dim, 0, 300);
+
+    // Admit the even offsets only, which is the shape a payload index gives.
+    const Even = struct {
+        fn pred(_: *const anyopaque, id: u32) bool {
+            return id % 2 == 0;
+        }
+    };
+    const sentinel: u8 = 0;
+    const filter: hnsw.Index.Filter = .{ .ctx = &sentinel, .pred = Even.pred };
+
+    const stride = probeScratchStride(&c);
+    const scratch = try testing.allocator.alignedAlloc(u8, .fromByteUnits(Probe.buffer_align), 4 * stride);
+    defer testing.allocator.free(scratch);
+
+    var qs: [4][dim]f32 = undefined;
+    var q_slices: [4][]const f32 = undefined;
+    for (0..4) |i| {
+        for (&qs[i]) |*x| x.* = rnd.floatNorm(f32);
+        q_slices[i] = &qs[i];
+    }
+    const k = 5;
+    var store: [4][k]Candidate = undefined;
+    var tops: [4]heap.TopK = undefined;
+    var ptrs: [4]*heap.TopK = undefined;
+    for (0..4) |i| {
+        tops[i] = heap.TopK.init(&store[i], k);
+        ptrs[i] = &tops[i];
+    }
+    bruteForceRangeMulti(&c, &q_slices, 0, @intCast(c.id_space.count()), filter, scratch, &ptrs);
+
+    for (0..4) |i| {
+        var one_store: [k]Candidate = undefined;
+        var one = heap.TopK.init(&one_store, k);
+        bruteForceRangeFiltered(&c, q_slices[i], 0, @intCast(c.id_space.count()), filter, &one);
+        for (one.finish(), tops[i].finish()) |w, g| {
+            try testing.expectEqual(w.id, g.id);
+            try testing.expectEqual(w.score, g.score);
+        }
+        // And the filter actually bit.
+        for (tops[i].finish()) |g| try testing.expect(g.id % 2 == 0);
+    }
+}

@@ -350,10 +350,15 @@ pub fn normalizeInto(dst: []f32, src: []const f32) bool {
 /// data?" has exactly one answer in the codebase. The rule belongs to the
 /// datatype, not the metric alone: a uint8 cosine collection keeps its
 /// components (`Datatype.normalisesAtIngest`).
-pub fn preprocessInPlace(datatype: Datatype, metric: Metric, v: []f32) bool {
-    if (!datatype.normalisesAtIngest(metric)) return false;
-    return normalizeInPlace(v);
+pub fn preprocessInPlace(datatype: Datatype, metric: Metric, v: []f32) Preprocessed {
+    if (!datatype.normalisesAtIngest(metric)) return .not_applicable;
+    return if (normalizeInPlace(v)) .normalised else .short_circuited;
 }
+
+/// What `preprocessInPlace` did: nothing, because this storage type keeps
+/// its components; divided through; or left alone by the short-circuit
+/// (`normalizeInPlace`), which ingest counts apart from the first.
+pub const Preprocessed = enum { not_applicable, normalised, short_circuited };
 
 // -------------------------------------------------------------------------
 // Tests
@@ -549,6 +554,17 @@ test "normalisation is NOT idempotent at the dimensions we benchmark" {
     }
 }
 
+test "preprocessInPlace tells a storage type with no preprocessing from a short-circuit" {
+    var unit = [_]f32{ 1, 0, 0, 0 };
+    var raw = [_]f32{ 3, 4, 0, 0 };
+    try std.testing.expectEqual(Preprocessed.short_circuited, preprocessInPlace(.float32, .cosine, &unit));
+    try std.testing.expectEqual(Preprocessed.normalised, preprocessInPlace(.float32, .cosine, &raw));
+    var bytes = [_]f32{ 3, 4, 0, 0 };
+    try std.testing.expectEqual(Preprocessed.not_applicable, preprocessInPlace(.uint8, .cosine, &bytes));
+    try std.testing.expectEqual(Preprocessed.not_applicable, preprocessInPlace(.float32, .dot, &bytes));
+    try std.testing.expectEqualSlices(f32, &.{ 3, 4, 0, 0 }, &bytes);
+}
+
 test "normalizeInto agrees with normalizeInPlace bit for bit" {
     var prng = std.Random.DefaultPrng.init(0x1234);
     const rnd = prng.random();
@@ -585,14 +601,14 @@ test "preprocessInPlace only touches cosine" {
     var v = [_]f32{ 3.0, 4.0 };
     const before = v;
 
-    try std.testing.expect(!preprocessInPlace(.float32, .dot, &v));
+    try std.testing.expectEqual(Preprocessed.not_applicable, preprocessInPlace(.float32, .dot, &v));
     try std.testing.expectEqualSlices(f32, &before, &v);
-    try std.testing.expect(!preprocessInPlace(.float32, .euclid, &v));
+    try std.testing.expectEqual(Preprocessed.not_applicable, preprocessInPlace(.float32, .euclid, &v));
     try std.testing.expectEqualSlices(f32, &before, &v);
-    try std.testing.expect(!preprocessInPlace(.float32, .manhattan, &v));
+    try std.testing.expectEqual(Preprocessed.not_applicable, preprocessInPlace(.float32, .manhattan, &v));
     try std.testing.expectEqualSlices(f32, &before, &v);
 
-    try std.testing.expect(preprocessInPlace(.float32, .cosine, &v));
+    try std.testing.expectEqual(Preprocessed.normalised, preprocessInPlace(.float32, .cosine, &v));
     try std.testing.expectApproxEqAbs(@as(f32, 0.6), v[0], 1e-7);
 }
 
@@ -890,8 +906,8 @@ test "§8.4: Qdrant's scalar and AVX preprocess differ, and by how much" {
 
 test "preprocessInPlace leaves a uint8 cosine vector unnormalised" {
     var v = [_]f32{ 3, 4 };
-    try std.testing.expect(!preprocessInPlace(.uint8, .cosine, &v));
+    try std.testing.expectEqual(Preprocessed.not_applicable, preprocessInPlace(.uint8, .cosine, &v));
     try std.testing.expectEqualSlices(f32, &.{ 3, 4 }, &v);
-    try std.testing.expect(preprocessInPlace(.float32, .cosine, &v));
+    try std.testing.expectEqual(Preprocessed.normalised, preprocessInPlace(.float32, .cosine, &v));
     try std.testing.expectApproxEqAbs(@as(f32, 0.6), v[0], 1e-6);
 }

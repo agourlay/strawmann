@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import html
 import importlib
 import importlib.util
 import io
@@ -244,6 +245,20 @@ class ReportHostTests(ReportCase):
             self.assertIsNotNone(ratio.search(cpu_row("cpu", self._section(html, "W5"))))
             self.assertIsNone(ratio.search(cpu_row("time to Green", self._section(html, "W2"))))
 
+    def test_a_sections_ratio_column_says_which_way_it_reads(self):
+        """The column had an empty header, and its ratio is the first engine's
+        advantage: qps over qps but time over time the other way up. A huge
+        one is not printed to six digits."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(
+                Path(tmp), [_row("W4", 4000, runqueue_wait_s=0.0041)],
+                [_row("W4", 2000, runqueue_wait_s=76.8673)])
+            sec = self._section(report.workload_sections(runs, df), "W4")
+            self.assertIn("ratio<span class=\"sub\">above 1: a better</span></th>", sec)
+            self.assertIn("18,748x", sec)
+            self.assertNotIn("18,748.", sec)
+            self.assertIn("76.87 s", sec)
+
     def test_each_engines_contamination_note_is_kept(self):
         """Notes were deduplicated on the text after the label, so the second
         engine's contamination note, worded the same, was dropped."""
@@ -303,6 +318,47 @@ class ReportHostTests(ReportCase):
             html = report.latency_table(runs)
         self.assertIn("a: 5.9 ms not server time", html)
         self.assertIn("b: 8.8 ms not server time", html)
+
+    def test_every_chart_is_an_image_with_a_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(Path(tmp), [_row("W3", 4000)], [_row("W3", 2000)])
+            figs = report.build_figures(runs, df)
+            self.assertTrue(figs)
+            for c in figs:
+                self.assertTrue(c["html"].startswith('<div role="img" aria-label="'), c["title"])
+                self.assertIn(html.escape(c["title"]), c["html"].split(">", 1)[0])
+
+    def test_the_summary_table_says_what_parity_means(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(Path(tmp), [_row("W3", 1000)], [_row("W3", 1001)])
+            cr = importlib.import_module("compare_row")
+            with mock.patch.object(cr, "parity_band", lambda *a: 0.05):
+                html = report.compact_throughput_table(runs, df)
+            self.assertIn(">parity<", html)
+            self.assertIn("measured no difference", html)
+
+    def test_w16s_caveat_is_said_once_per_table(self):
+        """The paragraph was printed on all five W16 rows."""
+        rows = [_row(f"W16-ef{ef}", 500, ef=ef) for ef in (64, 128, 256)]
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(Path(tmp), rows, rows)
+            rt = importlib.import_module("report_throughput")
+            for html in (report.throughput_table(runs, df), report.workload_sections(runs, df)):
+                self.assertEqual(html.count(rt.W16_CAVEAT), 1)
+                self.assertIn("caveat as W16-ef64", html)
+
+    def test_only_the_open_loop_rows_carry_a_pill(self):
+        """"closed loop" was a pill on forty rows of one table."""
+        lat = {"client_p50_us": 600.0, "server_p50_us": 500.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, _df = self._pair(
+                Path(tmp), [_row("W4", 100, load_mode="closed-loop", latency=lat),
+                            _row("W4-sat50", 100, load_mode="open-loop", latency=lat)],
+                [_row("W4", 100, load_mode="closed-loop", latency=lat),
+                 _row("W4-sat50", 100, load_mode="open-loop", latency=lat)])
+            html = report.latency_table(runs)
+        self.assertNotIn(">closed loop</span>", html)
+        self.assertIn(">open loop</span>", html)
 
     def test_the_borrowed_floor_sentence_names_no_second_engine(self):
         """An A/B of two strawmANN commits read "assumes Qdrant is no noisier"."""
@@ -627,6 +683,18 @@ class ReportHostTests(ReportCase):
             # W3 is comparable and must not be marked.
             self.assertNotIn("W3  search, fp32, single query  \u2014 not compared", c["html"])
 
+    def test_the_throughput_chart_draws_the_summary_tables_rows(self):
+        """A fixed list drew W0, not a search, and left out W12, W14 and W16,
+        h-and-m's largest loss; a sweep is drawn once."""
+        rows = [_row("W0", 9000), _row("W3", 4000), _row("W12-sel1", 900),
+                _row("W12-sel1-ef64", 800, ef=64), _row("W12-sel1-ef128", 700, ef=128),
+                _row("W14-1bit", 3000),
+                *(_row(f"W16-ef{ef}", 500, ef=ef) for ef in (64, 128, 256))]
+        with tempfile.TemporaryDirectory() as tmp:
+            _report, _runs, df = self._pair(Path(tmp), rows, rows)
+            rt = importlib.import_module("report_throughput")
+            self.assertEqual(rt.chart_row_ids(df), ["W3", "W12-sel1", "W14-1bit", "W16-ef128"])
+
     def test_summary_notes_are_read_by_kind_not_by_wording(self):
         """`short_notes` parsed the joined row's sentences back by substring
         and regex, so a harness row note that said "payload index" or "FAILED"
@@ -837,6 +905,46 @@ class ReportHostTests(ReportCase):
             self.assertNotIn("5.00x", html)
             labels = [k["label"] for k in report.kpis(runs, df, report.summary(runs, df))]
             self.assertNotIn("upload and index build", labels)
+
+    def test_a_tile_with_no_noise_verdict_or_equal_figures_crowns_nobody(self):
+        """The ingest tile marked "24 s" better than "24 s", and a build time
+        has no noise floor behind it at all."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(
+                Path(tmp),
+                [_row("W1", None, upload_s=2.0), _row("W2", None, index_wait_s=8.0)],
+                [_row("W1", None, upload_s=5.0), _row("W2", None, index_wait_s=20.0)])
+            tiles = {k["label"]: k for k in report.kpis(runs, df, report.summary(runs, df))}
+            self.assertIsNone(tiles["upload and index build"]["better"])
+        rs = importlib.import_module("report_summary")
+        self.assertIsNone(rs._kpi("x", ["24 s", "24 s"], "", [24.2, 23.9])["better"])
+        self.assertEqual(rs._kpi("x", ["25 s", "24 s"], "", [25.0, 24.0])["better"], 1)
+
+    def test_reader_text_names_no_harness_collection(self):
+        """"~1% of bench12" and "search bench2 while" in every row title."""
+        rd = importlib.import_module("report_data")
+        for wid in ("W12-sel1", "W11"):
+            self.assertNotRegex(rd.describe(wid), r"\bbench\w+")
+        cr = importlib.import_module("compare_row")
+        self.assertEqual(cr.reader_purpose("search bench2 while (~1% of bench12)"),
+                         "search the collection while (~1% of the collection)")
+
+    def test_an_unjudged_ratio_draws_no_arrow(self):
+        """With no floor for the row a 1.00x was green and pointed up."""
+        rt = importlib.import_module("report_throughput")
+        self.assertEqual(rt.ratio_class("W3", 1.0, {}, None)[0], "plain")
+        self.assertEqual(rt.ratio_class("W3", 1.8, {}, None)[0], "plain")
+        self.assertEqual(rt.ratio_class("W3", 1.8, {"W3": 0.001}, 3)[0], "up")
+        self.assertEqual(rt.ratio_class("W3", 0.5, {"W3": 0.001}, 3)[0], "down")
+
+    def test_w5_does_not_promise_an_exact_16x_between_qps_and_rps(self):
+        """The page printed 14.1x and 15.5x under "differ by 16x": qps is the
+        wall rate and rps bfb's windowed median."""
+        rt = importlib.import_module("report_throughput")
+        self.assertNotIn("differ by 16x", rt.CAVEATS["W5"])
+        self.assertIn("not exactly", rt.CAVEATS["W5"])
+        tpl = (Path(rt.__file__).parent / "templates" / "report.html.j2").read_text()
+        self.assertNotIn("differ by 16x", tpl)
 
     def test_an_epsilon_from_the_floor_is_not_called_calibrated(self):
         """`conformance.json` said `epsilon_source: floor` and the banner said
@@ -2236,7 +2344,7 @@ class ReportHostTests(ReportCase):
             self.assertEqual(report.load_noise(runs), {"W3": 0.001})
             noise.write_text(json.dumps({**floor, "env_hash": "0000000000000000"}))
             self.assertEqual(report.load_noise(runs), {})
-            self.assertIn("environment hash", report.noise_env_mismatch(runs))
+            self.assertIn("environment hash", report.noise_refusal(runs))
             # The provenance says why, and the page neither describes the
             # refused floor as the one the cells used nor hides the reason.
             self.assertIn("environment hash", report.noise_provenance(runs)["stamp_note"])
@@ -2301,18 +2409,18 @@ class ReportHostTests(ReportCase):
             # Both arms: the floor applies.
             noise.write_text(json.dumps({**floor, "arms": ["a", "b"]}))
             self.assertEqual(report.load_noise(runs), {"W3": 0.001})
-            self.assertIsNone(report.noise_engine_mismatch(runs))
+            self.assertIsNone(report.noise_refusal(runs))
 
             # One arm: refused, and the page says whose spread it was.
             noise.write_text(json.dumps({**floor, "arms": ["a"]}))
             self.assertEqual(report.load_noise(runs), {})
-            self.assertIn("measured on a", report.noise_engine_mismatch(runs))
+            self.assertIn("measured on a", report.noise_refusal(runs))
 
             # Unattributed: also refused.
             noise.write_text(json.dumps(floor))
             self.assertEqual(report.load_noise(runs), {})
             self.assertIn("does not say which engine",
-                          report.noise_engine_mismatch(runs))
+                          report.noise_refusal(runs))
 
             # The page and the README tables ask one gate: what `compare`
             # refuses, the page refuses, and the other way round.
@@ -2532,8 +2640,17 @@ class ReportHostTests(ReportCase):
             self.assertEqual((prov["passes"], prov["discarded"]), (6, 0))
             self.assertEqual(prov["stamp_note"], "")
             html = report.build(runs, "t")
-            self.assertIn("6 identical passes", html)
+            # Six passes over two engines is three each, and it says so.
+            self.assertIn("3 identical passes per engine", " ".join(html.split()))
             self.assertIn("0 discarded as contaminated", html)
+            # A floor's arms are process names; the page names engines.
+            noise.write_text(json.dumps({**json.loads(noise.read_text()),
+                                         "arms": ["strawmann", "qdrant-dev-e58b"]}))
+            self.assertEqual(report.noise_provenance(runs)["arms"], ["strawmANN", "Qdrant"])
+            noise.write_text(json.dumps({
+                "rsd": {"W3": 0.02}, "reps": {"W3": 6}, "source": "nf (6 repetitions)",
+                "discarded": [], "harness_hash": stamp_hash(good_stamp()), "n_dirs": 6,
+                "arms": ["a", "b"]}))
             self.assertNotIn("six identical passes, one discarded", html)
             noise.write_text(json.dumps({
                 "rsd": {"W3": 0.02}, "reps": {"W3": 5}, "source": "nf",
@@ -2872,7 +2989,7 @@ class InstrumentTests(ReportCase):
         # Banked: the columns are complete, so no warning, and it says why.
         banked, _ = report._threads_cell({"threads": 45.0, "sched_coverage": 0.0,
                                           "sched_sampled": 1.0})
-        self.assertIn("0% (banked)", banked)
+        self.assertIn("0% (exited threads counted)", banked)
         self.assertNotIn("warn", banked)
 
     def test_pressure_says_which_kind_of_blank_it_is(self):
@@ -3399,11 +3516,13 @@ class ReportReadabilityTests(ReportCase):
         clear = report.ratio_cell("W3", "2.00x", {"W3": 0.01}, 3)
         self.assertIn('class="num up"', clear)
         self.assertIn('title="clears', clear)
-        self.assertTrue(clear.endswith(">2.00x</td>"), clear)
+        # The band is printed under the number, not only on hover.
+        self.assertTrue(clear.endswith('>2.00x<span class="band">±4%</span></td>'), clear)
         within = report.ratio_cell("W3", "1.01x", {"W3": 0.03}, 3)
         self.assertIn('class="num muted"', within)
-        self.assertIn("≈1.01x</td>", within)
+        self.assertIn("≈1.01x<span", within)
         self.assertIn("inconclusive", within)
+        self.assertIn('<span class="band">no floor</span>', report.ratio_cell("W3", "2.00x", {}, 3))
         self.assertEqual(report.ratio_cell("W7", "-", {}, 3), '<td class="num muted">-</td>')
 
     def test_the_request_rate_is_shown_only_where_it_is_a_different_number(self):

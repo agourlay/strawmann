@@ -32,11 +32,13 @@ RECALL_TOL = 0.01
 #: Said once per page instead of once per row. Every rescoring row (W6, W7, W8
 #: and their `ef` sweeps) is refused for the same reason, and stamping the
 #: sentence onto each of nine rows read as nine problems.
+#: Why the rescore pools differ, said once: the page's note and the
+#: summary table's footnote (`report_throughput.RESCORE_FOOTNOTE`) wrap it.
+RESCORE_REASON = ("strawmANN rescores <code>max(asked, ef)</code> candidates and "
+                  "Qdrant rescores <code>limit</code> of them, so at equal nominal "
+                  "parameters they are not answering the same question (decisions §5)")
 RESCORE_CAUSE = ("Rows marked <em>rescore pools differ</em> are refused for one "
-                 "shared reason: strawmANN rescores <code>max(asked, ef)</code> "
-                 "candidates and Qdrant rescores <code>limit</code> of them, so at "
-                 "equal nominal parameters they are not answering the same question "
-                 "(decisions §5). Expected, not a defect.")
+                 f"shared reason: {RESCORE_REASON}. Expected, not a defect.")
 
 #: Recall@10 below which a row is not answering the question well enough for its
 #: speed to mean anything, whichever engine is better at it.
@@ -59,6 +61,15 @@ SATURATED_P50_US = 1_000_000.0
 #: counts as having served it. 5% short is the load generator or the engine
 #: failing to keep up, and either way the row is not "both engines kept up".
 SERVED_FRACTION = 0.95
+
+
+def fmt_ratio(v: float) -> str:
+    """A ratio as every table prints it: three significant figures from 10x
+    up, two decimals below. "18,908.49x" carried six digits of a figure whose
+    first two were the finding."""
+    if v >= 100:
+        return f"{v:,.0f}x"
+    return f"{v:.1f}x" if v >= 10 else f"{v:.2f}x"
 
 
 class Ratio(str):
@@ -385,7 +396,7 @@ class Row:
         if band is not None and band_side(self.qa / self.qb, band) == 0:
             self.notes.append(note(NoteKind.parity, band=band, wid=self.id))
             return "parity"
-        return f"{self.qa / self.qb:.2f}x"
+        return fmt_ratio(self.qa / self.qb)
 
     #: How far apart the two engines' core occupancy must be before the ratio
     #: stops being a statement about per-query efficiency. A fifth: below that
@@ -798,10 +809,23 @@ RETIRED_PURPOSES = {
 }
 
 
+#: A harness collection name (`bench2`, `bench12`, `bench14t1`) in prose.
+_COLLECTION_NAME = re.compile(r"\bbench\w+\b")
+
+
+def reader_purpose(text: str) -> str:
+    """§4's purpose as a reader gets it: "~1% of bench12" and "search bench2
+    while" named a harness collection the page never introduces. The
+    collection table keeps the names, where they are the subject."""
+    return _COLLECTION_NAME.sub("the collection", text)
+
+
 def purpose_of() -> dict[str, str]:
     """§4's own name for each row, read from the one definition of the table,
-    plus the retired ids an archived result set may still contain."""
-    return {**RETIRED_PURPOSES, **{w.id: w.purpose for w in _table()}}
+    plus the retired ids an archived result set may still contain, as a
+    reader gets it (`reader_purpose`)."""
+    return {k: reader_purpose(v)
+            for k, v in {**RETIRED_PURPOSES, **{w.id: w.purpose for w in _table()}}.items()}
 
 
 def collection_of() -> dict[str, str]:

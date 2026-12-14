@@ -306,6 +306,20 @@ def dirty_summary(status: str) -> str:
     return out
 
 
+def run_reference(dataset: str, pair: list[str]) -> float | None:
+    """The `--rps-reference` the run below will resolve, asked as it asks it.
+
+    `fullrun.startup_rps_reference` with the flags `main` passes: `--perf`'s
+    instrument, `equal-work` segments, `$RPS_REFERENCE` when set and `auto`
+    otherwise, and nothing to read on a text corpus. `--print-ref` called the
+    resolver with `auto` directly, and printed a reference (or a refusal) for
+    a BM25 night that would take none.
+    """
+    import fullrun
+    cfg = fullrun.RunConfig(dataset=dataset, perf_set="default", segment_policy="equal-work")
+    return fullrun.startup_rps_reference(os.environ.get("RPS_REFERENCE") or None, pair, cfg)
+
+
 def main(argv: list[str], root: Path = ROOT) -> int:
     ap = argparse.ArgumentParser(description="An unattended publication run.")
     ask = ap.add_mutually_exclusive_group()
@@ -344,13 +358,11 @@ def main(argv: list[str], root: Path = ROOT) -> int:
             print(" ".join(pair))
         return 0
     if args.print_ref:
-        # Asked exactly as the run will ask it: `auto`, with `--perf`'s
-        # instrument. The resolver explains itself on stdout; the answer is
-        # the only thing this flag prints there.
-        cfg = fullrun.RunConfig(dataset=args.dataset, perf_set="default")
+        # The resolver explains itself on stdout; the answer is the only
+        # thing this flag prints there.
         with contextlib.redirect_stdout(sys.stderr):
             try:
-                ref = fullrun.resolve_rps_reference("auto", [sm, qd], cfg)
+                ref = run_reference(args.dataset, [sm, qd])
             except ValueError as e:
                 print(e)
                 ref = None

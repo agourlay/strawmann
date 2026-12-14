@@ -307,7 +307,7 @@ had to scroll past to reach the comparison.
 | milestone | status |
 |---|---|
 | **M-1** datasets, fp64 oracle, GT diff | met for both tiers, [`docs/ground-truth.md`](ground-truth.md) |
-| **M0** hardware model + SIMD kernels | full `dist/` inventory, the ISA matrix measured across 8 build arms (`baseline` SSE2 through `avx512-full`), `docs/asm/` checked in (`bench/isa/dump_asm.py --check`, manual, not a gate step). **Exit not met:** §10 asks for two microarchitectures, and eight arms are eight ISAs on *one*, so [`isa-matrix.md`](isa-matrix.md)'s selection table is §7.5's Zen 5 row alone. Zen 4 should read differently, since it double-pumps 512-bit ops and the fp32 result above is an MLP effect |
+| **M0** hardware model + SIMD kernels | full `dist/` inventory, the ISA matrix measured across 8 build arms (`baseline` SSE2 through `avx512-full`), `docs/asm/` checked in (`bench/isa/dump_asm.py --check`, the `asm-current` gate step). **Exit not met:** §10 asks for two microarchitectures, and eight arms are eight ISAs on *one*, so [`isa-matrix.md`](isa-matrix.md)'s selection table is §7.5's Zen 5 row alone. Zen 4 should read differently, since it double-pumps 512-bit ops and the fp32 result above is an MLP effect |
 | **M1** transport + differ | h2c/HPACK/gRPC hand-written, T0-T4 live |
 | **M2** storage | flat files and headers implemented and tested; **not reachable from the server**, and `load` refuses mapped placements |
 | **M3** HNSW | bulk build serial + parallel, flat level-0, Yellow→Green |
@@ -359,7 +359,7 @@ In rough order of how much each would buy:
 5. **Gathering concurrent exact queries into one scan** (findings 45). The
    only lever on a bandwidth-bound row is reading fewer bytes, and W9 has eight
    queries in flight over one 614 MB arena. Concurrency scaling is 1.51x
-   against Qdrant's 2.22x. `handlers.BatchJob` already fans one request's
+   against Qdrant's 2.22x. `batch.BatchJob` already fans one request's
    queries across workers; the inverse, gathering independent in-flight
    queries into a single pass, does not exist. It trades latency for
    throughput and needs a deadline, so it is a design question rather than a

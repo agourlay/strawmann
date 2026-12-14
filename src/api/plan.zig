@@ -34,7 +34,7 @@ pub const FilteredPlan = enum { scan, two_hop, walk };
 ///
 /// Live points, as Qdrant's `available_vector_count` is (deleted excluded).
 pub fn fullScanPreferred(coll: *const core.Collection) bool {
-    return coll.count() < fullScanThresholdPoints(coll);
+    return coll.count() < core.collection.fullScanThresholdPoints(coll);
 }
 
 /// `filteredPlan` prefers the exact scan for a filter admitting fewer than
@@ -65,41 +65,6 @@ const selective_scan_bias = 3;
 /// at ef 512 is ~21,600), so the scan wins while the matching set is smaller
 /// than that. Below the floor the choice is the one it always was, between
 /// the scan and the plain walk.
-///
-/// Whether to score a filter's matching set outright instead of traversing
-/// the graph under it.
-///
-/// A filtered traversal admits to the result heap and never prunes the
-/// frontier until that heap is *full* (`hnsw.Index.Filter`), so it only stops
-/// early once it has met `ef` admitted points, and it meets them at the
-/// filter's selectivity. Expected nodes visited is therefore `ef / s` for
-/// selectivity `s`, each scoring `m0` neighbours, and below some `s` that
-/// exceeds the graph and the walk visits everything.
-///
-/// Measured, not argued: W12's 200-of-200,000 keyword filter
-/// (s = 0.001) ran at 4.5 qps where a *full fp32 scan* of five times the data
-/// (W9, 1M points) runs at 192: six million distance computations per query
-/// for a set of 200 points the index had already named. The dispatch had
-/// compared the matching set against `full_scan_threshold`, which is a
-/// statement about unfiltered scans (10 KB is 20 points at d=128) and says
-/// nothing about when a filtered traversal stops working.
-///
-/// So compare the two costs directly, using the *exact* count the index gives
-/// rather than Qdrant's estimate:
-///
-///     plain      = selected
-///     traversal  = (ef / (selected / n)) * m0
-///
-/// and plain wins exactly when `selected² < ef · m0 · n`. At n = 200,000,
-/// ef = 128, m0 = 32 the crossover is a matching set of 28,621: W12's 200
-/// scores directly, and a filter admitting half the collection still
-/// traverses, which is the regime where the heap fills and the traversal is
-/// the cheaper answer.
-///
-/// A filter no posting list answers has no count to compare (`select`
-/// returns null) and is evaluated against the blobs during a traversal; a
-/// selective one degenerates there exactly as this fixes for the indexed
-/// case, which is the cost `docs/spec.md` records for an unindexed filter.
 pub fn filteredPlan(selected: usize, bound: usize, ef: usize, m0: usize, dim: usize) FilteredPlan {
     const reach = std.math.mul(usize, selected, @max(m0, 1)) catch std.math.maxInt(usize);
     if (reach >= bound) {
@@ -178,6 +143,40 @@ pub fn scanRowCycles(dim: usize) usize {
     return lo[1] + (hi[1] - lo[1]) * (dim - lo[0]) / (hi[0] - lo[0]);
 }
 
+/// Whether to score a filter's matching set outright instead of traversing
+/// the graph under it.
+///
+/// A filtered traversal admits to the result heap and never prunes the
+/// frontier until that heap is *full* (`hnsw.Index.Filter`), so it only stops
+/// early once it has met `ef` admitted points, and it meets them at the
+/// filter's selectivity. Expected nodes visited is therefore `ef / s` for
+/// selectivity `s`, each scoring `m0` neighbours, and below some `s` that
+/// exceeds the graph and the walk visits everything.
+///
+/// Measured, not argued: W12's 200-of-200,000 keyword filter
+/// (s = 0.001) ran at 4.5 qps where a *full fp32 scan* of five times the data
+/// (W9, 1M points) runs at 192: six million distance computations per query
+/// for a set of 200 points the index had already named. The dispatch had
+/// compared the matching set against `full_scan_threshold`, which is a
+/// statement about unfiltered scans (10 KB is 20 points at d=128) and says
+/// nothing about when a filtered traversal stops working.
+///
+/// So compare the two costs directly, using the *exact* count the index gives
+/// rather than Qdrant's estimate:
+///
+///     plain      = selected
+///     traversal  = (ef / (selected / n)) * m0
+///
+/// and plain wins exactly when `selected² < ef · m0 · n`. At n = 200,000,
+/// ef = 128, m0 = 32 the crossover is a matching set of 28,621: W12's 200
+/// scores directly, and a filter admitting half the collection still
+/// traverses, which is the regime where the heap fills and the traversal is
+/// the cheaper answer.
+///
+/// A filter no posting list answers has no count to compare (`select`
+/// returns null) and is evaluated against the blobs during a traversal; a
+/// selective one degenerates there exactly as this fixes for the indexed
+/// case, which is the cost `docs/spec.md` records for an unindexed filter.
 pub fn plainFilteredSearch(selected: usize, bound: usize, ef: usize, m0: usize) bool {
     // Saturating, because all four come from a request or a collection and
     // the products are large: at the clamps `ef · m0 · n` is ~10^12.
@@ -189,11 +188,6 @@ pub fn plainFilteredSearch(selected: usize, bound: usize, ef: usize, m0: usize) 
     return lhs < rhs;
 }
 
-/// `hnsw_config.full_scan_threshold` in points (`collection.fullScanThresholdPoints`).
-pub fn fullScanThresholdPoints(coll: *const core.Collection) usize {
-    return core.collection.fullScanThresholdPoints(coll);
-}
-
 /// The traversal width for one query: Qdrant's rule, clamped to the scratch.
 ///
 /// `hnsw_ef` absent means the collection's `ef_construct`, then at least
@@ -203,7 +197,7 @@ pub fn fullScanThresholdPoints(coll: *const core.Collection) usize {
 /// with a literal 128 in the else-branch, and nothing exercised that branch.
 pub fn effectiveEf(requested: ?u64, ef_construct: usize, want: usize) usize {
     const base: usize = if (requested) |e|
-        @min(@as(usize, @intCast(@min(e, @as(u64, Workspace.max_ef)))), Workspace.max_ef)
+        @as(usize, @intCast(@min(e, @as(u64, Workspace.max_ef))))
     else
         @min(ef_construct, Workspace.max_ef);
     return @min(@max(base, want), Workspace.max_ef);

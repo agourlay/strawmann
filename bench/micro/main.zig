@@ -12,10 +12,12 @@
 //!   bench-micro                run everything
 //!   bench-micro hw             hardware baseline only (§7.2 layer 1)
 //!   bench-micro kernels        kernel matrix only (§7.2 layer 2)
+//!   bench-micro hw kernels     both, as with no layer named
 //!   bench-micro --pin <cpu>    pin to this CPU (default: the CPU we start on)
 //!   bench-micro --no-pin       run unpinned; the output says so
 //!   bench-micro --quick        d=128 only, fewer evaluations: a smoke run
-//!   bench-micro --json         machine-readable, for the SQLite sink of §7.3
+//!
+//! Any other argument is refused, with this list.
 //!
 //! Every measurement is a per-core number, so the process pins itself to one
 //! CPU before measuring anything (§7.1) and reports which, together with that
@@ -56,26 +58,15 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
-    var want_hw = true;
-    var want_kernels = true;
-    var json = false;
-    var quick = false;
-    var pin: ?usize = null;
-    var no_pin = false;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "hw")) want_kernels = false;
-        if (std.mem.eql(u8, a, "kernels")) want_hw = false;
-        if (std.mem.eql(u8, a, "--json")) json = true;
-        if (std.mem.eql(u8, a, "--quick")) quick = true;
-        if (std.mem.eql(u8, a, "--no-pin")) no_pin = true;
-        if (std.mem.eql(u8, a, "--pin")) {
-            i += 1;
-            if (i >= args.len) return error.MissingPinArgument;
-            pin = try std.fmt.parseInt(usize, args[i], 10);
-        }
-    }
+    const opts = parseArgs(args[1..]) catch |e| {
+        std.debug.print("bench-micro: {s}\nusage: bench-micro [hw] [kernels] [--pin <cpu> | --no-pin] [--quick]\n", .{@errorName(e)});
+        std.process.exit(2);
+    };
+    const want_hw = opts.hw;
+    const want_kernels = opts.kernels;
+    const quick = opts.quick;
+    const pin = opts.pin;
+    const no_pin = opts.no_pin;
 
     var buf: [1 << 16]u8 = undefined;
     var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
@@ -92,8 +83,6 @@ pub fn main(init: std.process.Init) !void {
         const target = pin orelse hw.currentCpu() orelse return error.CannotDetermineCpu;
         try hw.pinToCpu(target);
         cpu = target;
-    } else if (pin != null) {
-        return error.PinAndNoPinConflict;
     }
     const cache_cpu = cpu orelse hw.currentCpu() orelse 0;
     const caches = hw.cpuCaches(cache_cpu);
@@ -109,6 +98,66 @@ pub fn main(init: std.process.Init) !void {
     if (want_hw) try hardwareBaseline(w, host);
     if (want_kernels) try kernelMatrix(w, host);
     try w.flush();
+}
+
+const Options = struct {
+    hw: bool = true,
+    kernels: bool = true,
+    quick: bool = false,
+    pin: ?usize = null,
+    no_pin: bool = false,
+};
+
+/// The arguments after the program name. A layer named selects it; naming
+/// none, or both, runs both. Anything unknown is an error, not ignored: a
+/// mistyped `--quick` used to run the full matrix.
+fn parseArgs(args: []const []const u8) !Options {
+    var o: Options = .{};
+    var named_hw = false;
+    var named_kernels = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "hw")) {
+            named_hw = true;
+        } else if (std.mem.eql(u8, a, "kernels")) {
+            named_kernels = true;
+        } else if (std.mem.eql(u8, a, "--quick")) {
+            o.quick = true;
+        } else if (std.mem.eql(u8, a, "--no-pin")) {
+            o.no_pin = true;
+        } else if (std.mem.eql(u8, a, "--pin")) {
+            i += 1;
+            if (i >= args.len) return error.MissingPinArgument;
+            o.pin = std.fmt.parseInt(usize, args[i], 10) catch return error.InvalidPinArgument;
+        } else return error.UnknownArgument;
+    }
+    if (o.pin != null and o.no_pin) return error.PinAndNoPinConflict;
+    if (named_hw or named_kernels) {
+        o.hw = named_hw;
+        o.kernels = named_kernels;
+    }
+    return o;
+}
+
+test "bench-micro arguments: layers, refusals" {
+    const t = std.testing;
+    const both = try parseArgs(&.{});
+    try t.expect(both.hw and both.kernels);
+    const hw_only = try parseArgs(&.{"hw"});
+    try t.expect(hw_only.hw and !hw_only.kernels);
+    const k_only = try parseArgs(&.{"kernels"});
+    try t.expect(!k_only.hw and k_only.kernels);
+    const named_both = try parseArgs(&.{ "hw", "kernels" });
+    try t.expect(named_both.hw and named_both.kernels);
+    const p = try parseArgs(&.{ "--pin", "3", "--quick" });
+    try t.expectEqual(@as(?usize, 3), p.pin);
+    try t.expect(p.quick);
+    try t.expectError(error.UnknownArgument, parseArgs(&.{"--json"}));
+    try t.expectError(error.UnknownArgument, parseArgs(&.{"--qiuck"}));
+    try t.expectError(error.MissingPinArgument, parseArgs(&.{"--pin"}));
+    try t.expectError(error.InvalidPinArgument, parseArgs(&.{ "--pin", "x" }));
+    try t.expectError(error.PinAndNoPinConflict, parseArgs(&.{ "--pin", "1", "--no-pin" }));
 }
 
 fn preamble(w: *Io.Writer, host: Host) !void {

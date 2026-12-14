@@ -11,6 +11,7 @@ const std = @import("std");
 
 pub const lock = @import("lock.zig");
 pub const wire = @import("wire.zig");
+pub const heap = @import("heap.zig");
 pub const dist = @import("dist/dist.zig");
 pub const sysinfo = @import("sysinfo.zig");
 pub const proto = @import("proto/proto.zig");
@@ -21,6 +22,7 @@ pub const api = @import("api/api.zig");
 pub const quant = @import("quant/quant.zig");
 pub const text = @import("text/text.zig");
 pub const parallel = @import("parallel.zig");
+pub const threads = @import("threads.zig");
 
 test {
     // Zig 0.16 dropped `refAllDeclsRecursive`; the module tree is walked
@@ -29,6 +31,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = lock;
     _ = wire;
+    _ = heap;
     _ = dist;
     _ = proto;
     _ = net;
@@ -38,5 +41,6 @@ test {
     _ = quant;
     _ = text;
     _ = parallel;
+    _ = threads;
     _ = @import("testing_util.zig");
 }

@@ -31,7 +31,7 @@ pub fn selectNeighboursHeuristic(
 /// Algorithm 4's `keepPrunedConnections`, on by default.
 ///
 /// The heuristic drops a candidate whenever an already-selected neighbour is
-/// closer to it than the query is — good for diversity, and it typically fills
+/// closer to it than the query is: good for diversity, and it typically fills
 /// only about half of `m`. Those empty slots are not free: the discarded
 /// candidates are the ones whose only route into the graph may have been this
 /// edge, and dropping them costs *in-edges* rather than out-edges. A node that
@@ -40,7 +40,7 @@ pub fn selectNeighboursHeuristic(
 /// Measured on 20,000 random d=128 points, m0=32, before this existed: mean
 /// out-degree 17.66 of 32, 352 nodes with in-degree zero, and 327 nodes
 /// unreachable from the entry point. At 50,000 points that was 1,759
-/// unreachable — 3.5%, growing with n.
+/// unreachable (3.5%), growing with n.
 pub const keep_pruned_default = true;
 
 /// Qdrant's `is_redundant` (#10239): strict, except between candidates exactly
@@ -221,8 +221,8 @@ test "heuristic selection prunes a candidate covered by a closer neighbour" {
         .{ .id = 2, .score = 0.5 }, // far from 0 (0.1) -> kept
     };
     var out: [3]u32 = undefined;
-    // `keep_pruned = false` isolates the heuristic itself. With it on — the
-    // default, and what the builder uses — candidate 1 is added back into the
+    // `keep_pruned = false` isolates the heuristic itself. With it on (the
+    // default, and what the builder uses), candidate 1 is added back into the
     // spare slot rather than left empty; see the test below.
     const n = selectNeighbours(&cands, 3, Ctx.between, @ptrCast(&ctx), &out, false);
 

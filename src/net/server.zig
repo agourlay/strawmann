@@ -58,7 +58,7 @@ pub const Request = struct {
     /// Reporting execution only made a queue-bound run look faster than it
     /// was, on the one number bfb takes on trust.
     started_ns: u64 = 0,
-    /// A sub-request of a fanned-out batch (`api.handlers` `BatchJob`): the
+    /// A sub-request of a fanned-out batch (`api/batch.zig` `BatchJob`): the
     /// handler runs one query of the job and returns a detached completion;
     /// the job's last finisher completes the parent stream. Null for an
     /// ordinary request. Opaque here: the server moves work between workers
@@ -109,8 +109,10 @@ pub const Completion = struct {
     time_field: u32 = 2,
 };
 
-/// The handler a server is constructed with. Runs on a worker thread.
-pub const HandlerFn = *const fn (ctx: *anyopaque, req: *const Request, out: *ResponseBuf) Completion;
+/// The handler a server is constructed with. Runs on a worker thread;
+/// `worker` is that thread's index, below `Config.worker_threads`, so a
+/// handler can keep per-worker state without a thread-local.
+pub const HandlerFn = *const fn (ctx: *anyopaque, worker: usize, req: *const Request, out: *ResponseBuf) Completion;
 
 /// Scratch space a handler writes its response into.
 pub const ResponseBuf = struct {
@@ -283,9 +285,14 @@ pub const Connection = struct {
     /// reader stops, EPOLLIN interest is dropped so the kernel holds the
     /// bytes, and `ioMain` resumes parsing once the buffer has been flushed.
     paused: bool = false,
-    /// When the peer last sent a byte (`monotonicNs`), or when the slot
-    /// accepted it. What `idleExpired` measures quiet from.
+    /// When the peer last sent a byte or a stream of its completed
+    /// (`monotonicNs`), or when the slot accepted it. What `idleExpired`
+    /// measures quiet from.
     last_active_ns: u64 = 0,
+    /// When the slot accepted the connection. The preface timeout counts
+    /// from here, not from the last byte: a peer trickling one byte every
+    /// few seconds would otherwise hold the slot for as long as it liked.
+    accepted_ns: u64 = 0,
 
     /// Owning I/O thread's completion queue, so a worker knows where to send
     /// the result back.
@@ -537,101 +544,7 @@ pub fn setNoDelay(fd: linux.fd_t) void {
     sys.setsockoptInt(fd, linux.IPPROTO.TCP, 1, 1) catch |e| std.log.debug("TCP_NODELAY: {t}", .{e});
 }
 
-/// Pin the calling thread to `cpu`.
-///
-/// §6.3: "Explicit CPU pinning for every thread, configurable, defaulting to a
-/// NUMA-local layout." §7.1 additionally requires `isolcpus`/`nohz_full` for
-/// server cores, which is a host-level setting `bench/setup.sh` verifies.
-pub fn pinToCpu(cpu: usize) void {
-    pinToCpus(&.{cpu});
-}
-
-/// Pin the calling thread to a *set* of cpus.
-///
-/// The single-cpu form is right for an I/O thread or a worker, each of which
-/// owns one core. It is wrong for anything that then spawns its own pool:
-/// `std.Thread.spawn` children inherit the parent's affinity mask, so a bulk
-/// index build started from a worker pinned to cpu 10 put all
-/// `build_threads` of its workers on cpu 10 as well. Measured:
-/// eight build threads, `Cpus_allowed_list: 10` on every one of them, the
-/// whole process using 100% of a single core while the banner advertised
-/// "bulk parallel build on 8 threads". The build still finished; it took
-/// roughly eight times as long, which is how it came to blow through the
-/// harness's row timeout and read as a hang.
-pub fn pinToCpus(cpus: []const usize) void {
-    if (cpus.len == 0) return;
-    const set = cpuSet(cpus);
-    // Affinity may legitimately be denied in a container; a benchmark run
-    // that cannot pin is a §7.1 environment failure to report, not a crash.
-    // The report is the harness's: `provenance.affinity` reads every thread's
-    // mask back from `/proc`, so a refused pin shows on the row.
-    linux.sched_setaffinity(0, &set) catch |e| std.log.debug("pin to CPUs: {t}", .{e});
-}
-
-/// The affinity mask of `cpus`, those past the mask's end left out.
-pub fn cpuSet(cpus: []const usize) linux.cpu_set_t {
-    var set: linux.cpu_set_t = std.mem.zeroes(linux.cpu_set_t);
-    const bits_per_elem = @bitSizeOf(@TypeOf(set[0]));
-    for (cpus) |cpu| {
-        const idx = cpu / bits_per_elem;
-        const bit = cpu % bits_per_elem;
-        if (idx >= set.len) continue;
-        set[idx] |= @as(@TypeOf(set[0]), 1) << @intCast(bit);
-    }
-    return set;
-}
-
-/// The nice value an index build runs at: Qdrant's, 9. Its
-/// `linux_low_thread_priority` (applied to every HNSW build thread in
-/// `hnsw/build.rs`) asks thread-priority 3.1.1 for `Crossplatform(25)`, which
-/// maps to `(39 * (1 - 25/99)) as i8 - 20 = 9`; Qdrant's own comment says 10.
-pub const build_nice: i32 = 9;
-
-/// Lower the calling thread to `build_nice`. On Linux a nice value belongs to
-/// a thread and threads inherit their creator's, so calling this before the
-/// build pool spawns covers the whole pool. Search then preempts the build
-/// rather than splitting the cores with it: on 0925's W11 the eight build
-/// threads ran at the search workers' weight on the same eight CPUs, and the
-/// search spent 1,568 s waiting in the run queue. Soft-fails, as Qdrant's
-/// does: a build at normal priority is slower search, not a wrong answer.
-pub fn lowerThreadPriority() void {
-    const PRIO_PROCESS = 0;
-    const tid: usize = @intCast(linux.gettid());
-    _ = linux.syscall3(.setpriority, PRIO_PROCESS, tid, @as(usize, @bitCast(@as(isize, build_nice))));
-}
-
-/// The calling thread's nice value, from `getpriority`, which returns
-/// `20 - nice` so that success is never negative.
-pub fn threadNice() i32 {
-    const PRIO_PROCESS = 0;
-    const tid: usize = @intCast(linux.gettid());
-    const r = linux.syscall2(.getpriority, PRIO_PROCESS, tid);
-    return 20 - @as(i32, @intCast(r));
-}
-
-test "a lowered thread and the threads it spawns run at the build nice value" {
-    const Probe = struct {
-        child_nice: i32 = 0,
-        own_nice: i32 = 0,
-        fn child(self: *@This()) void {
-            self.child_nice = threadNice();
-        }
-        fn run(self: *@This()) void {
-            lowerThreadPriority();
-            self.own_nice = threadNice();
-            const t = std.Thread.spawn(.{}, child, .{self}) catch return;
-            t.join();
-        }
-    };
-    const before = threadNice();
-    var probe: Probe = .{};
-    const t = try std.Thread.spawn(.{}, Probe.run, .{&probe});
-    t.join();
-    try std.testing.expectEqual(build_nice, probe.own_nice);
-    try std.testing.expectEqual(build_nice, probe.child_nice);
-    // Per thread: the one that spawned the build is untouched.
-    try std.testing.expectEqual(before, threadNice());
-}
+const pinToCpu = @import("../threads.zig").pinToCpu;
 
 // =========================================================================
 // The event loop
@@ -676,9 +589,10 @@ pub const Config = struct {
     /// (see `stats.connections_refused`). Sixteen leaves headroom for that without
     /// quadrupling the footprint.
     connections_per_io: usize = 16,
-    /// A connection that has not sent the HTTP/2 preface this long after it
-    /// was accepted is closed. Without it, a client that connects and says
-    /// nothing holds one of the `connections_per_io` slots forever, and a
+    /// A connection that has not sent the HTTP/2 preface (the magic and its
+    /// SETTINGS frame) this long after it was accepted is closed. Without it,
+    /// a client that connects and says nothing, or sends the magic and then
+    /// nothing, holds one of the `connections_per_io` slots forever, and a
     /// handful of them turn every later client away. 0 disables it.
     preface_timeout_ms: u64 = 30_000,
     /// A connection with no stream open, nothing in flight and nothing left
@@ -1010,7 +924,7 @@ fn workerMain(server: *Server, index: usize) void {
         // stamp (a test constructing one by hand) is timed from here rather
         // than from the epoch.
         if (r.started_ns == 0) r.started_ns = nowNs();
-        var completion = server.handler(server.ctx, &r, &rb);
+        var completion = server.handler(server.ctx, index, &r, &rb);
         // The handler will complete the stream itself, from the worker that
         // finishes its last piece (`completeDetached`); nothing to append or
         // push here, and the response arena is still theirs.
@@ -1115,6 +1029,12 @@ fn finishCompletion(conn: *Connection, rb: *ResponseBuf, completion_in: Completi
                 completion.wants_time = false;
             }
         }
+        // A refusal's text may live in the worker's thread-local scratch
+        // (a formula's, an order key's, a JSON path's detail), and the I/O
+        // thread writes it later, by which time this worker may be on its
+        // next request and have overwritten it. Into the stream's own arena,
+        // which is held until the completion is drained.
+        if (completion.status != .ok) completion.message = ownMessage(rb, completion.message);
         if (completion.status == .ok and completion.wants_time) {
             const tail = rb.available();
             // The extension below is a pointer bump rather than a copy, so it
@@ -1148,6 +1068,33 @@ fn finishCompletion(conn: *Connection, rb: *ResponseBuf, completion_in: Completi
         }
         notify(conn.owner.event_fd);
     }
+}
+
+/// `message`, in the stream's arena `rb`: as is when it is already there,
+/// copied otherwise, cut to what the arena has left.
+fn ownMessage(rb: *ResponseBuf, message: []const u8) []const u8 {
+    const base = @intFromPtr(rb.buf.ptr);
+    const at = @intFromPtr(message.ptr);
+    if (message.len == 0 or (at >= base and at + message.len <= base + rb.buf.len)) return message;
+    const n = @min(message.len, rb.available().len);
+    @memcpy(rb.available()[0..n], message[0..n]);
+    return rb.commit(n);
+}
+
+test "a refusal's message is the stream's own, not the worker's scratch it was built in" {
+    const t = try testing.allocator.create(IoThread);
+    defer testing.allocator.destroy(t);
+    t.* = .{ .index = 0 };
+    var conn: Connection = .{ .owner = t };
+    var arena: [64]u8 = undefined;
+    var rb = ResponseBuf{ .buf = &arena };
+    var scratch = "Invalid json path: 'a['".*;
+    finishCompletion(&conn, &rb, .{ .conn = &conn, .stream_idx = 0, .stream_id = 1, .status = .invalid_argument, .message = &scratch }, nowNs());
+    // The worker's next request reuses its scratch before the I/O thread
+    // writes the trailers.
+    @memset(&scratch, 'x');
+    const cm = t.completions.tryPop().?;
+    try testing.expectEqualStrings("Invalid json path: 'a['", cm.message);
 }
 
 /// The `SETTINGS_MAX_FRAME_SIZE` a connection advertises: what the read
@@ -1245,8 +1192,11 @@ fn ioMain(server: *Server, index: usize) void {
 /// no stream may be open or half-assembled, and nothing may be owed.
 fn idleExpired(c: *const Connection, now: u64, config: Config) bool {
     if (c.closing) return false;
+    if (!c.h2c.preface_seen or !c.h2c.settings_seen) {
+        const since_accept_ms = (now -| c.accepted_ns) / std.time.ns_per_ms;
+        return config.preface_timeout_ms != 0 and since_accept_ms >= config.preface_timeout_ms;
+    }
     const quiet_ms = (now -| c.last_active_ns) / std.time.ns_per_ms;
-    if (!c.h2c.preface_seen) return config.preface_timeout_ms != 0 and quiet_ms >= config.preface_timeout_ms;
     if (config.idle_timeout_ms == 0 or quiet_ms < config.idle_timeout_ms) return false;
     if (c.h2c.pending != null) return false;
     for (c.h2c.streams[0..c.h2c.usable_streams]) |*st| {
@@ -1315,6 +1265,7 @@ fn acceptLoop(server: *Server, t: *IoThread) void {
         c.inflight = .{ .raw = 0 };
         c.paused = false;
         c.last_active_ns = nowNs();
+        c.accepted_ns = c.last_active_ns;
         for (c.scratch) |*sc| sc.resp = .{};
 
         sys.epollAdd(t.epfd, fd, linux.EPOLL.IN, @intCast(ci)) catch {
@@ -1545,11 +1496,11 @@ fn pumpResponse(c: *Connection, idx: usize) void {
         .headers => {
             if (c.out.available() < h2.OutBuf.reserve) return;
             if (pr.status != .ok) {
-                // Trailers-only. Cannot fail: the message is bounded to 256
-                // encoded bytes and the headroom was just checked.
+                // Trailers-only. Cannot fail: the message is bounded to
+                // `grpc.max_message` encoded bytes and the headroom was just checked.
                 grpc.writeError(&c.out, sid, pr.status, pr.message) catch @panic("trailers-only response exceeds the checked headroom");
                 pr.stage = .none;
-                c.h2c.closeStream(idx);
+                streamDone(c, idx);
                 return;
             }
             grpc.writeResponseHeaders(&c.out, sid) catch @panic("response headers exceed the checked headroom");
@@ -1564,10 +1515,19 @@ fn pumpResponse(c: *Connection, idx: usize) void {
             if (c.out.available() < h2.OutBuf.reserve) return;
             grpc.writeTrailers(&c.out, sid, .ok, "") catch @panic("trailers exceed the checked headroom");
             pr.stage = .none;
-            c.h2c.closeStream(idx);
+            streamDone(c, idx);
             return;
         },
     };
+}
+
+/// A response is fully written: free the slot, and start the idle clock
+/// again. Quiet counted only from the last byte received, so a request that
+/// ran longer than `--idle-timeout` had its connection sent a GOAWAY the
+/// moment its answer was out.
+fn streamDone(c: *Connection, idx: usize) void {
+    c.h2c.closeStream(idx);
+    c.last_active_ns = nowNs();
 }
 
 /// Resume every parked response on the connection. Called after input has
@@ -1792,12 +1752,6 @@ test "ResponseBuf hands out non-overlapping regions" {
     try testing.expectEqual(@as(usize, 0), rb.len);
 }
 
-test "pinToCpu does not fault on a plausible cpu index" {
-    // Behavioural check only: affinity may legitimately be denied in a
-    // container, and this must not be fatal there.
-    pinToCpu(0);
-}
-
 // -------------------------------------------------------------------------
 // Socket-level tests: a real server on a loopback port and a raw h2 client
 // small enough to live here, so connection-lifecycle behaviour is pinned
@@ -1914,16 +1868,16 @@ const RawClient = struct {
 
 /// A handler answering `ok` with an *empty* body, the shape of
 /// `CollectionOperationResponse{result=false}` (proto3 omits a false bool).
-fn emptyOkDispatch(_: *anyopaque, req: *const Request, _: *ResponseBuf) Completion {
+fn emptyOkDispatch(_: *anyopaque, _: usize, req: *const Request, _: *ResponseBuf) Completion {
     return .{ .conn = req.conn, .stream_idx = req.stream_idx, .stream_id = req.stream_id, .status = .ok };
 }
 
 /// The same after a pause, so a GOAWAY can land while the request is in
 /// flight.
-fn slowEmptyOkDispatch(ctx: *anyopaque, req: *const Request, out: *ResponseBuf) Completion {
+fn slowEmptyOkDispatch(ctx: *anyopaque, worker: usize, req: *const Request, out: *ResponseBuf) Completion {
     var ts = linux.timespec{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
     _ = linux.nanosleep(&ts, null);
-    return emptyOkDispatch(ctx, req, out);
+    return emptyOkDispatch(ctx, worker, req, out);
 }
 
 const TestServer = struct { srv: *Server, port: u16 };
@@ -2032,13 +1986,13 @@ const GatedDispatch = struct {
     var entered: std.atomic.Value(bool) = .init(false);
     var open: std.atomic.Value(bool) = .init(false);
 
-    fn dispatch(ctx: *anyopaque, req: *const Request, out: *ResponseBuf) Completion {
+    fn dispatch(ctx: *anyopaque, worker: usize, req: *const Request, out: *ResponseBuf) Completion {
         entered.store(true, .release);
         while (!open.load(.acquire)) {
             var ts = linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
             _ = linux.nanosleep(&ts, null);
         }
-        return emptyOkDispatch(ctx, req, out);
+        return emptyOkDispatch(ctx, worker, req, out);
     }
 };
 
@@ -2114,6 +2068,55 @@ test "a connection that never sends the preface is closed after the preface time
     try testing.expectEqual(@as(?RawClient.Frame, null), try cl.readFrame());
 }
 
+/// Whether the server has closed its end, without blocking: a peek that
+/// reads EOF.
+fn peerClosed(cl: *RawClient) bool {
+    var b: [1]u8 = undefined;
+    const rc = linux.recvfrom(cl.fd, &b, 1, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
+    return linux.errno(rc) == .SUCCESS and rc == 0;
+}
+
+test "the preface timeout counts from accept, so a trickled preface is closed too" {
+    // It counted from the last byte: one byte every 29 s held a slot for
+    // twelve minutes under the 30 s default.
+    const s = try startTestServerTimeouts(emptyOkDispatch, 100, 0);
+    defer {
+        s.srv.stop();
+        s.srv.deinit();
+    }
+    var cl = try RawClient.connectSilent(s.port);
+    defer cl.close();
+    // One byte every 40 ms, well inside the timeout each time; the whole
+    // preface would take close to a second. Checked before each write, so
+    // at most one byte lands on a closed socket (no SIGPIPE).
+    var closed = false;
+    for (h2.client_preface) |b| {
+        if (peerClosed(&cl)) {
+            closed = true;
+            break;
+        }
+        try cl.writeAll(&.{b});
+        sleepMs(40);
+    }
+    try testing.expect(closed);
+}
+
+test "a connection that sent the preface magic but no SETTINGS is closed after the preface timeout" {
+    // The magic alone set `preface_seen`, and with idle off by default the
+    // slot was held forever.
+    const s = try startTestServerTimeouts(emptyOkDispatch, 100, 0);
+    defer {
+        s.srv.stop();
+        s.srv.deinit();
+    }
+    var cl = try RawClient.connectSilent(s.port);
+    defer cl.close();
+    try cl.writeAll(h2.client_preface);
+    // The server's SETTINGS, then EOF well inside the client's 5 s receive
+    // timeout.
+    while (try cl.readFrame()) |_| {}
+}
+
 test "the preface timeout does not apply once the preface is in, and idle is off by default" {
     const s = try startTestServerTimeouts(emptyOkDispatch, 100, 0);
     defer {
@@ -2131,9 +2134,9 @@ test "the preface timeout does not apply once the preface is in, and idle is off
 }
 
 /// Answers after 300 ms, three idle timeouts in the test below.
-fn slowerEmptyOkDispatch(ctx: *anyopaque, req: *const Request, out: *ResponseBuf) Completion {
+fn slowerEmptyOkDispatch(ctx: *anyopaque, worker: usize, req: *const Request, out: *ResponseBuf) Completion {
     sleepMs(300);
-    return emptyOkDispatch(ctx, req, out);
+    return emptyOkDispatch(ctx, worker, req, out);
 }
 
 test "an idle connection gets a GOAWAY and is closed, but not while a request is in flight" {
@@ -2146,16 +2149,19 @@ test "an idle connection gets a GOAWAY and is closed, but not while a request is
     defer cl.close();
     try cl.sendRequest(1, "/a");
     // The request outlives the idle timeout three times over and is still
-    // answered in full; only then does the quiet connection get its GOAWAY.
-    var ended1 = false;
+    // answered in full; only then does the quiet connection get its GOAWAY,
+    // a whole idle timeout after the answer rather than with it: quiet
+    // counts from the stream's completion, not from the request's last byte.
+    var ended_ns: ?u64 = null;
     var goaway: ?u32 = null;
     while (try cl.readFrame()) |f| {
-        if (f.header.stream_id == 1 and f.header.frame_type == .headers and f.header.hasFlag(h2.Flags.end_stream)) ended1 = true;
+        if (f.header.stream_id == 1 and f.header.frame_type == .headers and f.header.hasFlag(h2.Flags.end_stream)) ended_ns = nowNs();
         if (f.header.frame_type == .goaway) {
-            try testing.expect(ended1);
+            const gap_ms = (nowNs() - ended_ns.?) / std.time.ns_per_ms;
+            try testing.expect(gap_ms >= 80);
             goaway = std.mem.readInt(u32, f.payload[4..8], .big);
         }
     }
-    try testing.expect(ended1);
+    try testing.expect(ended_ns != null);
     try testing.expectEqual(@as(?u32, @backingInt(h2.ErrorCode.no_error)), goaway);
 }

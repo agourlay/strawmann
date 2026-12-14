@@ -96,7 +96,7 @@ def colour(label: str, i: int = 0) -> str:
     return SERIES.get(label.lower(), FALLBACK[i % len(FALLBACK)])
 
 
-def engine_of(run) -> str | None:
+def run_engine(run) -> str | None:
     """Which engine a run measured, from its own `run.json`.
 
     The label does not say: `--strawmann-label` takes any string, and the
@@ -118,7 +118,7 @@ def run_colour(run, i: int = 0) -> str:
     result label belongs to one corpus — lost the engine palette entirely.
     """
     return (SERIES.get(run.label.lower())
-            or SERIES.get(engine_of(run) or "")
+            or SERIES.get(run_engine(run) or "")
             or FALLBACK[i % len(FALLBACK)])
 
 
@@ -247,7 +247,7 @@ def run_meta_tag(run) -> dict:
     carrying an arbitrary label misses it and the trace is simply never
     restyled, so dark mode left those series in their light-mode hue.
     """
-    return {"series": engine_of(run) or run.label.lower()}
+    return {"series": run_engine(run) or run.label.lower()}
 
 
 class CheckKind(StrEnum):
@@ -701,12 +701,12 @@ def _arms(runs: list[Run]) -> tuple[Run | None, Run | None]:
     therefore picked the strawmANN run as "the other engine" and read its
     segment count as Qdrant's — which published "ef is the same unit here" on a
     run where Qdrant held two segments, the exact confound the sentence exists
-    to warn about. `engine_of` reads `run.json`, which is the engine's own
+    to warn about. `run_engine` reads `run.json`, which is the engine's own
     account of itself; the label match stays as the fallback for a run measured
     before that block existed.
     """
-    sm = next((r for r in runs if engine_of(r) == "strawmann"), None)
-    qd = next((r for r in runs if engine_of(r) == "qdrant"), None)
+    sm = next((r for r in runs if run_engine(r) == "strawmann"), None)
+    qd = next((r for r in runs if run_engine(r) == "qdrant"), None)
     if sm is None and qd is not None:
         sm = next((r for r in runs if r is not qd), None)
     elif qd is None and sm is not None:
@@ -966,7 +966,7 @@ def purposes() -> dict[str, str]:
         import workloads
     except ImportError:  # pragma: no cover - only outside bench/harness
         return {}
-    return {w.id: w.purpose for w in workloads.table()}
+    return {w.id: compare_row.reader_purpose(w.purpose) for w in workloads.table()}
 
 def describe(wid: str) -> str:
     global _PURPOSES

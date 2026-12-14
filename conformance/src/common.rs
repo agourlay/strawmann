@@ -21,6 +21,41 @@ pub fn resolve_metric(
     }
 }
 
+/// `--metric` where no ground truth names one: the flag, else the metric
+/// `datasets.json` gives the corpus `dataset` names, and refused when neither
+/// says. A flag that disagrees with the descriptor is refused, as one that
+/// disagrees with a ground truth is (`resolve_metric`). The commands that
+/// compute or check a truth once each had their own default, Euclid for some
+/// and Cosine for others, so a forgotten flag silently scored the other way.
+pub fn metric_for_dataset(
+    flag: Option<oracle::Metric>,
+    dataset: &str,
+) -> anyhow::Result<oracle::Metric> {
+    let described = datasets::DATASETS
+        .iter()
+        .find(|d| !dataset.is_empty() && d.name == dataset)
+        .and_then(|d| d.metric);
+    match (flag, described) {
+        (Some(m), Some(d)) => resolve_metric(Some(m), d).map_err(|_| {
+            anyhow::anyhow!(
+                "--metric {} but datasets.json gives {dataset} {}",
+                m.as_str(),
+                d.as_str()
+            )
+        }),
+        (Some(m), None) => Ok(m),
+        (None, Some(d)) => Ok(d),
+        (None, None) => anyhow::bail!(
+            "--metric is required: no ground truth or dataset descriptor names one{}",
+            if dataset.is_empty() {
+                String::new()
+            } else {
+                format!(" (datasets.json has no vector corpus {dataset:?})")
+            }
+        ),
+    }
+}
+
 /// The corpus name for a conformance row: what the caller said, or the base
 /// file's stem when it said nothing.
 ///
@@ -137,6 +172,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("cosine") && e.contains("euclid"), "{e}");
+    }
+
+    #[test]
+    fn without_a_truth_the_metric_is_the_flag_or_the_descriptors() {
+        use oracle::Metric::{Cosine, Euclid};
+        assert_eq!(metric_for_dataset(None, "sift1m").unwrap(), Euclid);
+        assert_eq!(metric_for_dataset(Some(Euclid), "sift1m").unwrap(), Euclid);
+        assert_eq!(metric_for_dataset(Some(Cosine), "").unwrap(), Cosine);
+        let e = metric_for_dataset(Some(Cosine), "sift1m")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("datasets.json") && e.contains("euclid"), "{e}");
+        let e = metric_for_dataset(None, "").unwrap_err().to_string();
+        assert!(e.contains("--metric is required"), "{e}");
+        let e = metric_for_dataset(None, "base").unwrap_err().to_string();
+        assert!(e.contains("\"base\""), "{e}");
     }
 }
 

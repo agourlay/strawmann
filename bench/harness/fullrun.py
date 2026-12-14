@@ -82,7 +82,6 @@ from phases import (  # noqa: F401  (re-exported for the drivers and tests)
     NESTED_CAPTURES,
     PAGING_WARN_FAULTS,
     RECALL_100_COLLECTION,
-    SESSION,
     _graph_field,
     capture_collections,
     clear_n_pins,
@@ -474,7 +473,7 @@ def main(argv: list[str]) -> int:
     print(f"placement   {placement} (both engines; §7.4 compares at one residency)",
           flush=True)
     cfg = RunConfig(dataset=dataset, placement=placement, perf_set=args.perf,
-                    segment_policy=segment_policy, oversampling_policy=oversampling_policy,
+                    segment_policy=segment_policy,
                     features_only=args.features_only, qdrant_binary=qdrant_binary,
                     server_cpus=args.server_cpus, client_cpus=args.client_cpus)
     # After the segment policy and the placement are bound: a reference read
@@ -563,7 +562,6 @@ def main(argv: list[str]) -> int:
         print("   `--reps 3` is what §7.4 asks for; it removes both banners and "
               "roughly triples the wall clock.", flush=True)
 
-    labels = [args.strawmann_label, args.qdrant_label]
     rc = 0
 
     if "build" not in args.skip and not build_strawmann():
@@ -602,7 +600,7 @@ def main(argv: list[str]) -> int:
         # --- Qdrant, this pass ---
         if "qdrant" not in args.skip:
             say(f"qdrant: §4's rows -> {qd_label}")
-            qd = qdrant_engine(cfg.server_cpus, cfg.qdrant_binary)
+            qd = qdrant_engine(cfg.server_cpus, cfg.qdrant_binary, cfg.segment_policy)
             if qd.start() is None:
                 return 1
             try:
@@ -610,7 +608,7 @@ def main(argv: list[str]) -> int:
                               str(QDRANT_STORAGE), qdrant=True)
             finally:
                 finish_qdrant_arm(qd)
-                keep_qdrant_log(qd_label, cfg.qdrant_binary)
+                keep_qdrant_log(qd_label, qd.log)
 
     if args.reps > 1:
         say(f"folding {args.reps} passes per engine (§7.4: median and spread)")
@@ -629,7 +627,7 @@ def main(argv: list[str]) -> int:
         sm = strawmann_engine(cfg, STRAWMANN_CONF_PORT, log, workers, capacity)
         if sm.start() is None:
             return 1
-        qd = qdrant_engine(cfg.server_cpus, cfg.qdrant_binary)
+        qd = qdrant_engine(cfg.server_cpus, cfg.qdrant_binary, cfg.segment_policy)
         try:
             version = qd.start()
             if version is None:
@@ -657,7 +655,7 @@ def main(argv: list[str]) -> int:
 
     if "render" not in args.skip:
         rc |= render(labels, cfg.dataset, lax=verdict.failed,
-                     refusals=session_refusals(labels, args.skip))
+                     refusals=session_refusals(labels, args.skip, cfg.session))
 
     say("done")
     print(f"  rows:   {RESULTS / args.strawmann_label / 'rows.json'}")

@@ -428,9 +428,8 @@ fn binaryStats(alloc: std.mem.Allocator, src: Source) Error!quant.binary.Stats {
 fn buildProduct(alloc: std.mem.Allocator, src: Source, capacity: usize, cr: quant.CompressionRatio, opts: BuildOptions) Error!Store {
     const threads = opts.threads;
     // PQ needs equal subvectors. Rather than reject a dimension that does not
-    // divide evenly, fall back to the largest m that does. The rule lives in
-    // `pq.effectiveSubquantizerCount` so `Mode.bytesPerVector` reports the
-    // count that is actually built rather than the nominal one.
+    // divide evenly, fall back to the largest m that does
+    // (`pq.effectiveSubquantizerCount`).
     const m = quant.pq.effectiveSubquantizerCount(src.dim, cr.ratio());
     if (src.dim % m != 0) return Error.UnevenSplit;
 

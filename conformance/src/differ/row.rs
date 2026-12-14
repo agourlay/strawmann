@@ -5,7 +5,7 @@ use super::*;
 
 /// §8: "the results sink rejects a perf row whose conformance hash doesn't
 /// match a passing run."
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug)]
 pub struct ConformanceRow {
     /// The dataset's **name**, not the path it was read from. See `hash`.
     pub dataset: String,
@@ -138,55 +138,4 @@ impl ConformanceRow {
         }
         h.finish()
     }
-}
-
-/// §8.6's verdict as a tier, from each engine's properties in the same order,
-/// with the console lines that explain it. `passed` is strawmANN's side: a
-/// property Qdrant fails is a finding, in the detail.
-pub fn metamorphic_tier(
-    strawmann: &[crate::metamorphic::PropertyResult],
-    qdrant: &[crate::metamorphic::PropertyResult],
-) -> (Vec<String>, TierResult) {
-    let mut console: Vec<String> = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
-    let mut strawmann_failed: Vec<String> = Vec::new();
-    for (i, p) in strawmann.iter().enumerate() {
-        let q = &qdrant[i];
-        let c = crate::metamorphic::Comparison {
-            property: p.name,
-            strawmann: p.held,
-            qdrant: q.held,
-        };
-        console.push(format!("  {}", c.describe()));
-        if !p.held {
-            console.push(format!("    strawmann: {}", p.detail));
-            strawmann_failed.push(format!("{}: {}", p.name, p.detail));
-        }
-        if !q.held {
-            console.push(format!("    qdrant:    {}", q.detail));
-        }
-        lines.push(format!(
-            "{}={}/{}",
-            p.name,
-            if p.held { "ok" } else { "FAIL" },
-            if q.held { "ok" } else { "FAIL" }
-        ));
-    }
-    let tier = TierResult {
-        advisory: false,
-        tier: Tier::Metamorphic,
-        passed: strawmann_failed.is_empty(),
-        detail: format!(
-            "{} properties (strawmann/qdrant): {}{}",
-            strawmann.len(),
-            lines.join(", "),
-            if strawmann_failed.is_empty() {
-                String::new()
-            } else {
-                format!("; strawmann violated: {}", strawmann_failed.join("; "))
-            }
-        ),
-        distribution: None,
-    };
-    (console, tier)
 }

@@ -22,7 +22,7 @@
 //! | cache pressure | 4 B/point touched | 1 bit/point touched |
 //!
 //! The trade is footprint against reset cost, and which side wins depends on
-//! the ratio of `Nd` (nodes actually visited, §5.3: expect 1500–4000) to the
+//! the ratio of `Nd` (nodes actually visited, §5.3: expect 1500-4000) to the
 //! collection size. At 1M points a query touches ~0.3% of the array, so the
 //! bitmap's 32× smaller footprint means 32× fewer cache lines pulled in, but
 //! it pays a clear proportional to what it touched. §11's question is exactly
@@ -97,7 +97,7 @@ pub const Generation = struct {
         @prefetch(&self.stamps[id], .{ .rw = .write, .locality = 3, .cache = .data });
     }
 
-    pub fn isVisited(self: *const Generation, id: u32) bool {
+    fn isVisited(self: *const Generation, id: u32) bool {
         return self.stamps[id] == self.epoch;
     }
 };
@@ -161,7 +161,7 @@ pub const Bitmap = struct {
         @prefetch(&self.bits[id / 64], .{ .rw = .write, .locality = 3, .cache = .data });
     }
 
-    pub fn isVisited(self: *const Bitmap, id: u32) bool {
+    fn isVisited(self: *const Bitmap, id: u32) bool {
         return self.bits[id / 64] & (@as(u64, 1) << @intCast(id % 64)) != 0;
     }
 };

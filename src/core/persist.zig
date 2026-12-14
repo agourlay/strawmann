@@ -305,7 +305,11 @@ fn refuseUnpersisted(coll: *const Collection) !void {
         c.hnsw_payload_m != d.hnsw_payload_m or
         c.hnsw_full_scan_threshold_kb != d.hnsw_full_scan_threshold_kb or
         c.deleted_threshold != d.deleted_threshold or
-        c.vacuum_min_vector_number != d.vacuum_min_vector_number)
+        c.vacuum_min_vector_number != d.vacuum_min_vector_number or
+        // `load` maps everything pinned, with huge pages.
+        c.placement != d.placement or
+        c.graph_placement != d.graph_placement or
+        c.huge_pages != d.huge_pages)
         return error.ConfigNotPersisted;
 }
 
@@ -562,7 +566,7 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, dir: []const u8, placeme
                         .phrase_matching = flags & 16 != 0,
                     }, n, &coll.deleted);
                 } else {
-                    try coll.payload.createIndex(alloc, field_name, kind, n);
+                    try coll.payload.createIndex(alloc, field_name, kind.scalar().?, n);
                 }
             }
         } else |_| {}
@@ -1203,6 +1207,17 @@ test "save refuses what it would drop: a sparse space, multivectors, unpersisted
     }
     {
         var c = try Collection.init(testing.allocator, "t", .{ .dim = 4, .metric = .dot, .capacity = 8, .hnsw_payload_m = 0 });
+        defer c.deinit();
+        try testing.expectError(error.ConfigNotPersisted, save(&c, dir));
+    }
+    // Where the bytes live: `load` would bring each back pinned.
+    const placed = [_]collection.Config{
+        .{ .dim = 4, .metric = .dot, .capacity = 8, .placement = .cold, .dir = "/tmp" },
+        .{ .dim = 4, .metric = .dot, .capacity = 8, .graph_placement = .cold, .dir = "/tmp" },
+        .{ .dim = 4, .metric = .dot, .capacity = 8, .huge_pages = false },
+    };
+    for (placed) |cfg| {
+        var c = try Collection.init(testing.allocator, "t", cfg);
         defer c.deinit();
         try testing.expectError(error.ConfigNotPersisted, save(&c, dir));
     }

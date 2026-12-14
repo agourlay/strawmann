@@ -1,8 +1,8 @@
 //! `hamming`, the binary-quantization distance kernel.
 //!
 //! §6.6.2 singles this out: `vpopcntq` (AVX512_VPOPCNTDQ) does in 1 instruction
-//! per 64 B what AVX2 needs ~5–8 instructions per 32 B to do via Muła's
-//! nibble-LUT (`vpshufb` + `vpsadbw`) or Harley–Seal. It calls the gap "the
+//! per 64 B what AVX2 needs ~5-8 instructions per 32 B to do via Muła's
+//! nibble-LUT (`vpshufb` + `vpsadbw`) or Harley-Seal. It calls the gap "the
 //! single biggest ISA gap in the whole engine".
 //!
 //! §5.2 explains why this kernel is also where prefetching starts to matter

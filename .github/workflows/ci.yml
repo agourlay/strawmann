@@ -221,6 +221,11 @@ jobs:
       - name: Kernel placement in the release binary
         run: scripts/check.py --only 'kernel-align'
 
+      # §6.6.3: the checked-in disassembly of every hot loop, diffed.
+      # gate: asm-current
+      - name: Disassembly in docs/asm is current
+        run: scripts/check.py --only 'asm-current'
+
   conformance:
     runs-on: ubuntu-latest
     timeout-minutes: 30

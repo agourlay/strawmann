@@ -7,7 +7,6 @@ Split out of `fullrun.py`, which keeps `main` and re-exports these.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -43,7 +42,8 @@ def strawmann_engine(cfg: RunConfig, port: int, log: Path, workers: int,
                                              cfg.placement)
 
 
-def qdrant_engine(server_cpus: str, binary: Path | None) -> engines.Engine:
+def qdrant_engine(server_cpus: str, binary: Path | None,
+                  segment_policy: str) -> engines.Engine:
     """Qdrant on the same cores strawmANN was given: `binary` natively when
     given (what `--perf` needs), else the pinned image in a container.
 
@@ -54,14 +54,15 @@ def qdrant_engine(server_cpus: str, binary: Path | None) -> engines.Engine:
     noise band) while strawmANN is a native process bfb connects to directly.
 
     `--segments 1` is §2's documented gap, set through the env var both start
-    paths read (`qdrant_segment_env`).
+    paths read (`qdrant_segment_env`), as `segment_policy` asks.
     """
     if binary is not None:
         return engines.QdrantBinary(binary, server_cpus, QDRANT_GRPC, QDRANT_REST,
                                     QDRANT_STORAGE, RESULTS / "qdrant-server.log",
-                                    qdrant_segment_env())
+                                    qdrant_segment_env(segment_policy))
     return engines.QdrantDocker(QDRANT_IMAGE, QDRANT_CONTAINER, QDRANT_STORAGE,
-                                QDRANT_GRPC, QDRANT_REST, server_cpus, qdrant_segment_env())
+                                QDRANT_GRPC, QDRANT_REST, server_cpus,
+                                qdrant_segment_env(segment_policy))
 
 
 #: `collection.logGraphQuality`'s line, which the engine prints after every
@@ -167,32 +168,17 @@ def finish_qdrant_arm(qd: engines.Engine) -> None:
     qd.wipe_storage()
 
 
-def keep_qdrant_log(label: str, binary: Path | None) -> Path | None:
-    """Copy the native Qdrant's log into its arm, as strawmANN's `server.log`
-    is: `qdrant-server.log` is rewritten at every start, so by morning only the
-    conformance run's survived (h-and-m 1012, FiQA 1014). A container writes
-    no such file, so its arm would get the last native run's."""
-    src = RESULTS / "qdrant-server.log"
-    if binary is None or not src.is_file():
+def keep_qdrant_log(label: str, src: Path | None) -> Path | None:
+    """Copy the native Qdrant's log (`src`, its `Engine.log`) into its arm, as
+    strawmANN's `server.log` is: it is rewritten at every start, so by morning
+    only the conformance run's survived (h-and-m 1012, FiQA 1014). A container
+    has no log (None), and must not get the last native run's."""
+    if src is None or not src.is_file():
         return None
     dest = RESULTS / label / "server.log"
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dest)
     return dest
-
-
-#: One id for this invocation, written into both arms' `run.json` and onto
-#: every row they measure. Both arms must be one session for their ratio to
-#: mean anything, and nothing recorded that: `run.json` is rewritten by an
-#: arm's last invocation while `rows.json` merges in place, so
-#: `qd-dbp100k` held rows measured 05:49Z under a `run.json` claiming 17:46Z,
-#: against an arm measured at 17:30Z. Same corpus, so `foreign_dataset` cannot
-#: see it — which is exactly when the merge is silent.
-#:
-#: A resumed arm inside one invocation keeps this id, which is why it belongs
-#: here and not to `workloads.py`: resume is a feature, re-running an arm half
-#: a day later is not.
-SESSION = f"{int(time.time())}-{os.getpid()}"
 
 
 def n_pin_path(label: str) -> Path:
@@ -251,7 +237,7 @@ def run_workloads(cfg: RunConfig, uri: str, label: str, storage: str | None,
     # experiment, and the report banners a pair that disagrees.
     if cfg.perf_set:
         argv += ["--perf", cfg.perf_set]
-    argv += ["--session", SESSION]
+    argv += ["--session", cfg.session]
     if only:
         argv += only
     print(f"  {' '.join(argv)}", flush=True)

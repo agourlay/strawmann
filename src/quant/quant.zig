@@ -10,11 +10,8 @@
 //!
 //! §6.7 excluded the `turbo*` variants as Qdrant-proprietary; Qdrant 1.19
 //! ships TurboQuant in its collection API, so `turbo.zig` now matches it
-//! rather than refusing it. §6.7 also fixes a behaviour that is not about
-//! accuracy at all:
-//!
-//!   "`always_ram` is always true for us. `--quantization-in-ram false` is
-//!    accepted and ignored, loudly."
+//! rather than refusing it. §6.7 also had `always_ram` always true; the codes
+//! are now placed by Qdrant's rule instead (`core.quantized.codesPlacement`).
 
 const std = @import("std");
 
@@ -91,11 +88,11 @@ pub const Mode = union(enum) {
 
     /// Parse bfb's `--quantization` value.
     ///
-    /// §6.7: the `turbo*` variants are Qdrant-proprietary and must produce "a
-    /// clear error" rather than falling back to something similar, a silent
-    /// fallback would mean publishing a comparison against an encoding we never
-    /// implemented, which §11 calls "the classic way benchmark projects become
-    /// useless".
+    /// A spelling it does not know is refused with a message, never mapped to
+    /// something similar: a silent fallback would mean publishing a comparison
+    /// against an encoding we never implemented, which §11 calls "the classic
+    /// way benchmark projects become useless". (§6.7 refused the `turbo*`
+    /// variants this way; they are implemented now, `turbo.zig`.)
     pub fn parse(s: []const u8) ParseResult {
         if (s.len == 0) return .{ .mode = .none };
         // The unparameterised modes are spelled exactly as they are tagged,
@@ -149,25 +146,6 @@ pub const Mode = union(enum) {
             },
         };
     }
-
-    /// Bytes per vector under this mode, for the §5.4 working-set table.
-    pub fn bytesPerVector(self: Mode, dim: usize) usize {
-        return switch (self) {
-            .none => dim * 4,
-            .scalar => dim,
-            // The *stored* size, which is what the memory system actually
-            // touches. §5.4's table quotes the logical 96 B at d=768; the
-            // padding to a whole vector register makes it 128 B, and reporting
-            // the logical number would understate the working set.
-            .binary => |e| binary.paddedWordsFor(e.bits(dim)) * 8,
-            // The count the store builds, not the one the ratio asks for:
-            // they differ whenever `dim` does not divide evenly.
-            .product => |cr| pq.effectiveSubquantizerCount(dim, cr.ratio()),
-            // The codes and the two scalars every metric keeps (`sf`, `xm`);
-            // Euclid's raw norm is four more.
-            .turbo => |b| b.codeBytes(dim) + 8,
-        };
-    }
 };
 
 pub const ParseResult = union(enum) {
@@ -175,13 +153,6 @@ pub const ParseResult = union(enum) {
     /// Message for the UNIMPLEMENTED / INVALID_ARGUMENT status.
     rejected: []const u8,
 };
-
-/// §6.7: "`always_ram` is always true for us. `--quantization-in-ram false` is
-/// accepted and ignored, loudly."
-///
-/// "Loudly" means the run metadata records that the flag was overridden, so a
-/// results table can never claim to have measured an on-disk configuration.
-pub const always_ram = true;
 
 test {
     std.testing.refAllDecls(@This());
@@ -251,31 +222,25 @@ test "§6.7: the modes bfb can emit all parse" {
 test "§5.4 working-set sizes per encoding at d=768" {
     const testing = std.testing;
     const dim = 768;
-    // §5.4's table, in bytes per vector: fp32 3072, int8 768, PQ x16 192,
-    // binary 96.
-    try testing.expectEqual(@as(usize, 3072), Mode.bytesPerVector(.none, dim));
-    try testing.expectEqual(@as(usize, 768), Mode.bytesPerVector(.scalar, dim));
-    try testing.expectEqual(@as(usize, 192), Mode.bytesPerVector(.{ .product = .x16 }, dim));
+    // §5.4's table, in bytes per vector: PQ x16 192, binary 96.
+    try testing.expectEqual(@as(usize, 192), pq.effectiveSubquantizerCount(dim, 16));
     // §5.4 quotes 96 B for binary at d=768; that is the *logical* size. Stored
-    // rows are padded to a whole 512-bit register (see
-    // `binary.paddedWordsFor`), so what the memory system actually touches is
-    // 128 B. Reporting the logical number here would understate the working set
-    // that §5.4's cache-residency argument depends on.
+    // rows are padded to a whole 512-bit register, so what the memory system
+    // actually touches is 128 B.
     try testing.expectEqual(@as(usize, 96), binary.wordsFor(dim) * 8);
-    try testing.expectEqual(@as(usize, 128), Mode.bytesPerVector(.{ .binary = .one }, dim));
+    try testing.expectEqual(@as(usize, 128), binary.paddedWordsFor(binary.Encoding.one.bits(dim)) * 8);
     // Two bits a component is 1,536 bits, 24 words exactly; 1.5 bits is 1,152
     // bits, 18 words, padded to the same 24.
-    try testing.expectEqual(@as(usize, 192), Mode.bytesPerVector(.{ .binary = .two }, dim));
-    try testing.expectEqual(@as(usize, 192), Mode.bytesPerVector(.{ .binary = .one_half }, dim));
+    try testing.expectEqual(@as(usize, 192), binary.paddedWordsFor(binary.Encoding.two.bits(dim)) * 8);
+    try testing.expectEqual(@as(usize, 192), binary.paddedWordsFor(binary.Encoding.one_half.bits(dim)) * 8);
     try testing.expectEqual(@as(usize, 1152), binary.Encoding.one_half.bits(dim));
 }
 
-test "§5.4 product bytes/vector reports the subquantizer count the store builds" {
+test "§5.4 the product store builds the subquantizer count that divides" {
     const testing = std.testing;
     // 100 / (400 / 64 = 6) does not divide; the store decrements to 5.
     try testing.expectEqual(@as(usize, 6), pq.subquantizerCount(100, 64));
     try testing.expectEqual(@as(usize, 5), pq.effectiveSubquantizerCount(100, 64));
-    try testing.expectEqual(@as(usize, 5), Mode.bytesPerVector(.{ .product = .x64 }, 100));
     // When it divides, requested and effective agree.
-    try testing.expectEqual(@as(usize, 48), Mode.bytesPerVector(.{ .product = .x64 }, 768));
+    try testing.expectEqual(@as(usize, 48), pq.effectiveSubquantizerCount(768, 64));
 }

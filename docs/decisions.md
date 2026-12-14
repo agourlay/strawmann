@@ -109,7 +109,7 @@ Newest entries at the bottom of each section.
   (b) with the serial build as (c) "for conformance", and measurement says the
   lock-based build does not in fact reproduce. `buildSerial` exists and is
   tested bit-reproducible ("§8.7: the serial build is bit-reproducible for a
-  given seed"), but it is not selectable at runtime: `handlers.zig` sets
+  given seed"), but it is not selectable at runtime: `api/engine.zig` sets
   `build_mode = .parallel` unconditionally, no CLI flag changes it, and only a
   unit test sets `.serial`. Conformance therefore runs against the parallel
   build, and the graph checksum in `vectors.bin` is a per-build value, not a
@@ -133,7 +133,7 @@ Newest entries at the bottom of each section.
   against the query directly.
 
 - **`proto/messages.zig` stays one file** (2026-08-16; 1372 lines then, ~1500
-  now). A split by
+  now; superseded 2026-12-14, below). A split by
   service was attempted and reverted. The section banners do not partition the
   types they name: `QueryPoints` and `SearchParams` are defined below the
   "Collections" banner, so any line-based split scatters related codecs across
@@ -141,6 +141,21 @@ Newest entries at the bottom of each section.
   codec for one wire API, and a bad split is worse than a long cohesive file.
   Splitting it properly means moving declarations individually, which is worth
   doing only if it grows further.
+
+- **`proto/messages.zig` and `api/handlers.zig` are split** (2026-12-14,
+  superseding the entry above). Both had grown past the point that entry
+  named, and the split moved declarations one at a time, as it asked, rather
+  than cutting at banners. `proto/` is `messages.zig` (points and queries,
+  re-exporting the rest), `filter.zig` (filters and formulas),
+  `collection_config.zig` (what a create carries, the quantization config
+  included) and `decode_error.zig`. `api/handlers.zig` is the dispatch alone;
+  the handlers live by service in `collections.zig`, `points.zig`,
+  `scroll.zig`, `search.zig` and `batch.zig`, with `engine.zig` (the engine
+  and its builds), `plan.zig` (the filtered planner), `order.zig`
+  (`order_by`), `predicate.zig`, `reply.zig` and `workspace.zig` beside them,
+  and `api.zig` the one facade. Each split file is one concern a reader can
+  hold whole; the cohesion argument above held for a codec of one API, not
+  for a file that also carried the planner and every handler.
 
   `collection.zig` split cleanly (2202 to 1310, with `quantized_search.zig` and
   `persist.zig`) because its sections were genuinely separable: §6.5, §6.7 and
@@ -1049,7 +1064,7 @@ node lands in both the traversal and the tail scan and the client sees it twice.
 findings 45 reads W9's concurrency scaling (strawmANN 1.51x from `-p 1` to
 `-p 8` against Qdrant's 2.22x) as Qdrant "reading the corpus less than once per
 query", and proposes gathering concurrent exact queries into one pass of the
-arena. `collection.bruteForceRangeMulti` and `handlers.runGatheredExact` do that
+arena. `exact_scan.bruteForceRangeMulti` and `batch.runGatheredExact` do that
 *within a request*; the open item was to do it *across* requests, which needs a
 scheduler change.
 
@@ -1626,7 +1641,7 @@ Qdrant does not. Every HNSW build thread calls
 `common::cpu::linux_low_thread_priority` (nice 10, `hnsw/build.rs`), and its
 default optimizer budget keeps one CPU unallocated below 33 CPUs. Taken:
 strawmANN's background build task lowers itself to nice 10 before it spawns
-its pool (`net.server.lowerThreadPriority`), and on Linux the pool inherits
+its pool (`threads.lowerThreadPriority`), and on Linux the pool inherits
 it. A unit test holds the inheritance and that the spawning thread is
 untouched; on a live 200,000-point build the five build threads read nice 10
 and the six others 0. The initial bulk build has nothing to compete with, so
@@ -2134,7 +2149,7 @@ query up 6% and instructions up 1.6%. Three in-process A/Bs on today's kernel
   +4.9% and demand DRAM +4.3%;
 - f346aea's only functional change runs once per connection, and adds 704
   bytes that move 270 of 543 functions 16 bytes against a 64-byte line,
-  `handlers.searchOne` (where the graph walk is inlined), `Dot(16,8).call` and
+  `search.searchOne` (where the graph walk is inlined), `Dot(16,8).call` and
   `Euclid(16,8).call` among them.
 
 | build (W4 q/s, three reps) | median | kcyc/q |
@@ -2221,7 +2236,7 @@ configured differently from how it ships.
   graph at all. Qdrant also uses the threshold to choose between scoring a
   filter's matches and walking the graph (`read_view/dispatch.rs`): at 10 KB
   that is 5 points at d=512, so every W12 filter walked the graph. strawmANN's
-  plan (`handlers.filteredPlan`) ignores the setting. Under Qdrant's shipped
+  plan (`plan.filteredPlan`) ignores the setting. Under Qdrant's shipped
   10,000 KB, sift1m's sel1 and sel10, and laion's and h-and-m's sel1, would be
   scanned.
 - **ACORN.** At 10% selectivity strawmANN takes its ACORN-1 two-hop walk on its
@@ -2795,7 +2810,7 @@ replicated so both engines can be measured on it through bfb. Answers the
   field's block the graph already connects (`BlockSkip::IfConnected`, a
   sampled connectivity test), so strawmANN may link more blocks than Qdrant
   does; block links on the upper levels; links for points the drainer adds
-  after the build. The planner (`handlers.filteredPlan`) is unchanged and was
+  after the build. The planner (`plan.filteredPlan`) is unchanged and was
   fitted without them, so its crossover is the next thing a W16 or W12 night
   measures.
 - **The harness.** `PAYLOAD_M` sends `--hnsw-payload-m` on the flag path and
@@ -2888,7 +2903,7 @@ The fourth of the ten features put in scope on 2026-12-11.
   spread, 0.5), multiplies by its weight (missing ones 1) and sums, larger
   better. The fused list is cut by `score_threshold` and `limit`.
 - **What strawmANN does.** The same: each stage runs as an ordinary query
-  (`handlers.searchOne`), its ranking is kept with the reported scores, and
+  (`search.searchOne`), its ranking is kept with the reported scores, and
   `fusedSearchOne` applies the formulas in f32 and sums per point. The query's
   filter is applied to every stage, as Qdrant merges it into them.
 - **Not replicated.** Nested prefetch, `lookup_from`, a prefetch rescored by
@@ -3110,7 +3125,7 @@ The tenth of the ten features put in scope on 2026-12-11.
   without prefetches".
 - **What strawmANN did.** Refused both by name.
 - **What strawmANN does.** Both, in `core/formula.zig` and `mmrSearchOne`
-  and `formulaSearchOne` in `api/handlers.zig`. The formula is decoded once
+  and `formulaSearchOne` in `api/search.zig`. The formula is decoded once
   per query into a fixed array of nodes; its payload variables are read
   through the filter's JSON paths, its conditions are filter conditions.
   MMR's relevance is each candidate's nearest score, exact on a float

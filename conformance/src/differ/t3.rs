@@ -1,12 +1,13 @@
 //! §8.5 T3: ANN statistical equivalence over the `ef` ladder.
+//!
+//! §8.5 T3: "Held-out query set against the static ground truth of §4.3 — *not*
+//! against either engine's own exact search, which is what bfb's
+//! `--search-quality` does and why it can't be used here." Each engine's
+//! results are scored with `relevance::evaluate` into a `T3Step`, and the
+//! verdict is `t3_verdict`'s.
 
 use super::*;
 
-/// §8.5 T3: "Held-out query set against the static ground truth of §4.3 — *not*
-/// against either engine's own exact search, which is what bfb's
-/// `--search-quality` does and why it can't be used here." Each engine's
-/// results are scored with `relevance::evaluate` into a `T3Step`, and the
-/// verdict is `t3_verdict`'s.
 /// The `ef` values T3 compares at. Both engines start at the first, 128, the
 /// `ef` every search row pins; when their recall@10 intervals do not overlap,
 /// the engine whose recall is lower is raised through the rest, since §8.5

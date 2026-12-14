@@ -138,8 +138,6 @@ pub const Workspace = struct {
         self.gather_stride = stride;
     }
 
-    /// The text query's scratch. Its buffers grow on first use and with
-    /// larger collections, so the steady state allocates nothing (§6.3).
     /// Every prefetch stage's ranking of a fusion query, side by side.
     pub fn ensureFusion(self: *Workspace, alloc: std.mem.Allocator) ![]index.Candidate {
         if (self.fusion.len == 0) self.fusion = try alloc.alloc(index.Candidate, msg.max_prefetch * max_limit);
@@ -203,6 +201,8 @@ pub const Workspace = struct {
         return &self.sparse_scratch.?;
     }
 
+    /// The text query's scratch. Its buffers grow on first use and with
+    /// larger collections, so the steady state allocates nothing (§6.3).
     pub fn ensureText(self: *Workspace, alloc: std.mem.Allocator) !*text_mod.index.SearchScratch {
         if (self.text_scratch == null) self.text_scratch = text_mod.index.SearchScratch.init(alloc);
         return &self.text_scratch.?;

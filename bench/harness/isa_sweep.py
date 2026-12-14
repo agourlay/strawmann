@@ -252,7 +252,10 @@ def run_arm(arm: Arm, rows: list[str], rep: int, port: int,
                          f"bfb would measure whatever is listening there and the "
                          f"numbers would be filed under {arm.name!r}")
     # No scope and no arena wipe: the sweep's servers are its own processes,
-    # stopped by PID, and the storage directory may hold another driver's arenas.
+    # stopped by PID. Pinned to `server_cpus`, an arm maps its arenas in the
+    # shared `paths.STRAWMANN_STORAGE` (the published `cached` residency) and
+    # leaves them there for the next `fullrun` arm's wipe, since the directory
+    # may also hold another driver's; unpinned, it holds them in RAM.
     srv = engines.StrawmannNative(server_argv(arm, port, server_cpus), port,
                                   out / "server.log", wipe=False, scope=None)
     try:

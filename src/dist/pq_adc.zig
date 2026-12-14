@@ -124,7 +124,7 @@ pub const Pq8Adc = struct {
     }
 };
 
-/// A small dot product for subvectors, which are typically 4–16 elements.
+/// A small dot product for subvectors, which are typically 4-16 elements.
 /// Too short for the blocked kernel in `dot_f32.zig` to pay for itself.
 fn dotSmall(a: []const f32, b: []const f32) f32 {
     @setFloatMode(.optimized);

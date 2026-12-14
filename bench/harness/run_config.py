@@ -10,11 +10,20 @@ had to patch the module to say which run it meant.
 Frozen: a phase cannot change the run under the next one. A setting resolved
 after the others (the `--rps-reference` read under them) is a
 `dataclasses.replace`, made once in `main`.
+
+The dataset and the segment policy are also bound process-wide by
+`workloads.use_dataset` and `use_segment_policy`, because the per-arm
+`workloads.py` subprocesses read them from the environment; `main` binds both
+from the same flags it builds this from. Inside this process the phases read
+them here. The oversampling policy only the subprocesses read, so it is bound
+(`use_oversampling_policy`) and not carried.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import os
+import time
 from pathlib import Path
 
 import engines
@@ -35,10 +44,10 @@ class RunConfig:
     #: The saturation both open-loop arms are a fraction of, or None for each
     #: engine's own (`--rps-reference`).
     rps_reference: float | None = None
-    #: Which of the two Qdrant experiments this run is (`--segment-policy`).
+    #: Which of the two Qdrant experiments this run is (`--segment-policy`):
+    #: what Qdrant's server-level segment default is started with, and what a
+    #: previous pair's W4 must have been measured under to be a reference.
     segment_policy: str = str(workloads.SegmentPolicy.equal_work)
-    #: Which of the quantized experiments (`--oversampling-policy`).
-    oversampling_policy: str = str(workloads.OversamplingPolicy.defaults)
     #: `--features-only`: each arm runs the `FEATURES` tables and nothing else.
     features_only: bool = False
     #: A Qdrant binary to run natively instead of the container
@@ -47,3 +56,14 @@ class RunConfig:
     #: The cores both engines run on, and the load generator's.
     server_cpus: str = ""
     client_cpus: str = ""
+    #: One id for this invocation, written into both arms' `run.json` and onto
+    #: every row they measure. Both arms must be one session for their ratio
+    #: to mean anything, and nothing recorded that: `run.json` is rewritten by
+    #: an arm's last invocation while `rows.json` merges in place, so
+    #: `qd-dbp100k` held rows measured 05:49Z under a `run.json` claiming
+    #: 17:46Z, against an arm measured at 17:30Z. Same corpus, so
+    #: `foreign_dataset` cannot see it, which is exactly when the merge is
+    #: silent. A resumed arm inside one invocation keeps this id: resume is a
+    #: feature, re-running an arm half a day later is not.
+    session: str = dataclasses.field(
+        default_factory=lambda: f"{int(time.time())}-{os.getpid()}")

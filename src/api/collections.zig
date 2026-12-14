@@ -2,9 +2,9 @@
 //!
 //! Split out of `handlers.zig`: it touches no search path at all (no graph,
 //! no scratch, no quantized store at query time). A create's wire decoding
-//! is `msg.CreateCollection.decode`; what is left here is what the values
-//! mean for this server. The quantization config is parsed in
-//! `quant_config.zig`.
+//! is `msg.CreateCollection.decode` (its quantization config
+//! `msg.decodeQuantizationConfig`); what is left here is what the values
+//! mean for this server.
 
 const std = @import("std");
 const core = @import("../core/core.zig");
@@ -20,9 +20,6 @@ const err = reply.err;
 const ok = reply.ok;
 const notFound = reply.notFound;
 const decodeErr = reply.decodeErr;
-const quant_config = @import("quant_config.zig");
-const QuantSpec = quant_config.QuantSpec;
-const parseQuantizationConfig = quant_config.parseQuantizationConfig;
 
 /// Why Qdrant would refuse `name` on `CreateCollection`, or null.
 /// Qdrant's rules (`common::validation::validate_collection_name` and
@@ -151,13 +148,10 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     }
 
     // §6.7: the quantization mode arrives with the collection.
-    var qspec: QuantSpec = .{};
-    if (p.quantization_raw) |raw| {
-        switch (parseQuantizationConfig(raw)) {
-            .spec => |sp| qspec = sp,
-            .rejected => |rj| return err(req, rj.status, rj.why),
-        }
-    }
+    const qspec: msg.QuantSpec = if (p.quantization_raw) |raw|
+        msg.decodeQuantizationConfig(raw) catch |e| return decodeErr(req, e)
+    else
+        .{};
     // Qdrant scores TurboQuant's Manhattan by dequantising and inverse-
     // rotating every candidate; that path is not implemented, and accepting
     // the collection would leave a build that fails on every attempt.
@@ -431,19 +425,37 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
         // replica.
         try w.writeVarintField(3, 1);
         {
+            // `VectorsConfig { oneof { VectorParams params = 1;
+            // VectorParamsMap params_map = 2; } }`: a named dense space
+            // comes back under its name, as Qdrant answers it, not as the
+            // unnamed default a client would then query without a `using`.
             const vc = try w.beginNested(5, 2);
-            const vp = try w.beginNested(1, 2); // VectorsConfig.params
-            try w.writeVarintField(1, coll.config.dim);
-            try w.writeVarintField(2, @intCast(coll.config.metric.toProto()));
-            try w.writeVarintField(6, @intCast(coll.config.datatype.toProto()));
-            // The placement the arena actually has, in the field the client
-            // used to ask for it (`Memory memory = 8`; the deprecated
-            // `on_disk` is not echoed).
-            try w.writeVarintField(8, @intCast(coll.config.placement.toProto()));
-            try w.endNested(vp);
+            if (coll.config.dense_name.len == 0) {
+                try writeVectorParams(w, coll, 1);
+            } else {
+                const pm = try w.beginNested(2, 2);
+                const entry = try w.beginNested(1, 2); // map<string, VectorParams> map = 1
+                try w.writeStringField(1, coll.config.dense_name);
+                try writeVectorParams(w, coll, 2);
+                try w.endNested(entry);
+                try w.endNested(pm);
+            }
             try w.endNested(vc);
         }
         try w.writeVarintField(6, 1);
+        // `SparseVectorConfig sparse_vectors_config = 10`: `map<string,
+        // SparseVectorParams> map = 1`, `SparseVectorParams { optional
+        // SparseIndexConfig index = 1; optional Modifier modifier = 2; }`.
+        if (coll.sparse) |*sp| {
+            const svc = try w.beginNested(10, 2);
+            const entry = try w.beginNested(1, 2);
+            try w.writeStringField(1, sp.name);
+            const spp = try w.beginNested(2, 2);
+            if (sp.modifier == .idf) try w.writeVarintField(2, 1); // Modifier::Idf
+            try w.endNested(spp);
+            try w.endNested(entry);
+            try w.endNested(svc);
+        }
         try w.endNested(params);
     }
     {
@@ -463,6 +475,8 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
         // `Memory memory = 8`: where the links are, as the arena's is
         // reported, so a run reads back the placement it asked for.
         try w.writeVarintField(8, @intCast(coll.config.graph_placement.toProto()));
+        // `optional uint64 payload_m = 6`, when the create set it.
+        if (coll.config.hnsw_payload_m) |pm| try w.writeVarintFieldAlways(6, pm);
         try w.endNested(hc);
     }
     // The quantization the collection is *configured* for. `quant_mode`
@@ -508,6 +522,25 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
         },
     }
     try w.endNested(cfg);
+}
+
+/// The dense space's `VectorParams` at `field`.
+fn writeVectorParams(w: *wire.Writer, coll: *const core.Collection, field: u32) wire.Writer.Error!void {
+    const vp = try w.beginNested(field, 2);
+    try w.writeVarintField(1, coll.config.dim);
+    try w.writeVarintField(2, @intCast(coll.config.metric.toProto()));
+    try w.writeVarintField(6, @intCast(coll.config.datatype.toProto()));
+    // `MultiVectorConfig multivector_config = 7`, comparator MaxSim (0, so
+    // the message is empty but present).
+    if (coll.config.multivector) {
+        const mc = try w.beginNested(7, 2);
+        try w.endNested(mc);
+    }
+    // The placement the arena actually has, in the field the client used to
+    // ask for it (`Memory memory = 8`; the deprecated `on_disk` is not
+    // echoed).
+    try w.writeVarintField(8, @intCast(coll.config.placement.toProto()));
+    try w.endNested(vp);
 }
 
 /// Where the codes live, at the variant's `always_ram` and `memory` numbers:

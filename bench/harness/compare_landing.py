@@ -20,7 +20,7 @@ from compare_markdown import (
     text_index_note,
     unsettled,
 )
-from compare_row import Ratio, joined
+from compare_row import Ratio, fmt_ratio, joined
 
 #: A text panel's rows: W15's, with its judged corpus's nDCG@10 as a caption.
 LANDING_TEXT_ROWS = [
@@ -45,7 +45,8 @@ LANDING_ROWS = [
 #: The ratio a landing bar spans end to end. Parity sits at a fifth of it.
 LANDING_BAR_MAX = 5.0
 
-#: A refused ratio cell's tooltip, keyed by the word the table prints.
+#: Why a ratio cell holds a word, keyed by the word the table prints: the
+#: row's caption says it, and the cell's tooltip.
 LANDING_REFUSALS = {
     "parity": "within this dataset's noise band: no measured difference, not a small one",
     "-": "not compared: the full table says why",
@@ -212,7 +213,7 @@ def landing_block(a_label: str, b_label: str,
                  f"over {n} anchors</small></td>"),
                 (f'        <td class="num span" colspan="2">best at recall {best["recall"]:.4f}'
                  f'{unsettled(best)}{anchor_tail(best, top, low)}</td>'),
-                "        " + landing_ratio_cell(f"{best['ratio']:,.2f}x"),
+                "        " + landing_ratio_cell(fmt_ratio(best['ratio'])),
                 "      </tr>"]
     ndcg = {}
     if text:
@@ -227,8 +228,11 @@ def landing_block(a_label: str, b_label: str,
                             if r.rec_a is not None and r.rec_b is not None else "")
         if wid in ndcg and None not in ndcg[wid]:
             caption = f"{caption}; nDCG@10 {ndcg[wid][0]:.4f} / {ndcg[wid][1]:.4f}"
-        if r.ratio == "-":
-            caption = "; ".join(filter(None, [caption, "not compared, the full table says why"]))
+        if r.ratio.value is None:
+            # Every refusal says why in the caption, which a touch screen
+            # shows: the cell's tooltip was the only place it was said.
+            why = LANDING_REFUSALS.get(r.ratio, LANDING_REFUSALS["-"])
+            caption = "; ".join(filter(None, [caption, why]))
         elif lean := r.t3_higher():
             # 0.82x read as a loss with nothing said (h-and-m 1102): T3 found
             # this width's recalls apart, so the fair figure is the one above.

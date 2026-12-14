@@ -28,9 +28,9 @@ const points_mod = @import("points.zig");
 const search_mod = @import("search.zig");
 const allFinite = points_mod.allFinite;
 const encodeOne = search_mod.encodeOne;
-const isOrderQuery = search_mod.isOrderQuery;
+const isOrderQuery = @import("order.zig").isOrderQuery;
 const max_limit_text = workspace_mod.max_limit_text;
-const orderValuesOf = search_mod.orderValuesOf;
+const orderValuesOf = @import("order.zig").orderValuesOf;
 const pageWant = workspace_mod.pageWant;
 const searchOne = search_mod.searchOne;
 
@@ -83,7 +83,7 @@ pub fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, o
         const want = pageWant(q.limit, q.offset) orelse
             return err(req, .invalid_argument, "limit + offset exceeds this server's maximum of " ++ max_limit_text);
         const results = switch (searchOne(ctx, coll, q, want)) {
-            .hits => |hits| hits,
+            .ok => |hits| hits,
             .refused => |f| return err(req, f.status, f.message),
         };
         if (encodeOne(coll, q, results, orderValuesOf(ctx, q, results), &w, &resp)) |f| return err(req, f.status, f.message);
@@ -254,6 +254,10 @@ const BatchJob = struct {
     claimed: std.atomic.Value(bool),
     failed: std.atomic.Value(bool),
     failure: QueryFailure,
+    /// `failure.message`'s bytes. The refusal may be built in the refusing
+    /// worker's thread-local scratch, and `finishBatchJob` runs later, often
+    /// on another worker, by when that scratch may hold its next request's.
+    failure_text: [grpc.max_message]u8,
     n: u32,
     /// The dispatching worker's handle on the collection, held for the
     /// job's lifetime so no sub-request can find it dropped; the finisher
@@ -299,7 +303,9 @@ const BatchJob = struct {
         // First writer wins; later refusals are dropped, as they are on the
         // sequential path where the first one returns.
         if (self.claimed.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
-        self.failure = f;
+        const n = @min(f.message.len, self.failure_text.len);
+        @memcpy(self.failure_text[0..n], f.message[0..n]);
+        self.failure = .{ .status = f.status, .message = self.failure_text[0..n] };
         // Release, and after the detail: whoever acquires this flag may read
         // `failure`.
         self.failed.store(true, .release);
@@ -370,7 +376,7 @@ pub fn runBatchSub(ctx: *Context, req: *const server.Request) void {
             break :blk;
         };
         const results = switch (searchOne(ctx, coll, q, slot.want)) {
-            .hits => |hits| hits,
+            .ok => |hits| hits,
             .refused => |f| {
                 job.fail(f);
                 break :blk;
@@ -422,4 +428,16 @@ fn finishBatchJob(req: *const server.Request, job: *BatchJob) void {
     const held = job.held;
     server.completeDetached(&parent, &rb, completion);
     held.release();
+}
+
+test "a fanned-out batch keeps its refusal's text, not the refusing worker's scratch" {
+    var job: BatchJob = undefined;
+    job.claimed = .init(false);
+    job.failed = .init(false);
+    var scratch = "Invalid json path: 'a['".*;
+    job.fail(.{ .status = .invalid_argument, .message = &scratch });
+    // The refusing worker moves on to its next request before the last
+    // sub-query's worker finishes the stream.
+    @memset(&scratch, 'x');
+    try std.testing.expectEqualStrings("Invalid json path: 'a['", job.failure.message);
 }

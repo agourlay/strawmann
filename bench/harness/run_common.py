@@ -94,8 +94,8 @@ def phase_summary(phases: list[tuple[str, float]], end: float) -> list[str]:
     return lines
 
 
-def qdrant_segment_env() -> dict[str, str]:
-    """The server-level segment default this policy asks Qdrant for.
+def qdrant_segment_env(policy: str) -> dict[str, str]:
+    """The server-level segment default segment policy `policy` asks Qdrant for.
 
     `equal-work` pins `default_segment_number` to 1 so the differ's own
     collections -- created without bfb's `--segments` -- are held to one graph
@@ -105,7 +105,7 @@ def qdrant_segment_env() -> dict[str, str]:
     as-deployed run measured equal-work under the other name and no stamp
     could tell, because the stamp records the policy rather than the value.
     """
-    if workloads.SEGMENT_POLICY is workloads.SegmentPolicy.equal_work:
+    if workloads.SegmentPolicy(policy) is workloads.SegmentPolicy.equal_work:
         return {"QDRANT__STORAGE__OPTIMIZERS__DEFAULT_SEGMENT_NUMBER": "1"}
     return {}
 

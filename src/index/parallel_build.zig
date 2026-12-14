@@ -53,7 +53,7 @@ pub fn buildParallel(
 /// `from == 0` is the bulk build and resets everything, which is what
 /// `buildParallel` asks for. Above zero the existing nodes, their edges, the
 /// entry point and the CSR cursor are all left alone and only the new range is
-/// inserted — which is the same operation HNSW performs anyway, since a bulk
+/// inserted, which is the same operation HNSW performs anyway, since a bulk
 /// build *is* inserting nodes one at a time into a graph that already holds
 /// its predecessors.
 ///
@@ -64,7 +64,7 @@ pub fn buildParallel(
 /// because every query scans the pending tail until the rebuild lands. Six
 /// times less work is six times less of the row spent in that window.
 ///
-/// It is not the live insertion findings 31 asks for — readers still traverse
+/// It is not the live insertion findings 31 asks for: readers still traverse
 /// the *old* graph throughout, and see the new points only when this one is
 /// published. Nothing here mutates a graph a reader can reach, which is the
 /// entire reason it is safe to do now.
@@ -213,14 +213,16 @@ pub fn extendParallel(
 
     const spawned = try parallel.spawnWorkers(alloc, @max(1, threads), Worker.run, .{&shared});
     if (spawned == 0) return error.SpawnFailed;
-    if (shared.err.load(.acquire)) return error.OutOfMemory;
+    // As `drainLive`: a worker that could not allocate leaves its share to
+    // the others, and only a node left unlinked makes it an error.
+    if (shared.err.load(.acquire) and shared.next.load(.acquire) < count) return error.OutOfMemory;
     // Stopped part-way: the graph is not a graph of `count` nodes, and the
     // caller must not publish it.
     if (graph.cancelled()) return error.Cancelled;
 
     // Before anything can search it. `linkBack` evicts back-edges as it prunes
     // and the eviction order follows the threads', so a build can leave nodes
-    // nothing points at — invisible at any `ef`, and a different set each time
+    // nothing points at, invisible at any `ef`, and a different set each time
     // (findings 34). One walk and a handful of edges; see `repairUnreachable`.
     const repaired = repairUnreachable(alloc, graph) catch 0;
 
@@ -235,10 +237,10 @@ pub fn extendParallel(
 /// Link `[from, to)` into a graph that is being searched, on `threads`
 /// threads, and leave `graph.count` at `from` for the caller to publish.
 ///
-/// `insertLive` is this for one node under the collection's write lock, on
-/// the upsert's thread: at d=1536 one thread links about 500 points a second
+/// `insertLive` (`-Dlive-insert`) is this for one node under the collection's
+/// write lock, on the upsert's thread: at d=1536 one thread links about 500 points a second
 /// against W11-steady's 1,900, and every upsert waits for it. This is the
-/// background drainer's form (`collection.drainTail`), and differs from
+/// background drainer's form (`index_build.drainChunk`, which publishes `to`), and differs from
 /// `extendParallel` in the three ways a live graph needs:
 ///
 ///   * the count is not moved. A reader bounds its traversal by the count it

@@ -503,8 +503,8 @@ pub fn rawDot(bits: Bits, pq: *const PreparedQuery, codes: []const u8) f32 {
     const q = pq.q;
     if (comptime hasIntKernel()) {
         if (pq.planes.len > 0) return switch (bits) {
-            .b4 => dotInt(4, pq, codes),
-            .b2 => dotInt(2, pq, codes),
+            .b4 => dotInt(.b4, pq, codes),
+            .b2 => dotInt(.b2, pq, codes),
             .b1, .b1_5 => unreachable,
         };
     }
@@ -547,7 +547,9 @@ fn dot1(q: []const f32, sum: f32, codes: []const u8) f32 {
 /// steps; the store keeps 64 bytes of slack after its last row, and the
 /// planes are zero past the vector, so the bytes past a row contribute
 /// nothing.
-fn dotInt(comptime cb: comptime_int, pq: *const PreparedQuery, codes: []const u8) f32 {
+fn dotInt(comptime bits: Bits, pq: *const PreparedQuery, codes: []const u8) f32 {
+    const k_shape = comptime bits.intKernel().?;
+    const cb = comptime bits.codeBits();
     const B = @Vector(64, u8);
     const S = @Vector(64, i8);
     const A = @Vector(16, i32);
@@ -561,8 +563,10 @@ fn dotInt(comptime cb: comptime_int, pq: *const PreparedQuery, codes: []const u8
     var tbl4: [64]u8 = undefined;
     for (0..4) |l| @memcpy(tbl4[l * 16 ..][0..16], &tbl_arr);
     const tbl: B = tbl4;
-    const streams = 8 / cb;
-    const bc: usize = 64 * streams;
+    const streams = k_shape.streams;
+    const bc: usize = k_shape.block_coords;
+    const per = bc / streams; // 64, as `prepareInt` lays the planes out
+    comptime std.debug.assert(streams * cb == 8 and per == 64);
     const mask: B = @splat((1 << cb) - 1);
     var acc_hi: A = @splat(0);
     var acc_lo: A = @splat(0);
@@ -575,8 +579,8 @@ fn dotInt(comptime cb: comptime_int, pq: *const PreparedQuery, codes: []const u8
         inline for (0..streams) |k| {
             const idx = (raw >> @as(@Vector(64, u3), @splat(@intCast(k * cb)))) & mask;
             const cu = simd.shuffleBytes(64, tbl, idx);
-            const hi: S = planes[base + k * 128 ..][0..64].*;
-            const lo: S = planes[base + k * 128 + 64 ..][0..64].*;
+            const hi: S = planes[base + k * 2 * per ..][0..64].*;
+            const lo: S = planes[base + k * 2 * per + per ..][0..64].*;
             acc_hi = simd.vpdpbusd(64, acc_hi, cu, hi);
             acc_lo = simd.vpdpbusd(64, acc_lo, cu, lo);
         }

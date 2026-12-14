@@ -17,7 +17,8 @@ bash inside a heredoc is where that stops being reviewable: the symbol-splitting
 rule and the counting rules lived in two different languages, neither of which
 could be unit-tested.
 
-Requires `zig build bench-isa` to have run first.
+Requires `zig build asm-probes` (or `bench-isa`) to have run first; the
+`asm-current` gate step runs both.
 
 Stdlib only. This runs on a fresh clone before `uv sync` has necessarily
 happened, so it must not need `bench/.venv`.
@@ -168,7 +169,7 @@ def summary(kernels: list[Kernel]) -> str:
 
 def build(staging: Path, objdump: str) -> list[Kernel]:
     if not ISA_DIR.is_dir():
-        raise SystemExit(f"{ISA_DIR} not found; run 'zig build bench-isa' first")
+        raise SystemExit(f"{ISA_DIR} not found; run 'zig build asm-probes' first")
     all_kernels: list[Kernel] = []
     for arm_dir in sorted(p for p in ISA_DIR.iterdir() if p.is_dir()):
         arm = arm_dir.name
@@ -181,12 +182,34 @@ def build(staging: Path, objdump: str) -> list[Kernel]:
             (staging / arm / f"{k.name}.asm").write_text("\n".join(k.lines) + "\n")
         all_kernels.extend(kernels)
     if not all_kernels:
-        raise SystemExit(f"no asm-probe binaries under {ISA_DIR}; run 'zig build bench-isa'")
+        raise SystemExit(f"no asm-probe binaries under {ISA_DIR}; run 'zig build asm-probes'")
     bad = encoding_violations(all_kernels)
     if bad:
         raise SystemExit("\n".join(bad))
     (staging / "SUMMARY.md").write_text(summary(all_kernels))
     return all_kernels
+
+
+#: The objdump that wrote `docs/asm`. Its listing format (padding, operand
+#: spelling) changes between binutils releases, so a byte diff against a
+#: different objdump reports formatting, not vectorisation.
+VERSION_FILE = "OBJDUMP_VERSION"
+
+
+def objdump_version(objdump: str) -> str:
+    r = subprocess.run([objdump, "--version"], capture_output=True, text=True)
+    return (r.stdout.splitlines() or ["unknown"])[0].strip()
+
+
+def version_mismatch(out_dir: Path, current: str) -> str | None:
+    """Why `--check` cannot compare here, or None when it can."""
+    f = out_dir / VERSION_FILE
+    recorded = f.read_text().strip() if f.exists() else ""
+    if recorded and recorded != current:
+        return (f"docs/asm was written by {recorded!r}; this host has {current!r}, "
+                "whose listing format differs. Not compared: regenerate with "
+                "'zig build asm' on a host with the recorded objdump to check.")
+    return None
 
 
 def tree(root: Path) -> dict[str, str]:
@@ -220,9 +243,17 @@ def main(argv: list[str]) -> int:
     if not shutil.which(objdump):
         raise SystemExit(f"{objdump} not found (set OBJDUMP to override)")
 
+    version = objdump_version(objdump)
+    if args.check and OUT_DIR.exists():
+        why = version_mismatch(OUT_DIR, version)
+        if why:
+            print(f"skipped: {why}")
+            return 0
+
     with tempfile.TemporaryDirectory() as td:
         staging = Path(td)
         kernels = build(staging, objdump)
+        (staging / VERSION_FILE).write_text(version + "\n")
 
         if args.check:
             if not OUT_DIR.exists():

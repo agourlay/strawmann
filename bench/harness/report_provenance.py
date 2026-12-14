@@ -16,7 +16,7 @@ import compare_licence
 import compare_markdown
 import provenance
 import workloads
-from report_data import Run, engine_of, is_text_pair
+from report_data import Run, is_text_pair, run_engine
 from workloads import Gate
 
 #: A region `renamed` leaves alone: where the label *is* the information.
@@ -36,7 +36,7 @@ def display_names(runs: list[Run]) -> dict[str, str]:
     Two arms of one engine (an A/B of two commits) keep their labels, since
     the engine name would then say the same thing twice.
     """
-    engines = [engine_of(r) for r in runs]
+    engines = [run_engine(r) for r in runs]
     if len(runs) == 2 and all(engines) and len(set(engines)) == 2:
         return {r.label: ENGINE_NAMES.get(e, e) for r, e in zip(runs, engines, strict=True)}
     return {r.label: r.label for r in runs}
@@ -63,10 +63,6 @@ def repro_paths(runs) -> dict[str, str]:
                 "gt": "$DATA/gt/<ground truth>.json", "metric": "<metric>"}
     return {"base": f"$DATA/{name}/{c.base.name}", "queries": f"$DATA/{name}/{c.queries.name}",
             "gt": f"$DATA/{name}/gt/{c.ground_truth.name}", "metric": metric}
-
-
-
-
 
 
 class GateSplit(NamedTuple):
@@ -171,8 +167,6 @@ def segments_requested(runs: list[Run]) -> str:
                         .get("collection", {}).get("segments", "?"))
                     for r in runs})
     return ", ".join(asked)
-
-
 
 
 def interleaving(runs: list[Run]) -> dict:
@@ -394,7 +388,6 @@ def _affinity_cell(run: Run) -> str:
     A value with no `x<n>` is from that first form, and says so rather than
     being shown as though it described every thread.
     """
-    from fullrun import cpu_count  # the one definition of "how many cores is `4-11`"
     meta = run.meta or {}
     lines = []
 
@@ -404,7 +397,7 @@ def _affinity_cell(run: Run) -> str:
     want = meta.get("server_cpus_requested")
     if want:
         lines.append(f'<code>{html.escape(str(want))}</code> '
-                     f'({cpu_count(str(want))} cores) '
+                     f'({provenance.cpu_count(str(want))} cores) '
                      f'<span class="muted">requested by the harness</span>')
 
     v = meta.get("engine_affinity")
@@ -419,7 +412,7 @@ def _affinity_cell(run: Run) -> str:
             # not where the work ran, and reported plainly it invented a core
             # advantage: `0-11` for strawmANN against Qdrant's genuinely
             # cpuset-bound `4-11`, on a run where both were given `4-11`.
-            lines.append(f'<code>{html.escape(text)}</code> ({cpu_count(text)} cores) '
+            lines.append(f'<code>{html.escape(text)}</code> ({provenance.cpu_count(text)} cores) '
                          f'<span class="pill bad">main thread only</span> '
                          f'<span class="muted">captured before per-thread masks were '
                          f'read, so it does not describe where the workers ran</span>')

@@ -52,8 +52,8 @@ pub fn quantization_fidelity(
     // Bounded by the ground truth as well as by the two result sets:
     // `gt.neighbours` panics past `n_queries`, and a run with more queries than
     // the cached truth covers is a configuration mistake, not a reason to
-    // abort. `max_delta_vs_oracle` already took `.take(gt.n_queries)`; this did
-    // not.
+    // abort. `t1::delta_vs_oracle` already takes `.take(gt.n_queries)`; this
+    // did not.
     let scored = n.min(gt.n_queries);
     // A query with fewer than two ids in common with the oracle carries no
     // rank evidence (at `--limit 1`, none can): excluded from the average

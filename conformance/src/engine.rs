@@ -36,9 +36,9 @@ pub const TEXT_PARITY_KEY: &str = "parity";
 /// The `max_segment_size` (in KB) that lets Qdrant's optimizer merge a corpus
 /// of `points` x `dim` into one graph.
 ///
-/// `workloads.max_segment_size_kb` computes exactly this for the *measured*
+/// `qdrant_config.max_segment_size_kb` computes exactly this for the *measured*
 /// collections, which is why they are held to one graph and the differ's were
-/// not: `recreate_collection_hnsw` sent no `optimizers_config` at all, so
+/// not: `recreate` sent no `optimizers_config` at all, so
 /// Qdrant's default ceiling applied and a 1536-dimension corpus split where a
 /// 128-dimension one did not.
 ///
@@ -86,7 +86,7 @@ pub const QDRANT_INDEXING_THRESHOLD_KB: u64 = 10_000;
 /// segments about one build in three (the 1209 pairs), whatever
 /// `default_segment_number` and `max_segment_size` say. Under the threshold
 /// nothing is indexed and every point stays in the one appendable segment, so
-/// lowering it builds one graph. `workloads.upload_indexing_threshold_kb`
+/// lowering it builds one graph. `qdrant_config.upload_indexing_threshold_kb`
 /// computes the same for the measured collections: twice the ceiling.
 pub fn upload_indexing_threshold_kb(points: u64, dim: u64) -> u64 {
     max_segment_size_kb(points, dim)
@@ -823,7 +823,7 @@ impl Engine {
     /// gRPC's `CollectionInfo` has no per-segment counts, so every run warned
     /// "2 segments after load" about one graph and the empty appendable beside
     /// it. `/telemetry` lists each segment's points; this is
-    /// `fullrun.qdrant_segments`'s reading. `None` when the engine is not
+    /// `phases.qdrant_segments`'s reading. `None` when the engine is not
     /// Qdrant, is not on its default gRPC port (the REST port beside another
     /// is unknown), or the REST one does not answer.
     pub async fn populated_segments(&self, name: &str) -> Option<usize> {
@@ -841,8 +841,8 @@ impl Engine {
     /// the harness *sent*; neither checks what came back. `--segments 1` sets
     /// Qdrant's `default_segment_number`, which is a target its optimizer is
     /// free to miss, and the segment count is the single biggest confound in
-    /// the `ef` comparison (`docs/comparison.md` §2: eight segments searched at
-    /// the requested `ef` is roughly eight times the work of one). A pin nobody
+    /// the `ef` comparison (eight segments searched at the requested `ef` is
+    /// roughly eight times the work of one). A pin nobody
     /// reads back is not a pin.
     pub async fn collection_config(&self, name: &str) -> anyhow::Result<serde_json::Value> {
         let info = self.client.collection_info(name).await?;
@@ -1125,7 +1125,7 @@ impl Engine {
 ///
 /// `version` is not here. The tier's own verdict text says versions are on
 /// the ignore-list, and they are: strawmann answers `version = 0` on every
-/// point (a documented gap, `handlers.encodeOne`) where Qdrant counts
+/// point (a documented gap, `search.encodeOne`) where Qdrant counts
 /// updates, so comparing presence would fail every run on a value §8.5 lists
 /// beside timings as ignorable. The struct used to carry a `has_version` the
 /// comparison never read, which described a check that was not made.

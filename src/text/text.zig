@@ -1,5 +1,5 @@
 //! BM25 over a payload field's text index, Qdrant dev's `Query.text`
-//! (decisions.md, 2026-10-07): tokenizer, stemmer and, in time, the index.
+//! (decisions.md, 2026-10-07): the tokenizer, the stemmers and the index.
 
 const std = @import("std");
 

@@ -19,7 +19,7 @@
 //!   --threads N       builder threads (default: every core)
 //!   --limit N         use only the first N points
 //!   --nq N            queries to score recall over (default 1000)
-//!   --ef N            search width for the recall scoring (default 512)
+//!   --ef N[,N...]     search widths for the recall scoring (default 512)
 //!   --k N             recall@k (default 10)
 //!   --m N, --ef-construct N, --seed N
 //!   --metric euclid|dot
@@ -31,6 +31,10 @@
 //!                     and whether the builds lose the same ones
 //!   --oracle-entry    also search level 0 from each query's true nearest
 //!                     neighbour, skipping the descent (implies --per-query)
+//!   --shuffle N       a fresh arrival order per build, reordered in batches
+//!                     of N (the harness uploads in batches of 100)
+//!   --stable-levels   draw each level from the vector, not the node id
+//!   --stable-order    link in vector order whatever the arrival order
 //!
 //! Structure, not timing, so this needs no quiet host: every number below is
 //! exact, and a contaminated run is a *better* input, because foreign load
@@ -788,6 +792,16 @@ const Args = struct {
     }
 };
 
+/// The flags `parseArgs` takes, as the module doc lists them.
+const usage =
+    \\usage: graph-diff <vectors.fbin> [--queries <q.fbin>] [flags]
+    \\  --builds N  --threads N  --limit N  --nq N  --ef N[,N...]  --k N
+    \\  --m N  --ef-construct N  --seed N  --metric euclid|dot
+    \\  --histogram  --seeds A,B,...  --per-query  --oracle-entry
+    \\  --shuffle N  --stable-levels  --stable-order
+    \\
+;
+
 fn parseArgs(argv: []const []const u8) !Args {
     var a: Args = .{};
     var i: usize = 1;
@@ -941,8 +955,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(arena);
     const args = parseArgs(argv) catch |err| {
-        std.debug.print("graph-diff: {s}\n\nusage: graph-diff <vectors.fbin> " ++
-            "[--queries <q.fbin>] [--builds N] [--threads N] [--limit N]\n", .{@errorName(err)});
+        std.debug.print("graph-diff: {s}\n\n{s}", .{ @errorName(err), usage });
         return err;
     };
 

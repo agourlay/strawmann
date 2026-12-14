@@ -29,6 +29,7 @@ AMONG_ENTRY = re.compile(r'^Among\("((?:[^"\\]|\\.)*)", (-?\d+), (-?\d+), None\)
 GROUPING = re.compile(r"^static (G_\w+): &'static \[u8; \d+\] = &\[([\d, ]+)\];$")
 FN = re.compile(r"^fn (r_\w+)\(env: &mut SnowballEnv, context: &mut Context\) -> bool \{$")
 STEM = "pub fn stem(env: &mut SnowballEnv) -> bool {"
+CONTEXT_FIELD = re.compile(r"^(\w+): (\w+),?$")
 
 #: Statement shapes, applied to a stripped line in order; the first match wins.
 RULES: list[tuple[re.Pattern[str], str]] = [
@@ -156,8 +157,11 @@ def translate(src: list[str], where: str) -> str:
                 fields = []
                 i += 1
                 while at(i).strip() != "};":
-                    k, v = src[i].strip().rstrip(",").split(": ")
-                    fields.append(f".{k} = {v}")
+                    field = CONTEXT_FIELD.match(src[i].strip())
+                    if not field:
+                        raise Untranslatable(
+                            f"{where}:{i + 1}: a context field not `name: value,`: {src[i]!r}")
+                    fields.append(f".{field.group(1)} = {field.group(2)}")
                     i += 1
                 i += 1
                 body.append(f"var context = Context{{ {', '.join(fields)} }};")

@@ -3,9 +3,10 @@
 //! harness reads (`results.py`, `compare.py`). The assembly is pure, so it is
 //! tested here without an engine.
 
-use crate::differ::{self, tolerance::EpsilonSource};
+use crate::differ;
 use crate::engine::{self, SearchOpts};
 use crate::score::Returned;
+use crate::score::tolerance::EpsilonSource;
 use crate::{datasets, text};
 use std::path::Path;
 
@@ -184,7 +185,7 @@ pub fn text_tier_line(t: &text::TierOutcome) -> String {
             text::Outcome::Fail => "FAIL",
         },
         t.tier,
-        t.engine,
+        t.engine.as_str(),
         t.detail
     )
 }
@@ -202,7 +203,7 @@ pub fn text_row_json(
     let t1 = conf
         .tiers
         .iter()
-        .find(|t| t.tier == "T1 score value" && t.engine == "strawmann");
+        .find(|t| t.tier == "T1 score value" && t.engine == text::TierEngine::Strawmann);
     let params = conf.params;
     serde_json::json!({
         "hash": format!("{:016x}", conf.hash()),
@@ -278,12 +279,16 @@ mod tests {
         }
     }
 
-    fn outcome(tier: &'static str, engine: &str, o: text::Outcome) -> text::TierOutcome {
+    fn outcome(
+        tier: &'static str,
+        engine: text::TierEngine,
+        o: text::Outcome,
+    ) -> text::TierOutcome {
         text::TierOutcome {
             tier,
-            engine: engine.to_string(),
+            engine,
             outcome: o,
-            detail: format!("{tier} on {engine}"),
+            detail: format!("{tier} on {}", engine.as_str()),
         }
     }
 
@@ -316,7 +321,7 @@ mod tests {
     #[test]
     fn the_differ_row_carries_the_hash_and_t1s_distribution() {
         let mut t1 = tier(differ::Tier::T1ExactValue, true, "max 1e-7");
-        let d = differ::tolerance::Distribution::from_samples(vec![1e-7, 2e-7], &[1.0, 1.0]);
+        let d = crate::score::tolerance::Distribution::from_samples(vec![1e-7, 2e-7], &[1.0, 1.0]);
         t1.distribution = Some(d.clone());
         let r = row(
             vec![tier(differ::Tier::T0Wire, true, "shape"), t1],
@@ -338,6 +343,22 @@ mod tests {
         assert_eq!(v["tiers"][1]["passed"], true);
         assert!(v["tiers"][0]["distribution"].is_null());
         assert_eq!(v["tiers"][0]["advisory"], false);
+    }
+
+    #[test]
+    fn a_row_with_no_tier_reached_writes_null_and_licenses_nothing() {
+        // `results.py` records the null as `none`, an unlicensed row: the
+        // column is NOT NULL, and the null once crashed ingest.
+        let r = row(vec![tier(differ::Tier::T0Wire, false, "refusal")], "abc123");
+        let v = differ_row_json(&r, EpsilonSource::Flag, Path::new("b.fbin"));
+        assert!(v["tier_reached"].is_null());
+        assert_eq!(
+            (
+                v["licenses_perf"].as_bool(),
+                v["licenses_comparative"].as_bool()
+            ),
+            (Some(false), Some(false))
+        );
     }
 
     #[test]
@@ -386,18 +407,24 @@ mod tests {
     fn a_text_tier_line_marks_reported_tiers_as_notes() {
         let line = text_tier_line(&outcome(
             "T1 score value",
-            "qdrant",
+            text::TierEngine::Qdrant,
             text::Outcome::Reported,
         ));
         assert!(line.starts_with("NOTE T1 score value "));
         assert!(line.ends_with("qdrant    T1 score value on qdrant"));
-        assert!(text_tier_line(&outcome("T0", "both", text::Outcome::Pass)).starts_with("PASS "));
-        assert!(text_tier_line(&outcome("T0", "both", text::Outcome::Fail)).starts_with("FAIL "));
+        assert!(
+            text_tier_line(&outcome("T0", text::TierEngine::Both, text::Outcome::Pass))
+                .starts_with("PASS ")
+        );
+        assert!(
+            text_tier_line(&outcome("T0", text::TierEngine::Both, text::Outcome::Fail))
+                .starts_with("FAIL ")
+        );
     }
 
     #[test]
     fn a_text_tier_keeps_its_passed_and_skipped_keys() {
-        let v = |o| serde_json::to_value(outcome("T1", "qdrant", o)).unwrap();
+        let v = |o| serde_json::to_value(outcome("T1", text::TierEngine::Qdrant, o)).unwrap();
         let keys = |o| (v(o)["passed"].clone(), v(o)["skipped"].clone());
         assert_eq!(keys(text::Outcome::Pass), (true.into(), false.into()));
         assert_eq!(keys(text::Outcome::Fail), (false.into(), false.into()));
@@ -407,18 +434,38 @@ mod tests {
 
     #[test]
     fn a_reported_text_tier_does_not_block_the_licence() {
-        let reported = outcome("M delete then compare", "qdrant", text::Outcome::Reported);
-        let passed = outcome("T1 score value", "strawmann", text::Outcome::Pass);
+        let reported = outcome(
+            "M delete then compare",
+            text::TierEngine::Qdrant,
+            text::Outcome::Reported,
+        );
+        let passed = outcome(
+            "T1 score value",
+            text::TierEngine::Strawmann,
+            text::Outcome::Pass,
+        );
         assert!(text::text_licenses(&[passed.clone(), reported]));
-        let failed = outcome("T2 tie-aware rank", "strawmann", text::Outcome::Fail);
+        let failed = outcome(
+            "T2 tie-aware rank",
+            text::TierEngine::Strawmann,
+            text::Outcome::Fail,
+        );
         assert!(!text::text_licenses(&[passed, failed]));
     }
 
     #[test]
     fn the_text_row_reads_strawmanns_t1_and_names_its_tolerance() {
         let tiers = [
-            outcome("T1 score value", "qdrant", text::Outcome::Pass),
-            outcome("T1 score value", "strawmann", text::Outcome::Pass),
+            outcome(
+                "T1 score value",
+                text::TierEngine::Qdrant,
+                text::Outcome::Pass,
+            ),
+            outcome(
+                "T1 score value",
+                text::TierEngine::Strawmann,
+                text::Outcome::Pass,
+            ),
         ];
         let conf = text::TextConformanceRow {
             dataset: "scifact",

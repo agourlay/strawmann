@@ -4,7 +4,10 @@
 
 const std = @import("std");
 const wire = @import("../wire.zig");
-const payload = @import("../core/payload.zig");
+// The two core files a filter decodes into, not the `payload` facade
+// (which brings the store, the field indexes and their locks with it).
+const value_mod = @import("../core/value.zig");
+const cfilter = @import("../core/filter.zig");
 const formula = @import("../core/formula.zig");
 const text_mod = @import("../text/text.zig");
 const errs = @import("decode_error.zig");
@@ -23,8 +26,8 @@ const invalidArgument = errs.invalidArgument;
 /// forbids. Nested `Filter`s in a
 /// `Condition` are flattened one level when they carry only `must`, since
 /// `must(must(a), must(b))` is `must(a, b)`.
-pub fn decodeFilter(bytes: []const u8) DecodeError!payload.Filter {
-    var out = payload.Filter{};
+pub fn decodeFilter(bytes: []const u8) DecodeError!cfilter.Filter {
+    var out = cfilter.Filter{};
     var r = Reader.init(bytes);
     try decodeFilterInto(&r, &out, null);
     return out;
@@ -41,7 +44,7 @@ pub fn decodeFormula(bytes: []const u8, out: *formula.Formula) DecodeError!void 
     out.* = .{};
     var r = Reader.init(bytes);
     var expression: ?[]const u8 = null;
-    var defaults: [payload.max_conditions + formula.max_scores]struct { key: []const u8, value: []const u8 } = undefined;
+    var defaults: [cfilter.max_conditions + formula.max_scores]struct { key: []const u8, value: []const u8 } = undefined;
     var n_defaults: usize = 0;
     while (!r.atEnd()) {
         const t = try r.tag();
@@ -68,7 +71,7 @@ pub fn decodeFormula(bytes: []const u8, out: *formula.Formula) DecodeError!void 
     }
     out.root = try decodeExpression(expression orelse return invalidArgument("a formula needs an expression"), out, 0);
     for (defaults[0..n_defaults]) |d| {
-        const number = payload.valueNumber(d.value);
+        const number = value_mod.valueNumber(d.value);
         if (scoreIndex(d.key)) |i| {
             if (i < formula.max_scores) out.score_defaults[i] = number;
             continue;
@@ -105,7 +108,7 @@ fn decodeExpression(bytes: []const u8, f: *formula.Formula, depth: usize) Decode
             1 => f.add(.{ .op = .constant, .arg = .{ .constant = try r.float() } }) catch return formulaFull(),
             2 => try decodeVariable(try r.bytes(), f),
             3 => blk: {
-                if (f.n_conds == payload.max_conditions) return unimplemented("more than 16 conditions in a formula");
+                if (f.n_conds == cfilter.max_conditions) return unimplemented("more than 16 conditions in a formula");
                 const start = f.conds.must_len;
                 var cond = try r.nested();
                 try decodeCondition(&cond, &f.conds, .must);
@@ -243,16 +246,16 @@ fn decodeVariable(name: []const u8, f: *formula.Formula) DecodeError!u16 {
         return f.add(.{ .op = .score, .a = std.math.cast(u16, i) orelse std.math.maxInt(u16) }) catch formulaFull();
     }
     if (std.mem.startsWith(u8, name, "$")) return invalidArgument("a formula variable starting with `$` other than `$score`");
-    if (f.vars.must_len == payload.max_conditions) return unimplemented("more than 16 payload variables in a formula");
+    if (f.vars.must_len == cfilter.max_conditions) return unimplemented("more than 16 payload variables in a formula");
     f.var_names[f.vars.must_len] = name;
     try addKeyed(&f.vars, .must, .{ .key = name, .match = .{ .is_null = true } });
     return f.add(.{ .op = .payload, .a = @intCast(f.vars.must_len - 1) }) catch formulaFull();
 }
 
-fn decodeFilterInto(r: *Reader, out: *payload.Filter, forced: ?payload.Filter.Clause) DecodeError!void {
+fn decodeFilterInto(r: *Reader, out: *cfilter.Filter, forced: ?cfilter.Filter.Clause) DecodeError!void {
     while (!r.atEnd()) {
         const t = try r.tag();
-        const clause: payload.Filter.Clause = switch (t.field) {
+        const clause: cfilter.Filter.Clause = switch (t.field) {
             1 => .should,
             2 => .must,
             3 => .must_not,
@@ -273,7 +276,7 @@ fn decodeFilterInto(r: *Reader, out: *payload.Filter, forced: ?payload.Filter.Cl
     }
 }
 
-fn decodeCondition(r: *Reader, out: *payload.Filter, clause: payload.Filter.Clause) DecodeError!void {
+fn decodeCondition(r: *Reader, out: *cfilter.Filter, clause: cfilter.Filter.Clause) DecodeError!void {
     while (!r.atEnd()) {
         const t = try r.tag();
         switch (t.field) {
@@ -290,7 +293,7 @@ fn decodeCondition(r: *Reader, out: *payload.Filter, clause: payload.Filter.Clau
             2, 5 => {
                 var kc = try r.nested();
                 const key = try decodeConditionKey(&kc);
-                const m: payload.Match = if (t.field == 2) .all_empty else .{ .is_null = true };
+                const m: cfilter.Match = if (t.field == 2) .all_empty else .{ .is_null = true };
                 try addKeyed(out, clause, .{ .key = key, .match = m });
             },
             3 => return unimplemented("has_id conditions"),
@@ -320,12 +323,12 @@ fn decodeCondition(r: *Reader, out: *payload.Filter, clause: payload.Filter.Clau
 /// alone, for a present field and a missing one (`FieldCondition::check` and
 /// `check_empty`, condition_checker.rs); only without any of them are
 /// `match` and the range ORed, per element.
-fn decodeFieldCondition(r: *Reader) DecodeError!payload.Condition {
+fn decodeFieldCondition(r: *Reader) DecodeError!cfilter.Condition {
     var key: ?[]const u8 = null;
-    var match: ?payload.Match = null;
-    var range: ?payload.Range = null;
+    var match: ?cfilter.Match = null;
+    var range: ?value_mod.Range = null;
     var datetime_raw: ?[]const u8 = null;
-    var values_count: ?payload.ValuesCount = null;
+    var values_count: ?cfilter.ValuesCount = null;
     var is_empty: ?bool = null;
     var is_null: ?bool = null;
     while (!r.atEnd()) {
@@ -353,14 +356,14 @@ fn decodeFieldCondition(r: *Reader) DecodeError!payload.Condition {
     }
     const k = key orelse return invalidArgument("FieldCondition without a key");
     // Converted, and so validated, only when there is no `range`.
-    var datetime: ?payload.DatetimeRange = null;
+    var datetime: ?value_mod.DatetimeRange = null;
     if (range == null) {
         if (datetime_raw) |raw| {
             var dr = Reader.init(raw);
             datetime = try decodeDatetimeRange(&dr);
         }
     }
-    const shape: ?payload.Match = if (values_count) |vc|
+    const shape: ?cfilter.Match = if (values_count) |vc|
         .{ .values_count = vc }
     else if (is_empty) |b|
         .{ .is_empty = b }
@@ -369,7 +372,7 @@ fn decodeFieldCondition(r: *Reader) DecodeError!payload.Condition {
     else
         null;
     if (shape) |m| return .{ .key = k, .match = m };
-    const ranged: ?payload.Match = if (range) |rg|
+    const ranged: ?cfilter.Match = if (range) |rg|
         .{ .range = rg }
     else if (datetime) |dr|
         .{ .datetime = dr }
@@ -396,7 +399,7 @@ fn decodeConditionKey(r: *Reader) DecodeError![]const u8 {
 /// Add a decoded condition, its key read as the JSON path Qdrant reads it
 /// as (`json_path_from_proto`, lib/api/src/conversions/json.rs:44, refusing
 /// what does not parse with its message).
-fn addKeyed(out: *payload.Filter, clause: payload.Filter.Clause, c: payload.Condition) DecodeError!void {
+fn addKeyed(out: *cfilter.Filter, clause: cfilter.Filter.Clause, c: cfilter.Condition) DecodeError!void {
     out.addPath(clause, c) catch |e| return switch (e) {
         error.TooManyConditions => invalidArgument("more than 16 conditions in one clause"),
         error.InvalidPath => invalidJsonPath(c.key),
@@ -430,8 +433,8 @@ fn decodeBounds(comptime R: type, comptime T: type, r: *Reader, comptime readOne
 
 /// `ValuesCount { optional uint64 lt = 1; optional uint64 gt = 2; optional
 /// uint64 gte = 3; optional uint64 lte = 4; }` (VERIFIED, qdrant_common.proto).
-fn decodeValuesCount(r: *Reader) DecodeError!payload.ValuesCount {
-    return decodeBounds(payload.ValuesCount, u64, r, readCountBound);
+fn decodeValuesCount(r: *Reader) DecodeError!cfilter.ValuesCount {
+    return decodeBounds(cfilter.ValuesCount, u64, r, readCountBound);
 }
 
 fn readCountBound(r: *Reader, wt: wire.WireType) DecodeError!u64 {
@@ -442,11 +445,11 @@ fn readCountBound(r: *Reader, wt: wire.WireType) DecodeError!u64 {
 /// `DatetimeRange { optional google.protobuf.Timestamp lt = 1; gt = 2;
 /// gte = 3; lte = 4; }` (VERIFIED, qdrant_common.proto), each a
 /// `Timestamp { int64 seconds = 1; int32 nanos = 2; }`.
-fn decodeDatetimeRange(r: *Reader) DecodeError!payload.DatetimeRange {
-    return decodeBounds(payload.DatetimeRange, payload.Instant, r, readTimestampBound);
+fn decodeDatetimeRange(r: *Reader) DecodeError!value_mod.DatetimeRange {
+    return decodeBounds(value_mod.DatetimeRange, value_mod.Instant, r, readTimestampBound);
 }
 
-pub fn readTimestampBound(r: *Reader, wt: wire.WireType) DecodeError!payload.Instant {
+pub fn readTimestampBound(r: *Reader, wt: wire.WireType) DecodeError!value_mod.Instant {
     if (wt != .length_delimited) return invalidArgument("DatetimeRange bound is not a Timestamp");
     var ts = try r.nested();
     var seconds: i64 = 0;
@@ -460,14 +463,14 @@ pub fn readTimestampBound(r: *Reader, wt: wire.WireType) DecodeError!payload.Ins
         }
     }
     // Qdrant's message (`try_date_time_from_proto`).
-    return payload.instantFromTimestamp(seconds, nanos) orelse
+    return value_mod.instantFromTimestamp(seconds, nanos) orelse
         invalidArgument("Unable to parse timestamp");
 }
 
 /// `Range { optional double lt = 1; optional double gt = 2; optional double
 /// gte = 3; optional double lte = 4; }` (VERIFIED, qdrant_common.proto).
-fn decodeRange(r: *Reader) DecodeError!payload.Range {
-    return decodeBounds(payload.Range, f64, r, readDoubleBound);
+fn decodeRange(r: *Reader) DecodeError!value_mod.Range {
+    return decodeBounds(value_mod.Range, f64, r, readDoubleBound);
 }
 
 fn readDoubleBound(r: *Reader, wt: wire.WireType) DecodeError!f64 {
@@ -479,18 +482,18 @@ fn readDoubleBound(r: *Reader, wt: wire.WireType) DecodeError!f64 {
 /// rather than per point: valid UTF-8, and within the bounds `textMatches`
 /// holds on its stack. A token count under the default tokenizer bounds it
 /// under any index's, since stopwords only drop tokens.
-fn decodeTextMatch(query: []const u8, kind: payload.TextKind) DecodeError!payload.TextMatch {
+fn decodeTextMatch(query: []const u8, kind: cfilter.TextKind) DecodeError!cfilter.TextMatch {
     if (!std.unicode.utf8ValidateSlice(query)) return invalidArgument("text match is not valid UTF-8");
-    if (query.len > payload.max_text_query_bytes)
+    if (query.len > cfilter.max_text_query_bytes)
         return unimplemented("a full-text match longer than 2048 bytes");
-    // SAFETY: an allocator's backing store, written before it is read.
-    var scratch: [2048]u8 = undefined;
-    var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
-    var it = text_mod.tokenizer.TokenIterator.init(bfa.allocator(), .{}, query);
+    // Counted without lowercasing, which is the only step that allocates:
+    // with stopwords off the count is the same, and the decoder stays off
+    // the heap (it fell back to `page_allocator` past a 2 KiB scratch).
+    var it = text_mod.tokenizer.TokenIterator.init(.failing, .{ .lowercase = false }, query);
     defer it.deinit();
     var n: usize = 0;
     while (it.next() catch return invalidArgument("text match is not valid UTF-8")) |_| n += 1;
-    if (n > payload.max_text_query_tokens)
+    if (n > cfilter.max_text_query_tokens)
         return unimplemented("a full-text match of more than 64 tokens");
     return .{ .query = query, .kind = kind };
 }
@@ -498,8 +501,8 @@ fn decodeTextMatch(query: []const u8, kind: payload.TextKind) DecodeError!payloa
 /// `Match { keyword = 1; integer = 2; boolean = 3; text = 4; keywords = 5;
 /// integers = 6; except_integers = 7; except_keywords = 8; phrase = 9;
 /// text_any = 10; prefix = 11; }`.
-fn decodeMatch(r: *Reader) DecodeError!payload.Match {
-    var out: ?payload.Match = null;
+fn decodeMatch(r: *Reader) DecodeError!cfilter.Match {
+    var out: ?cfilter.Match = null;
     while (!r.atEnd()) {
         const t = try r.tag();
         out = switch (t.field) {
@@ -520,4 +523,14 @@ fn decodeMatch(r: *Reader) DecodeError!payload.Match {
         };
     }
     return out orelse invalidArgument("Match without a value");
+}
+
+test "a text match is counted to its token limit without allocating" {
+    // 64 tokens of uppercase non-ASCII pass, a 65th is refused by name; the
+    // count never lowercases, so nothing here touches an allocator.
+    var buf: [65 * 5]u8 = undefined;
+    for (0..65) |i| @memcpy(buf[i * 5 ..][0..5], "ÉÉ ");
+    _ = try decodeTextMatch(buf[0 .. 64 * 5], .all);
+    try std.testing.expectError(DecodeError.Unimplemented, decodeTextMatch(&buf, .all));
+    try std.testing.expectError(DecodeError.InvalidArgument, decodeTextMatch("\xff", .all));
 }

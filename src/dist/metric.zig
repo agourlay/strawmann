@@ -22,7 +22,8 @@
 //!     expansion, see `l2_f32.zig` for why that expansion is a correctness
 //!     trap rather than merely a different rounding.
 //!
-//!  3. **Cosine normalisation short-circuits.** See `norm.zig`.
+//!  3. **Cosine normalisation short-circuits.** See `norm.zig`. Which
+//!     datatypes normalise at all is `Datatype.normalisesAtIngest` (not uint8).
 //!
 //! §8.3: "The conformance module encodes this table as executable assertions,
 //! and a change to it is a spec change."
@@ -64,20 +65,12 @@ pub const Metric = enum(u8) {
         return @tagName(self);
     }
 
-    /// §8.3 / §6.4: "Cosine is normalised at ingest and stored normalised, so
-    /// the search path only ever runs dot product. Record this in the header."
-    ///
-    /// This is the *only* metric with an ingest-time preprocess, and getting it
-    /// wrong is invisible on random data (which is near-normalised in
-    /// expectation only in direction, not magnitude) and systematic on real
-    /// embeddings.
-    pub fn normalisesAtIngest(self: Metric) bool {
-        return self == .cosine;
-    }
-
-    /// The distance kernel this metric dispatches to once ingest preprocessing
-    /// has been applied. Cosine collapses onto dot precisely because of
-    /// `normalisesAtIngest`.
+    /// The distance kernel this metric dispatches to. Cosine collapses onto
+    /// dot because float rows are normalised at ingest
+    /// (`Datatype.normalisesAtIngest`, which owns the per-datatype rule).
+    /// A `uint8` cosine collection is the exception: its rows are stored
+    /// raw, so the dot this returns is only the numerator, and its scorers
+    /// divide by the norms themselves (`Probe.query_norm2`).
     pub fn kernel(self: Metric) Kernel {
         return switch (self) {
             .dot, .cosine => .dot,
@@ -115,15 +108,8 @@ pub const Metric = enum(u8) {
     }
 };
 
-/// The distance kernels a metric can resolve to, after ingest preprocessing.
+/// The distance kernels a metric can resolve to (`Metric.kernel`).
 pub const Kernel = enum { dot, euclid, manhattan };
-
-test "§8.3 table: preprocess column" {
-    try std.testing.expect(!Metric.dot.normalisesAtIngest());
-    try std.testing.expect(Metric.cosine.normalisesAtIngest());
-    try std.testing.expect(!Metric.euclid.normalisesAtIngest());
-    try std.testing.expect(!Metric.manhattan.normalisesAtIngest());
-}
 
 test "§8.3 table: cosine collapses onto the dot kernel" {
     try std.testing.expectEqual(Kernel.dot, Metric.cosine.kernel());

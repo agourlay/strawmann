@@ -189,7 +189,7 @@ def fullrun_patch(**values):
     `mock.patch.object(fullrun, ...)` the tests made before the split.
     """
     with contextlib.ExitStack() as stack:
-        for mod in ("fullrun", *FULLRUN_MODULES[1:]):
+        for mod in ("fullrun", *FULLRUN_MODULES):
             m = importlib.import_module(mod)
             for name, value in values.items():
                 if hasattr(m, name) and not isinstance(getattr(m, name), types.ModuleType):
@@ -219,23 +219,51 @@ def _patch_global(module: types.ModuleType, name: str, value):
         g[name] = old
 
 
+#: The run-context names another one follows from, and the `use_*` that binds
+#: each with what follows (`DIM`, `METRIC`, `CREATE` and the exported
+#: environment). Patched on `CTX` alone, `DATASET` left the old corpus's
+#: width and distance in force.
+_CTX_BINDERS = {"DATASET": "use_dataset", "SEGMENT_POLICY": "use_segment_policy",
+                "OVERSAMPLING_POLICY": "use_oversampling_policy"}
+
+#: What those binders rebind, saved and restored around the block.
+_CTX_FOLLOWERS = ("DATASET", "METRIC", "DIM", "CREATE", "SEGMENT_POLICY",
+                  "OVERSAMPLING_POLICY")
+
+
 @contextlib.contextmanager
 def workloads_patch(**values):
     """Patch each name where the `workloads` code reads it, for the block.
 
     A run-context name (`context.Context.NAMES`: the dataset, the policies,
     the environment knobs) is patched on `CTX`, which every reader reads by
-    attribute. Any other name is patched in `workloads` and in every module
-    split out of it that binds it, as `fullrun_patch` does for `fullrun`. A
+    attribute. `DATASET` and the policies go through their `use_*`, and
+    `METRIC` rebuilds `CREATE`, so what follows from them follows here too.
+    Any other name is patched in `workloads` and in every module it
+    re-exports from that binds it, as `fullrun_patch` does for `fullrun`. A
     name no module binds is an error rather than a patch that reaches nothing.
     """
     ctx = importlib.import_module("context")
+    qc = importlib.import_module("qdrant_config")
+    wl = importlib.import_module("workloads")
     with contextlib.ExitStack() as stack:
-        for name, value in values.items():
+        if any(n in _CTX_BINDERS or n == "METRIC" for n in values):
+            stack.enter_context(mock.patch.dict(os.environ))
+            for n in _CTX_FOLLOWERS:
+                stack.enter_context(mock.patch.object(ctx.CTX, n, getattr(ctx.CTX, n)))
+        # The dataset first: it rebinds the metric a `METRIC` given beside it
+        # then overrides.
+        for name in sorted(values, key=lambda n: n != "DATASET"):
+            value = values[name]
+            if name in _CTX_BINDERS:
+                getattr(qc, _CTX_BINDERS[name])(value)
+                continue
             if name in ctx.Context.NAMES:
                 stack.enter_context(mock.patch.object(ctx.CTX, name, value))
+                if name == "METRIC":
+                    ctx.CTX.CREATE = qc.create_flags()
                 continue
-            mods = ("workloads", *importlib.import_module("workloads").SPLIT_MODULES)
+            mods = ("workloads", *wl.LEAF_MODULES, *wl.SPLIT_MODULES)
             bound = [m for m in map(importlib.import_module, mods)
                      if name in vars(m) and not isinstance(vars(m)[name], types.ModuleType)]
             if not bound:
@@ -314,7 +342,8 @@ def engine_start_stubbed(proc: type = Dead, wipe: bool = True):
                                                   lambda: None))
         stack.enter_context(mock.patch.object(engines.time, "sleep", lambda _s: None))
         stack.enter_context(mock.patch.object(engines, "maybe_scope", lambda argv, _unit: argv))
-        stack.enter_context(mock.patch.object(engines, "stop_scope", lambda _unit: None))
+        stack.enter_context(mock.patch.object(engines, "stop_scope", lambda _unit: True))
+        stack.enter_context(mock.patch.object(engines, "ports_in_use", lambda *_a, **_k: []))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         yield seen

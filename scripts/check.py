@@ -86,6 +86,12 @@ def steps() -> list[Step]:
                              "a cache line, which the test binary cannot show",
              [sys.executable, str(Path(__file__).resolve()), "--check-kernel-align"]),
 
+        # §6.6.3: "Disassembly of each hot loop is checked into docs/asm/ and
+        # diffed in CI." Builds only the per-arm probes, so it takes seconds.
+        Step("asm-current", "docs/asm/ is the disassembly the per-arm probes compile to now: "
+                            "a silent change in vectorisation is a regression",
+             [sys.executable, str(Path(__file__).resolve()), "--check-asm"]),
+
         Step("rust-test", "conformance harness: oracle, differ tiers, relevance metrics",
              ["cargo", "test", "--release", "--quiet"], cwd=ROOT / "conformance"),
 
@@ -414,6 +420,15 @@ def check_kernel_align(binary: Path = RELEASE_BINARY) -> int:
     return 1 if bad else 0
 
 
+def check_asm() -> int:
+    """Build the disassembly probes, then diff `docs/asm/` against them."""
+    built = subprocess.run(["zig", "build", "asm-probes"], cwd=ROOT)
+    if built.returncode != 0:
+        return built.returncode
+    return subprocess.run([sys.executable, str(ROOT / "bench/isa/dump_asm.py"), "--check"],
+                          cwd=ROOT).returncode
+
+
 def check_report() -> int:
     """The report tooling imports and its template renders.
 
@@ -607,7 +622,7 @@ def internal_checks() -> dict[str, object]:
     return {"canary": canary, "check-paths": check_paths, "check-ci": check_ci,
             "check-report": check_report, "check-regression": check_regression,
             "check-syntax": check_syntax, "check-harness-unit": check_harness_unit,
-            "check-kernel-align": check_kernel_align}
+            "check-kernel-align": check_kernel_align, "check-asm": check_asm}
 
 
 def main() -> int:

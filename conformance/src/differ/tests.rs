@@ -96,6 +96,14 @@ mod tier_tests {
         assert!(r.detail.starts_with("wrong dimension: "), "{}", r.detail);
         // A probe left out is a failure, not a shorter comparison.
         assert!(!compare_probes(&qdrant[..1], &qdrant[..1]).passed);
+        // Both answering a refusal probe agree, and are both wrong.
+        let both_ok = [ok.clone(), ok.clone(), refused(5)];
+        let r = compare_probes(&both_ok, &both_ok);
+        assert!(!r.passed);
+        assert_eq!(
+            r.detail,
+            "wrong dimension: answered by both engines, not refused"
+        );
     }
 
     #[test]
@@ -925,12 +933,12 @@ mod t1_adjudication_tests {
     fn t1_accepts_us_when_the_oracle_says_qdrant_drifted_on_a_relative_metric() {
         // SIFT1M's metric and dimension, with the ε the differ derives when no
         // calibration run is supplied.
-        let e = tolerance::calibrate(
+        let e = crate::score::tolerance::calibrate(
             Metric::Euclid,
             128,
             Distribution::default(),
             Distribution::default(),
-            tolerance::DEFAULT_MULTIPLE,
+            crate::score::tolerance::DEFAULT_MULTIPLE,
         );
         assert!(e.relative, "euclid's tolerance is relative (§8.4)");
 
@@ -957,12 +965,12 @@ mod t1_adjudication_tests {
     #[test]
     fn t1_still_fails_when_we_are_the_engine_that_drifted() {
         // The other direction, so the fix above is not simply "always pass".
-        let e = tolerance::calibrate(
+        let e = crate::score::tolerance::calibrate(
             Metric::Euclid,
             128,
             Distribution::default(),
             Distribution::default(),
-            tolerance::DEFAULT_MULTIPLE,
+            crate::score::tolerance::DEFAULT_MULTIPLE,
         );
         let truth = 300.0f64;
         let gt = gt(Metric::Euclid, 1, 1, vec![7], vec![truth]);
@@ -1675,47 +1683,5 @@ mod kendall_and_t4_tests {
         rel.epsilon_relative = false;
         assert_ne!(a.hash(), rel.hash());
         assert_ne!(l.hash(), e.hash());
-    }
-}
-
-mod metamorphic_tier_tests {
-    use super::*;
-    use crate::metamorphic;
-
-    fn prop(name: &'static str, held: bool) -> metamorphic::PropertyResult {
-        metamorphic::PropertyResult {
-            name,
-            held,
-            detail: format!("{name} detail"),
-        }
-    }
-
-    #[test]
-    fn the_metamorphic_tier_passes_on_strawmann_alone() {
-        // Qdrant failing a property is a finding, not a failure of the row.
-        let (console, t) = metamorphic_tier(
-            &[prop("a", true), prop("b", true)],
-            &[prop("a", true), prop("b", false)],
-        );
-        assert!(t.passed);
-        assert_eq!(t.tier, Tier::Metamorphic);
-        assert!(!t.advisory && t.distribution.is_none());
-        assert_eq!(
-            t.detail,
-            "2 properties (strawmann/qdrant): a=ok/ok, b=ok/FAIL"
-        );
-        assert_eq!(console.len(), 3);
-        assert_eq!(console[2], "    qdrant:    b detail");
-    }
-
-    #[test]
-    fn a_strawmann_violation_fails_the_metamorphic_tier_and_says_which() {
-        let (console, t) = metamorphic_tier(&[prop("a", false)], &[prop("a", true)]);
-        assert!(!t.passed);
-        assert_eq!(
-            t.detail,
-            "1 properties (strawmann/qdrant): a=FAIL/ok; strawmann violated: a: a detail"
-        );
-        assert_eq!(console[1], "    strawmann: a detail");
     }
 }

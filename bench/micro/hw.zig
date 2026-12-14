@@ -11,12 +11,12 @@
 //!     machine-wide ceiling cross-check in §5.3 ("a 300 GB/s socket pair caps
 //!     fp32 search at ~39k QPS regardless of core count").
 //!
-//!  2. **Random-access latency**, the `~85–100 ns of DRAM latency` §5.2
+//!  2. **Random-access latency**, the `~85-100 ns of DRAM latency` §5.2
 //!     assumes. Measured rather than assumed, because it is the term the whole
 //!     per-query cost model multiplies through.
 //!
 //!  3. **Memory-level parallelism**, the single most important constant in the
-//!     document. §5.2: "A core can sustain roughly 10–16 outstanding line fills
+//!     document. §5.2: "A core can sustain roughly 10-16 outstanding line fills
 //!     (LFB/MSHR-limited)." Everything in §5.2's ns/vector table is derived from
 //!     that number, and the binary row's "latency bound unless several vectors
 //!     are in flight" is a direct consequence. This benchmark measures it by
@@ -25,7 +25,7 @@
 //!
 //!  4. **TLB / page size**, §5.5's argument for the resident-mode design.
 //!     "3 GB of vectors with 4 KiB pages is 786k pages. A core's dTLB holds
-//!     ~1.5–3k entries across levels. Every random vector access is a TLB miss
+//!     ~1.5-3k entries across levels. Every random vector access is a TLB miss
 //!     plus a page walk." The same chase is run over 4 KiB and 2 MiB backed
 //!     memory; the delta is the TLB penalty, quantified as a first-class result.
 
@@ -40,7 +40,7 @@ pub const line_size = 64;
 
 /// Upper bound on the MLP sweep.
 ///
-/// Deliberately far above §5.2's "10–16 outstanding line fills": the knee is
+/// Deliberately far above §5.2's "10-16 outstanding line fills": the knee is
 /// the measurement, so the sweep has to be able to overshoot it. A sweep that
 /// stops at the expected answer can only ever confirm the expectation.
 pub const max_sweep_chains = 256;
@@ -398,7 +398,7 @@ pub fn currentCpu() ?usize {
 /// the matrix is a per-core number and has to say which core.
 pub fn pinToCpu(cpu: usize) !void {
     if (cpu >= linux.CPU_SETSIZE * 8) return error.CpuOutOfRange;
-    const set = strawmann.net.server.cpuSet(&.{cpu});
+    const set = strawmann.threads.cpuSet(&.{cpu});
     try linux.sched_setaffinity(0, &set);
 }
 

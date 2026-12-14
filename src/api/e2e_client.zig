@@ -27,7 +27,7 @@ const linux = std.os.linux;
 
 const strawmann_net = @import("../net/net.zig");
 const proto = @import("../proto/proto.zig");
-const api = @import("handlers.zig");
+const api = @import("api.zig");
 
 const h2 = strawmann_net.h2;
 const hpack = strawmann_net.hpack;
@@ -554,8 +554,6 @@ pub const Harness = struct {
         for (contexts) |*c| {
             c.* = .{ .engine = engine, .workspace = try api.Workspace.init(alloc, max_dim) };
         }
-        ctx_slots = contexts;
-        next_slot = .init(0);
 
         const srv = try server.Server.init(alloc, .{
             .addr = server.Address.init(server.Address.loopback, 0),
@@ -582,17 +580,11 @@ pub const Harness = struct {
     }
 };
 
-var ctx_slots: []api.Context = &.{};
-threadlocal var my_slot: ?usize = null;
-var next_slot: std.atomic.Value(usize) = .init(0);
-
-fn dispatch(_: *anyopaque, req: *const server.Request, out: *server.ResponseBuf) server.Completion {
-    const slot = my_slot orelse blk: {
-        const s = next_slot.fetchAdd(1, .monotonic) % @max(1, ctx_slots.len);
-        my_slot = s;
-        break :blk s;
-    };
-    return api.handle(@ptrCast(&ctx_slots[slot]), req, out);
+/// The worker's own context: `ctx` is the harness's `contexts.ptr`, one per
+/// worker.
+fn dispatch(ctx: *anyopaque, worker: usize, req: *const server.Request, out: *server.ResponseBuf) server.Completion {
+    const contexts: [*]api.Context = @ptrCast(@alignCast(ctx));
+    return api.handle(@ptrCast(&contexts[worker]), req, out);
 }
 
 // =========================================================================
@@ -617,7 +609,7 @@ pub const CreateOptions = struct {
     /// collection in these tests is a few hundred points, well under
     /// Qdrant's default threshold of 10 000 KB, so with the default every
     /// query here would be answered by the plain scan
-    /// (`handlers.fullScanPreferred`) and the tests that exercise the graph
+    /// (`plan.fullScanPreferred`) and the tests that exercise the graph
     /// path would test nothing. Asking for the graph explicitly is what a bfb
     /// run on a small collection has to do too. `null` leaves it unset, for
     /// the tests of the default threshold.

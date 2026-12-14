@@ -161,8 +161,13 @@ def _render(n: Note) -> str:
             # result (at W3 Qdrant spends 1.05 cores on a query and strawmANN
             # 0.86) and not a statement about filling a cpuset the row never
             # tried to fill.
-            return (f"{work * occ * clock * counted:.2f}x is {work:.2f}x less work per "
-                    f"query x {occ:.2f}x cores busy during the row "
+            # A factor below 1 is more work, not "0.84x less": the factor
+            # stays as printed (the product must read straight) and the
+            # direction is said in words.
+            work_txt = (f"{work:.2f}x less work per query" if work >= 1 else
+                        f"{work:.2f}x on work per query ({1 / work:.2f}x more work)")
+            return (f"{work * occ * clock * counted:.2f}x is {work_txt}"
+                    f" x {occ:.2f}x cores busy during the row "
                     f"({n['cores_a']:.2f} against {n['cores_b']:.2f}) x {clock:.2f}x "
                     f"clock{counted_txt}: the middle term is occupancy, not search speed")
         case NoteKind.parity:

@@ -58,6 +58,7 @@ border-color:color-mix(in srgb,var(--accent) 38%,transparent)}
 border-color:color-mix(in srgb,var(--ok) 35%,transparent)}
 .banner.ok b{color:var(--ok)}
 .wl{margin:0 0 22px;padding:0 0 4px;border-bottom:1px solid var(--line)}.wl:last-child{border-bottom:0}.wl-index{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 18px}.wl-index a{display:inline-flex;gap:5px;align-items:baseline;text-decoration:none;border:1px solid var(--line);border-radius:6px;padding:3px 8px;font-size:11.5px;font-family:ui-monospace,monospace;color:var(--ink)}.wl-index a:hover{border-color:var(--accent)}.wl-ix-r{font-weight:700}.wl-cfg{font-family:ui-monospace,monospace;font-size:11px;color:var(--muted);margin:-4px 0 8px}.wl h3{margin:0 0 8px;font-size:14px;display:flex;align-items:baseline;gap:9px;flex-wrap:wrap}.wl-id{font-family:ui-monospace,monospace;font-weight:700}.wl-desc{color:var(--muted);font-weight:400}.wl-ratio{font-family:ui-monospace,monospace;font-weight:700;margin-left:auto}.wl table td.desc{color:var(--muted);white-space:nowrap}.wl table{font-size:13px}.wl .notes{margin-top:6px}.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:9px;background:var(--card)}
+.wl-band{font-size:11px;font-weight:400;color:var(--muted)}
 td.desc{white-space:nowrap}
 /* In the throughput table descriptions and verdicts wrap. With both held to
    one line its widest row (W11-steady's description, "clears the ±17%
@@ -90,6 +91,7 @@ tbody tr:hover td{background:color-mix(in srgb,var(--accent) 7%,var(--card))}
 .desc{color:var(--muted)}
 .num{text-align:right;font:13px ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap}
 .num .sub{display:block;font-size:10.5px;color:var(--muted);margin-top:2px}
+.num .band{display:block;font-size:10.5px;font-weight:400;color:var(--muted);margin-top:2px}
 table.throughput .num .sub{white-space:normal;min-width:16ch;max-width:24ch;margin-left:auto}
 
 .up{color:var(--ok);font-weight:600}.down{color:var(--bad);font-weight:600}

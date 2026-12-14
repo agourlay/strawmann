@@ -31,7 +31,7 @@
 //!
 //! §5.2's table gives binary 96 B/vector at d=768, **2 cache lines**, against
 //! the ~12 needed to saturate the fill buffers. Its modelled cost is therefore
-//! a range, "~15–90 ns", depending entirely on whether several vectors are in
+//! a range, "~15-90 ns", depending entirely on whether several vectors are in
 //! flight:
 //!
 //!   "Below ~12 cache lines per vector, a single dependent fetch no longer
@@ -334,20 +334,13 @@ pub const Rescorer = struct {
             out[i] = .{ .id = c, .score = self.score(self.ctx, c) };
         }
         const slice = out[0..candidates.len];
-        std.mem.sort(Scored, slice, {}, struct {
-            fn lt(_: void, a: Scored, b: Scored) bool {
-                if (a.score != b.score) return a.score > b.score;
-                return a.id < b.id;
-            }
-        }.lt);
+        std.mem.sort(Scored, slice, {}, Scored.betterFirst);
         return slice[0..@min(limit, slice.len)];
     }
 };
 
-pub const Scored = struct {
-    id: u32,
-    score: f32,
-};
+/// A rescored candidate, ranked by the §8.7 total order.
+pub const Scored = @import("../heap.zig").Candidate;
 
 // -------------------------------------------------------------------------
 // Tests
@@ -577,12 +570,7 @@ test "§8.6: recall is monotonically non-decreasing in oversampling" {
             for (0..n) |i| {
                 bin[i] = .{ .id = @intCast(i), .score = similarity(&qc, codes.rowConst(@intCast(i))) };
             }
-            std.mem.sort(Scored, bin, {}, struct {
-                fn lt(_: void, a: Scored, b: Scored) bool {
-                    if (a.score != b.score) return a.score > b.score;
-                    return a.id < b.id;
-                }
-            }.lt);
+            std.mem.sort(Scored, bin, {}, Scored.betterFirst);
 
             const take = @min(oversampledLimit(k, ov), n);
             const cand_ids = try testing.allocator.alloc(u32, take);

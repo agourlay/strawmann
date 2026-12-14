@@ -546,7 +546,7 @@ impl Table {
             s.push('\n');
         }
         s.push_str(
-            "\nThese cells are mirrored in `conformance/src/differ/tolerance.rs` (`CALIBRATED`),\n",
+            "\nThese cells are mirrored in `conformance/src/score/tolerance.rs` (`CALIBRATED`),\n",
         );
         s.push_str("which is what `differ` and `relevance` default to when `--epsilon` is not\n");
         s.push_str(

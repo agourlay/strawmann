@@ -43,7 +43,7 @@ comparison and the wire, the fewer places a difference can be manufactured.
 
 §8.1 separates three claims of decreasing strength, because conflating them is
 the standard way this kind of comparison goes wrong. They are an enum in
-`src/differ/mod.rs`, with `achievable()` answering for each:
+`src/differ/claims.rs`, with `achievable()` answering for each:
 
 | claim | achievable? |
 |---|---|
@@ -97,15 +97,19 @@ Each maps to a spec section by name.
 | `collection-info` | 4, 8.9 | read back what a collection **is** (segments, config) from the engine, as JSON, rather than what it was asked to be |
 | `datasets` | 4.2 | list the dataset tiers |
 
-§8.6's metamorphic properties are **not** a subcommand: `differ` runs them
-itself (five whenever T1 runs, `quantization_dominance` beside T4 (where it
-is part of T4's verdict)) because they are assertions about a running engine
-rather than a separate exercise of one. Six of the seven run; filter subsetting
-is not implemented, since this client sends no `Filter` to compare a filtered
-answer against (the engine serves filtered search since 2026-09-03). Their result is recorded as a tier in
-the conformance row, so it is in the hash the sink checks.
+The metric comes from the ground truth where a command reads one (`differ`,
+`relevance`), and `--metric` may only repeat it. `oracle` takes it from
+`--dataset`'s entry in `datasets/datasets.json`. Every other command that
+scores vectors requires `--metric`: none has a default to fall back on.
 
-### `oracle`. Because neither engine is ground truth
+§8.6's metamorphic properties are **not** a subcommand: `differ` runs them
+itself (five whenever T1 runs, and `quantization_dominance` beside T4, where it
+is part of T4's verdict) because they are assertions about a running engine
+rather than a separate exercise of one. Six of the seven run; filter subsetting
+is not implemented yet. Their result is recorded as a tier in the conformance
+row, so it is in the hash the sink checks.
+
+### `oracle`: because neither engine is ground truth
 
 > "When they disagree we need to know *who is wrong*, which requires a third,
 > independent reference."
@@ -117,23 +121,23 @@ So `rayon` parallelises **across queries only, never inside a distance**. The
 fp64 summation order, and therefore the ground truth, does not depend on thread
 count. A ground truth that changed with `--threads` would not be one.
 
-### `calibrate` (ε is derived, not chosen
+### `calibrate`: ε is derived, not chosen
 
 > "Picking `1e-6` because it looks reasonable is unprincipled."
 
 Qdrant dispatches to AVX/SSE/NEON/scalar kernels by runtime feature detection,
-and those differ in accumulator count and FMA usage) so **Qdrant does not
+and those differ in accumulator count and FMA usage, so **Qdrant does not
 agree with itself** across ISAs. ε is derived from that measured spread, which
 means a divergence the hardware guarantees is not reported as a bug. Both
 `differ` and `relevance` default to the calibrated cell for their
-`(metric, dim)` from `docs/tolerance.md` (mirrored in `tolerance.rs`), print
+`(metric, dim)` from `docs/tolerance.md` (mirrored in `score/tolerance.rs`), print
 which ε they used and where it came from, and only fall back to a derived floor,
 tighter than the physical noise at high dimension, when no cell exists.
 `calibrate` merges its one cell into the existing table rather than replacing
 the document, and prints the exact `CALIBRATED` entry to paste into
 `tolerance.rs`, so the two stop drifting through hand-editing.
 
-### Metamorphic properties (invariants needing no oracle
+### Metamorphic properties: invariants needing no oracle
 
 Cheap enough to run on every commit, and historically very good at finding real
 bugs:
@@ -177,7 +181,7 @@ and MRR@10 beside the oracle's, reported rather than gated, since a legitimate
 tie swap can move nDCG. None of the vector tiers of §4.2 ship qrels, so their
 runs emit no nDCG or MRR.
 
-### `relevance`. The other half of every qps
+### `relevance`: the other half of every qps
 
 §7.4: a throughput number without its recall is not publishable. `bfb` generates
 load and knows nothing about relevance; this measures relevance and its request
@@ -267,7 +271,7 @@ datasets/
 
 ## See also
 
-- [`../docs/spec.md`](../docs/spec.md) §8) the conformance gate in full
+- [`../docs/spec.md`](../docs/spec.md) §8, the conformance gate in full
 - [`../docs/ground-truth.md`](../docs/ground-truth.md), how the oracle is validated
 - [`../docs/tolerance.md`](../docs/tolerance.md), the calibrated ε, and how it was measured
 - [`../docs/validation.md`](../docs/validation.md). What is currently licensed, and what is not

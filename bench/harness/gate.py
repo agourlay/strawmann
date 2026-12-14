@@ -199,7 +199,7 @@ def foreign_load() -> list[str]:
         return []
 
 
-def settle(what: str) -> None:
+def settle(what: str, timeout_s: float = SETTLE_TIMEOUT_S) -> None:
     """Wait for the load average to describe now, before the gate is asked.
 
     `workloads.py` re-runs the gate on every invocation and overwrites the arm's
@@ -215,11 +215,12 @@ def settle(what: str) -> None:
 
     Called from `run_workloads` so every gate re-run gets it. A timeout rather
     than a loop forever: if the box will not go quiet that is the gate's business
-    to report.
+    to report. `timeout_s` is a driver's own cap (`qdrant_build_ab
+    --settle-timeout`), passed rather than assigned to the module.
     """
     cores = os.cpu_count() or 1
     t0 = time.monotonic()
-    deadline = t0 + SETTLE_TIMEOUT_S
+    deadline = t0 + timeout_s
     recent: list[float] = []
     announced = False
     while True:
@@ -270,7 +271,7 @@ def settle(what: str) -> None:
             why = f"load {load1} ({pct}% per core)"
             if busy := foreign_load():
                 why += f", {' '.join(busy)}"
-            print(f"!! still {why} after {SETTLE_TIMEOUT_S}s; measuring {what} "
+            print(f"!! still {why} after {timeout_s:g}s; measuring {what} "
                   f"anyway — the gate will record it", flush=True)
             return
         if not announced:

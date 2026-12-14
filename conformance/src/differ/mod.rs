@@ -28,9 +28,6 @@
 
 pub mod calibrate;
 pub mod run;
-/// Moved to the `score` leaf, which relevance and metamorphic read without
-/// depending on the differ; reachable here as before.
-pub use crate::score::tolerance;
 pub use crate::score::{excused_at_cut, ids_agree_up_to_ties};
 
 mod claims;
@@ -54,7 +51,7 @@ use crate::engine::WireShape;
 use crate::oracle::{GroundTruth, Metric, Rescorer};
 use crate::relevance::{self, Geometric};
 use crate::score::Returned;
-use tolerance::{Distribution, Epsilon};
+use crate::score::tolerance::{Distribution, Epsilon};
 
 #[cfg(test)]
 mod tests;

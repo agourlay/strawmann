@@ -206,7 +206,7 @@ pub inline fn fmaf(x: f32, y: f32, z: f32) f32 {
 /// cache line. Used on the neighbour vectors before scoring them.
 ///
 /// §6.5: "on expanding a node, first issue prefetcht0 for the neighbours'
-/// vector rows (all of them, since the list is 1–2 cache lines and already
+/// vector rows (all of them, since the list is 1-2 cache lines and already
 /// resident), then score."
 ///
 /// §5.2 is the reason this exists at all: below ~12 cache lines per vector a

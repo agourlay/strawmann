@@ -15,7 +15,7 @@ The table below is generated from the last full run that measured this dataset. 
 
 **Relevance against the corpus's judgements.** nDCG@10 and MRR@10 of each variant's results against the corpus's qrels: what BM25 itself is worth here. Reported beside recall@10 and not ratioed or gated, since engines that agree on every score may still order a tie differently, and that moves them. A filtered variant is scored against every judgement while its filter keeps half the corpus, so it reads low by construction.
 
-| rows | variant | sm-fiqa-perf-1130 nDCG@10 | qd-fiqa-perf-1130 nDCG@10 | sm-fiqa-perf-1130 MRR@10 | qd-fiqa-perf-1130 MRR@10 |
+| rows | variant | strawmANN nDCG@10 | Qdrant nDCG@10 | strawmANN MRR@10 | Qdrant MRR@10 |
 |---|---|--:|--:|--:|--:|
 | W15, W15-sat | k1 1.2, b 0.75 | 0.2500 | 0.2500 | 0.3066 | 0.3066 |
 | W15-filtered | k1 1.2, b 0.75, filtered to keyword_0 | 0.1616 | 0.1616 | 0.2094 | 0.2094 |
@@ -24,7 +24,7 @@ The table below is generated from the last full run that measured this dataset. 
 
 **Storage and I/O.** Queries per second is half the comparison: the two engines hold and write very different amounts for the same collection, and only this table shows what that buys and costs.
 
-| | sm-fiqa-perf-1130 | qd-fiqa-perf-1130 |
+| | strawmANN | Qdrant |
 |---|--:|--:|
 | storage on disk | 3.5 MiB | 106.6 MiB |
 | peak RSS | 197.9 MiB | 853.3 MiB |
@@ -62,5 +62,5 @@ qps is wall-clock: queries / bfb's `duration_secs`, not bfb's `Median qps` (kept
 
 Reached **T2 tie-aware rank**; licenses performance and comparative claims. Conformance hash `756257ebcf27cf59`.
 
-**sm-fiqa-perf-1130**: §7.1 gate pass, peak system load 8% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-11-30. **qd-fiqa-perf-1130**: §7.1 gate pass, peak system load 19% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-11-30.
+**strawmANN**: §7.1 gate pass, peak system load 8% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-11-30. **Qdrant**: §7.1 gate pass, peak system load 19% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-11-30.
 <!-- END compare-full -->

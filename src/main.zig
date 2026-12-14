@@ -121,18 +121,35 @@ test "every flag is reachable from the command line and documented" {
 /// heaps carry no such bound, so this is the only one enforced here.
 pub const max_dim_limit: usize = dist.dot_i8.max_safe_dim;
 
-/// `auto` is the cost model, so it parses to no forced plan.
-fn parseFilteredPlan(v: []const u8) error{BadFilteredPlan}!?api.FilteredPlan {
-    if (std.mem.eql(u8, v, "auto")) return null;
-    return std.meta.stringToEnum(api.FilteredPlan, v) orelse error.BadFilteredPlan;
+/// `--filtered-plan`'s values: `auto`, the cost model, and each plan it can
+/// be forced to, which `plan` maps onto the engine's.
+const PlanFlag = blk: {
+    const plans = std.enums.values(api.FilteredPlan);
+    var names: [plans.len + 1][]const u8 = undefined;
+    var values: [plans.len + 1]u8 = undefined;
+    names[0] = "auto";
+    values[0] = 0;
+    for (plans, 1..) |p, i| {
+        names[i] = @tagName(p);
+        values[i] = i;
+    }
+    break :blk @Enum(u8, .exhaustive, &names, &values);
+};
+
+fn planOf(f: PlanFlag) ?api.FilteredPlan {
+    if (f == .auto) return null;
+    return std.meta.stringToEnum(api.FilteredPlan, @tagName(f)).?;
 }
 
 test "--filtered-plan parses auto as the model and refuses an unknown plan" {
-    try std.testing.expectEqual(@as(?api.FilteredPlan, null), try parseFilteredPlan("auto"));
-    try std.testing.expectEqual(@as(?api.FilteredPlan, .scan), try parseFilteredPlan("scan"));
-    try std.testing.expectEqual(@as(?api.FilteredPlan, .two_hop), try parseFilteredPlan("two_hop"));
-    try std.testing.expectEqual(@as(?api.FilteredPlan, .walk), try parseFilteredPlan("walk"));
-    try std.testing.expectError(error.BadFilteredPlan, parseFilteredPlan("two-hop"));
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectEqual(@as(?api.FilteredPlan, null), planOf(try parseEnum(PlanFlag, .filtered_plan, "auto", &w)));
+    try std.testing.expectEqual(@as(?api.FilteredPlan, .scan), planOf(try parseEnum(PlanFlag, .filtered_plan, "scan", &w)));
+    try std.testing.expectEqual(@as(?api.FilteredPlan, .two_hop), planOf(try parseEnum(PlanFlag, .filtered_plan, "two_hop", &w)));
+    try std.testing.expectEqual(@as(?api.FilteredPlan, .walk), planOf(try parseEnum(PlanFlag, .filtered_plan, "walk", &w)));
+    try std.testing.expectError(error.BadArgument, parseEnum(PlanFlag, .filtered_plan, "two-hop", &w));
+    try std.testing.expectEqualStrings("error: --filtered-plan must be one of auto, scan, two_hop, walk, got 'two-hop'\n", w.buffered());
     // The default is the model: a run that names nothing measures what every
     // run so far measured.
     try std.testing.expectEqual(@as(?api.FilteredPlan, null), (Options{}).filtered_plan);
@@ -191,6 +208,34 @@ fn parse(comptime T: type, flag: Flag, value: ?[]const u8, w: *Io.Writer) !T {
         try w.flush();
         return error.BadArgument;
     };
+}
+
+/// `E`'s member names, comma separated, for a refusal to list.
+fn enumChoices(comptime E: type) []const u8 {
+    comptime {
+        var s: []const u8 = "";
+        for (std.enums.values(E), 0..) |v, i| s = s ++ (if (i == 0) "" else ", ") ++ @tagName(v);
+        return s;
+    }
+}
+
+/// An enum flag's value, or an error naming the flag, the choices and what
+/// it was given.
+fn parseEnum(comptime E: type, flag: Flag, value: ?[]const u8, w: *Io.Writer) !E {
+    const v = try flagValue(flag, value, w);
+    return std.meta.stringToEnum(E, v) orelse {
+        try w.print("error: {s} must be one of {s}, got '{s}'\n", .{ flag.text(), comptime enumChoices(E), v });
+        try w.flush();
+        return error.BadArgument;
+    };
+}
+
+test "a bad enum value names its flag and the choices" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectEqual(core.collection.BuildMode.serial, try parseEnum(core.collection.BuildMode, .build_mode, "serial", &w));
+    try std.testing.expectError(error.BadArgument, parseEnum(core.storage.Placement, .default_placement, "disk", &w));
+    try std.testing.expectEqualStrings("error: --default-placement must be one of pinned, cached, cold, got 'disk'\n", w.buffered());
 }
 
 test "a bad or missing numeric value names its flag" {
@@ -265,7 +310,7 @@ const Options = struct {
     connections_per_io: usize = serverDefault(.connections_per_io),
     /// Seconds a connection with nothing open may stay quiet before it is
     /// closed (`net.Config.idle_timeout_ms`); 0 keeps it open, as Qdrant does.
-    idle_timeout_s: u64 = serverDefault(.idle_timeout_ms) / 1000,
+    idle_timeout_s: u32 = @intCast(serverDefault(.idle_timeout_ms) / 1000),
     /// Threads the bulk build runs on, and which of §8.7's options it uses.
     ///
     /// Both were fields on `api.Engine` that nothing outside a unit test ever
@@ -308,7 +353,7 @@ fn usage(w: *Io.Writer) !void {
         \\  --capacity <n>       preallocated points    (default {d}, at least 1)
         \\  --max-dim <n>        largest accepted dim   (default {d}, at most {d})
         \\  --streams <n>        streams per connection (default {d}, at most {d})
-        \\  --connections <n>    connections per io thr (default {d})
+        \\  --connections <n>    connections per io thr (default {d}, at least 1)
         \\  --idle-timeout <s>   close a connection quiet this long with no
         \\                       stream open (default {d}, 0 never closes)
         \\  --data-dir <path>    where cached/cold arenas are mapped from
@@ -385,7 +430,7 @@ test "the CLI's connection default is the server's" {
     var w = std.Io.Writer.fixed(&buf);
     try usage(&w);
     var num: [64]u8 = undefined;
-    const spelled = try std.mem.print(&num, "connections per io thr (default {d})", .{serverDefault(.connections_per_io)});
+    const spelled = try std.mem.print(&num, "connections per io thr (default {d}, at least 1)", .{serverDefault(.connections_per_io)});
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), spelled) != null);
 }
 
@@ -397,10 +442,12 @@ pub const max_streams_limit: usize = net.h2.max_streams;
 /// The three thread and stream counts a value of zero (or, for streams, an
 /// excess) turns into a hang rather than an error: no I/O thread means
 /// nothing to `join`, no worker means every request queues forever.
-fn validateCounts(io_threads: usize, workers: usize, streams: usize, build_threads: usize, capacity: usize) error{ NoIoThreads, NoWorkers, TooManyStreams, NoBuildThreads, NoCapacity }!void {
+fn validateCounts(io_threads: usize, workers: usize, streams: usize, build_threads: usize, capacity: usize, connections: usize) error{ NoIoThreads, NoWorkers, TooManyStreams, NoBuildThreads, NoCapacity, NoConnections }!void {
     if (io_threads == 0) return error.NoIoThreads;
     if (workers == 0) return error.NoWorkers;
     if (streams == 0 or streams > max_streams_limit) return error.TooManyStreams;
+    // No slot to accept into: every client is closed before its preface.
+    if (connections == 0) return error.NoConnections;
     // Not because zero hangs — `extendParallel` clamps with `@max(1, threads)`
     // and builds on one. That clamp is the reason to refuse it here: §7.1
     // wants the banner to be what a result row records, and `build_threads=0`
@@ -411,18 +458,19 @@ fn validateCounts(io_threads: usize, workers: usize, streams: usize, build_threa
     if (capacity == 0) return error.NoCapacity;
 }
 
-test "--io-threads, --workers and --streams refuse the values that hang or overflow" {
+test "--io-threads, --workers, --streams and --connections refuse the values that hang or overflow" {
     const d: Options = .{};
-    try validateCounts(d.io_threads, d.workers, d.streams_per_conn, d.build_threads, d.capacity);
-    try validateCounts(1, 1, 1, 1, 1);
-    try validateCounts(1, 1, max_streams_limit, 1, 1);
-    try std.testing.expectError(error.NoIoThreads, validateCounts(0, 8, 32, 8, 1));
-    try std.testing.expectError(error.NoWorkers, validateCounts(1, 0, 32, 8, 1));
-    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 0, 8, 1));
-    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, max_streams_limit + 1, 8, 1));
-    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 4096, 8, 1));
-    try std.testing.expectError(error.NoBuildThreads, validateCounts(1, 8, 32, 0, 1));
-    try std.testing.expectError(error.NoCapacity, validateCounts(1, 8, 32, 8, 0));
+    try validateCounts(d.io_threads, d.workers, d.streams_per_conn, d.build_threads, d.capacity, d.connections_per_io);
+    try validateCounts(1, 1, 1, 1, 1, 1);
+    try validateCounts(1, 1, max_streams_limit, 1, 1, 1);
+    try std.testing.expectError(error.NoIoThreads, validateCounts(0, 8, 32, 8, 1, 1));
+    try std.testing.expectError(error.NoWorkers, validateCounts(1, 0, 32, 8, 1, 1));
+    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 0, 8, 1, 1));
+    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, max_streams_limit + 1, 8, 1, 1));
+    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 4096, 8, 1, 1));
+    try std.testing.expectError(error.NoBuildThreads, validateCounts(1, 8, 32, 0, 1, 1));
+    try std.testing.expectError(error.NoCapacity, validateCounts(1, 8, 32, 8, 0, 1));
+    try std.testing.expectError(error.NoConnections, validateCounts(1, 8, 32, 8, 1, 0));
     // The --help text states the same bound.
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
@@ -491,49 +539,22 @@ pub fn main(init: std.process.Init) !void {
             .idle_timeout => opts.idle_timeout_s = try parse(u32, .idle_timeout, next(args, &i), w),
             .data_dir => opts.data_dir = try flagValue(.data_dir, next(args, &i), w),
             .cpus => opts.cpus = try flagValue(.cpus, next(args, &i), w),
-            .default_placement => {
-                const v = try flagValue(.default_placement, next(args, &i), w);
-                opts.default_placement = std.meta.stringToEnum(core.storage.Placement, v) orelse {
-                    try w.print("error: --default-placement must be one of pinned, cached, cold\n", .{});
-                    try w.flush();
-                    return error.BadArgument;
-                };
-            },
+            .default_placement => opts.default_placement = try parseEnum(core.storage.Placement, .default_placement, next(args, &i), w),
             .build_threads => opts.build_threads = try parse(usize, .build_threads, next(args, &i), w),
-            .filtered_plan => {
-                const v = try flagValue(.filtered_plan, next(args, &i), w);
-                opts.filtered_plan = parseFilteredPlan(v) catch {
-                    try w.print("error: --filtered-plan must be one of auto, scan, two_hop, walk\n", .{});
-                    try w.flush();
-                    return error.BadArgument;
-                };
-            },
-            .rescore_prefetch => {
-                const v = try flagValue(.rescore_prefetch, next(args, &i), w);
-                opts.rescore_prefetch = std.meta.stringToEnum(core.quantized_search.RescorePrefetch, v) orelse {
-                    try w.print("error: --rescore-prefetch must be one of off, first, whole\n", .{});
-                    try w.flush();
-                    return error.BadArgument;
-                };
-            },
-            .build_mode => {
-                const v = try flagValue(.build_mode, next(args, &i), w);
-                opts.build_mode = std.meta.stringToEnum(core.collection.BuildMode, v) orelse {
-                    try w.print("error: --build-mode must be one of serial, parallel\n", .{});
-                    try w.flush();
-                    return error.BadArgument;
-                };
-            },
+            .filtered_plan => opts.filtered_plan = planOf(try parseEnum(PlanFlag, .filtered_plan, next(args, &i), w)),
+            .rescore_prefetch => opts.rescore_prefetch = try parseEnum(core.quantized_search.RescorePrefetch, .rescore_prefetch, next(args, &i), w),
+            .build_mode => opts.build_mode = try parseEnum(core.collection.BuildMode, .build_mode, next(args, &i), w),
         }
     }
 
-    validateCounts(opts.io_threads, opts.workers, opts.streams_per_conn, opts.build_threads, opts.capacity) catch |e| {
+    validateCounts(opts.io_threads, opts.workers, opts.streams_per_conn, opts.build_threads, opts.capacity, opts.connections_per_io) catch |e| {
         switch (e) {
             error.NoIoThreads => try w.print("error: --io-threads must be at least 1\n", .{}),
             error.NoWorkers => try w.print("error: --workers must be at least 1, or no request is ever served\n", .{}),
             error.TooManyStreams => try w.print("error: --streams must be between 1 and {d}, the h2 stream pool size\n", .{max_streams_limit}),
             error.NoBuildThreads => try w.print("error: --build-threads must be at least 1; the build clamps to 1 anyway and the banner would name a thread count that did not run\n", .{}),
             error.NoCapacity => try w.print("error: --capacity must be at least 1, or every upsert is refused\n", .{}),
+            error.NoConnections => try w.print("error: --connections must be at least 1, or every client is closed before its preface\n", .{}),
         }
         try w.flush();
         return error.BadArgument;
@@ -684,7 +705,7 @@ pub fn main(init: std.process.Init) !void {
         .worker_threads = opts.workers,
         .streams_per_conn = opts.streams_per_conn,
         .connections_per_io = opts.connections_per_io,
-        .idle_timeout_ms = opts.idle_timeout_s * 1000,
+        .idle_timeout_ms = @as(u64, opts.idle_timeout_s) * 1000,
         .pin_io = if (opts.pin) io_cpus else null,
         .pin_workers = if (opts.pin) worker_cpus else null,
     }, dispatchToWorker, @ptrCast(contexts.ptr));
@@ -707,10 +728,6 @@ pub fn main(init: std.process.Init) !void {
         w.flush() catch |e| std.log.debug("flush stats line: {t}", .{e});
     }
 
-    // Workers index into `contexts` by their own index, which `dispatch` cannot
-    // see. Stashing the count alongside lets it derive the right slot.
-    worker_contexts = contexts;
-
     const port = try srv.bind();
 
     try w.print("strawmann listening on {s}:{d}\n", .{ opts.host, port });
@@ -726,6 +743,12 @@ pub fn main(init: std.process.Init) !void {
     try w.print("  dispatch table         : {s} (bench and --probe; queries use the isa build's kernels)\n", .{dist.dispatch.active.label()});
     try w.print("  vnni (u8xi8)           : {}\n", .{dist.dot_i8.u8i8_native.uses_vnni});
     try w.print("  io threads / workers   : {d} / {d}\n", .{ opts.io_threads, opts.workers });
+    try w.print("  streams / connections  : {d} per connection / {d} per io thread\n", .{ opts.streams_per_conn, opts.connections_per_io });
+    if (opts.idle_timeout_s == 0) {
+        try w.print("  timeouts               : preface {d} ms; idle never\n", .{serverDefault(.preface_timeout_ms)});
+    } else {
+        try w.print("  timeouts               : preface {d} ms; idle {d} s (--idle-timeout)\n", .{ serverDefault(.preface_timeout_ms), opts.idle_timeout_s });
+    }
     if (opts.pin) {
         // Whether the I/O thread has a core to itself is a property of the
         // measurement, not a detail: findings 36 is entirely about the
@@ -819,23 +842,11 @@ pub fn main(init: std.process.Init) !void {
     srv.stop();
 }
 
-/// Route a request to the worker's own context.
-///
-/// The server passes the context pointer it was constructed with; workers are
-/// distinguished by which OS thread runs them, so the slot is chosen from a
-/// thread-local index set on first use.
-var worker_contexts: []api.Context = &.{};
-threadlocal var my_slot: ?usize = null;
-var next_slot: std.atomic.Value(usize) = .init(0);
-
-fn dispatchToWorker(ctx: *anyopaque, req: *const net.server.Request, out: *net.server.ResponseBuf) net.server.Completion {
-    _ = ctx;
-    const slot = my_slot orelse blk: {
-        const s = next_slot.fetchAdd(1, .monotonic) % @max(1, worker_contexts.len);
-        my_slot = s;
-        break :blk s;
-    };
-    return api.handle(@ptrCast(&worker_contexts[slot]), req, out);
+/// Route a request to the worker's own context: `ctx` is `contexts.ptr`,
+/// one per worker, and the server says which worker this is.
+fn dispatchToWorker(ctx: *anyopaque, worker: usize, req: *const net.server.Request, out: *net.server.ResponseBuf) net.server.Completion {
+    const contexts: [*]api.Context = @ptrCast(@alignCast(ctx));
+    return api.handle(@ptrCast(&contexts[worker]), req, out);
 }
 
 const CpuLayout = struct { workers: []const usize, io: []const usize, io_shares: bool };

@@ -333,7 +333,7 @@ pub const Affine = struct {
 ///
 /// The asymmetric SQ8 Euclid arm. It was a scalar loop while the `dot` arm
 /// beside it used a vector kernel, which put a scalar inner loop on the
-/// per-candidate path of W6 — and SIFT1M is a Euclid dataset, so that is the
+/// per-candidate path of W6, and SIFT1M is a Euclid dataset, so that is the
 /// row the benchmark actually measures.
 ///
 /// The dequantization is folded into the kernel rather than materialising a

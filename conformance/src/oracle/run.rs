@@ -1,6 +1,6 @@
 //! The ground-truth commands: `oracle`, `gt-diff` and `filtered-truth`.
 
-use crate::common::{dataset_name, read_pair};
+use crate::common::{dataset_name, metric_for_dataset, read_pair};
 use crate::{datasets, engine, oracle};
 use std::path::PathBuf;
 
@@ -15,8 +15,9 @@ pub struct OracleRun {
     pub base: PathBuf,
     #[arg(long)]
     pub queries: PathBuf,
-    #[arg(long, value_enum, default_value_t = oracle::Metric::Euclid)]
-    pub metric: oracle::Metric,
+    /// The `--dataset` descriptor's when absent; required when there is none.
+    #[arg(long, value_enum)]
+    pub metric: Option<oracle::Metric>,
     #[arg(long, default_value_t = 100)]
     pub k: usize,
     /// §4.3: GT is cached per (dataset, subset size, metric).
@@ -66,7 +67,8 @@ pub struct FilteredTruthRun {
     pub base: PathBuf,
     #[arg(long)]
     pub queries: PathBuf,
-    #[arg(long, value_enum, default_value_t = oracle::Metric::Euclid)]
+    /// Required: no ground truth or dataset descriptor is given to name one.
+    #[arg(long, value_enum)]
     pub metric: oracle::Metric,
     #[arg(long, default_value_t = 10)]
     pub k: usize,
@@ -103,7 +105,7 @@ pub fn run_oracle(a: OracleRun) -> anyhow::Result<()> {
         dataset,
     } = a;
 
-    let m = metric;
+    let m = metric_for_dataset(metric, &dataset)?;
     let (b, q) = read_pair(&base, limit, &queries, None)?;
 
     eprintln!(

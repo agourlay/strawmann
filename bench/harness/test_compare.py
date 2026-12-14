@@ -229,9 +229,11 @@ class CompareTests(unittest.TestCase):
         """`_dur`, `_us` and `latency_cell` differed on the thousands
         separator; the README footer said queries/second, the charts q/s."""
         cmp = self.m["compare"]
-        self.assertEqual(cmp.fmt_us(1_234_567.0), "1,234.57 ms")
+        self.assertEqual(cmp.fmt_us(1_234_567.0), "1.23 s")
+        self.assertEqual(cmp.fmt_us(414_424_200.0), "414.42 s")
+        self.assertEqual(cmp.fmt_us(1_234.0), "1.23 ms")
         self.assertEqual(cmp.fmt_us(999.0), "999 µs")
-        self.assertEqual(cmp.latency_cell({"client_p50_us": 1_234_567.0}), "1,234.57 ms / ?")
+        self.assertEqual(cmp.latency_cell({"client_p50_us": 1_234_567.0}), "1.23 s / ?")
         self.fx.label("a", [_row("W3", 1)], good_stamp(), CONF_T3, ())
         self.fx.label("b", [_row("W3", 1)], good_stamp(), CONF_T3, ())
         block = cmp.header_block("a", "b", cmp.load("a"), cmp.load("b"))
@@ -382,6 +384,25 @@ class CompareTests(unittest.TestCase):
         (d / "run.json").write_text(json.dumps({"engine_comm": "qdrant-dev-24f6",
                                                 "qdrant": {"version": "1.19.3-dev"}}))
         self.assertEqual(cmp.column_title("qd"), "Qdrant 1.19")
+
+    def test_the_document_names_engines_by_their_run_not_their_label(self):
+        """comparison-sift1m.md's storage table and environment line printed
+        `sm-sift-perf-1201` where every other table said strawmANN."""
+        cmp = self.m["compare"]
+        for lbl, comm in (("sm-x", "strawmann"), ("qd-x", "qdrant-dev-24f6")):
+            d = Path(self.tmp.name) / "bench/results" / lbl
+            d.mkdir(parents=True)
+            (d / "run.json").write_text(json.dumps({"engine_comm": comm}))
+        rows = {"W3": {"id": "W3", "load_start": 10}}
+        with mock.patch.object(self.m["compare_markdown"], "gate_of", return_value="pass"):
+            note = cmp.environment_note("sm-x", "qd-x", rows, rows)
+        self.assertIn("**strawmANN**", note)
+        self.assertIn("**Qdrant**", note)
+        self.assertNotIn("sm-x", note)
+        # One renaming routine, token-bounded: never inside a path or a longer id.
+        names = {"sm": "strawmANN"}
+        self.assertEqual(cmp.as_names("sm ran; bench/results/sm; sm-sift", names),
+                         "strawmANN ran; bench/results/sm; sm-sift")
 
     def test_a_text_corpus_gets_a_bm25_panel(self):
         """The landing page's BM25 section: W15's rows, nDCG@10 in the caption,
@@ -1568,6 +1589,16 @@ class CompareTests(unittest.TestCase):
         self.assertIn("does not record which engine",
                       " ".join(cmp.unbanded_banner("a", "b")))
 
+        # Another environment: `parity_band` refused it while the banner said
+        # nothing, so the table printed bare ratios with no reason given.
+        for lbl in ("a", "b"):
+            rj = cmp.ROOT / "bench/results" / lbl / "run.json"
+            rj.write_text(json.dumps({**json.loads(rj.read_text()), "env_hash": "e1"}))
+        noise.write_text(json.dumps({"rsd": {"W3": 0.01}, "reps": {"W3": 6},
+                                     "arms": ["a", "b"], "env_hash": "e2"}))
+        self.assertIsNone(cmp.parity_band("W3", "a", "b"))
+        self.assertIn("another environment hash", " ".join(cmp.unbanded_banner("a", "b")))
+
     def test_a_ratio_inside_the_band_reads_parity_not_a_number(self):
         cmp = self.m["compare"]
         noise = cmp.ROOT / "bench/results/noise.json"
@@ -1790,10 +1821,10 @@ class RetentionTests(unittest.TestCase):
 
     def test_the_qdrant_log_is_kept_with_its_arm(self):
         """`qdrant-server.log` is rewritten at every start: each arm keeps its own."""
-        native = Path("/opt/qdrant")
+        native = self.results / "qdrant-server.log"
         self.assertIsNone(self.fr.keep_qdrant_log("qd-x-rep1", native))
-        (self.results / "qdrant-server.log").write_text("Version: 1.19.3-dev, build: d6d3bd35\n")
-        # A container arm: the file is an earlier native run's, not its own.
+        native.write_text("Version: 1.19.3-dev, build: d6d3bd35\n")
+        # A container arm has no log: the file is an earlier native run's.
         self.assertIsNone(self.fr.keep_qdrant_log("qd-x-rep1", None))
         got = self.fr.keep_qdrant_log("qd-x-rep1", native)
         self.assertEqual(got, self.results / "qd-x-rep1/server.log")
@@ -2224,9 +2255,14 @@ class HarnessBoundRowTests(unittest.TestCase):
     def test_a_markdown_note_keeps_its_notes_apart(self):
         """dbpedia 1110's W7 read "...is not a noise band one pass apart, ..."."""
         md = self.m["compare"].md_note
-        self.assertEqual(md("[first note] [second note]"), "first note; second note")
-        self.assertEqual(md("[only]"), "only")
-        self.assertEqual(md(""), "")
+        from compare_notes import NoteKind, note
+        first, second = (note(NoteKind.row_note, note=t) for t in ("first note", "second note"))
+        self.assertEqual(md([first, second]), "first note; second note")
+        self.assertEqual(md([first]), "first note")
+        self.assertEqual(md([]), "")
+        # A bracket inside a note's own sentence is the note's, not markup.
+        self.assertEqual(md([note(NoteKind.row_note, note="ids [3, 4] skipped")]),
+                         "ids [3, 4] skipped")
 
     def test_one_pass_apart_keeps_a_ratio_that_clears_the_band_either_way(self):
         """dbpedia 1110's W7: 1.71x on Qdrant's agreeing passes, 2.02x with
@@ -2426,6 +2462,14 @@ class DecompositionTests(unittest.TestCase):
         note = self._row_note(a, b)
         self.assertNotIn("cores busy", note)
         self.assertIn("contaminated", note)
+
+    def test_a_work_factor_below_one_reads_as_more_work(self):
+        """h-and-m's W10-ef64 read "0.84x less work per query"."""
+        from compare_notes import NoteKind, note
+        n = note(NoteKind.decomposition, work=0.84, occupancy=1.20, clock=1.0,
+                 counted=1.0, cores_a=7.07, cores_b=5.88)
+        self.assertNotIn("less work", n.text)
+        self.assertIn("0.84x on work per query (1.19x more work)", n.text)
 
 
 class MatchedLineTests(unittest.TestCase):
@@ -2647,11 +2691,16 @@ class LandingBlockTests(unittest.TestCase):
             [_row("W4", 4000), _row("W9", 150, foreign="rustc(100%)")],
             [_row("W4", 2000), _row("W9", 100)])
         block = cmp.landing_block("a", "b", a, b)
+        # The caption, not only the tooltip, says why a ratio is a word.
+        with mock.patch.object(self.m["compare_row"], "parity_band", lambda *a: 2.0):
+            parity = cmp.landing_block("a", "b", a, b)
+        self.assertIn("<small>closed loop, every core busy; within this dataset&#x27;s "
+                      "noise band", parity)
         self.assertIn('<div class="panel" id="sift1m">', block)
         self.assertIn("<td class=\"num\">4,000</td><td class=\"num\">2,000</td>", block)
         self.assertIn("<b>2.00x</b>", block)
         # The contaminated W9 is shown, with no ratio and no bar.
-        self.assertIn("not compared, the full table says why", block)
+        self.assertIn("not compared: the full table says why", block)
         self.assertNotIn("1.50x", block)
         # A row neither arm measured is left out rather than printed empty.
         self.assertNotIn("Batched", block)
@@ -2803,12 +2852,16 @@ class LoadUnitTests(unittest.TestCase):
     def test_the_load_is_stated_per_core(self):
         compare = self.m["compare"]
         rows = {"W15": {"id": "W15", "load_start": 23}}
-        with mock.patch.object(compare, "gate_of", return_value="pass"):
+        # Where `environment_note` reads it: a patch on `compare` patched a
+        # re-export nothing calls.
+        with mock.patch.object(self.m["compare_markdown"], "gate_of",
+                               return_value="pass") as gate:
             note = compare.environment_note("a", "b", rows, rows)
             line = compare.environment_line("a", rows)
         for text in (note, line):
             self.assertIn("23% per core", text)
             self.assertNotIn("of one core", text)
+        self.assertTrue(gate.called)
 
 
 class UnarchivedReportTests(unittest.TestCase):

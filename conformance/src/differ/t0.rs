@@ -63,13 +63,17 @@ pub fn compare_shape(ours: &WireShape, theirs: &WireShape) -> TierResult {
 pub const T0_PROBES: [&str; 3] = ["valid query", "wrong dimension", "missing collection"];
 
 /// T0 over every probe: each pair of shapes as `compare_shape` judges it, the
-/// problems named by probe.
+/// problems named by probe. Every probe after the first must be refused by
+/// both engines, as text T0 requires: two engines that both answer a
+/// wrong-dimension query agree, and are both wrong.
 pub fn compare_probes(ours: &[WireShape], theirs: &[WireShape]) -> TierResult {
     let mut problems = Vec::new();
-    for ((probe, a), b) in T0_PROBES.iter().zip(ours).zip(theirs) {
+    for (i, ((probe, a), b)) in T0_PROBES.iter().zip(ours).zip(theirs).enumerate() {
         let r = compare_shape(a, b);
         if !r.passed {
             problems.push(format!("{probe}: {}", r.detail));
+        } else if i > 0 && a.status_code == crate::engine::GRPC_OK {
+            problems.push(format!("{probe}: answered by both engines, not refused"));
         }
     }
     if ours.len() != T0_PROBES.len() || theirs.len() != T0_PROBES.len() {

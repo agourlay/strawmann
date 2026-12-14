@@ -8,105 +8,67 @@ from __future__ import annotations
 from enum import StrEnum
 
 import compare_licence
+import compare_markdown
 import compare_row
 import regression
 from regression import SIGMA, noise_band
 from report_data import UPLOAD_ROWS, Run
 
 
-def noise_dataset_mismatch(runs: list) -> str | None:
-    """Whether the floor on disk describes these rows' dataset.
+def noise_refusal(runs: list) -> str | None:
+    """Why the floor on disk may not band these rows, as the page says it, or
+    None. `compare_licence.floor_refused` decides; this only words it.
 
-    Run-to-run spread is a property of a corpus at a dimension, not of the
-    harness alone. The only floor that existed was measured on sift1m (d=128)
-    on, and it was applied to whatever ran next: dbpedia-openai-100K
-    rows reading 0.94x, 1.00x and 1.01x — exactly the band where the verdict
-    decides whether a number is a result at all — were judged against a spread
-    measured on another corpus at a twelfth the dimension.
-
-    An *unstamped* floor stays usable and is labelled by `noise_provenance`,
-    because refusing it would silently drop banding for every row measured
-    before floors carried a dataset. A floor stamped with a *different* dataset
-    is refused: that is not a weaker answer, it is an answer to another question.
+    Run-to-run spread is a property of a corpus at a dimension, of each
+    engine and of the environment (SMT, governor, isolation), so a floor
+    measured on another corpus, on one engine only (findings 38: strawmANN's
+    0.46% on W3 against Qdrant's own 13.16%), or under another environment
+    hash (findings 46) is not a weaker answer but an answer to another
+    question. The page kept three copies of these rules, comparing
+    `runs[1]` in one and `runs[-1]` in another, and they drifted from the
+    README's; it now asks the README's gate.
     """
-    meta = noise_meta(runs)
-    floor_ds = meta.get("dataset")
-    if not runs or not floor_ds:
+    if len(runs) < 2:
         return None
-    row_ds = compare_licence.floor_dataset_mismatch(meta, runs[0].label, runs[-1].label)
-    if row_ds:
-        return (f"The noise floor was measured on {floor_ds} and these rows are "
-                f"{row_ds}; run-to-run spread does not carry between corpora, so "
-                f"no row here is banded.")
+    meta = noise_meta(runs)
+    if not meta.get("rsd"):
+        return None
+    a, b = runs[0].label, runs[-1].label
+    match compare_licence.floor_refused(meta, a, b):
+        case "dataset":
+            return (f"The noise floor was measured on {meta.get('dataset')} and these "
+                    f"rows are {compare_licence.floor_dataset_mismatch(meta, a, b)}; "
+                    f"run-to-run spread does not carry between corpora, so no row "
+                    f"here is banded.")
+        case "env":
+            return ("The noise floor was measured under another environment hash than "
+                    "these rows (SMT, governor, isolation: findings 46), so no row here "
+                    "is banded.")
+        case "engine":
+            arms = meta.get("arms")
+            engines = {(r.meta.get("engine_comm") or r.label) for r in runs}
+            whose = (f"was measured on {', '.join(arms)}" if arms
+                     else "does not say which engine it was measured on")
+            return (f"The noise floor {whose} and these rows are "
+                    f"{', '.join(sorted(engines))}; run-to-run spread does not carry "
+                    f"between engines, so no row here is banded.")
     return None
-
 
 
 def load_noise(runs: list | None = None) -> dict[str, float]:
     """The measured run-to-run spread, per row, from `bench/results/noise.json`.
 
-    Empty when the floor names a different dataset than `runs`, so every row
+    Empty when `noise_refusal` refuses the floor for `runs`, so every row
     falls to `ratio_verdict`'s "no noise floor measured for this row" instead of
-    borrowing another corpus's spread.
+    borrowing another corpus's, engine's or environment's spread.
 
     `regression.py --measure-noise` writes it from repeated identical passes
     over one unchanged server, contaminated repetitions discarded rather than
     averaged in; how many of each is in the file (`noise_meta`), not here.
     """
-    if runs is not None and (noise_dataset_mismatch(runs) or noise_engine_mismatch(runs)
-                             or noise_env_mismatch(runs)):
+    if runs is not None and noise_refusal(runs):
         return {}
     return noise_meta(runs).get("rsd", {}) or {}
-
-
-
-def noise_env_mismatch(runs: list) -> str | None:
-    """Whether the floor was measured in the environment it would band.
-
-    `compare.env_matches`'s rule, which this page did not apply: an SMT-off
-    floor against an SMT-on run printed a bare ratio in the table and "clears
-    the measured noise floor" under it, from the floor `compare` had refused.
-    """
-    if len(runs) < 2:
-        return None
-    meta = noise_meta(runs)
-    if not meta.get("rsd"):
-        return None
-    if compare_licence.env_matches(meta, runs[0].label, runs[1].label):
-        return None
-    return ("The noise floor was measured under another environment hash than "
-            "these rows (SMT, governor, isolation: findings 46), so no row here "
-            "is banded.")
-
-
-
-def noise_engine_mismatch(runs: list) -> str | None:
-    """Whether the floor on disk describes both engines whose ratio it bands.
-
-    The dataset rule above keeps an *unstamped* floor usable, because it might
-    have been measured on this corpus. This one does not, because it cannot
-    have been measured on both engines: `measure_noise` reads one label's
-    repetition directories, so a floor is one engine's spread and a file that
-    omits `arms` is one whose engine was simply never written down.
-
-    Findings 38: the floor here is six passes of strawmANN and gave W3 an RSD
-    of 0.46%, while Qdrant's own spread on that row is 13.16% over twelve runs.
-    Every ratio banded with it assumed Qdrant was no noisier than strawmANN.
-    """
-    if len(runs) < 2:
-        return None
-    meta = noise_meta(runs)
-    if not meta.get("rsd"):
-        return None
-    arms = meta.get("arms")
-    engines = {(r.meta.get("engine_comm") or r.label) for r in runs}
-    if compare_licence.floor_covers(meta, runs[0].label, runs[1].label) is True:
-        return None
-    whose = f"was measured on {', '.join(arms)}" if arms else "does not say which engine it was measured on"
-    return (f"The noise floor {whose} and these rows are "
-            f"{', '.join(sorted(engines))}; run-to-run spread does not carry between "
-            f"engines, so no row here is banded.")
-
 
 
 def noise_meta(runs: list | None = None) -> dict:
@@ -119,7 +81,6 @@ def noise_meta(runs: list | None = None) -> dict:
     runs pass them, and the ones that do not are asking about the file.
     """
     return regression.floor_for([r.label for r in runs] if runs else [])
-
 
 
 def noise_provenance(runs: list[Run]) -> dict:
@@ -141,8 +102,15 @@ def noise_provenance(runs: list[Run]) -> dict:
            # Which arms the spread was measured on. Empty for the borrowed
            # global floor, which is strawmANN's alone; a `--reps N` run folds
            # one per engine and the sentence about assuming Qdrant is no
-           # noisier stops being true of it.
-           "arms": m.get("arms") or [], "stamp_note": ""}
+           # noisier stops being true of it. Engine names, not the process
+           # names a floor records ("qdrant-dev-e58b").
+           "arms": [compare_markdown.DISPLAY.get(
+               compare_licence.engine_kind({"engine_comm": arm}) or "", arm)
+               for arm in m.get("arms") or []],
+           "stamp_note": ""}
+    # Per engine: "6 identical passes" over two engines read as six each.
+    out["per_engine"] = (n // len(out["arms"]) if len(out["arms"]) > 1
+                         and n % len(out["arms"]) == 0 else None)
     # Which of *these* rows the floor speaks for. Silence on a row with no
     # floor already reads as "judged and fine" in `ratio_verdict`; saying it
     # once, in aggregate, is what stops a reader assuming the whole table was
@@ -155,8 +123,7 @@ def noise_provenance(runs: list[Run]) -> dict:
     out["covered"] = sum(1 for i in ids if i in rsd)
     out["rows"] = len(ids)
     out["uncovered_ingest"] = [i for i in ids if i not in rsd and i in UPLOAD_ROWS]
-    ds_note = (noise_dataset_mismatch(runs) or noise_engine_mismatch(runs)
-               or noise_env_mismatch(runs))
+    ds_note = noise_refusal(runs)
     if ds_note:
         out["stamp_note"] = ds_note
         return out
@@ -187,12 +154,10 @@ def noise_provenance(runs: list[Run]) -> dict:
 UNDISCRIMINATING_BAND = 0.25
 
 
-
 def reps_of(runs) -> int | None:
     """How many passes each arm folded, when they agree. `None` otherwise."""
     ns = {(r.meta or {}).get("reps") for r in runs}
     return ns.pop() if len(ns) == 1 and isinstance(next(iter(ns), None), int) else None
-
 
 
 class VerdictKind(StrEnum):
@@ -209,10 +174,12 @@ class Verdict(str):
     reader of the sentence is unchanged; callers that decide on it read
     `kind` where they matched a prefix."""
     kind: VerdictKind
+    #: The half-width the ratio was judged against, or None without a floor.
+    band: float | None
 
-    def __new__(cls, text: str, kind: VerdictKind) -> Verdict:
+    def __new__(cls, text: str, kind: VerdictKind, band: float | None = None) -> Verdict:
         v = super().__new__(cls, text)
-        v.kind = kind
+        v.kind, v.band = kind, band
         return v
 
     @property
@@ -257,7 +224,7 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
     what = ("minimum reportable effect" if band > measured + 1e-12
             else "measured noise floor")
     if compare_row.band_side(ratio, band) != 0:
-        return Verdict(f"clears the ±{band * 100:.0f}% {what}", VerdictKind.clears)
+        return Verdict(f"clears the ±{band * 100:.0f}% {what}", VerdictKind.clears, band)
     # A band this wide is not a verdict, it is an admission.
     #
     # "within the ±64% band: no measured difference, not a small one" is the
@@ -272,5 +239,6 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
     if band >= UNDISCRIMINATING_BAND:
         return Verdict(f"too noisy to judge: ±{band * 100:.0f}% over {reps or '?'} passes, "
                        f"wider than any difference this row could show; needs more passes",
-                       VerdictKind.too_noisy)
-    return Verdict(f"inconclusive: within the ±{band * 100:.0f}% {what}", VerdictKind.inconclusive)
+                       VerdictKind.too_noisy, band)
+    return Verdict(f"inconclusive: within the ±{band * 100:.0f}% {what}",
+                   VerdictKind.inconclusive, band)

@@ -472,7 +472,9 @@
     {%- endif %}
     <div id="method">
     <p><b>Units are queries per second.</b> bfb reports <code>rps</code>, which counts
-    batch <em>requests</em>: at <code>--search-batch-size 16</code> the two differ by 16x,
+    batch <em>requests</em>: at <code>--search-batch-size 16</code> a request carries 16
+    queries, so qps is about 16 times rps (not exactly: qps is the wall rate, rps bfb's
+    median over a moving window),
     and reading one as the other once turned a 2.2x speedup into an apparent 7x
     regression. The tables show the request rate wherever it diverges.</p>
     {%- if not is_text %}
@@ -510,7 +512,9 @@
     {%- endif %}
     {%- if noise %}
     <p class="note">A ratio marked <em>&asymp;</em> sits inside the run-to-run noise
-    floor measured on this host ({{ noise_prov.passes }} identical pass{{ '' if noise_prov.passes == 1 else 'es' }},
+    floor measured on this host ({% if noise_prov.per_engine %}{{ noise_prov.per_engine }} identical
+    pass{{ '' if noise_prov.per_engine == 1 else 'es' }} per engine{% else %}{{ noise_prov.passes }} identical
+    pass{{ '' if noise_prov.passes == 1 else 'es' }}{% endif %},
     {{ noise_prov.discarded }} discarded as contaminated{{ '; ' ~ noise_prov.source if noise_prov.source else '' }}).
     {%- if noise_prov.stamp_note %} {{ noise_prov.stamp_note }}{%- endif %}
     {%- if noise_prov.arms and noise_prov.arms | length > 1 %}
@@ -538,7 +542,7 @@
 
   {%- if tables.latency %}
   <details class="sec" id="all-latency">
-    <summary>All latency rows <span class="muted">closed loop included, p50 to max</span></summary>
+    <summary>All latency rows <span class="muted">p50 to max; a row not marked open loop is a closed loop</span></summary>
     <div class="body">
     <p class="note">A row flagged <b>&ldquo;… not server time&rdquo;</b> is one where the
     client saw far more than the server reported: below the rate at which a queue can

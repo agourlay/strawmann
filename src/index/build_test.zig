@@ -21,7 +21,6 @@ const drainLive = parallel_build.drainLive;
 const repairUnreachable = repair.repairUnreachable;
 const reachability = repair.reachability;
 const flood = repair.flood;
-const descentSeeds = repair.descentSeeds;
 const Flat = @import("flat.zig").Flat;
 
 test "both builders stop when the graph's build is cancelled" {
@@ -484,18 +483,7 @@ test "a permuted insertion order builds a graph that is just as good" {
 
         // Every node reachable, which is `repairUnreachable`'s contract and
         // the property a reversed insertion order is most likely to break.
-        const seen = try testing.allocator.alloc(bool, n);
-        defer testing.allocator.free(seen);
-        @memset(seen, false);
-        var queue = std.ArrayList(u32).empty;
-        defer queue.deinit(testing.allocator);
-        try descentSeeds(testing.allocator, &g, seen, &queue);
-        try flood(testing.allocator, &g, 0, seen, &queue);
-        var unreachable_count: usize = 0;
-        for (seen) |x| {
-            if (!x) unreachable_count += 1;
-        }
-        try testing.expectEqual(@as(usize, 0), unreachable_count);
+        try testing.expectEqual(@as(usize, n), (try reachability(testing.allocator, &g)).reachable);
     }
 
     try testing.expect(checksums[0] != checksums[1]);
@@ -673,9 +661,9 @@ test "almost every node is reachable, not merely out-linked" {
     //
     // Random normal vectors in 128 dimensions are nearly equidistant, the worst
     // case for a diversity heuristic, so this is deliberately the hard corpus.
-    // Measured before the three fixes — keepPrunedConnections in
+    // Measured before the three fixes (keepPrunedConnections in
     // `selectNeighbours`, selecting `m` rather than `m0` in `insertOne`, and
-    // evicting the worst rather than the newest in `heap.Frontier.push`:
+    // evicting the worst rather than the newest in `heap.Frontier.push`):
     //
     //   n=5,000: 18 unreachable   n=20,000: 327   n=50,000: 1,759 (3.5%)
     //
@@ -707,7 +695,7 @@ test "extending a graph finds as much as rebuilding it from scratch" {
     // The claim the incremental rebuild rests on. A bulk build *is* insertion
     // one node at a time into a graph that already holds its predecessors, so
     // inserting only the new range into a graph that already holds the old one
-    // is the same operation — and if that is true, recall must not care which
+    // is the same operation, and if that is true, recall must not care which
     // way the graph was made.
     //
     // Measured rather than asserted from the argument, because the argument
@@ -786,7 +774,7 @@ test "the parallel build's reachability is bounded, and varies run to run" {
     // What was not measured is what that instability is worth. findings 34:
     // three builds of SIFT1M at m=16 ef_construct=100, same host, same
     // parameters, measured recall@10 at ef 512 of 0.99957, 0.99678 and
-    // 0.99337 — a spread of 0.0062 against Qdrant's 0.00009 over its own three
+    // 0.99337: a spread of 0.0062 against Qdrant's 0.00009 over its own three
     // builds, and wider than the distance between the two engines. A node that
     // nothing points at is invisible at any `ef`, so reachability is where
     // that spread should show if it is a graph property rather than a search
@@ -800,8 +788,8 @@ test "the parallel build's reachability is bounded, and varies run to run" {
     //   * and the spread across runs is printed, because a bound that holds
     //     while the count swings is the shape findings 34 describes.
     // Sized down deliberately. At 20,000 nodes over five runs this test
-    // churned enough through `testing.allocator` — five corpora, five graphs,
-    // forty spawned builder threads — that an *unrelated* e2e test 140 tests
+    // churned enough through `testing.allocator` (five corpora, five graphs,
+    // forty spawned builder threads) that an *unrelated* e2e test 140 tests
     // later died in `zig_probe_stack` trying to grow the main thread's stack
     // for a 1 MiB `Client`. It passed in isolation and segfaulted in the
     // suite, which is the signature of a test that costs its neighbours
@@ -1085,6 +1073,72 @@ test "--build-prefetch: the serial build and a one-thread drain write the same g
     }
     try testing.expectEqual(sums[0][0], sums[1][0]);
     try testing.expectEqual(sums[0][1], sums[1][1]);
+}
+
+/// Fails the first allocation made off the thread that armed it, and no
+/// other: one build worker cannot allocate its scratch, the rest can.
+const FailOneWorker = struct {
+    parent: std.mem.Allocator,
+    owner: std.Thread.Id,
+    armed: std.atomic.Value(bool) = .init(true),
+
+    fn allocator(self: *FailOneWorker) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FailOneWorker = @ptrCast(@alignCast(ctx));
+        if (std.Thread.getCurrentId() != self.owner and
+            self.armed.cmpxchgStrong(true, false, .acq_rel, .acquire) == null) return null;
+        return self.parent.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *FailOneWorker = @ptrCast(@alignCast(ctx));
+        return self.parent.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *FailOneWorker = @ptrCast(@alignCast(ctx));
+        return self.parent.rawRemap(m, a, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *FailOneWorker = @ptrCast(@alignCast(ctx));
+        self.parent.rawFree(m, a, ra);
+    }
+};
+
+test "a worker that cannot allocate leaves its share to the others, in both builders" {
+    // The bulk build failed the whole build for one worker's scratch while
+    // the drain let the others finish; the nodes all get linked either way,
+    // so neither is an error unless no worker ran.
+    const built = 400;
+    const total = built + 200;
+    var corpus = try Corpus.init(testing.allocator, total, 8, 0x00e1, .euclid);
+    defer corpus.deinit(testing.allocator);
+    {
+        var g = try Graph.init(testing.allocator, Params.fromM(8, 32, 1), total);
+        defer g.deinit();
+        var fa = FailOneWorker{ .parent = testing.allocator, .owner = std.Thread.getCurrentId() };
+        const st = try buildParallel(fa.allocator(), &g, corpus.scorer(), total, 2);
+        try testing.expect(!fa.armed.load(.acquire));
+        try testing.expectEqual(@as(usize, total), st.nodes);
+    }
+    {
+        var g = try Graph.init(testing.allocator, Params.fromM(8, 32, 1), total);
+        defer g.deinit();
+        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), built, 2);
+        var fa = FailOneWorker{ .parent = testing.allocator, .owner = std.Thread.getCurrentId() };
+        try drainLive(fa.allocator(), &g, corpus.scorer(), built, total, 2);
+        try testing.expect(!fa.armed.load(.acquire));
+        g.count = total;
+        try testing.expectEqual(@as(usize, total), (try reachability(testing.allocator, &g)).reachable);
+    }
+    // With one worker, nothing is linked, and both say so.
+    {
+        var g = try Graph.init(testing.allocator, Params.fromM(8, 32, 1), total);
+        defer g.deinit();
+        var fa = FailOneWorker{ .parent = testing.allocator, .owner = std.Thread.getCurrentId() };
+        try testing.expectError(error.OutOfMemory, buildParallel(fa.allocator(), &g, corpus.scorer(), total, 1));
+    }
 }
 
 test "the build and the query path reproduce a frozen graph and frozen results" {

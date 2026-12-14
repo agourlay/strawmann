@@ -6,7 +6,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const strawmann_net = @import("../net/net.zig");
 const proto = @import("../proto/proto.zig");
-const api = @import("handlers.zig");
+const api = @import("api.zig");
 const dist = @import("../dist/dist.zig");
 const core = @import("../core/core.zig");
 const build_options = @import("build_options");
@@ -633,30 +633,14 @@ fn fillIndexed(alloc: std.mem.Allocator, c: *Client, name: []const u8, n: usize,
     }
     // Green three times, the way bfb polls; a build racing the queries
     // below would make graph and brute-force answers differ mid-test.
-    var greens: usize = 0;
-    var polls: usize = 0;
-    while (greens < 3 and polls < 4000) : (polls += 1) {
-        var w = wire.Writer.init(&req_buf);
-        try w.writeStringField(1, name);
-        const resp = try c.call("/qdrant.Collections/Get", w.written(), &out);
-        var r = wire.Reader.init(resp.body);
-        _ = try r.tag();
-        var info = try r.nested();
-        var status: u64 = 0;
-        while (!info.atEnd()) {
-            const t = try info.tag();
-            if (t.field == 1) status = try info.varint() else try info.skip(t.wire_type);
-        }
-        greens = if (status == 1) greens + 1 else 0;
-    }
-    try testing.expectEqual(@as(usize, 3), greens);
+    _ = try waitGreen(c, name, &req_buf, &out);
     return stored;
 }
 
 test "e2e: a QueryBatch fanned out across workers answers exactly what one query per request does" {
     // The dispatching worker used to run a batch's queries one after
     // another on its own core. Now queries 1..n-1 go back on the worker
-    // queue and run wherever they are picked up (`handlers.BatchJob`), so
+    // queue and run wherever they are picked up (`batch.BatchJob`), so
     // the property to pin is that nothing about the answer changed: same
     // ids, same scores, same order per query, and the batches in wire order.
     try batchAnswersAsSingles(true);
@@ -706,10 +690,10 @@ fn batchAnswersAsSingles(fan_out: bool) !void {
     }
 
     // The same 64 as one batch, fanned out unless the engine says not to.
-    const before = api.batches_fanned_out.load(.monotonic);
+    const before = api.batch.batches_fanned_out.load(.monotonic);
     const resp = try c.call("/qdrant.Points/QueryBatch", try buildQueryBatch(&req_buf, "fan", &qs, k), &out);
     try testing.expectEqual(grpc.Status.ok, resp.status);
-    try testing.expectEqual(before + @intFromBool(fan_out), api.batches_fanned_out.load(.monotonic));
+    try testing.expectEqual(before + @intFromBool(fan_out), api.batch.batches_fanned_out.load(.monotonic));
     var got_ids: [nq][k]u64 = undefined;
     var got_scores: [nq][k]f32 = undefined;
     var got_counts: [nq]usize = undefined;
@@ -760,10 +744,10 @@ test "e2e: a batch that does not fit its request buffer's spare bytes runs seque
     const nq = 8;
     var qs: [nq][]const f32 = undefined;
     for (0..nq) |qi| qs[qi] = stored[(qi * 17 % n) * 16 ..][0..16];
-    const before = api.batches_fanned_out.load(.monotonic);
+    const before = api.batch.batches_fanned_out.load(.monotonic);
     const resp = try c.call("/qdrant.Points/QueryBatch", try buildQueryBatch(&req_buf, "seq", &qs, 3), &out);
     try testing.expectEqual(grpc.Status.ok, resp.status);
-    try testing.expectEqual(before, api.batches_fanned_out.load(.monotonic));
+    try testing.expectEqual(before, api.batch.batches_fanned_out.load(.monotonic));
     var ids: [nq][3]u64 = undefined;
     var scores: [nq][3]f32 = undefined;
     var counts: [nq]usize = undefined;
@@ -895,13 +879,13 @@ test "e2e: fanned-out batches from concurrent connections interleave on the pool
         }
     };
     var failures = std.atomic.Value(u32).init(0);
-    const before = api.batches_fanned_out.load(.monotonic);
+    const before = api.batch.batches_fanned_out.load(.monotonic);
     var t1 = try std.Thread.spawn(.{}, Runner.run, .{ h.port, stored, @as(usize, 1), &failures });
     var t2 = try std.Thread.spawn(.{}, Runner.run, .{ h.port, stored, @as(usize, 2), &failures });
     t1.join();
     t2.join();
     try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
-    try testing.expectEqual(before + 80, api.batches_fanned_out.load(.monotonic));
+    try testing.expectEqual(before + 80, api.batch.batches_fanned_out.load(.monotonic));
 }
 
 test "e2e: §2 wait_index, Yellow while building, Green once indexed" {
@@ -967,9 +951,11 @@ test "e2e: §2 wait_index, Yellow while building, Green once indexed" {
         }
     }.f;
 
+    // Bounded by time, as `waitGreen` is: under the whole suite's load the
+    // build outlasted 2,000 back-to-back polls (the 12-14 gate).
+    const deadline = sysinfo.monotonicNs() + 120 * std.time.ns_per_s;
     var greens: usize = 0;
-    var polls: usize = 0;
-    while (greens < 3 and polls < 2000) : (polls += 1) {
+    while (greens < 3 and sysinfo.monotonicNs() < deadline) {
         const st = try readStatus(&c, &req_buf, &out);
         if (st.status == 1) {
             greens += 1;
@@ -1176,28 +1162,12 @@ test "e2e: §6.7 quantization is configured on the collection and used for searc
         try testing.expectEqual(grpc.Status.ok, resp.status);
     }
 
-    var greens: usize = 0;
-    var polls: usize = 0;
-    while (greens < 3 and polls < 3000) : (polls += 1) {
-        var w = wire.Writer.init(&req_buf);
-        try w.writeStringField(1, "q");
-        const resp = try c.call("/qdrant.Collections/Get", w.written(), &out);
-        var r = wire.Reader.init(resp.body);
-        _ = try r.tag();
-        var info = try r.nested();
-        var status: u64 = 0;
-        while (!info.atEnd()) {
-            const t = try info.tag();
-            if (t.field == 1) status = try info.varint() else try info.skip(t.wire_type);
-        }
-        if (status == 1) greens += 1 else greens = 0;
-    }
-    try testing.expectEqual(@as(usize, 3), greens);
+    _ = try waitGreen(&c, "q", &req_buf, &out);
 
     // "Configured on the collection": the request's scalar config reached
     // the collection, and Green means the codes were actually built, so the
     // search below is the two-stage path (`coll.quant != null and !exact`
-    // in `handlers.queryBatch`) and not the fp32 one.
+    // in `search.searchOne`) and not the fp32 one.
     {
         const info = try getInfo(&c, "q", &req_buf, &out);
         try testing.expectEqual(@as(u64, 1), info.quant_kind);
@@ -2228,8 +2198,7 @@ fn getInfo(c: *Client, name: []const u8, rb: []u8, ob: []u8) !Info {
 }
 
 /// Poll `Collections/Get` the way bfb's `wait_index` does, until Green three
-/// times in a row. Returns the number of polls it took.
-/// Polls until three infos in a row report green, for up to two minutes.
+/// times in a row, for up to two minutes. Returns the number of polls it took.
 /// Bounded by time rather than by a count of back-to-back polls: a debug
 /// build on a busy CI runner outlasted 3,000 polls (4213459's first run).
 fn waitGreen(c: *Client, name: []const u8, rb: []u8, ob: []u8) !usize {
@@ -4361,7 +4330,7 @@ test "e2e: Delete of a missing collection is result=false, Create over an existi
 
 /// A handler that takes a fixed 40 ms and answers OK, so queueing is the only
 /// variable between requests.
-fn slowDispatch(_: *anyopaque, req: *const server.Request, out: *server.ResponseBuf) server.Completion {
+fn slowDispatch(_: *anyopaque, _: usize, req: *const server.Request, out: *server.ResponseBuf) server.Completion {
     var ts = linux.timespec{ .sec = 0, .nsec = 40 * std.time.ns_per_ms };
     _ = linux.nanosleep(&ts, null);
     var w = wire.Writer.init(out.available());
@@ -4500,7 +4469,7 @@ test "e2e: a QueryBatch response over 16 KiB is split into frames the client's m
 /// larger than a frame, a small write buffer, or a default flow-control
 /// window.
 const big_body_len: usize = 200 * 1024;
-fn bigDispatch(_: *anyopaque, req: *const server.Request, out: *server.ResponseBuf) server.Completion {
+fn bigDispatch(_: *anyopaque, _: usize, req: *const server.Request, out: *server.ResponseBuf) server.Completion {
     var ts = linux.timespec{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
     _ = linux.nanosleep(&ts, null);
     const dst = out.available()[0..big_body_len];
@@ -4621,7 +4590,7 @@ test "e2e: a slow reader with a small write buffer gets every response and no GO
 
 /// A handler that takes 20 ms and echoes the stream id, so a response can be
 /// matched to its request.
-fn echoDispatch(_: *anyopaque, req: *const server.Request, out: *server.ResponseBuf) server.Completion {
+fn echoDispatch(_: *anyopaque, _: usize, req: *const server.Request, out: *server.ResponseBuf) server.Completion {
     var ts = linux.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
     _ = linux.nanosleep(&ts, null);
     var w = wire.Writer.init(out.available());
@@ -4960,14 +4929,14 @@ fn exactAnswersWithGather(on: bool, ids: *[6][5]u64, scores: *[6][5]f32) !void {
     for (stored) |*x| x.* = rnd.floatNorm(f32);
     try uploadRandom(&c, "xg", 8, stored, &req_buf, &out);
 
-    const before = api.exact_queries_gathered.load(.monotonic);
+    const before = api.search.exact_queries_gathered.load(.monotonic);
     for (0..6) |qi| {
         const q = stored[qi * 37 * 8 ..][0..8];
         const resp = try c.call("/qdrant.Points/QueryBatch", try buildQuery(&req_buf, "xg", q, .{ .limit = 5, .exact = true }), &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
         try testing.expectEqual(@as(usize, 5), try readFirstBatch(resp.body, &ids[qi], &scores[qi]));
     }
-    try testing.expectEqual(before + @as(u64, if (on) 6 else 0), api.exact_queries_gathered.load(.monotonic));
+    try testing.expectEqual(before + @as(u64, if (on) 6 else 0), api.search.exact_queries_gathered.load(.monotonic));
 }
 
 test "e2e: below full_scan_threshold, an approximate query does not start a build either" {
@@ -5655,7 +5624,7 @@ test "e2e: a gathered exact batch answers what the same queries answer one at a 
         qs[i] = &qv[i];
     }
     const limit = 2;
-    const before = api.batches_gathered.load(.monotonic);
+    const before = api.batch.batches_gathered.load(.monotonic);
     const gathered = blk: {
         const body = try buildQueryBatch(&req_buf, "gather", &qs, limit);
         const resp = try c.call("/qdrant.Points/QueryBatch", body, &out);
@@ -5663,7 +5632,7 @@ test "e2e: a gathered exact batch answers what the same queries answer one at a 
         break :blk try parse(resp.body);
     };
     // The batch did take the gathered path.
-    try testing.expectEqual(before + 1, api.batches_gathered.load(.monotonic));
+    try testing.expectEqual(before + 1, api.batch.batches_gathered.load(.monotonic));
     try testing.expectEqual(@as(usize, 4), gathered.queries);
     try testing.expectEqual(@as(usize, 4 * limit), gathered.total);
 
@@ -5675,7 +5644,7 @@ test "e2e: a gathered exact batch answers what the same queries answer one at a 
         const resp = try c.call("/qdrant.Points/QueryBatch", body, &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
         const solo = try parse(resp.body);
-        try testing.expectEqual(before + 1, api.batches_gathered.load(.monotonic));
+        try testing.expectEqual(before + 1, api.batch.batches_gathered.load(.monotonic));
         try testing.expectEqual(@as(usize, 1), solo.queries);
         try testing.expectEqual(@as(usize, limit), solo.total);
         for (0..limit) |k| {
@@ -6281,6 +6250,15 @@ test "e2e: a named sparse vector beside the dense one, searched exactly, with Qd
         try testing.expectEqual(@as(usize, 1), try readFirstBatch(resp.body, &ids, &scores));
         try testing.expectEqual(@as(u64, 2), ids[0]);
     }
+    // A refused sparse vector leaves the point as it was. Checked after the
+    // dense write, point 1 took payload "b" before the refusal.
+    for ([_][]const f32{ &.{ 1.0, 2.0 }, &.{ std.math.nan(f32), 2.0 } }, [_][]const u32{ &.{ 4, 4 }, &.{ 4, 5 } }) |vals, idx| {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertNamedSparse(&req_buf, "sp", "", 1, "b", &d, idx, vals), &out);
+        try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+        const q = try c.call("/qdrant.Points/QueryBatch", try buildSparseQuery(&req_buf, "sp", "s", &.{ 70, 3 }, &.{ 1.0, 10.0 }, "b"), &out);
+        try testing.expectEqual(@as(usize, 1), try readFirstBatch(q.body, &ids, &scores));
+        try testing.expectEqual(@as(u64, 2), ids[0]);
+    }
     // An overwrite without the sparse vector leaves the point without one.
     {
         const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertNamedSparse(&req_buf, "sp", "", 1, "a", &d, &.{}, &.{}), &out);
@@ -6425,7 +6403,11 @@ fn buildFusionQuery(buf: []u8, name: []const u8, dense: []const f32, indices: []
     }
     {
         const q = try w.beginNested(3, 3);
-        if (opts.rrf_k != null or opts.weights.len > 0) {
+        if (opts.dbsf and opts.weights.len > 0) {
+            const dbsf = try w.beginNested(13, 2); // Dbsf { repeated float weights = 1; }
+            try w.writePackedFloats(1, opts.weights);
+            try w.endNested(dbsf);
+        } else if (opts.rrf_k != null or opts.weights.len > 0) {
             const rrf = try w.beginNested(10, 2);
             if (opts.rrf_k) |k| try w.writeVarintField(1, k);
             if (opts.weights.len > 0) try w.writePackedFloats(2, opts.weights);
@@ -6460,6 +6442,88 @@ fn buildNamedDenseQuery(buf: []u8, name: []const u8, q: []const f32, limit: u64)
     try w.writeVarintFieldAlways(8, limit);
     try w.endNested(qp);
     return w.written();
+}
+
+/// The first length-delimited `field` of a message, or null.
+fn fieldBytes(msg_bytes: []const u8, field: u32) !?[]const u8 {
+    var r = wire.Reader.init(msg_bytes);
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        if (t.field == field and t.wire_type == .length_delimited) return try r.bytes();
+        try r.skip(t.wire_type);
+    }
+    return null;
+}
+
+/// The first varint `field` of a message, or null.
+fn fieldVarint(msg_bytes: []const u8, field: u32) !?u64 {
+    var r = wire.Reader.init(msg_bytes);
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        if (t.field == field and t.wire_type == .varint) return try r.varint();
+        try r.skip(t.wire_type);
+    }
+    return null;
+}
+
+test "e2e: collection info echoes a named dense space, payload_m, the sparse space and the multivector config" {
+    // It echoed a named dense space as the unnamed `params`, and left out
+    // payload_m, the sparse space and multivector_config, all of which
+    // Qdrant's answer carries.
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 12]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+    {
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, "nm");
+        const hc = try w.beginNested(4, 2); // hnsw_config
+        try w.writeVarintField(6, 8); // payload_m
+        try w.endNested(hc);
+        const vc = try w.beginNested(10, 2);
+        const pm = try w.beginNested(2, 2); // params_map
+        const entry = try w.beginNested(1, 2);
+        try w.writeStringField(1, "img");
+        const vp = try w.beginNested(2, 2);
+        try w.writeVarintField(1, 2);
+        try w.writeVarintField(2, 3); // dot
+        const mc = try w.beginNested(7, 2); // multivector_config, MaxSim
+        try w.endNested(mc);
+        try w.endNested(vp);
+        try w.endNested(entry);
+        try w.endNested(pm);
+        try w.endNested(vc);
+        const svc = try w.beginNested(16, 2);
+        const se = try w.beginNested(1, 2);
+        try w.writeStringField(1, "s");
+        const sp = try w.beginNested(2, 2);
+        try w.writeVarintField(2, 1); // Modifier::Idf
+        try w.endNested(sp);
+        try w.endNested(se);
+        try w.endNested(svc);
+        const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    var w = wire.Writer.init(&req_buf);
+    try w.writeStringField(1, "nm");
+    const resp = try c.call("/qdrant.Collections/Get", w.written(), &out);
+    try testing.expectEqual(grpc.Status.ok, resp.status);
+    const info = (try fieldBytes(resp.body, 1)).?;
+    const config = (try fieldBytes(info, 7)).?;
+    const params = (try fieldBytes(config, 1)).?;
+    const vectors = (try fieldBytes(params, 5)).?;
+    try testing.expectEqual(@as(?[]const u8, null), try fieldBytes(vectors, 1));
+    const dense = (try fieldBytes((try fieldBytes(vectors, 2)).?, 1)).?;
+    try testing.expectEqualStrings("img", (try fieldBytes(dense, 1)).?);
+    const vparams = (try fieldBytes(dense, 2)).?;
+    try testing.expectEqual(@as(?u64, 2), try fieldVarint(vparams, 1));
+    try testing.expect(try fieldBytes(vparams, 7) != null);
+    const sparse = (try fieldBytes((try fieldBytes(params, 10)).?, 1)).?;
+    try testing.expectEqualStrings("s", (try fieldBytes(sparse, 1)).?);
+    try testing.expectEqual(@as(?u64, 1), try fieldVarint((try fieldBytes(sparse, 2)).?, 2));
+    try testing.expectEqual(@as(?u64, 8), try fieldVarint((try fieldBytes(config, 2)).?, 6));
 }
 
 test "e2e: prefetch stages fused by RRF and DBSF, as Qdrant scores them" {
@@ -6530,7 +6594,7 @@ test "e2e: prefetch stages fused by RRF and DBSF, as Qdrant scores them" {
             for (stages) |st| {
                 var norm: [10]@import("../index/index.zig").Candidate = undefined;
                 for (st[0], st[1], 0..) |id, sc, j| norm[j] = .{ .id = @intCast(id), .score = sc };
-                api.dbsfNormaliseForTest(norm[0..st[0].len]);
+                api.search.dbsfNormalise(norm[0..st[0].len]);
                 for (norm[0..st[0].len]) |x| want[x.id] += x.score;
             }
         } else {
@@ -6551,12 +6615,14 @@ test "e2e: prefetch stages fused by RRF and DBSF, as Qdrant scores them" {
             if (std.mem.indexOfScalar(u64, ids[0..got], id) == null) try testing.expect(wv <= scores[got - 1] + 1e-6);
         }
     }
-    // Weights that do not match the stages: Qdrant's INVALID_ARGUMENT.
-    {
+    // Weights that do not match the stages: Qdrant's INVALID_ARGUMENT, for
+    // either fusion (DBSF's used to be read past the ones sent as 1.0).
+    for ([_]bool{ false, true }, [_][]const u8{ "RRF", "DBSF" }) |dbsf, method| {
         var fb: [1 << 12]u8 = undefined;
-        const resp = try c.call("/qdrant.Points/QueryBatch", try buildFusionQuery(&fb, "fu", &q, &qi, &qv, .{ .weights = &.{1.0} }), &out);
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildFusionQuery(&fb, "fu", &q, &qi, &qv, .{ .dbsf = dbsf, .weights = &.{1.0} }), &out);
         try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
-        try testing.expect(std.mem.indexOf(u8, resp.message, "weights") != null);
+        var want: [96]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s} weights length (1) does not match number of prefetches (2)", .{method}), resp.message);
     }
     // The query's filter reaches every stage.
     {

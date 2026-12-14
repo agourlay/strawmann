@@ -67,8 +67,8 @@ from compare_licence import (  # noqa: F401  re-exported: `compare.X` is the cal
     conformance_tier,
     dataset_of,
     dataset_spec_of,
+    engine_comm_of,
     engine_kind,
-    engine_of,
     env_hash_of,
     env_matches,
     env_mismatch,
@@ -105,7 +105,6 @@ from compare_markdown import (  # noqa: F401  re-exported: `compare.X` is the ca
     conformance_block,
     dataset_tests_note,
     detail_rows,
-    display_name,
     engine_display,
     engine_name,
     environment_line,
@@ -180,8 +179,6 @@ def blocks_for(a_label: str, b_label: str,
     if dataset in LANDING_DATASETS or dataset in LANDING_TEXT_DATASETS:
         out[landing_kind(dataset)] = landing_block(a_label, b_label, a, b)
     return out
-
-
 
 
 #: A published report's file name, as `fullrun` copies it into docs/reports/:
@@ -295,7 +292,7 @@ def main(argv: list[str]) -> int:
         recall = r["a_recall"] if r["a_recall"] == r["b_recall"] else \
             f"{r['a_recall']}/{r['b_recall']}"
         print(f"{r['id']:<14} {r['a_qps']:>13} {r['b_qps']:>13} {r['ratio']:>8}"
-              f" {r['a_lat']:>19} {r['b_lat']:>19} {recall:>10}  {r['notes']}")
+              f" {r['a_lat']:>19} {r['b_lat']:>19} {recall:>10}  {' '.join(map(str, r['notes']))}")
 
     print()
     print("units: qps = queries/second. bfb's `rps` counts batch requests and differs")

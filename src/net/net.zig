@@ -11,7 +11,6 @@ pub const hpack = @import("hpack.zig");
 pub const h2 = @import("h2.zig");
 pub const grpc = @import("grpc.zig");
 pub const server = @import("server.zig");
-pub const fuzz = @import("fuzz.zig");
 
 pub const Server = server.Server;
 pub const Config = server.Config;
@@ -27,5 +26,7 @@ test {
     _ = h2;
     _ = grpc;
     _ = server;
-    _ = fuzz;
+    // §8.8's protocol fuzzing: tests only, and the one place `net` reaches
+    // `proto` and `core`, so referenced here rather than exported.
+    _ = @import("fuzz.zig");
 }

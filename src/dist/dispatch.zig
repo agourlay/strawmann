@@ -1,4 +1,11 @@
-//! `dispatch`, cpuid → vtable, selected once at startup.
+//! `dispatch`, a vtable of kernel function pointers, resolved at comptime
+//! from `-Dforce-isa` and clamped to the build's widest tier (`active`).
+//!
+//! The spec's wording below asks for `cpuid` detection at startup. What this
+//! does instead: `cpuid` only reports what the host could run
+//! (`hostMaxTier`, for run metadata), and the table is a comptime constant,
+//! because a build can only execute its own target's widths anyway (see
+//! "An honest limitation").
 //!
 //! §6.6.5 puts this path second, and is explicit about why:
 //!
@@ -252,7 +259,7 @@ fn xgetbv0() u64 {
 /// A distance function over two f32 slices, returning the internal similarity.
 pub const SimilarityFn = *const fn ([]const f32, []const f32) f32;
 
-/// The vtable. Populated once at startup; never branched on inside a loop.
+/// The vtable. Resolved at comptime (`active`); never branched on inside a loop.
 pub const Vtable = struct {
     tier: Tier,
     dot: SimilarityFn,
@@ -332,14 +339,18 @@ pub fn tierFromOption(s: []const u8) ?Tier {
     return null;
 }
 
-/// The process-wide vtable, resolved once from the build option.
+/// The process-wide vtable, resolved once from the build option. A value
+/// `tierFromOption` does not know is a compile error: a mistyped
+/// `-Dforce-isa` used to build the native width without a word.
 ///
 /// Deliberately a `const` initialised at comptime rather than a mutable global
 /// filled in by an `init()` call: there is no window in which it is unset, no
 /// atomic load on the hot path, and no way for a worker thread to observe a
 /// half-populated table.
 pub const active: Vtable = blk: {
-    const t = tierFromOption(build_options.force_isa) orelse compiledMaxTier();
+    const t = tierFromOption(build_options.force_isa) orelse @compileError(
+        "-Dforce-isa=" ++ build_options.force_isa ++ " is not a tier: auto, scalar, sse, sse2, avx2 or avx512",
+    );
     break :blk vtableFor(t);
 };
 

@@ -50,10 +50,9 @@ pub const Filter = struct {
     }
 };
 
-/// The distance callback the index needs. Keeps the graph independent of where
-/// vectors live, so the same code serves the in-memory collection and the
-/// mmap-backed one of §6.4.
-/// How a search scores one candidate.
+/// How a search scores one candidate. A callback keeps the graph independent
+/// of where vectors live, so the same code serves the in-memory collection
+/// and the mmap-backed one of §6.4.
 ///
 /// No query parameter: the query belongs to `ctx`, which is prepared once per
 /// search and holds it in whatever form the comparison needs. It used to be an
@@ -64,6 +63,9 @@ pub const Filter = struct {
 /// the wrong precision.
 pub const ScoreFn = *const fn (ctx: *const anyopaque, node: u32) f32;
 
+/// Touch the first line of a node's stored row (`Scorer.prefetch`).
+pub const PrefetchFn = *const fn (ctx: *const anyopaque, node: u32) void;
+
 /// A prepared query bound to the function that scores with it.
 ///
 /// The engine has two of these and they are not the same state: `core.Probe`
@@ -73,8 +75,6 @@ pub const ScoreFn = *const fn (ctx: *const anyopaque, node: u32) f32;
 /// binding, which every call site was spelling out by hand as a `@ptrCast`
 /// beside a function name that had to match it. `build.Scorer` is the same
 /// idea for the builder; search simply lacked the name.
-pub const PrefetchFn = *const fn (ctx: *const anyopaque, node: u32) void;
-
 pub const Scorer = struct {
     ctx: *const anyopaque,
     call: ScoreFn,
@@ -200,10 +200,15 @@ pub fn Walk(comptime S: type, comptime Visited: type) type {
             var frontier = heap.Frontier.init(frontier_buf);
             const hop = if (comptime S.filtered) filter != null and filter.?.two_hop else false;
 
+            // An entry past the bound is still a way in: a live insert
+            // promotes the entry point before it publishes the count
+            // (`build.insertLive`), so a reader can start on a node its
+            // snapshot leaves to the tail scan. It is expanded, never
+            // admitted, or the tail scan would return it a second time.
             for (entries) |e| {
                 if (!w.vis.testAndSet(e.id)) continue;
                 frontier.push(e);
-                if (admits(filter, e.id)) out.push(e);
+                if (!w.outOfBound(e.id) and admits(filter, e.id)) out.push(e);
             }
 
             while (frontier.pop()) |current| {

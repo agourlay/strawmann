@@ -319,9 +319,17 @@ def grouped_losses(items: list[dict]) -> list[dict]:
     return list(out.values())
 
 
-def _kpi(label: str, values: list[str], sub: str, raw: list[float]) -> dict:
-    """A two-engine tile; `better` is the index of the lower figure, if any."""
-    better = None if min(raw) == max(raw) else raw.index(min(raw))
+def _kpi(label: str, values: list[str], sub: str, raw: list[float],
+         judged: bool = True) -> dict:
+    """A two-engine tile; `better` is the index of the lower figure, if any.
+
+    No winner when the figures print equal ("24 s" against "24 s"), or when
+    `judged` is False: a timing with no noise verdict behind it (the floor is
+    built from search passes, so neither build time nor the open-loop tail
+    has one) is two numbers, not a result.
+    """
+    better = (None if not judged or min(raw) == max(raw) or len(set(values)) == 1
+              else raw.index(min(raw)))
     return {"label": label, "cells": values, "sub": sub, "better": better}
 
 
@@ -358,11 +366,12 @@ def kpis(runs: list[Run], df: pd.DataFrame, summ: dict) -> list[dict]:
             if all(p is not None for p in ps) and not open_loop_mismatch(runs):
                 out.append(_kpi(f'p99 latency at {top["rps_fraction"]:.0%} load',
                                 [_us(p) for p in ps],
-                                f'{top["id"]}, open loop, one offered rate', ps))
+                                f'{top["id"]}, open loop, one offered rate', ps,
+                                judged=False))
     totals, floored = _ingest_totals(runs)
     if all(t is not None for t in totals) and not floored:
         out.append(_kpi("upload and index build", [f"{t:,.0f} s" for t in totals],
-                        " + ".join(INGEST_SUM), totals))
+                        " + ".join(INGEST_SUM), totals, judged=False))
     if not placement_refusal(runs):
         if mem := memory_kpi(runs):
             out.append(mem)

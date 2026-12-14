@@ -405,7 +405,7 @@ def main(argv: list[str]) -> int:
                      default=None, help="how Qdrant's collections are segmented "
                      "(default: $SEGMENT_POLICY)")
     #: `fullrun.py`'s id for one invocation of it, stamped onto `run.json` and
-    #: every row this call measures. See `fullrun.SESSION`.
+    #: every row this call measures. See `run_config.RunConfig.session`.
     run.add_argument("--session", metavar="ID", default=None,
                      help="the driver's id for this invocation, stamped on every row")
     #: Multiplies every search row's `-n`; `--min-duration` re-runs a row that

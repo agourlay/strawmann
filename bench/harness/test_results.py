@@ -1401,6 +1401,19 @@ class ResultsSinkTests(unittest.TestCase):
                              "engine": "qdrant"})
         self.assertEqual(db.execute("SELECT count(*) FROM perf").fetchone()[0], 2)
 
+    def test_a_row_with_no_tier_reached_ingests_as_unlicensed(self):
+        """The differ writes `"tier_reached": null` when T0 fails; the column
+        is NOT NULL, so the row crashed ingest instead of recording a refusal."""
+        res = self.res
+        db = res.connect(":memory:")
+        res.insert_conformance(db, {**self.CONF, "tier_reached": None, "licenses_perf": False})
+        self.assertEqual(db.execute("SELECT tier_reached, licenses_perf FROM conformance").fetchone(),
+                         ("none", 0))
+        with self.assertRaisesRegex(res.RejectedRow, "c1 reached none"):
+            res.insert_perf(db, {"workload": "W0", "engine": "strawmann", "dataset": "sift1m",
+                                 "isa_build": "avx512", "env_hash": "e", "conformance_hash": "c1",
+                                 "qps": 1.0, "strawmann_commit": "abcdef123456-dirty"})
+
     def test_two_qdrant_builds_of_one_version_are_not_the_same_build(self):
         """0beaf512a, e5fa1f3ce and b4ebd966f all report `1.20.1-dev`, and a
         conformance row named Qdrant by that string alone, so one build's

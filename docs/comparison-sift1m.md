@@ -582,8 +582,8 @@ currently in both states, and say so.
 | W10-ef128 | recall control, ef=128 (latency only) | 23,722 | 10,253 | 2.31x | 336 µs / 414 µs | 713 µs / 1.45 ms | 0.9876 |  |
 | W10-ef256 | recall control, ef=256 (latency only) | 13,644 | 6,468 | 2.11x | 590 µs / 771 µs | 1.11 ms / 2.22 ms | 0.9961 / 0.9970 |  |
 | W10-ef512 | recall control, ef=512 (latency only) | 7,219 | 3,887 | 1.86x | 1.11 ms / 1.55 ms | 1.90 ms / 3.67 ms | 0.9981 / 0.9994 |  |
-| W12-sel1 | filtered search, one keyword (~1% of bench12) | 37,554 | 17,556 | 2.14x | 1.66 ms / 2.50 ms | 3.33 ms / 8.87 ms | 1.0000 | strawmANN: -n 100000 (2x the table's 50000) |
-| W12-sel10 | filtered search, any of 10 keywords (~10% of bench12) | 5,082 | 2,017 | 2.52x | 12.37 ms / 13.84 ms | 31.19 ms / 46.40 ms | 1.0000 |  |
+| W12-sel1 | filtered search, one keyword (~1% of the collection) | 37,554 | 17,556 | 2.14x | 1.66 ms / 2.50 ms | 3.33 ms / 8.87 ms | 1.0000 | strawmANN: -n 100000 (2x the table's 50000) |
+| W12-sel10 | filtered search, any of 10 keywords (~10% of the collection) | 5,082 | 2,017 | 2.52x | 12.37 ms / 13.84 ms | 31.19 ms / 46.40 ms | 1.0000 |  |
 | W12-sel1-ef32 | filtered recall control, one keyword, ef=32 (latency only) | 37,936 | 19,735 | 1.92x | 1.65 ms / 1.85 ms | 3.05 ms / 6.62 ms | 1.0000 | strawmANN: -n 100000 (2x the table's 50000) |
 | W12-sel1-ef64 | filtered recall control, one keyword, ef=64 (latency only) | 38,049 | 19,679 | 1.93x | 1.66 ms / 1.84 ms | 3.07 ms / 6.62 ms | 1.0000 | strawmANN: -n 100000 (2x the table's 50000) |
 | W12-sel1-ef128 | filtered recall control, one keyword, ef=128 (latency only) | 38,035 | 19,638 | 1.94x | 1.66 ms / 1.85 ms | 3.06 ms / 6.67 ms | 1.0000 | strawmANN: -n 100000 (2x the table's 50000) |
@@ -595,12 +595,12 @@ currently in both states, and say so.
 | W12-sel10-ef256 | filtered recall control, any of 10 keywords, ef=256 (latency only) | 5,081 | 1,801 | 2.82x | 12.39 ms / 13.86 ms | 34.96 ms / 44.90 ms | 1.0000 |  |
 | W12-sel10-ef512 | filtered recall control, any of 10 keywords, ef=512 (latency only) | 5,072 | 1,535 | 3.30x | 12.41 ms / 13.87 ms | 40.70 ms / 56.06 ms | 1.0000 |  |
 | W13 | scroll / pagination | 56,825 | 51,070 | 1.11x | 126 µs / 204 µs | 145 µs / 287 µs | - | -n 200000 (4x the table's 50000); strawmANN: 0.12 ms of the client's 0.13 ms p50 is not server time (12x), so 92% of this row is the load generator and the socket; Qdrant: 0.12 ms of the client's 0.14 ms p50 is not server time (5x), so 81% of this row is the load generator and the socket; 1.11x is 3.44x less work per query x 0.32x cores busy during the row (1.44 against 4.50) x 1.00x clock x 1.01x counted on-CPU share: the middle term is occupancy, not search speed |
-| W11-steady | mixed read/write below the rebuild threshold: search bench2 while 50,000 synthetic points append | 21,265 | 4,426 | - | 338 µs / 1.95 ms | 1.49 ms / 7.65 ms | - | strawmANN: qps over the 25.0 s of the append the search saw (21,787 over the whole search); append 2,000 points/s; Qdrant: qps over the 25.0 s of the append the search saw (4,452 over the whole search); append 2,000 points/s; search-during-write; no recall join |
-| W11 | mixed read/write: search bench2 while 200,000 synthetic points append (runs last) | 18,198 | 1,946 | - | 340 µs / 2.00 ms | 3.04 ms / 17.93 ms | - | strawmANN: qps over the 60.6 s of the append the search saw (19,340 over the whole search); append 3,300 points/s; Qdrant: qps over the 60.6 s of the append the search saw (1,918 over the whole search); append 3,300 points/s; search-during-write; no recall join |
+| W11-steady | mixed read/write below the rebuild threshold: search the collection while 50,000 synthetic points append | 21,265 | 4,426 | - | 338 µs / 1.95 ms | 1.49 ms / 7.65 ms | - | strawmANN: qps over the 25.0 s of the append the search saw (21,787 over the whole search); append 2,000 points/s; Qdrant: qps over the 25.0 s of the append the search saw (4,452 over the whole search); append 2,000 points/s; search-during-write; no recall join |
+| W11 | mixed read/write: search the collection while 200,000 synthetic points append (runs last) | 18,198 | 1,946 | - | 340 µs / 2.00 ms | 3.04 ms / 17.93 ms | - | strawmANN: qps over the 60.6 s of the append the search saw (19,340 over the whole search); append 3,300 points/s; Qdrant: qps over the 60.6 s of the append the search saw (1,918 over the whole search); append 3,300 points/s; search-during-write; no recall join |
 
 **Storage and I/O.** Queries per second is half the comparison: the two engines hold and write very different amounts for the same collection, and only this table shows what that buys and costs.
 
-| | sm-sift-perf-1201 | qd-sift-perf-1201 |
+| | strawmANN | Qdrant |
 |---|--:|--:|
 | storage on disk | 3.1 GiB | 2.8 GiB |
 | peak RSS | 5.2 GiB | 5.5 GiB |
@@ -630,7 +630,7 @@ qps is wall-clock: queries / bfb's `duration_secs`, not bfb's `Median qps` (kept
 
 Reached **T4 quantization fidelity**; licenses performance and comparative claims. Conformance hash `36973cfae1573f69`.
 
-**sm-sift-perf-1201**: §7.1 gate pass, peak system load 31% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-12-01. **qd-sift-perf-1201**: §7.1 gate pass, peak system load 44% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-12-01.
+**strawmANN**: §7.1 gate pass, peak system load 31% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-12-01. **Qdrant**: §7.1 gate pass, peak system load 44% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-12-01.
 <!-- END compare-full -->
 
 The `ratio` column reads `offered` on the open-loop W4 arms rather than a

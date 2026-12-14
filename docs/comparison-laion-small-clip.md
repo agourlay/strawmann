@@ -32,8 +32,8 @@ The table below is generated from the last full run that measured this dataset. 
 | W10-ef128 | recall control, ef=128 (latency only) | 11,189 | 8,374 | 1.34x | 710 µs / 1.06 ms | 878 µs / 1.75 ms | 0.9936 / 0.9907 | 1.34x is 1.07x less work per query x 1.22x cores busy during the row (7.02 against 5.76) x 1.00x clock x 1.03x counted on-CPU share: the middle term is occupancy, not search speed |
 | W10-ef256 | recall control, ef=256 (latency only) | 6,421 | 5,396 | 1.19x | 1.24 ms / 1.88 ms | 1.37 ms / 2.72 ms | 0.9975 / 0.9960 |  |
 | W10-ef512 | recall control, ef=512 (latency only) | 3,605 | 3,346 | 1.08x | 2.21 ms / 3.36 ms | 2.26 ms / 4.23 ms | 0.9988 / 0.9979 |  |
-| W12-sel1 | filtered search, one keyword (~1% of bench12) | 17,894 | 14,946 | 1.20x | 3.48 ms / 4.45 ms | 3.90 ms / 10.49 ms | 1.0000 |  |
-| W12-sel10 | filtered search, any of 10 keywords (~10% of bench12) | 4,776 | 2,926 | 1.63x | 13.38 ms / 14.34 ms | 21.30 ms / 37.47 ms | 0.9976 / 0.9941 |  |
+| W12-sel1 | filtered search, one keyword (~1% of the collection) | 17,894 | 14,946 | 1.20x | 3.48 ms / 4.45 ms | 3.90 ms / 10.49 ms | 1.0000 |  |
+| W12-sel10 | filtered search, any of 10 keywords (~10% of the collection) | 4,776 | 2,926 | 1.63x | 13.38 ms / 14.34 ms | 21.30 ms / 37.47 ms | 0.9976 / 0.9941 |  |
 | W12-sel1-ef32 | filtered recall control, one keyword, ef=32 (latency only) | 17,955 | 16,562 | 1.08x | 3.53 ms / 3.78 ms | 3.66 ms / 7.55 ms | 1.0000 |  |
 | W12-sel1-ef64 | filtered recall control, one keyword, ef=64 (latency only) | 17,920 | 16,579 | 1.08x | 3.54 ms / 3.81 ms | 3.67 ms / 7.64 ms | 1.0000 |  |
 | W12-sel1-ef128 | filtered recall control, one keyword, ef=128 (latency only) | 17,928 | 16,526 | 1.08x | 3.54 ms / 3.79 ms | 3.67 ms / 7.63 ms | 1.0000 |  |
@@ -50,14 +50,14 @@ The table below is generated from the last full run that measured this dataset. 
 | W16-ef256 | filtered search under each test's own condition, ef=256 | 3,388 | 4,035 | 0.84x | 18.40 ms / 29.45 ms | 15.80 ms / 18.80 ms | 0.9984 / 0.9991 | queries and their conditions: the dataset's own tests.jsonl |
 | W16-ef512 | filtered search under each test's own condition, ef=512 | 2,361 | 2,480 | parity | 26.52 ms / 35.74 ms | 25.82 ms / 29.74 ms | 0.9993 / 0.9997 | queries and their conditions: the dataset's own tests.jsonl; within the ±8.4% band this dataset's noise floor puts on W16-ef512: no measured difference, not a small one |
 | W13 | scroll / pagination | 56,763 | 50,893 | 1.12x | 127 µs / 206 µs | 146 µs / 282 µs | - | -n 200000 (4x the table's 50000); strawmANN: 0.12 ms of the client's 0.13 ms p50 is not server time (12x), so 92% of this row is the load generator and the socket; Qdrant: 0.12 ms of the client's 0.15 ms p50 is not server time (5x), so 81% of this row is the load generator and the socket; 1.12x is 3.40x less work per query x 0.32x cores busy during the row (1.44 against 4.45) x 1.00x clock x 1.01x counted on-CPU share: the middle term is occupancy, not search speed |
-| W11-steady | mixed read/write below the rebuild threshold: search bench2 while 5,000 synthetic points append | 10,755 | 7,538 | - | 724 µs / 1.24 ms | 933 µs / 2.18 ms | - | strawmANN: qps over the 25.0 s of the append the search saw (10,796 over the whole search); append 200 points/s; Qdrant: qps over the 25.0 s of the append the search saw (7,620 over the whole search); append 200 points/s; search-during-write; no recall join |
-| W11 | mixed read/write: search bench2 while 20,000 synthetic points append (runs last) | 10,157 | 7,128 | - | 759 µs / 1.98 ms | 958 µs / 2.43 ms | - | strawmANN: qps over the 66.7 s of the append the search saw (10,194 over the whole search); append 300 points/s; Qdrant: qps over the 66.7 s of the append the search saw (7,288 over the whole search); append 300 points/s; search-during-write; no recall join |
+| W11-steady | mixed read/write below the rebuild threshold: search the collection while 5,000 synthetic points append | 10,755 | 7,538 | - | 724 µs / 1.24 ms | 933 µs / 2.18 ms | - | strawmANN: qps over the 25.0 s of the append the search saw (10,796 over the whole search); append 200 points/s; Qdrant: qps over the 25.0 s of the append the search saw (7,620 over the whole search); append 200 points/s; search-during-write; no recall join |
+| W11 | mixed read/write: search the collection while 20,000 synthetic points append (runs last) | 10,157 | 7,128 | - | 759 µs / 1.98 ms | 958 µs / 2.43 ms | - | strawmANN: qps over the 66.7 s of the append the search saw (10,194 over the whole search); append 300 points/s; Qdrant: qps over the 66.7 s of the append the search saw (7,288 over the whole search); append 300 points/s; search-during-write; no recall join |
 
 **W16, the dataset's own filters.** Each query of the corpus's `tests.jsonl` is sent with the condition it ships, and recall@10 is scored against the neighbours shipped under that condition (`recall.<dataset>.bench16.tests.json`, which records how many tests carry one); bfb's own precision is on each row as `bfb_precision`, a check rather than the recall. W12 filters bfb's synthetic keywords instead. h-and-m's run on a bfb pin that sends its match strings as keyword matches (qdrant/bfb#193); before it, a value with whitespace went out as a full-text match.
 
 **Storage and I/O.** Queries per second is half the comparison: the two engines hold and write very different amounts for the same collection, and only this table shows what that buys and costs.
 
-| | sm-laion-perf-1130 | qd-laion-perf-1130 |
+| | strawmANN | Qdrant |
 |---|--:|--:|
 | storage on disk | 1.2 GiB | 1.3 GiB |
 | peak RSS | 1.5 GiB | 3.0 GiB |
@@ -87,5 +87,5 @@ qps is wall-clock: queries / bfb's `duration_secs`, not bfb's `Median qps` (kept
 
 Reached **T4 quantization fidelity**; licenses performance and comparative claims. Conformance hash `0ebe8b42e3c3b1ab`.
 
-**sm-laion-perf-1130**: §7.1 gate pass, peak system load 30% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-12-01. **qd-laion-perf-1130**: §7.1 gate pass, peak system load 48% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-12-01.
+**strawmANN**: §7.1 gate pass, peak system load 30% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-12-01. **Qdrant**: §7.1 gate pass, peak system load 48% per core (the one-minute load average over every core; all processes, this engine included), measured 2026-12-01.
 <!-- END compare-full -->

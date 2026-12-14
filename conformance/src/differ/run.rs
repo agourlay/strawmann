@@ -188,7 +188,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // `docs/tolerance.md` when there is one for this (metric, dim); else the
     // floor from the expected summation error, and the run says so rather
     // than a round number being invented.
-    let (eps, eps_source) = differ::tolerance::resolve_epsilon(m, base.dim, epsilon_override);
+    let (eps, eps_source) = crate::score::tolerance::resolve_epsilon(m, base.dim, epsilon_override);
     eprintln!("{}", eps_source.line(&eps));
     // §4.3's tie clause judged on the oracle's own fp64 score for each
     // returned point (T3 and T4 go through `relevance::evaluate`).
@@ -218,13 +218,14 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
 
     if max_tier >= MaxTier::T3 {
         // --- T3: ANN statistical equivalence ---
+        let first_ef = differ::T3_EF_LADDER[0];
         let ours_ann = query_first(
             &engines[0],
             collection,
             &queries,
             queries.n,
             limit,
-            SearchOpts::ann(128),
+            SearchOpts::ann(first_ef),
         )
         .await?;
         let theirs_ann = query_first(
@@ -233,16 +234,16 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
             &queries,
             queries.n,
             limit,
-            SearchOpts::ann(128),
+            SearchOpts::ann(first_ef),
         )
         .await?;
-        // Matched recall, not equal ef (§8.5): start at the shared 128, then
-        // raise the less accurate engine (`differ::t3_next`).
+        // Matched recall, not equal ef (§8.5): start at the ladder's shared
+        // first rung, then raise the less accurate engine (`differ::t3_next`).
         let eval =
             |r: &[relevance::Returned]| relevance::evaluate(&gt, r, &eps, limit, Some(&rescorer));
         let mut steps = vec![differ::T3Step {
-            ef_ours: differ::T3_EF_LADDER[0],
-            ef_theirs: differ::T3_EF_LADDER[0],
+            ef_ours: first_ef,
+            ef_theirs: first_ef,
             ours: eval(&ours_ann),
             theirs: eval(&theirs_ann),
         }];

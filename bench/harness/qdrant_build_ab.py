@@ -64,11 +64,12 @@ def run_sessions(args, out: Path, arms: dict[str, Path], rows: list[dict]) -> in
         fullrun.say(f"{arm} rep {rep}")
         results = out / f"{arm}-r{rep}"
         results.mkdir(parents=True, exist_ok=True)
-        engine = fullrun.qdrant_engine(args.server_cpus, arms[arm])
+        engine = fullrun.qdrant_engine(args.server_cpus, arms[arm],
+                                       str(workloads.SEGMENT_POLICY))
 
         def body(arm=arm, rep=rep):
             for wid in args.rows:
-                fullrun.settle(f"{arm} rep {rep} {wid}")
+                fullrun.settle(f"{arm} rep {rep} {wid}", args.settle_timeout)
                 rows.append(commit_ab.measure(table[wid], uri, out, arm, rep))
 
         if ab_common.session(engine, table[args.upload], uri, results, body):
@@ -88,14 +89,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--upload", default="W2",
                     help="the upload row each session starts with (W12-upload for W12)")
     ap.add_argument("--tag", default=f"qdrant-ab-{time.strftime('%m%d')}")
-    ap.add_argument("--settle-timeout", type=float, default=None, metavar="S",
+    ap.add_argument("--settle-timeout", type=float, default=gate.SETTLE_TIMEOUT_S, metavar="S",
                     help="cap each pre-row settle; search-only rows leave no engine work "
                          "behind, and the load average only lags the CPU")
     args = ap.parse_args(argv[1:])
-    if args.settle_timeout is not None:
-        # On `gate`, which `settle` reads it from: `fullrun` re-exports the
-        # function, not the setting.
-        gate.SETTLE_TIMEOUT_S = args.settle_timeout
 
     arms = parse_arms(args.arm)
     if unnamed := unrecognised_engines(arms):

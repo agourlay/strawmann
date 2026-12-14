@@ -10,8 +10,7 @@ const Graph = hnsw.Graph;
 const Candidate = heap.Candidate;
 const empty_neighbour = hnsw.empty_neighbour;
 
-/// What the builder needs to know about the vectors, without owning them.
-/// How the builder compares points.
+/// How the builder compares points, without owning the vectors.
 ///
 /// One hook, because the builder only ever asks one question. It used to take
 /// three: `vector(node)` handed out a node's stored vector so it could be
@@ -142,9 +141,11 @@ pub fn layoutUpperLevels(g: *Graph, from: usize, count: usize) error{CsrOverflow
 ///     mutated see only valid ids").
 ///   * a node is in exactly one of the two regions a query answers from. The
 ///     count is published *after* the node is fully linked, and the traversal
-///     is bounded by the reader's own snapshot (`collection.Bounded`), so a
+///     is bounded by the reader's own snapshot (`hnsw.Index.bound`), so a
 ///     node is either traversed or scanned in the tail, never both and never
-///     neither.
+///     neither. The entry point is promoted before the count, so a reader
+///     can start on a node past its snapshot; the walk expands it and never
+///     admits it (`Walk.searchLayer`).
 ///   * there is room. The graph is allocated at the collection's capacity
 ///     rather than at the built count, and the CSR cursor carries forward, so
 ///     `layoutUpperLevels` extends by one node without a second pass.
@@ -337,7 +338,7 @@ pub const Builder = struct {
             // `mutuallyConnectNewElement`: `getNeighborsByHeuristic2(top, M_)`
             // with `Mcurmax = maxM0_`). Selecting `m0` here doubled the number
             // of back-links every insertion forces, and each back-link into a
-            // full list evicts somebody — so twice the eviction pressure on
+            // full list evicts somebody, so twice the eviction pressure on
             // exactly the nodes whose last in-edge was at stake.
             const m_select = g.params.m;
 

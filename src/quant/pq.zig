@@ -51,10 +51,7 @@ pub fn subquantizerCount(dim: usize, ratio: usize) usize {
 ///
 /// PQ needs equal subvectors, so when `subquantizerCount` does not divide
 /// `dim` the store falls back to the largest `m` that does (`dim = 100` at
-/// x64 asks for 6 and builds 5). This is the single definition of that rule:
-/// `Mode.bytesPerVector` used to report the requested `m` while the store
-/// applied the decrement privately, so a results row could quote a working set
-/// the build never produced.
+/// x64 asks for 6 and builds 5). This is the single definition of that rule.
 pub fn effectiveSubquantizerCount(dim: usize, ratio: usize) usize {
     var m = subquantizerCount(dim, ratio);
     while (m > 1 and dim % m != 0) m -= 1;

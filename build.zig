@@ -205,7 +205,7 @@ pub fn build(b: *std.Build) void {
     const force_isa = b.option(
         []const u8,
         "force-isa",
-        "Select the dispatch vtable the micro-benchmarks and --probe use (scalar|sse2|avx2|avx512) instead of cpuid detection; the query path scores through the kernels compiled for -Dcpu and is not affected",
+        "Select the dispatch vtable the micro-benchmarks and --probe use (auto|scalar|sse2|avx2|avx512, a typo is a compile error) instead of the build's widest; the query path scores through the kernels compiled for -Dcpu and is not affected",
     ) orelse "auto";
 
     // Name of the ISA build arm, recorded in every result row per §7.1 so a
@@ -383,6 +383,9 @@ pub fn build(b: *std.Build) void {
     // ---------------------------------------------------------------------
     const isa_step = b.step("bench-isa", "Build the forced-ISA benchmark matrix (§7.5)");
     const isa_list_step = b.step("isa-list", "List the ISA build arms and what they isolate");
+    // The probes alone, for `dump_asm.py --check`: the gate diffs `docs/asm/`
+    // without building eight servers and eight bench drivers.
+    const asm_probe_step = b.step("asm-probes", "Build only the per-arm disassembly probes (§6.6.3)");
 
     for (isa_matrix) |isa| {
         var q: std.Target.Query = .{
@@ -476,6 +479,7 @@ pub fn build(b: *std.Build) void {
         isa_step.dependOn(&install_bench.step);
         isa_step.dependOn(&install_server.step);
         isa_step.dependOn(&install_asm.step);
+        asm_probe_step.dependOn(&install_asm.step);
 
         const echo = b.addSystemCommand(&.{ "printf", "  %-16s %s\n", isa.name, isa.doc });
         isa_list_step.dependOn(&echo.step);
@@ -488,6 +492,6 @@ pub fn build(b: *std.Build) void {
     // ---------------------------------------------------------------------
     const asm_step = b.step("asm", "Regenerate docs/asm/ disassembly of the hot loops");
     const asm_cmd = b.addSystemCommand(&.{"bench/isa/dump_asm.py"});
-    asm_cmd.step.dependOn(isa_step);
+    asm_cmd.step.dependOn(asm_probe_step);
     asm_step.dependOn(&asm_cmd.step);
 }
