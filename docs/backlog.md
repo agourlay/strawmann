@@ -281,8 +281,8 @@ Ranked by what a wrong or missing number costs.
   same to strings and doubles under `except: [ints]`. The group-by driver's
   collect rounds skip full groups with exactly such an `except`, hence the
   groups differences. Known upstream: #9068 (keyword, closed as not
-  planned: one value type per indexed field) and #11750 (integer, open, no
-  REST reproduction yet). strawmANN keeps the unindexed answer.
+  planned: one value type per indexed field) and #11750 (integer, open; a
+  REST reproduction of both, and the group-by effect, commented 2026-12-14). strawmANN keeps the unindexed answer.
 - **Run W26 (sample) on a night.** Built 2026-12-13 (decisions.md, "Random
   samples, as Qdrant answers them"): `FEATURES=sample` on any corpus. A
   20k smoke at 64 in flight had strawmANN ahead unfiltered and level on
