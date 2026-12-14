@@ -273,11 +273,16 @@ Ranked by what a wrong or missing number costs.
 - **The scan gate test is flaky.** `the scan gate admits in ticket order
   and never more than its cap at once` (core/collection.zig) fails about
   one run in seven on main (6 of 40 at 4c1fb44), `out_of_order` 1.
-- **Qdrant: a keyword index on a mixed key changes group results.** Found
-  2026-12-13 by the groups parity check: grouping by a key holding strings
-  and integers, with a keyword index on it, skips nearer points of integer
-  groups that the unindexed collection returns. Reduce to a reproduction
-  and report it.
+- **Qdrant: an index on a mixed key changes `except` results, and so groups.**
+  Found 2026-12-13 by the groups parity check, reduced 2026-12-14: with a
+  keyword index on a key, `match: { except: [strings] }` drops every point
+  whose value there is not a string (an integer, a double, the integer of
+  `[1, "a"]`), which the unindexed check admits; an integer index does the
+  same to strings and doubles under `except: [ints]`. The group-by driver's
+  collect rounds skip full groups with exactly such an `except`, hence the
+  groups differences. Known upstream: #9068 (keyword, closed as not
+  planned: one value type per indexed field) and #11750 (integer, open, no
+  REST reproduction yet). strawmANN keeps the unindexed answer.
 - **Run W26 (sample) on a night.** Built 2026-12-13 (decisions.md, "Random
   samples, as Qdrant answers them"): `FEATURES=sample` on any corpus. A
   20k smoke at 64 in flight had strawmANN ahead unfiltered and level on
