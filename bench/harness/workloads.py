@@ -2519,7 +2519,7 @@ def deletes_table() -> list[Workload]:
 #: Refused by name rather than run into bfb's usage error.
 BFB_LACKS: dict[str, str] = {
     "groups": "a search config's group_by (qdrant/bfb#199)",
-    "order": "a scroll config's order_by (bfb branch feat/scroll-order-by, 34fd4cd)",
+    "order": "a scroll config's order_by (qdrant/bfb#201)",
 }
 
 

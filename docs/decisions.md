@@ -3264,8 +3264,8 @@ The third of the three features of 2026-12-13.
 - **The harness.** `FEATURES=order` adds W28: points with an integer `price`
   of a million values and a `color` of ten, then Scroll pages of 10 by price
   ascending and, among one color, descending, both saturating. bfb sends
-  `order_by` from a scroll config through its branch `feat/scroll-order-by`
-  (34fd4cd, on qdrant/bfb#199), so the rows are refused by name
+  `order_by` from a scroll config through qdrant/bfb#201
+  (34fd4cd, stacked on #199), so the rows are refused by name
   (`BFB_LACKS`) until that lands and the pin moves. A 20k smoke had
   strawmANN level with Qdrant (1.0x to 1.06x).
 - **Not done.** An integer index created with `range: false` still serves
