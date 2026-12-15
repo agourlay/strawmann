@@ -154,6 +154,7 @@ from cli import (  # noqa: E402, F401  re-exported
     foreign_dataset,
     harness_stamp,
     main,
+    not_run_row,
     write_report,
 )
 from commands import (  # noqa: E402, F401  re-exported

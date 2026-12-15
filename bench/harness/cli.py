@@ -56,6 +56,7 @@ import paths
 import procstat
 import provenance
 from bfb_output import WAIT_INDEX_FLOOR_S, latency_of, wall_qps_of
+from identity import stamp_hash
 from row_schema import Gate, Result, Status
 from workload_types import Placement, RpsSource, SegmentPolicy
 
@@ -115,6 +116,20 @@ def foreign_dataset(results: Path, dataset: str) -> str | None:
             f"merges in place, so the two corpora would be indistinguishable "
             f"afterwards. Use another label (--strawmann-label/--qdrant-label, "
             f"e.g. {results.name}-{dataset}) or delete the directory.")
+
+
+def not_run_row(row_id: str, why: str, stamp: dict) -> Result:
+    """The row a declined upstream leaves: not measured, but by this run.
+
+    Stamped with the session and harness hash like a measured row, or
+    `compare` reads it as left over from an earlier run and refuses the whole
+    label as STALE (W20 and W20-sat on 1214, after strawmANN declined the
+    multivector upload).
+    """
+    return Result(id=row_id, status=Status.not_applicable, seconds=0,
+                  load_start=0, load_end=0, foreign="", detail=why,
+                  when=provenance.now_iso(), session=CTX.SESSION,
+                  harness_hash=stamp_hash(stamp))
 
 
 def harness_stamp() -> dict:
@@ -717,9 +732,7 @@ def main(argv: list[str]) -> int:
         w = with_placement(table_row, memory_vectors)
         if (why := declined_upstream(w, declined)) is not None:
             print(f"\n=== {w.id} ===\n    n/a, not run: {why}")
-            out.append(Result(id=w.id, status=Status.not_applicable, seconds=0,
-                              load_start=0, load_end=0, foreign="", detail=why,
-                              when=provenance.now_iso()))
+            out.append(not_run_row(w.id, why, stamp))
             continue
         rate, sat = None, None
         if w.rps_fraction is not None:

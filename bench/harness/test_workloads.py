@@ -5893,6 +5893,21 @@ class FeatureTableTests(unittest.TestCase):
         self.assertIsNone(w.declined_upstream(rows["W22"], declined))
         self.assertIsNone(w.declined_upstream(rows["W20-upload"], declined))
 
+    def test_a_not_run_row_carries_this_run_s_session_and_stamp(self):
+        """1214: W20 and W20-sat had no session and no harness hash, so
+        `compare` read them as rows of an earlier run and the label went STALE."""
+        w = self.w
+        stamp = w.harness_stamp()
+        old, w.CTX.SESSION = w.CTX.SESSION, "night-1214"
+        try:
+            row = w.not_run_row("W20", "W20-upload was declined: x", stamp)
+        finally:
+            w.CTX.SESSION = old
+        self.assertEqual(row.status, w.Status.not_applicable)
+        self.assertEqual(row.session, "night-1214")
+        self.assertEqual(row.harness_hash, w.stamp_hash(stamp))
+        self.assertEqual(row.detail, "W20-upload was declined: x")
+
     def test_unset_no_row_and_no_stamp_moves(self):
         self.assertEqual(self.w.FEATURES, ())
         self.assertFalse([r.id for r in self.w.table() if r.feature is not None])
