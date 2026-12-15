@@ -94,6 +94,30 @@ def family(dataset: str, features_only: bool = False) -> str:
     return fam.removesuffix("-perf") + "-feat" if features_only else fam
 
 
+def rps_reference_line(dataset: str, features_only: bool, override: str | None,
+                       pair: tuple[str, str] | None) -> str:
+    """night.log's line on the reference the open-loop arms will use.
+
+    The feature tables have no open-loop row, like a text corpus's: 1214's
+    features nights logged "no previous sift-perf pair", a refusal that could
+    not happen, in the wrong family.
+    """
+    if override == "none":
+        return ("rps reference: none, from $RPS_REFERENCE: each engine is offered a "
+                "fraction of its own saturation, and the report refuses the "
+                "cross-engine latency read")
+    if override:
+        return f"rps reference: {override} q/s, from $RPS_REFERENCE"
+    if paths.is_text(dataset):
+        return f"rps reference: none needed, {dataset}'s table has no open-loop row"
+    if features_only:
+        return "rps reference: none needed, the feature tables have no open-loop row"
+    if pair:
+        return f"rps reference: `auto`, from {' / '.join(pair)}"
+    return (f"rps reference: no previous {family(dataset)} pair, so each engine uses "
+            f"its own saturation (the report refuses the cross-engine latency read)")
+
+
 def labels(date: str, dataset: str, features_only: bool = False) -> tuple[str, str]:
     """This night's two labels, `sm-<family>-MMDD` and `qd-<family>-MMDD`."""
     tag = date[5:7] + date[8:10]
@@ -410,17 +434,7 @@ def main(argv: list[str], root: Path = ROOT) -> int:
     # regime: 0925's W4 was Qdrant's development profile, 4 search threads,
     # and "90% of saturation" off it is ~72% of a production Qdrant.
     rps_override = os.environ.get("RPS_REFERENCE")
-    if rps_override == "none":
-        log("rps reference: none, from $RPS_REFERENCE: each engine is offered a fraction "
-            "of its own saturation, and the report refuses the cross-engine latency read")
-    elif rps_override:
-        log(f"rps reference: {rps_override} q/s, from $RPS_REFERENCE")
-    elif paths.is_text(args.dataset):
-        log(f"rps reference: none needed, {args.dataset}'s table has no open-loop row")
-    else:
-        log(f"rps reference: `auto`, from {' / '.join(pair)}" if pair else
-            f"rps reference: no previous {family(args.dataset)} pair, so each engine uses "
-            f"its own saturation (the report refuses the cross-engine latency read)")
+    log(rps_reference_line(args.dataset, args.features_only, rps_override, pair))
 
     # Sessions of the CLI are ambient load the gate sees (findings 44). Named,
     # not killed: they are the user's.

@@ -2184,6 +2184,23 @@ class FullrunRowInvocationTests(FullrunCase):
                 f.startup_rps_reference("auto", labels, text)
         self.assertEqual(f.startup_rps_reference("3230", labels, text), 3230.0)
 
+    def test_a_features_only_run_needs_no_reference(self):
+        """1214: both features nights warned that `auto` had nothing to read,
+        though no feature table has an open-loop row to pin."""
+        f = self.f
+        with fullrun_patch(previous_pair=lambda labels: None), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            cfg = f.RunConfig(features_only=True)
+            self.assertIsNone(f.startup_rps_reference(
+                None, ["sm-sift-feat-1214", "qd-sift-feat-1214"], cfg))
+        self.assertEqual(err.getvalue(), "")
+        import nightrun
+        line = nightrun.rps_reference_line("sift1m", True, None, None)
+        self.assertIn("none needed", line)
+        self.assertNotIn("sift-perf", line)
+        self.assertIn("no previous sift-perf pair",
+                      nightrun.rps_reference_line("sift1m", False, None, None))
+
     def test_auto_on_a_fresh_pair_reads_the_previous_one(self):
         """A night's labels are new, so `auto` had nothing to read and the
         open-loop arms each used their own engine's saturation."""

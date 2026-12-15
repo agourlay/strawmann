@@ -29,9 +29,10 @@ def startup_rps_reference(arg: str | None, labels: list[str],
     `auto`, except on a text corpus: its table is W15 alone, closed loop, so
     there is no arm to pin and nothing to read. Every BM25 night printed
     `--rps-reference auto ... has nothing to read` and a refusal its report
-    never made. Raises `ValueError` only for a reference asked for by name.
+    never made. A `--features-only` run is the same: no feature table has an
+    open-loop row. Raises `ValueError` only for a reference asked for by name.
     """
-    if arg is None and paths.is_text(cfg.dataset):
+    if arg is None and (paths.is_text(cfg.dataset) or cfg.features_only):
         return None
     reference = arg if arg is not None else "auto"
     try:
