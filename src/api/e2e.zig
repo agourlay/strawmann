@@ -6681,6 +6681,12 @@ fn buildMultiQuery(buf: []u8, name: []const u8, subs: []const []const f32) ![]co
 }
 
 fn buildCreateMulti(buf: []u8, name: []const u8, dim: u64, distance: u64) ![]const u8 {
+    return buildCreateMultiAt(buf, name, dim, distance, null);
+}
+
+/// `buildCreateMulti` with `memory` (Qdrant's `Memory`: 1 Cold, 2 Cached,
+/// 3 Pinned) when given.
+fn buildCreateMultiAt(buf: []u8, name: []const u8, dim: u64, distance: u64, memory: ?u64) ![]const u8 {
     var w = wire.Writer.init(buf);
     try w.writeStringField(1, name);
     const vc = try w.beginNested(10, 2);
@@ -6689,6 +6695,7 @@ fn buildCreateMulti(buf: []u8, name: []const u8, dim: u64, distance: u64) ![]con
     try w.writeVarintField(2, distance);
     const mc = try w.beginNested(7, 2); // multivector_config, comparator MaxSim = 0
     try w.endNested(mc);
+    if (memory) |m| try w.writeVarintField(8, m);
     try w.endNested(vp);
     try w.endNested(vc);
     return w.written();
@@ -6750,6 +6757,48 @@ test "e2e: multivectors scored by MaxSim, a dense query as a set of one, with Qd
     }
     for ([_]u64{ 2, 4 }) |distance| { // euclid, manhattan
         const resp = try c.call("/qdrant.Collections/Create", try buildCreateMulti(&req_buf, "mv_far", 2, distance), &out);
+        try testing.expectEqual(grpc.Status.unimplemented, resp.status);
+    }
+}
+
+test "e2e: a cached multivector collection maps its arena and scores by MaxSim; cold is refused" {
+    // W20 asks both engines for Qdrant's default, Cached; refusing it left
+    // the row with no strawmANN number on 1214.
+    var tmp = try TmpDir.make("mv-cached");
+    defer tmp.deinit();
+    var h = try Harness.startWithDataDir(testing.allocator, tmp.slice());
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+    {
+        const resp = try c.call("/qdrant.Collections/Create", try buildCreateMultiAt(&req_buf, "mv", 2, 3, 2), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    const coll = h.engine.find("mv").?;
+    try testing.expectEqual(core.storage.Placement.cached, coll.space.placement);
+    try testing.expect(coll.space.region != null);
+    const pts = [_]struct { u64, []const []const f32 }{
+        .{ 1, &.{ &.{ 1, 0 }, &.{ 0, 1 } } },
+        .{ 2, &.{ &.{ 2, 0 }, &.{ 0, 0.5 } } },
+        .{ 3, &.{ &.{ 0, 3 }, &.{ 0.5, 0.5 }, &.{ 0, 0 } } },
+    };
+    for (pts) |p| {
+        const resp = try c.call("/qdrant.Points/Upsert", try buildUpsertMulti(&req_buf, "mv", p[0], p[1]), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    var ids: [8]u64 = undefined;
+    var scores: [8]f32 = undefined;
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildMultiQuery(&req_buf, "mv", &.{ &.{ 1, 0 }, &.{ 0, 1 } }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(@as(usize, 3), try readFirstBatch(resp.body, &ids, &scores));
+        try testing.expectEqualSlices(u64, &.{ 3, 2, 1 }, ids[0..3]);
+        try testing.expectEqualSlices(f32, &.{ 3.5, 2.5, 2 }, scores[0..3]);
+    }
+    {
+        const resp = try c.call("/qdrant.Collections/Create", try buildCreateMultiAt(&req_buf, "mv_cold", 2, 3, 1), &out);
         try testing.expectEqual(grpc.Status.unimplemented, resp.status);
     }
 }

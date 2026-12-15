@@ -2945,9 +2945,15 @@ The fifth of the ten features put in scope on 2026-12-11.
   (`noinline`), whose shape the dense rows are measured at.
 - **Not replicated.** Euclid and Manhattan multivectors (Qdrant sums
   un-postprocessed similarities there, a score this engine would have to
-  reproduce exactly), float16 and uint8 sub-vectors, quantization, a cached or
-  cold placement, and reclaiming an overwritten point's old run: each but the
-  last refused by name.
+  reproduce exactly), float16 and uint8 sub-vectors, quantization, a cold
+  placement, and reclaiming an overwritten point's old run: each but the last
+  refused by name.
+- **Cached is accepted (2026-12-15).** `fullrun` asks every creating row for
+  Qdrant's default, `Cached`, and refusing it left W20 with no strawmANN
+  number on 1214. The arena row is mapped as asked; the sub-vectors stay
+  anonymous memory, resident from the write as a prefaulted mapping is, so a
+  warm collection reads the same on both. Cold stays refused: nothing faults
+  a sub-vector in from a file.
 - **The harness.** `FEATURES=multivector` adds W20: `FEATURE_N` points of 8
   random 128-d sub-vectors, cosine, queried with 4 random sub-vectors at
   `-p 1` and saturating. bfb reads no multivector from a dense file (a file

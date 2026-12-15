@@ -170,7 +170,10 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
 
     // Qdrant's `multivector_config`, comparator MaxSim (0, its only value),
     // on what `core/multivector.zig` implements: fp32 sub-vectors, in RAM,
-    // under cosine or dot. Qdrant's MaxSim on Euclid and Manhattan skips the
+    // under cosine or dot. `Cached` is accepted: the arena row is mapped as
+    // asked and the sub-vectors are anonymous memory, resident from the
+    // write as a prefaulted mapping is, so a warm collection reads the same.
+    // `Cold` is refused: nothing here faults a sub-vector in from a file. Qdrant's MaxSim on Euclid and Manhattan skips the
     // metric's postprocessing (`score_max_similarity`), a score this engine
     // does not reproduce, so those are refused rather than approximated.
     const multivector = p.multivector_comparator != null;
@@ -179,7 +182,7 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         if (metric == .euclid or metric == .manhattan) return err(req, .unimplemented, "multivectors with Euclid or Manhattan distance");
         if (datatype != .float32) return err(req, .unimplemented, "multivectors stored as float16 or uint8");
         if (qspec.mode != .none) return err(req, .unimplemented, "quantization of multivectors");
-        if (placement != .pinned) return err(req, .unimplemented, "multivector placement: the sub-vectors are always in RAM");
+        if (placement == .cold) return err(req, .unimplemented, "multivector placement cold: the sub-vectors are always in RAM");
     }
 
     // §6.5 builds the graph with `M` neighbours per upper level and `2M` on
