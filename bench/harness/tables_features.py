@@ -180,7 +180,8 @@ def tenants_table() -> list[Workload]:
                                             f"{TENANTS} tenants, {what}",
                      flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8), upload_only=True,
                      feature=FeatureSpec("tenants", "upload", coll, field, hnsw=hnsw,
-                                         corpus_vectors=True)),
+                                         corpus_vectors=True,
+                                         full_scan_kb=CTX.W12_FULL_SCAN_THRESHOLD_KB)),
             Workload(f"W18{suffix}", f"tenants: one tenant's search, {what}, single client",
                      flags("-n", CTX.QUERIES, "--search-limit", 10, "-p", 1),
                      query_collection=coll, ratio_policy=TENANT_RATIO_POLICY,
@@ -331,7 +332,8 @@ def range_table() -> list[Workload]:
         f"      source: {int_source}\n"
         f"    - name: {RANGE_FLOAT_FIELD}\n"
         "      type: float\n"
-        f"      source: {float_source}\n"), corpus_vectors=True)
+        f"      source: {float_source}\n"), corpus_vectors=True,
+        full_scan_kb=CTX.W12_FULL_SCAN_THRESHOLD_KB)
 
     def search(field: str, kind: str, source: str) -> FeatureSpec:
         return FeatureSpec("range", "search", coll, (
@@ -463,6 +465,12 @@ BFB_LACKS: dict[str, str] = {
 
 
 #: Each feature's rows, by its `FEATURES` name.
+#: W18, W21 and W24 filter dense searches, so their collections take Qdrant's
+#: shipped full-scan threshold, as W12's and W27's do: strawmANN's plan ignores
+#: the setting, and at the harness's 10 KB Qdrant walked the graph for any
+#: filter over about 20 points. A Qdrant-only A/B on sift1m (12-15) moved W24
+#: from 440 to 2,233 q/s, W24-wide-sat from 1,842 to 9,079 and W18-global from
+#: 2,628 to 4,257; W21 within noise.
 #: W24: full-text match filters (decisions.md, 2026-12-12). Each point holds
 #: two text fields of `TEXT_MATCH_WORDS` words drawn uniformly from a vocab,
 #: each indexed by Qdrant's default text index (`word`, lowercased, no
@@ -498,7 +506,8 @@ def text_match_table() -> list[Workload]:
         f"    - name: {name}\n"
         "      type: text\n"
         f"      source: {source(vocab, TEXT_MATCH_WORDS)}\n"
-        for name, vocab, _ in (TEXT_NARROW, TEXT_WIDE)), corpus_vectors=True)
+        for name, vocab, _ in (TEXT_NARROW, TEXT_WIDE)), corpus_vectors=True,
+        full_scan_kb=CTX.W12_FULL_SCAN_THRESHOLD_KB)
 
     def search(field: tuple[str, int, int]) -> FeatureSpec:
         name, vocab, words = field

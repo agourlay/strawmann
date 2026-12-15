@@ -6043,7 +6043,9 @@ class FeatureTableTests(unittest.TestCase):
             t = self.w.by_id()
             cmd = [str(a) for a in self.w.command_for(t["W18-upload"], "http://h:6334", out, [])]
             cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
-            self.assertIn(f"    full_scan_threshold: {self.w.FULL_SCAN_THRESHOLD_KB}\n"
+            # Qdrant's shipped threshold, as W12's: at 10 KB a tenant's
+            # filter walked Qdrant's graph, which is not how it ships.
+            self.assertIn(f"    full_scan_threshold: {self.w.W12_FULL_SCAN_THRESHOLD_KB}\n"
                           "    m: 0\n    payload_m: 16\n", cfg)
             self.assertIn(f"    - size: {self.w.DIM}\n      distance: {self.w.METRIC.lower()}\n"
                           f"      source: {{ type: file, path: {self.w.corpus()}, "
@@ -6090,6 +6092,8 @@ class FeatureTableTests(unittest.TestCase):
                 self.assertTrue(t[wid].needs_payload_index)
             cmd = [str(a) for a in self.w.command_for(t["W21-upload"], "http://h:6334", out, [])]
             cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            # Qdrant's shipped threshold: at 10 KB its filters walked the graph.
+            self.assertIn(f"    full_scan_threshold: {self.w.W12_FULL_SCAN_THRESHOLD_KB}\n", cfg)
             self.assertIn(f"source: {{ type: file, path: {self.w.corpus()}, strategy: from-start }}\n", cfg)
             self.assertIn("    - name: num\n      type: integer\n"
                           "      source: { type: random, min: 0, max: 1000 }\n", cfg)
@@ -6137,6 +6141,8 @@ class FeatureTableTests(unittest.TestCase):
                 self.assertTrue(t[wid].needs_payload_index)
             cmd = [str(a) for a in self.w.command_for(t["W24-upload"], "http://h:6334", out, [])]
             cfg = Path(cmd[cmd.index("--file") + 1]).read_text()
+            # Qdrant's shipped threshold: at 10 KB its filters walked the graph.
+            self.assertIn(f"    full_scan_threshold: {self.w.W12_FULL_SCAN_THRESHOLD_KB}\n", cfg)
             self.assertIn(f"source: {{ type: file, path: {self.w.corpus()}, strategy: from-start }}\n", cfg)
             # Qdrant's default text index: no tokenizer options, no scoring.
             self.assertIn("    - name: text_narrow\n      type: text\n      source: { type: random, "

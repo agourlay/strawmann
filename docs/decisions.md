@@ -3299,3 +3299,26 @@ The third of the three features of 2026-12-13.
 - **Not done.** An integer index created with `range: false` still serves
   an order here, where Qdrant refuses it: the flag is accepted and ignored,
   and persisting it is not worth an index format change for an error path.
+
+## The filtered feature rows take Qdrant's shipped full-scan threshold, decided 2026-12-15
+
+W18 (tenants), W21 (range) and W24 (text match) filter dense searches, and
+their collections kept the harness's 10 KB floor: at d=128 Qdrant walked its
+graph for any filter over about 20 points, while strawmANN's plan, which
+ignores the setting, scanned W24's 1,600 matches. The 1214 features nights
+read that as a 6.9x to 9.0x strawmANN lead on W24. A Qdrant-only A/B on
+sift1m, one pass each, dee95af44:
+
+| row | Qdrant at 10 KB | at 10,000 KB | strawmANN (1214) |
+|---|--:|--:|--:|
+| W24 | 440 | 2,233 | 3,122 |
+| W24-sat | 3,798 | 17,997 | 35,274 |
+| W24-wide-sat | 1,842 | 9,079 | 6,315 |
+| W18-global | 2,628 | 4,257 | 4,670 |
+| W18-global-sat | 24,830 | 41,553 | 64,474 |
+| W21-sat | 10,325 | 9,396 | 6,206 |
+
+All three now take `W12_FULL_SCAN_THRESHOLD_KB`, as W12 and W27 do. Their
+rows are STALE against 1214 by design. Qdrant now leads W24-wide-sat
+(strawmANN 0.70x), and its W24 deficit shrinks to 1.4x to 2.0x, which is the
+gap worth a profile.
