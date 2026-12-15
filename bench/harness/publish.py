@@ -216,7 +216,7 @@ def session_refusals(labels: list[str], skipped: list[str],
 
 
 def render(labels: list[str], dataset: str, lax: bool = False,
-           refusals: list[str] | None = None) -> int:
+           refusals: list[str] | None = None, features_only: bool = False) -> int:
     """Record, then render, then decide whether the README may change.
 
     Three refusals, each printed with what would have been done:
@@ -238,11 +238,15 @@ def render(labels: list[str], dataset: str, lax: bool = False,
     Only a refusal that names a *defect* fails the run (`is_defect`). The three
     above all do; a single pass does not, because `smoke-test.sh` fixes
     `--reps 1` and a run doing what it was told is not a run that went wrong.
+
+    `features_only` runs no differ by design, so the sink has nothing to
+    license its rows with: it is not asked, and the missing licence is a
+    by-design refusal. Both 1214 features runs exited 1 on that alone.
     """
     say("recording and rendering")
     rc = 0
     sink_ok = True
-    for label in labels:
+    for label in ([] if features_only else labels):
         code, out = sh([sys.executable, str(ROOT / "bench/harness/results.py"),
                         "ingest", label], 300, cwd=ROOT)
         print(out.rstrip(), flush=True)
@@ -267,7 +271,10 @@ def render(labels: list[str], dataset: str, lax: bool = False,
         reasons += publish_refusals(label)
     if lax:
         reasons.append("--lax: the §7.1 gate failed, every row is development-grade")
-    if not conf:
+    if features_only:
+        reasons.append(Refusal("--features-only: no §8 differ ran, so nothing "
+                               "licenses these rows", by_design=True))
+    elif not conf:
         reasons.append("no conformance.json: nothing licenses these numbers")
     elif not comparative:
         reasons.append(f"licenses_comparative is false (differ reached "

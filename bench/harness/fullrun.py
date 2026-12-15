@@ -655,7 +655,8 @@ def main(argv: list[str]) -> int:
 
     if "render" not in args.skip:
         rc |= render(labels, cfg.dataset, lax=verdict.failed,
-                     refusals=session_refusals(labels, args.skip, cfg.session))
+                     refusals=session_refusals(labels, args.skip, cfg.session),
+                     features_only=cfg.features_only)
 
     say("done")
     print(f"  rows:   {RESULTS / args.strawmann_label / 'rows.json'}")

@@ -910,6 +910,30 @@ class CompareTests(unittest.TestCase):
         self.assertIn("NOT writing README.md", out)
         self.assertIn("not a fault in it", out)
 
+    def test_render_exits_zero_on_a_features_only_run(self):
+        """1214: both `--features-only` runs exited 1 because the sink refused
+        rows no differ was run to license, which that mode skips by design."""
+        fr = importlib.import_module("fullrun")
+        calls = []
+
+        def record(argv, *a, **k):
+            calls.append(" ".join(str(x) for x in argv))
+            return (1, "refused") if "ingest" in calls[-1] else (0, "")
+        repoint_fullrun(self, RESULTS=self.fx.root / "bench/results")
+        labels = ["sm-f", "qd-f"]
+        rows = [_row("W17", r, gate="pass") for r in (1, 2, 3)]
+        for label in labels:
+            d = fr.RESULTS / label
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "rows.json").write_text(json.dumps(rows))
+        buf = io.StringIO()
+        with fullrun_patch(sh=record), contextlib.redirect_stdout(buf):
+            rc = fr.render(labels, "sift1m", features_only=True)
+        out = buf.getvalue()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--features-only: no §8 differ ran", out)
+        self.assertFalse([c for c in calls if "ingest" in c or "--write-readme" in c], calls)
+
     def test_render_writes_the_page_before_the_readme(self):
         """`--write-readme` warns when a pair's page is not in `docs/reports/`,
         and it can only find a page that exists. Rendered after, the warning
