@@ -94,6 +94,12 @@ def _render(n: Note) -> str:
             # "declined" rather than "non-goal": §1's exclusions are permanent
             # and W12's filtering is not one of them, so the word that covered
             # both said the stronger thing about both.
+            # The detail names what was declined when the engine said: W20
+            # is implemented, only its `cached` placement was refused, and
+            # "not implemented" misstated it on 1214.
+            why = n.params.get("detail") or ""
+            if why and why != "documented non-goal":
+                return f"{lbl}: declined ({why})"
             return f"{lbl}: declined, not implemented"
         case NoteKind.failed:
             return f"{lbl}: FAILED"

@@ -2495,6 +2495,20 @@ class DecompositionTests(unittest.TestCase):
         self.assertNotIn("less work", n.text)
         self.assertIn("0.84x on work per query (1.19x more work)", n.text)
 
+    def test_a_declined_row_says_what_was_declined(self):
+        """1214's W20 read "declined, not implemented"; multivectors are
+        implemented, only the cached placement was refused."""
+        from compare_notes import NoteKind, note
+        why = "W20-upload was declined: multivector placement: the sub-vectors are always in RAM"
+        n = note(NoteKind.declined, "strawmANN", detail=why)
+        self.assertEqual(n.text, f"strawmANN: declined ({why})")
+        self.assertNotIn("not implemented", n.text)
+        for detail in ("", "documented non-goal"):
+            self.assertEqual(note(NoteKind.declined, "strawmANN", detail=detail).text,
+                             "strawmANN: declined, not implemented")
+        self.assertEqual(note(NoteKind.declined, "strawmANN").text,
+                         "strawmANN: declined, not implemented")
+
 
 class MatchedLineTests(unittest.TestCase):
     """The front page carries the comparison §7.4 actually asks for.

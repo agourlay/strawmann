@@ -463,7 +463,8 @@ def throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
                 if r["foreign"]:
                     notes.append(note_span(note(NoteKind.contaminated, lab, foreign=r["foreign"])))
                 if r["status"] == Status.not_applicable:
-                    notes.append(note_span(note(NoteKind.declined, lab)))
+                    notes.append(note_span(note(NoteKind.declined, lab,
+                                                detail=r.get("detail") or "")))
                 elif r["status"] == Status.failed:
                     notes.append(note_span(note(NoteKind.failed, lab)))
         if caveat := caveat_span(wid, caveats_shown):

@@ -153,7 +153,7 @@ class Row:
                 self.notes.append(note(NoteKind.contaminated, lbl, foreign=r["foreign"]))
                 dirty.append(lbl)
             if r["status"] == Status.not_applicable:
-                self.notes.append(note(NoteKind.declined, lbl))
+                self.notes.append(note(NoteKind.declined, lbl, detail=r.get("detail") or ""))
             elif r["status"] == Status.failed:
                 self.notes.append(note(NoteKind.failed, lbl))
             elif r["status"] == Status.no_output:
