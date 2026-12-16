@@ -62,12 +62,6 @@ pub const Store = struct {
         return @min(self.chunk_rows, (1 << count_bits) - 1);
     }
 
-    /// Store `flat`, `count · dim` floats, as `offset`'s multivector. Under
-    /// the collection's write lock; published to readers by the slot store.
-    fn set(self: *Store, offset: u32, flat: []const f32) Error!void {
-        self.commit(offset, try self.prepare(flat));
-    }
-
     /// The caller serializes writers until commit. An abandoned run occupies
     /// no space and never changes the point's published slot.
     pub fn prepare(self: *Store, flat: []const f32) Error!u64 {
@@ -140,6 +134,10 @@ pub noinline fn maxSimFlat(kernel: dist.Kernel, dim: usize, query: []const f32, 
 
 const testing = std.testing;
 
+fn setForTest(self: *Store, offset: u32, flat: []const f32) Error!void {
+    self.commit(offset, try self.prepare(flat));
+}
+
 test "MaxSim sums each query sub-vector's best match" {
     // Two query sub-vectors against three stored ones, d=2, dot.
     const query = [_]f32{ 1, 0, 0, 1 };
@@ -154,15 +152,15 @@ test "a store keeps each point's run, ragged, and an overwrite replaces it" {
     var s = try Store.init(testing.allocator, 2, 4);
     defer s.deinit();
     try testing.expectEqual(@as(usize, 0), s.get(0).len);
-    try s.set(0, &.{ 1, 2, 3, 4 });
-    try s.set(1, &.{ 5, 6 });
+    try setForTest(&s, 0, &.{ 1, 2, 3, 4 });
+    try setForTest(&s, 1, &.{ 5, 6 });
     try testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, s.get(0));
     try testing.expectEqualSlices(f32, &.{ 5, 6 }, s.get(1));
-    try s.set(0, &.{ 7, 8, 9, 10, 11, 12 });
+    try setForTest(&s, 0, &.{ 7, 8, 9, 10, 11, 12 });
     try testing.expectEqualSlices(f32, &.{ 7, 8, 9, 10, 11, 12 }, s.get(0));
     try testing.expectEqualSlices(f32, &.{ 5, 6 }, s.get(1));
-    try testing.expectError(Error.Ragged, s.set(2, &.{ 1, 2, 3 }));
-    try testing.expectError(Error.Empty, s.set(2, &.{}));
+    try testing.expectError(Error.Ragged, setForTest(&s, 2, &.{ 1, 2, 3 }));
+    try testing.expectError(Error.Empty, setForTest(&s, 2, &.{}));
     // A point without a multivector loses to any that has one.
     try testing.expect(s.maxSim(.dot, &.{ 1, 0 }, 3) < s.maxSim(.dot, &.{ 1, 0 }, 1));
 }
@@ -174,8 +172,8 @@ test "a run that would straddle two chunks starts the next one" {
     const v = try testing.allocator.alloc(f32, 2 * s.dim);
     defer testing.allocator.free(v);
     for (v, 0..) |*x, k| x.* = @floatFromInt(k);
-    try s.set(0, v);
-    try s.set(1, v);
+    try setForTest(&s, 0, v);
+    try setForTest(&s, 1, v);
     try testing.expectEqual(@as(usize, 5), s.next);
     try testing.expectEqualSlices(f32, v, s.get(0));
     try testing.expectEqualSlices(f32, v, s.get(1));
@@ -183,5 +181,5 @@ test "a run that would straddle two chunks starts the next one" {
     const long = try testing.allocator.alloc(f32, 4 * s.dim);
     defer testing.allocator.free(long);
     @memset(long, 0);
-    try testing.expectError(Error.TooMany, s.set(2, long));
+    try testing.expectError(Error.TooMany, setForTest(&s, 2, long));
 }

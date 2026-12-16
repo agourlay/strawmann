@@ -268,6 +268,15 @@ def main(argv: list[str]) -> int:
     use_context_of(a_label)
     a, b = load(a_label, True), load(b_label, True)
 
+    if args.write_readme:
+        reasons = stale_reasons(a_label, b_label)
+        verdict = licence(a_label, b_label)
+        if not verdict["comparative"]:
+            reasons.append(verdict["banner"])
+        if reasons:
+            print("Cannot publish this comparison. " + " ".join(reasons), file=sys.stderr)
+            return 1
+
     if args.readme or args.write_readme:
         blocks = blocks_for(a_label, b_label, a, b)
         dataset = dataset_of(a_label) or dataset_of(b_label) or "sift1m"

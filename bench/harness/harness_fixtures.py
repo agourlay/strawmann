@@ -347,3 +347,58 @@ def engine_start_stubbed(proc: type = Dead, wipe: bool = True):
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         yield seen
+
+
+class WorkloadCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.m = _reload(Path(self.tmp.name))
+        self.w = self.m["workloads"]
+        # No engine, whatever the machine happens to be running.
+        #
+        # `run_one` samples the *real* host through `procstat.snapshot()`, so
+        # these tests were a function of the operator's process list. Any
+        # process whose `comm` starts with `qdrant` or `strawmann` — including
+        # this developer's own `qdrant` debug build, which comes and goes as
+        # their tests run — made `storage_path_for` shell out to `docker ps`
+        # (breaking the subprocess-call count two tests assert) and made
+        # `provenance.collect` record *that* engine, so `run.json` grew a
+        # `qdrant` key and never the `strawmann` one the ISA test looks for.
+        #
+        # The failures were intermittent, looked exactly like a regression in
+        # whatever had just been touched, and twice cost a bisect. A unit test
+        # that consults the live machine is not a unit test.
+        patch = mock.patch.object(self.m["procstat"], "engine_processes",
+                                  return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _fake_bfb(self) -> Path:
+        fake = Path(self.tmp.name) / "bfb"
+        fake.write_text(FAKE_BFB)
+        fake.chmod(0o755)
+        repoint_workloads(self, BFB=fake)
+        return fake
+
+
+
+class ComparisonCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fx = Fixture(Path(self.tmp.name))
+        self.m = _reload(Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _joined(self, a_rows, b_rows, stamp_a, stamp_b, conf_a=CONF_T3, conf_b=CONF_T3,
+                sweeps_a=(), sweeps_b=(), colls_a=None, colls_b=None):
+        self.fx.label("a", a_rows, stamp_a, conf_a, sweeps_a, collections=colls_a)
+        self.fx.label("b", b_rows, stamp_b, conf_b, sweeps_b, collections=colls_b)
+        cmp = self.m["compare"]
+        cmp._RECALL_CACHE.clear()
+        a, b = cmp.load("a"), cmp.load("b")
+        return {r.id: r for r in cmp.joined("a", "b", a, b)}, cmp

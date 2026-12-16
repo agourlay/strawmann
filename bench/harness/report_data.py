@@ -136,8 +136,7 @@ _DEFAULTS = {"datatype": "float32 (default)"}
 def _feature_summary(runs: list[Run]) -> list[dict]:
     """Describe the collections the engines actually reported, including
     post-vacuum counts. Older feature runs lack per-feature stamp metadata."""
-    ids = {row["id"] for run in runs for row in run.rows}
-    if not ids or not all(re.match(r"^W(?:1[7-9]|2[0-8])(?:-|$)", wid) for wid in ids):
+    if not results_io.feature_rows([row for run in runs for row in run.rows]):
         return []
     summary = []
     for run in runs:
@@ -461,7 +460,7 @@ def load_run(label: str) -> Run:
         return results_io.read_json(d / name)
 
     meta = read_json("run.json")
-    rows = json.loads(rows_p.read_text())
+    rows = results_io.rows_of(rows_p) or []
     # A folded label holds no per-row detail: `aggregate.py` folds the rows,
     # and per-request timings are not foldable. They are read from pass 1, as
     # `collections.json` is, and `detail_of` says so; without this every

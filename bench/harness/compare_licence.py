@@ -8,9 +8,10 @@ here, and `compare_markdown` and `compare_landing` render what both say.
 
 from __future__ import annotations
 
-import json
 import os
 import re
+import shlex
+from enum import StrEnum
 from pathlib import Path
 
 import results_io
@@ -236,16 +237,11 @@ def orphaned_row_reasons(label: str) -> list[str]:
         # would refuse every published table retroactively, and unlike the
         # harness stamp there is a cheap forward fix: the next run stamps.
         return []
-    # Not `read_json`: it coerces to dict and `rows.json` is a list, so it
-    # would return {} and this check would silently never fire.
     path = ROOT / "bench/results" / label / "rows.json"
-    if not path.exists():
-        return []
     try:
-        rows = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return []
-    rows = rows if isinstance(rows, list) else list((rows or {}).values())
+        rows = results_io.rows_of(path) or []
+    except (OSError, ValueError) as exc:
+        return [f"{label} has unreadable rows.json ({exc})"]
     stale = sorted({r["id"] for r in rows
                     if isinstance(r, dict) and r.get("id")
                     and r.get("session") != session})
@@ -255,7 +251,7 @@ def orphaned_row_reasons(label: str) -> list[str]:
     return [(f"{label}: {len(stale)} row(s) were not measured by the run their "
             f"run.json describes ({shown}); the arm was re-run and these rows "
             f"are an earlier run's, carrying this run's gate verdict and host. "
-            f"Delete bench/results/{label} and re-run the arm whole.")]
+            f"Preserve the existing results and re-run the arm whole under a fresh label.")]
 
 
 def conformance_recovery(a_label: str, b_label: str) -> str:
@@ -277,24 +273,32 @@ def conformance_recovery(a_label: str, b_label: str) -> str:
     compares the two version strings, so the substitution would have been silent
     and this banner would have caused it. The flag is emitted from `run.json`.
     """
-    ds = binary = ""
+    if feature_pair(a_label, b_label):
+        return " " + FEATURE_DETAIL
+    if a_label == b_label:
+        return " Run the differ with both engine labels and the original builds."
+    argv = ["python3", "bench/harness/fullrun.py"]
     builds = []
+    datasets = set()
+    binary = ""
     for label in (a_label, b_label):
-        meta = read_json(label, "run.json") or {}
-        name = (meta.get("dataset") or {}).get("name")
-        if name and not ds:
-            ds = f" --dataset {name}"
-        path = (meta.get("qdrant") or {}).get("binary")
-        if path and not binary:
-            binary = f" --qdrant-binary {path}"
+        meta = read_json(label, "run.json")
+        if name := (meta.get("dataset") or {}).get("name"):
+            datasets.add(name)
+        binary = binary or (meta.get("qdrant") or {}).get("binary")
         if commit := (meta.get("strawmann") or {}).get("commit"):
             builds.append(f"strawmANN {commit}")
         if version := (meta.get("qdrant") or {}).get("version"):
             builds.append(f"Qdrant {version}")
-    out = (f" The rows are measured; only the licence is missing, and the differ "
-           f"can be run on its own against them: `python3 bench/harness/fullrun.py"
-           f"{ds}{binary} --skip build --skip strawmann --skip qdrant "
-           f"--strawmann-label {a_label} --qdrant-label {b_label}`.")
+    if len(datasets) > 1 or any(orphaned_row_reasons(label) for label in (a_label, b_label)):
+        return " Repeat both arms under fresh labels on the same dataset before running the differ."
+    if datasets:
+        argv.extend(["--dataset", next(iter(datasets))])
+    if binary:
+        argv.extend(["--qdrant-binary", binary])
+    argv.extend(["--skip", "build", "--skip", "strawmann", "--skip", "qdrant",
+                 "--strawmann-label", a_label, "--qdrant-label", b_label])
+    out = f" Run the differ on its own with `{shlex.join(argv)}`."
     if binary:
         out += (" Without `--qdrant-binary` that command runs the pinned image "
                 "instead, and would license these rows with a conformance row "
@@ -325,6 +329,38 @@ def conformance_row(a_label: str, b_label: str) -> tuple[dict, bool]:
     return ca or cb, bool(ca and cb and ca.get("hash") != cb.get("hash"))
 
 
+FEATURE_DETAIL = ("Feature-only workloads skip the §8 differ by design. "
+                  "These measurements are development observations. "
+                  "Use a standard benchmark run for a licensed comparison.")
+
+
+def feature_pair(a_label: str, b_label: str) -> bool:
+    rows = [row for label in dict.fromkeys((a_label, b_label))
+            for row in load(label, required=False).values()]
+    return results_io.feature_rows(rows)
+
+
+class LicenceState(StrEnum):
+    FEATURE_ONLY = "feature_only"
+    MISSING = "missing"
+    MISMATCH = "mismatch"
+    FAILED = "failed"
+    PERFORMANCE = "performance"
+    COMPARATIVE = "comparative"
+
+
+def licence_state(a_label: str, b_label: str, conf: dict, mismatch: bool) -> LicenceState:
+    if feature_pair(a_label, b_label):
+        return LicenceState.FEATURE_ONLY
+    if not conf:
+        return LicenceState.MISSING
+    if mismatch:
+        return LicenceState.MISMATCH
+    if conf.get("licenses_comparative"):
+        return LicenceState.COMPARATIVE
+    return LicenceState.PERFORMANCE if conf.get("licenses_perf") else LicenceState.FAILED
+
+
 def licence(a_label: str, b_label: str) -> dict:
     """What §8 says these numbers may be used for.
 
@@ -335,21 +371,27 @@ def licence(a_label: str, b_label: str) -> dict:
     `licenses_perf` alone, which is the first half of §8's sentence.
     """
     conf, mismatch = conformance_row(a_label, b_label)
-    out = {"present": bool(conf), "perf": bool(conf.get("licenses_perf")),
+    state = licence_state(a_label, b_label, conf, mismatch)
+    out = {"state": state, "present": bool(conf), "perf": bool(conf.get("licenses_perf")),
            "comparative": bool(conf.get("licenses_comparative")),
            "tier": conf.get("tier_reached"), "hash": conf.get("hash"),
            "banner": "", "caveat": "", "scores_agree": False}
-    if not conf:
+    if state == LicenceState.FEATURE_ONLY:
+        out.update(perf=False, comparative=False, tier=None, hash=None,
+                   banner="UNLICENSED: " + FEATURE_DETAIL)
+        return out
+    if state == LicenceState.MISSING:
         out["banner"] = ("UNLICENSED: no conformance row (bench/results/<label>/"
                          "conformance.json). §8: no performance number is publishable "
                          "without one, and none of these is a comparative claim."
                          + conformance_recovery(a_label, b_label))
-    elif mismatch:
+    elif state == LicenceState.MISMATCH:
+        out["perf"] = False
         cb = read_json(b_label, "conformance.json")
         out["banner"] = (f"UNLICENSED: the two labels carry different conformance rows "
                          f"({conf.get('hash')} vs {cb.get('hash')}); one comparison needs one row.")
         out["comparative"] = False
-    elif not out["comparative"]:
+    elif state in (LicenceState.FAILED, LicenceState.PERFORMANCE):
         out["banner"] = (f"NOT A LICENSED COMPARATIVE CLAIM: the differ reached "
                          f"{out['tier'] or 'an unknown tier'} and set licenses_comparative="
                          f"false, so the engines are not at verified equal recall (§8.5 T3). "
@@ -628,5 +670,7 @@ def engine_kind(meta: dict) -> str | None:
 
 def conformance_tier(a_label: str, b_label: str) -> str | None:
     """The highest tier the pair's conformance row reached (`T4`), or None."""
+    if feature_pair(a_label, b_label):
+        return None
     reached = str(conformance_row(a_label, b_label)[0].get("tier_reached") or "")
     return reached.split(maxsplit=1)[0] if reached else None

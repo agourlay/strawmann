@@ -199,11 +199,11 @@ test "a multivector overwrite the store refuses leaves the point as it was" {
     var c = try Collection.init(testing.allocator, "test", .{ .dim = dim, .metric = .euclid, .capacity = 4, .multivector = true });
     defer c.deinit();
     var flat: [2 * dim]f32 = @splat(1);
-    _ = try c.upsertMultiWithPayload(.{ .num = 0 }, &flat, &.{}, 0);
+    _ = try c.put(.{ .num = 0 }, .{ .multi = &flat }, null, &.{}, 0);
     const too_many = try testing.allocator.alloc(f32, (c.multi.?.maxCount() + 1) * dim);
     defer testing.allocator.free(too_many);
     @memset(too_many, 2);
-    try testing.expectError(Error.CapacityExceeded, c.upsertMultiWithPayload(.{ .num = 0 }, too_many, &.{}, 0));
+    try testing.expectError(Error.MultivectorTooLarge, c.put(.{ .num = 0 }, .{ .multi = too_many }, null, &.{}, 0));
     try testing.expectEqualSlices(f32, &flat, c.multi.?.get(0));
     try testing.expectEqualSlices(f32, flat[0..dim], c.space.row(0));
 }
@@ -220,7 +220,7 @@ test "a multivector collection builds and searches its graph by MaxSim" {
     var flat: [per_point * dim]f32 = undefined;
     for (0..n) |i| {
         for (&flat) |*x| x.* = rnd.floatNorm(f32);
-        _ = try c.upsertMultiWithPayload(.{ .num = i }, &flat, &.{}, 0);
+        _ = try c.put(.{ .num = i }, .{ .multi = &flat }, null, &.{}, 0);
     }
     // Each sub-vector was normalised, the arena row is the first of them.
     const stored = c.multi.?.get(7);
@@ -228,7 +228,7 @@ test "a multivector collection builds and searches its graph by MaxSim" {
     try testing.expectApproxEqAbs(@as(f32, 1), dist.similarity(.dot, stored[dim .. 2 * dim], stored[dim .. 2 * dim]), 1e-5);
     try testing.expectEqualSlices(f32, stored[0..dim], c.space.row(7));
     // A ragged set is refused, a dense vector is a set of one.
-    try testing.expectError(Error.DimensionMismatch, c.upsertMultiWithPayload(.{ .num = n }, flat[0 .. dim + 1], &.{}, 0));
+    try testing.expectError(Error.DimensionMismatch, c.put(.{ .num = n }, .{ .multi = flat[0 .. dim + 1] }, null, &.{}, 0));
     try buildIndex(&c, .parallel, 2);
     try testing.expect(publishedGraph(&c) != null);
 
@@ -1135,4 +1135,40 @@ test "concurrent writers leave both vector spaces on the same revision" {
     try testing.expectEqual(1, c.count());
     try testing.expectEqual(1, c.sparse.?.holders);
     try testing.expectEqual(c.space.row(0)[0], c.sparse.?.vectors[0][0].value);
+}
+
+test "index failures remain visible until successful publication" {
+    var c = try makeCollection(4, .dot, 16);
+    defer c.deinit();
+    c.buildFailed(error.OutOfMemory);
+    try testing.expectEqual(Status.red, c.status());
+    try testing.expectEqual(error.OutOfMemory, c.lifecycle.lastError().?);
+    try buildIndex(&c, .serial, 1);
+    try testing.expectEqual(Status.green, c.status());
+    try testing.expect(c.lifecycle.lastError() == null);
+}
+
+test "deletion and revival publish bounded counts while readers scan" {
+    var c = try makeCollection(4, .dot, 16);
+    defer c.deinit();
+    const Worker = struct {
+        fn run(coll: *Collection) void {
+            var v = [_]f32{ 1, 2, 3, 4 };
+            for (0..1000) |_| {
+                _ = coll.upsert(.{ .num = 0 }, &v) catch unreachable;
+                _ = coll.delete(.{ .num = 0 });
+            }
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Worker.run, .{&c});
+    {
+        defer t.join();
+        for (0..10000) |_| {
+            try testing.expect(c.count() <= 1);
+            try testing.expect(!c.deleted.isSet(1));
+            _ = c.admitted(null, 0);
+        }
+    }
+    try testing.expectEqual(0, c.count());
+    try testing.expect(c.deleted.isSet(0));
 }

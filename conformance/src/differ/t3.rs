@@ -26,6 +26,12 @@ pub struct T3Step {
     pub theirs: Geometric,
 }
 
+fn invalid_step(steps: &[T3Step]) -> Option<&T3Step> {
+    steps
+        .iter()
+        .find(|step| step.ours.invalid() || step.theirs.invalid())
+}
+
 /// The `(ef_ours, ef_theirs)` to try after `steps`, or `None` when the last
 /// step matched or matching is out of reach: only the engine that was less
 /// accurate at the shared `ef` is raised, and only while it still is, so an
@@ -34,7 +40,7 @@ pub struct T3Step {
 pub fn t3_next(steps: &[T3Step]) -> Option<(u64, u64)> {
     let first = steps.first()?;
     let last = steps.last()?;
-    if relevance::recall_is_matched(&last.ours, &last.theirs) {
+    if invalid_step(steps).is_some() || relevance::recall_is_matched(&last.ours, &last.theirs) {
         return None;
     }
     let raise_ours = first.ours.recall_at_10 < first.theirs.recall_at_10;
@@ -63,7 +69,10 @@ pub fn t3_next(steps: &[T3Step]) -> Option<(u64, u64)> {
 /// detail names the `ef` each engine was compared at, and the shared-`ef`
 /// comparison it started from when that one did not match.
 pub fn t3_verdict(steps: &[T3Step]) -> TierResult {
-    let last = steps.last().expect("T3 compares at least once");
+    let invalid = invalid_step(steps);
+    let last = invalid
+        .or_else(|| steps.last())
+        .expect("T3 compares at least once");
     let matched = relevance::recall_is_matched(&last.ours, &last.theirs);
     let mut detail = format!(
         "strawmann ef {} {} | qdrant ef {} {} | recall@10 CIs {}",
@@ -71,13 +80,15 @@ pub fn t3_verdict(steps: &[T3Step]) -> TierResult {
         last.ours.describe(),
         last.ef_theirs,
         last.theirs.describe(),
-        if matched {
+        if invalid.is_some() {
+            "cannot license a comparison with invalid ANN results"
+        } else if matched {
             "overlap, so QPS is comparable at matched recall"
         } else {
             "DO NOT overlap at any ef tried, so a QPS comparison here would be at unequal recall (§7.4)"
         }
     );
-    if steps.len() > 1 {
+    if invalid.is_none() && steps.len() > 1 {
         let first = &steps[0];
         detail.push_str(&format!(
             " | at the shared ef {} they did not overlap: strawmann {:.4} [{:.4},{:.4}] qdrant {:.4} [{:.4},{:.4}]",

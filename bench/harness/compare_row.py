@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 
 import recall as recall_mod
 import regression
@@ -87,6 +88,21 @@ class Ratio(str):
         return r
 
 
+@dataclass(frozen=True)
+class Refused:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Measured:
+    ratio: Ratio
+
+
+@dataclass(frozen=True)
+class Unavailable:
+    """Missing or incomparable ratio. Individual measurements may still be useful."""
+
+
 class Row:
     """One joined row, with the arithmetic and the refusals in one place."""
 
@@ -110,18 +126,27 @@ class Row:
         #: or "". `report.py` reads it wherever it forms a figure from these
         #: rows other than the per-row ratio: a matched-recall table built on
         #: a contaminated W10 row is the same refused claim in another shape.
-        self.refusal = ""
         self.qa, self.qb = ra.get("qps"), rb.get("qps")
         self.sa = f"{self.qa:,.0f}" if self.qa is not None else ra["status"]
         self.sb = f"{self.qb:,.0f}" if self.qb is not None else rb["status"]
-        self.ratio = Ratio.of(self._ratio())
+        cell = self._ratio()
+        self.outcome: Measured | Refused | Unavailable
+        if isinstance(cell, Refused):
+            self.outcome = cell
+        elif cell == "-":
+            self.outcome = Unavailable()
+        else:
+            self.outcome = Measured(Ratio.of(cell))
 
-    def _refuse(self, why: str) -> str:
-        if not self.refusal:
-            self.refusal = why
-        return "-"
+    @property
+    def refusal(self) -> str:
+        return self.outcome.reason if isinstance(self.outcome, Refused) else ""
 
-    def _ratio(self) -> str:
+    @property
+    def ratio(self) -> Ratio:
+        return self.outcome.ratio if isinstance(self.outcome, Measured) else Ratio.of("-")
+
+    def _ratio(self) -> str | Refused:
         """The ratio cell, after every refusal on the row and on the ratio.
 
         Each step below either adds the notes a reader needs or answers for
@@ -175,7 +200,7 @@ class Row:
                 if text:
                     self.notes.append(note(NoteKind.row_note, lbl, note=text))
 
-    def _row_gate(self, dirty: list[str]) -> str | None:
+    def _row_gate(self, dirty: list[str]) -> Refused | None:
         """The refusals that are about the row, not the ratio, or None."""
         # Asked before the open-loop branch, because these two are gates on the
         # *row* and not on the ratio: a contaminated or STALE W4-sat row used
@@ -183,21 +208,20 @@ class Row:
         # that flag wherever it forms another figure from these rows. The gate
         # held for the ratio column and nowhere else.
         if self.stale:
-            return self._refuse("STALE: the two labels were not measured by the same "
-                                "harness configuration")
+            return Refused("STALE: row provenance or harness settings prevent comparison")
         # A row measured under foreign load is not comparable to one measured
         # idle, and the difference is invisible in the number: `decisions.md`
         # makes the per-row flag a hard gate, and a `2.00x` with a
         # contamination note beside it was a soft one.
         if dirty:
-            return self._refuse(f"contaminated: {', '.join(dirty)}")
+            return Refused(f"contaminated: {', '.join(dirty)}")
         # A filtered-search row whose engine had no payload index measured a
         # full scan. Asked here, with the other gates on the *row*: it is not
         # about the ratio, and W12 has no ratio to lose — its cells are the
         # problem, and until this fired they read as filtered-search figures.
         no_index = self._unindexed_filter()
         if no_index:
-            return self._refuse(no_index)
+            return Refused(no_index)
         return None
 
     def _spread_notes(self) -> None:
@@ -296,7 +320,7 @@ class Row:
             low_note = ""
         return low_note
 
-    def _policy_gate(self) -> str | None:
+    def _policy_gate(self) -> Refused | None:
         """A qps basis, a ratio policy, a stamp or a write overlap that
         refuses the ratio, or None."""
         ra, rb = self.ra, self.rb
@@ -311,18 +335,18 @@ class Row:
             why = (f"qps measured differently: {self.a_label} {basis[0] or 'whole search'}, "
                    f"{self.b_label} {basis[1] or 'whole search'}")
             self.notes.append(note(NoteKind.qps_basis, why=why))
-            return self._refuse(why)
+            return Refused(why)
         if policy:
             self.notes.append(note(NoteKind.policy, policy=policy, overlap=low_note))
-            return self._refuse(policy)
+            return Refused(policy)
         if not self._rows_stamped():
-            return self._refuse("row not measured under the harness its run.json describes")
+            return Refused("row not measured under the harness its run.json describes")
         if low_note:
             self.notes.append(note(NoteKind.overlap, note=low_note))
-            return self._refuse(low_note)
+            return Refused(low_note)
         return None
 
-    def _recall_gate(self) -> str | None:
+    def _recall_gate(self) -> str | Refused | None:
         """A missing, useless or unequal recall that refuses the ratio, or
         None (with T3's note added when it applies)."""
         if self.rec_a is None or self.rec_b is None:
@@ -345,7 +369,7 @@ class Row:
         if max(self.rec_a, self.rec_b) < RECALL_FLOOR:
             self.notes.append(note(NoteKind.recall_floor, a=self.rec_a, b=self.rec_b,
                                    floor=RECALL_FLOOR))
-            return self._refuse(f"recall below {RECALL_FLOOR:.2f} on both engines")
+            return Refused(f"recall below {RECALL_FLOOR:.2f} on both engines")
         if abs(self.rec_a - self.rec_b) > RECALL_TOL:
             self.notes.append(note(NoteKind.recall_unequal, a=self.rec_a, b=self.rec_b,
                                    rescore=self._rescore_cause()))
@@ -354,7 +378,7 @@ class Row:
             self.notes.append(t3)
         return None
 
-    def _band_ratio(self) -> str:
+    def _band_ratio(self) -> str | Refused:
         """The ratio, or parity inside the noise band, unless the passes
         drifted or one sits apart from the other two."""
         ra, rb = self.ra, self.rb
@@ -377,7 +401,7 @@ class Row:
             # The note is already on the row, said above where every row reaches
             # it; what is left here is the refusal, which only a row that got
             # this far could have earned.
-            return self._refuse(f"drifted across passes ({', '.join(drifted)})")
+            return Refused(f"drifted across passes ({', '.join(drifted)})")
         # The same refusal for one pass apart from two that agree
         # (`aggregate._rep_outlier`): laion 1003's Qdrant W6-ef512 read 1,858,
         # 1,870, 1,464, and its +/-40% band called a 1.12x row parity.
@@ -386,7 +410,7 @@ class Row:
             # dbpedia 1110's W7 read 1.71x on Qdrant's two agreeing passes and
             # 2.02x with its odd one, and was refused all the same.
             if (cleared := self._clears_either_way(ra, rb, band)) is None:
-                return self._refuse(f"one pass apart from the other two ({', '.join(outlying)})")
+                return Refused(f"one pass apart from the other two ({', '.join(outlying)})")
             self.notes.append(cleared)
         # Said only where the ratio survives every refusal above: a decomposition
         # of a number the page is not going to print would be furniture.

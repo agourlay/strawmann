@@ -30,6 +30,26 @@ class ImportTests(unittest.TestCase):
             }
         self.assert_acyclic(graph)
 
+    def test_rust_domain_modules(self):
+        # Check explicit crate-root dependencies of production modules.
+        # Command runners and tests are separate consumers of those modules.
+        root = ROOT / "conformance/src"
+        modules = {p.stem: p for p in root.glob("*.rs")}
+        modules.update({p.parent.name: p for p in root.glob("*/mod.rs")})
+        graph = {}
+        for name, path in modules.items():
+            source = path.read_text().split("#[cfg(test)]", 1)[0]
+            source = re.sub(r"//.*", "", source)
+            deps = set(re.findall(r"crate::(\w+)", source))
+            for group in re.findall(r"use crate::\{([^{}]*)\}", source):
+                deps.update(item.strip().split("::")[0] for item in group.split(","))
+            graph[name] = (modules.keys() & deps) - {name}
+        self.assert_acyclic(graph)
+        # The text client is a child module of the transport. Its settings
+        # belong to text_inputs, shared with the scoring implementation.
+        client = (root / "engine/text_client.rs").read_text()
+        self.assertNotRegex(client, r"crate::text\b")
+
     def test_harness_modules(self):
         paths = {p.stem: p for p in (ROOT / "bench/harness").glob("*.py")}
         graph = {}

@@ -12,7 +12,6 @@ import pandas as pd
 import compare_licence
 import procstat
 import workloads
-from report_charts import datasets_of
 from report_data import (
     Run,
     describe,
@@ -26,7 +25,6 @@ from report_data import (
 )
 from report_latency import _us, open_loop_is_instrument_limited, open_loop_mismatch
 from report_noise import VerdictKind, load_noise, ratio_verdict
-from report_provenance import _tilde
 from report_resources import has_writers, placement_refusal, written_before_writers
 from report_throughput import INGEST_SUM, SWEEP_ID, _ingest_totals
 from workloads import Direction
@@ -52,52 +50,16 @@ def _licence_mismatch(runs: list[Run]) -> dict:
     }
 
 
-def _licence_missing(runs: list[Run]) -> dict:
-    """The card when no conformance row is recorded, with the command that
-    would record one for exactly these labels and builds."""
-    # The command named here used to be `cargo run --release -- differ
-    # --json bench/results/<label>/conformance.json`, which is eight flags
-    # short of the invocation `fullrun.run_conformance` builds and starts
-    # neither engine -- the differ speaks gRPC to both at once. A reader
-    # who followed it got an error, on a page already telling them their
-    # numbers were unpublishable. The phase ignores `--skip strawmann` and
-    # `--skip qdrant`, so `fullrun.py` can run it alone against labels
-    # already on disk, and that is what to say.
-    labels = " ".join(f"--{'strawmann' if i == 0 else 'qdrant'}-label {r.label}"
-                      for i, r in enumerate(runs[:2]))
-    names = datasets_of(runs)
-    ds = names[0] if len(names) == 1 else ""
-    # `--qdrant-binary` defaults to the pinned image. Omitting it here
-    # would license rows measured against a source-built Qdrant with a
-    # conformance row taken against a different one, and nothing compares
-    # the two versions afterwards. See `compare.conformance_recovery`.
-    binary = next((b for r in runs
-                   if (b := (r.meta.get("qdrant") or {}).get("binary"))), "")
-    # Named, not arranged: the differ records the commit the *checkout* is
-    # on, not the one that built the binary in `zig-out`, so neither the
-    # flag above nor `--skip build` can guarantee §8's "same build".
-    named = [f"strawmANN {c}" for r in runs
-             if (c := (r.meta.get("strawmann") or {}).get("commit"))]
-    named += [f"Qdrant {v}" for r in runs
-              if (v := (r.meta.get("qdrant") or {}).get("version"))]
-    builds = (f" These rows were measured at {' and '.join(named)}; §8 wants "
-              f"the row from those builds, so check the checkout before "
-              f"trusting the one it writes." if named else "")
+def _licence_missing(runs: list[Run], state: compare_licence.LicenceState) -> dict:
+    feature = state == compare_licence.LicenceState.FEATURE_ONLY
     return {
-        "known": False,
-        "delta": None,
-        "delta_missing": False,
-        "headline": "No conformance run is recorded beside these numbers.",
-        "detail": ("§8: a performance number is publishable only if the same "
-                   "build, on the same data, has a green conformance row. "
-                   "Nothing here has one, so every figure below is a "
-                   "development observation rather than a result about the "
-                   "engines. The rows themselves are fine; run the differ "
-                   "against them with `python3 bench/harness/fullrun.py"
-                   + (f" --dataset {ds}" if ds else "")
-                   + (f" --qdrant-binary {_tilde(binary)}" if binary else "")
-                   + f" --skip build --skip strawmann --skip qdrant {labels}`."
-                   + builds),
+        "known": False, "perf": False, "comparative": False,
+        "delta": None, "delta_missing": False,
+        "headline": ("Conformance was skipped by design." if feature else
+                     "No conformance run is recorded beside these numbers."),
+        "detail": (compare_licence.FEATURE_DETAIL if feature else
+                   "§8 requires a passing conformance row on the same builds and data."
+                   + compare_licence.conformance_recovery(runs[0].label, runs[-1].label)),
     }
 
 
@@ -165,10 +127,11 @@ def licence_of(runs: list[Run]) -> dict:
     # uses: this card used to take the first arm's and say "licensed" under a
     # top banner saying UNLICENSED, and then kept its own copy of the rule.
     conf, mismatch = compare_licence.conformance_row(runs[0].label, runs[-1].label)
-    if mismatch:
+    state = compare_licence.licence_state(runs[0].label, runs[-1].label, conf, mismatch)
+    if state == compare_licence.LicenceState.MISMATCH:
         return _licence_mismatch(runs)
-    if not conf:
-        return _licence_missing(runs)
+    if state in (compare_licence.LicenceState.MISSING, compare_licence.LicenceState.FEATURE_ONLY):
+        return _licence_missing(runs, state)
     tier = conf.get("tier_reached") or "none"
     delta = _licence_delta(conf)
     return {

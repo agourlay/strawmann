@@ -132,7 +132,8 @@ test "a sparse vector decodes in the oneof and the legacy layouts, and its lengt
     }
     // Two values, one index.
     {
-        const sv = SparseVector{ .values = std.mem.sliceAsBytes(&[_]f32{ 1, 2 }), .indices = &.{1} };
+        var r = Reader.init(&.{ 10, 8, 0, 0, 0, 0, 0, 0, 0, 0, 18, 1, 1 });
+        const sv = try SparseVector.decode(&r);
         try testing.expectError(DecodeError.InvalidArgument, sv.read(&idx, &val));
     }
 }
@@ -1329,5 +1330,27 @@ test "fusion decodes as the enum, a parameterised RRF, or a weighted DBSF" {
         try w.writeVarintFieldAlways(6, 7);
         var r = Reader.init(w.written());
         try testing.expectError(DecodeError.InvalidArgument, Query.decode(&r));
+    }
+}
+
+test "fragmented packed vectors preserve wire order and check both destinations" {
+    const data = [_]u8{ 10, 4, 0, 0, 128, 63, 24, 1, 10, 4, 0, 0, 0, 64 };
+    var vals: [2]f32 = undefined;
+    var ids: [2]u32 = undefined;
+    // A caller can already have consumed fields in the reader.
+    var direct = Reader.init(&([_]u8{ 10, 4, 0, 0, 0, 0 } ++ data));
+    direct.pos = 6;
+    _ = try (try @import("vectors.zig").DenseVector.decode(&direct)).copyInto(&vals);
+    try testing.expectEqualSlices(f32, &.{ 1, 2 }, &vals);
+    var dense = Reader.init(&data);
+    _ = try (try Vector.decode(&dense)).dense.copyInto(&vals);
+    try testing.expectEqualSlices(f32, &.{ 1, 2 }, &vals);
+    var modern = Reader.init(&(data ++ [_]u8{ 18, 1, 3, 18, 1, 4 }));
+    var legacy = Reader.init(&(data ++ [_]u8{ 18, 6, 10, 1, 3, 10, 1, 4 }));
+    for ([_]SparseVector{ try SparseVector.decode(&modern), (try Vector.decode(&legacy)).sparse }) |sv| {
+        try testing.expectError(DecodeError.InvalidArgument, sv.read(ids[0..1], &vals));
+        _ = try sv.read(&ids, &vals);
+        try testing.expectEqualSlices(u32, &.{ 3, 4 }, &ids);
+        try testing.expectEqualSlices(f32, &.{ 1, 2 }, &vals);
     }
 }

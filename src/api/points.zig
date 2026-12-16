@@ -126,11 +126,14 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
             .values = ctx.workspace.sparse_values[0..sparse_n],
         } else null;
         _ = coll.put(external, vector, sparse, payload_bytes, msg.PointStruct.payload_field) catch |e| return switch (e) {
+            error.MultivectorTooLarge => err(req, .invalid_argument, "too many sub-vectors for one point"),
+            error.MultivectorStoreFull => err(req, .resource_exhausted, "multivector storage is full"),
             error.DuplicateIndex => err(req, .invalid_argument, "sparse vector has a duplicate index"),
             error.NonFinite => err(req, .invalid_argument, "sparse vector contains a NaN or infinite value"),
             error.OutOfMemory => err(req, .resource_exhausted, "out of memory writing point"),
             core.collection.Error.CapacityExceeded => err(req, .resource_exhausted, "collection at preallocated capacity (§3)"),
             core.collection.Error.DimensionMismatch => err(req, .invalid_argument, "vector dimension does not match collection"),
+            error.PayloadArenaFull => err(req, .resource_exhausted, "payload storage is full"),
             core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
             else => err(req, .internal, "upsert failed"),
         };
@@ -316,6 +319,7 @@ pub fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, o
         const external = toExternalId(pid) orelse
             return err(req, .invalid_argument, "malformed point id");
         const found = coll.setPayload(external, sp.payload_raw orelse &.{}, msg.SetPayloadPoints.payload_field) catch |e| return switch (e) {
+            error.PayloadArenaFull => err(req, .resource_exhausted, "payload storage is full"),
             core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
             else => err(req, .internal, "set payload failed"),
         };

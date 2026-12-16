@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 
 import perfstat
+import results_io
 from bfb_pin import BFB_CLIENT, BFB_COMMIT, BFB_PIN, HARNESS_CLIENT, check_bfb_pin
 from commands import SATURATION_ROW, resolve_rps, saturation_qps, with_placement
 from context import CTX, corpus_rows, upload_n, w12_n
@@ -283,7 +284,7 @@ def backfill(label: str) -> int:
     if not path.exists():
         print(f"no rows.json in {results}", file=sys.stderr)
         return 1
-    rows = json.loads(path.read_text())
+    rows = results_io.rows_of(path) or []
     rows_by_id = by_id()
 
     changed = 0
@@ -370,8 +371,8 @@ def merge_rows(results: Path, out: list[Result]) -> None:
     prev = {}
     if path.exists():
         try:
-            prev = {r["id"]: r for r in json.loads(path.read_text())}
-        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+            prev = {r["id"]: r for r in results_io.rows_of(path) or []}
+        except ValueError as exc:
             # The merge exists so a re-measured row updates in place instead of
             # truncating the history. Silently starting from {} on a parse error
             # truncates exactly that history, which is the thing this code is

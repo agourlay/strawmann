@@ -37,13 +37,12 @@ fn writeSparse(w: *wire.Writer, field: u32, indices: []const u32, values: []cons
     try w.endNested(sv);
 }
 
-/// One point with a dense vector under `dense_name` and a sparse one under
-/// "s", as bfb sends them: `Vectors.vectors = 2`, a `NamedVectors` map.
 /// A one-query `QueryBatch` of `Query.nearest_with_mmr = 9`, or, with
 /// `formula` (an `Expression`'s encoded fields), one prefetch stage of the
 /// nearest `stage_limit` and `Query.formula = 8` over it.
 fn buildRerankQuery(buf: []u8, name: []const u8, q: []const f32, opts: struct {
     limit: u64,
+    offset: u64 = 0,
     diversity: ?f32 = null,
     candidates_limit: ?u32 = null,
     formula: ?[]const u8 = null,
@@ -90,6 +89,7 @@ fn buildRerankQuery(buf: []u8, name: []const u8, q: []const f32, opts: struct {
         try w.endNested(query);
     }
     try w.writeVarintFieldAlways(8, opts.limit);
+    try w.writeVarintField(9, opts.offset);
     try w.endNested(qp);
     return w.written();
 }
@@ -119,6 +119,12 @@ test "e2e: MMR spreads the picks and a formula rescores a prefetch, as Qdrant an
         try testing.expectEqual(grpc.Status.ok, resp.status);
         try testing.expectEqual(@as(usize, 4), try readFirstBatch(resp.body, &ids, &nearest_scores));
         try testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, ids[0..4]);
+    }
+    {
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildRerankQuery(&req_buf, "rr", &q, .{ .limit = 2, .offset = 2, .diversity = 0 }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        try testing.expectEqual(2, try readFirstBatch(resp.body, &ids, &scores));
+        try testing.expectEqualSlices(u64, &.{ 3, 4 }, ids[0..2]);
     }
     // At 0.8, the near duplicate loses to the orthogonal point, and each
     // point keeps its nearest score.

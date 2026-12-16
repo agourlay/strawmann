@@ -936,6 +936,16 @@ pub async fn run_text_relevance(a: TextRelevanceRun) -> anyhow::Result<()> {
     Ok(())
 }
 
+use text::TierEngine;
+impl From<crate::engine::EngineKind> for TierEngine {
+    fn from(k: crate::engine::EngineKind) -> TierEngine {
+        match k {
+            crate::engine::EngineKind::Strawmann => TierEngine::Strawmann,
+            crate::engine::EngineKind::Qdrant => TierEngine::Qdrant,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sys
 
+import results_io
 from run_common import RESULTS, ROOT, say, sh
 
 import workloads
@@ -54,13 +55,10 @@ def publish_refusals(label: str) -> list[Refusal]:
     """
     out: list[str] = []
     rows_path = RESULTS / label / "rows.json"
-    if not rows_path.exists():
-        return out
     try:
-        rows = json.loads(rows_path.read_text())
-    except json.JSONDecodeError:
-        return out
-    rows = rows["rows"] if isinstance(rows, dict) else rows
+        rows = results_io.rows_of(rows_path) or []
+    except (OSError, ValueError) as exc:
+        return [f"{label} has unreadable rows.json ({exc})"]
 
     # Foreign load that arrived *during* the run. The gate refuses to start
     # beside a busy process, so this is the case it cannot cover: a compile that
@@ -215,6 +213,12 @@ def session_refusals(labels: list[str], skipped: list[str],
             for label, theirs in seen.items() if not theirs or theirs != want]
 
 
+class PublicationFailed(Exception):
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.code = code
+
+
 def render(labels: list[str], dataset: str, lax: bool = False,
            refusals: list[str] | None = None, features_only: bool = False) -> int:
     """Record, then render, then decide whether the README may change.
@@ -317,19 +321,30 @@ def render(labels: list[str], dataset: str, lax: bool = False,
         # `done` cried wolf on a clean sift1m run that had just passed T4. Only
         # a refusal naming a defect fails the run; a by-design one still
         # withholds README.md.
-        if any(is_defect(r) for r in reasons):
+        if code:
+            print(f"compare.py --readme exited {code}", file=sys.stderr)
+            rc |= code
+        elif any(is_defect(r) for r in reasons):
             rc |= 1
         else:
             print("!! (every reason above is a property of the run that was "
                   "asked for, not a fault in it: this run has not failed)",
                   flush=True)
     else:
-        import compare
-        if (page := compare.archive_report(dataset, labels[0], labels[1])):
-            print(f"  report copied into docs/reports/{page}, for the panel's link "
-                  f"(commit it with the pages)", flush=True)
-        code, out = sh([*cmp_argv, "--write-readme"], 300, cwd=ROOT)
-        print(out.rstrip(), flush=True)
-        rc |= code
+        from compare_landing import archive_report
+
+        try:
+            with archive_report(dataset, labels[0], labels[1]) as page:
+                code, out = sh([*cmp_argv, "--write-readme"], 300, cwd=ROOT)
+                print(out.rstrip(), flush=True)
+                if code:
+                    raise PublicationFailed(code)
+        except PublicationFailed as failure:
+            return failure.code
+        except OSError as exc:
+            print(f"Cannot archive report ({exc})", file=sys.stderr)
+            return 1
+        if page:
+            print(f"  report copied into docs/reports/{page}", flush=True)
 
     return rc

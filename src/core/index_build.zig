@@ -126,7 +126,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         // until the next upsert happened to invalidate.
         coll.write_lock.lock();
         defer coll.write_lock.unlock();
-        coll.index_state.store(.ready, .release);
+        coll.buildReady();
         invalidateIndex(coll);
         return;
     }
@@ -230,7 +230,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     {
         coll.write_lock.lock();
         defer coll.write_lock.unlock();
-        var it = coll.deleted.iterator(.{});
+        var it = coll.deleted.bits.iterator(.{});
         while (it.next()) |off| {
             if (off >= extend_from and off < n) left_out.set(off);
         }
@@ -301,7 +301,9 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         try publishQuantStore(coll, st);
     }
 
-    if (coll.build_hook) |hook| hook(coll);
+    if (@import("builtin").is_test) {
+        if (coll.build_hook) |hook| hook(coll);
+    }
 
     // Publish, under the write lock.
     //
@@ -345,7 +347,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // one's, which an extension copies unlinked: `delete` counts the same way.
     {
         var linked_dead: usize = 0;
-        var it = coll.deleted.iterator(.{});
+        var it = coll.deleted.bits.iterator(.{});
         while (it.next()) |off| {
             if (off < n and !coll.unlinked.isSet(off)) linked_dead += 1;
         }
@@ -368,7 +370,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // Under the lock, so the count `needsRebuild` reads covers every write
     // that observed `.building`; a write that observes `.ready` runs the
     // same check itself from the API layer. Both downgrades are idempotent.
-    coll.index_state.store(.ready, .release);
+    coll.buildReady();
     const due_again = needsRebuild(coll);
     invalidateIndex(coll);
     coll.write_lock.unlock();
@@ -468,7 +470,9 @@ fn buildPayloadLinks(coll: *Collection, g: *hnsw.Graph, scorer: build_hnsw.Score
     const params = hnsw.Params.fromM(pm, coll.config.hnsw_ef_construct, coll.config.seed);
     var start: usize = 0;
     for (sink.ends.items) |end| {
-        if (coll.payload_link_hook) |hook| hook(coll);
+        if (@import("builtin").is_test) {
+            if (coll.payload_link_hook) |hook| hook(coll);
+        }
         try collector.linkBlock(coll.alloc, scorer, sink.points.items[start..end], params, threads, &coll.drop_requested);
         start = end;
     }
@@ -672,7 +676,7 @@ pub const drain_chunk: usize = 1024;
 /// build. Quantized collections are left to the rebuild: §6.7 traverses on
 /// codes, and a linked point would have none (`liveInsert`).
 pub fn drainTail(coll: *Collection, threads: usize) void {
-    defer coll.drain_running.store(false, .release);
+    defer coll.lifecycle.drain_running.store(false, .release);
     const t0 = monotonicNs();
     const from = coll.graph_count.load(.acquire);
     var chunks: usize = 0;

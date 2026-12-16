@@ -258,7 +258,7 @@ class ReportHostTests(ReportCase):
             self.assertNotIn('class="up"', sec)
 
     def test_a_matched_ratio_whose_range_crosses_one_is_grey(self):
-        from report_charts import _matched_class
+        from report_matched import _matched_class
         self.assertEqual(_matched_class({"ratio": 1.1, "band": (0.95, 1.2)}), "muted")
         self.assertEqual(_matched_class({"ratio": 1.1, "band": (1.05, 1.2)}), "up")
         self.assertEqual(_matched_class({"ratio": 0.9, "band": None}), "down")

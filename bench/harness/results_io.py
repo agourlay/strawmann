@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 from pathlib import Path
@@ -30,7 +31,24 @@ def read_json(path: Path) -> dict:
 
 def rows_of(path: Path) -> list[dict] | None:
     """A `rows.json` list, or None when the file is missing."""
-    return json.loads(path.read_text()) if path.exists() else None
+    if not path.exists():
+        return None
+    rows = json.loads(path.read_text())
+    if isinstance(rows, dict):
+        rows = rows.get("rows", rows)
+        if isinstance(rows, dict):
+            rows = [dict(row, id=row.get("id", key)) if isinstance(row, dict) else row
+                    for key, row in rows.items()]
+    if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("id"), str)
+            or not row["id"] for row in rows):
+        raise ValueError(f"{path} must contain workload rows with string ids")
+    return rows
+
+
+def feature_rows(rows: list[dict]) -> bool:
+    """Older feature runs have no explicit mode stamp."""
+    return bool(rows) and all(re.match(r"^W(?:1[7-9]|2[0-8])(?:-|$)", row["id"]) for row in rows)
 
 
 def run_into(argv: list[str], out: Path, root: Path, what: str, timeout: int,

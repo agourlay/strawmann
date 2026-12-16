@@ -313,6 +313,31 @@ fn collectionStatus(s: core.collection.Status) msg.CollectionStatus {
     };
 }
 
+/// Derive both fields from one observation, including during build retries.
+fn writeHealth(w: *wire.Writer, health: core.Collection.Health) wire.Writer.Error!void {
+    try w.writeVarintField(1, @backingInt(collectionStatus(std.meta.activeTag(health))));
+    const os = try w.beginNested(2, 2);
+    switch (health) {
+        .red => |cause| try w.writeStringField(2, @errorName(cause)),
+        .green, .yellow => try w.writeBoolField(1, true),
+    }
+    try w.endNested(os);
+}
+
+test "a failed build reports red and the optimizer error on the wire" {
+    var buf: [128]u8 = undefined;
+    var w = wire.Writer.init(&buf);
+    try writeHealth(&w, .{ .red = error.OutOfMemory });
+    var r = wire.Reader.init(w.written());
+    try std.testing.expectEqual(1, (try r.tag()).field);
+    try std.testing.expectEqual(@as(u64, @backingInt(msg.CollectionStatus.red)), try r.varint());
+    try std.testing.expectEqual(2, (try r.tag()).field);
+    var opt = try r.nested();
+    try std.testing.expectEqual(2, (try opt.tag()).field);
+    try std.testing.expectEqualStrings("OutOfMemory", try opt.bytes());
+    try std.testing.expect(opt.atEnd());
+}
+
 /// The `payload_schema` entries of a `CollectionInfo` (field 8), one per
 /// field index.
 fn writePayloadSchema(w: *wire.Writer, coll: *core.Collection) wire.Writer.Error!void {
@@ -362,16 +387,7 @@ pub fn getCollectionInfo(ctx: *Context, req: *const server.Request, body: []cons
     var w = wire.Writer.init(out.available());
     const outer = w.beginNested(1, 3) catch return err(req, .internal, "response buffer overflow");
 
-    w.writeVarintField(1, @backingInt(collectionStatus(coll.status()))) catch
-        return err(req, .internal, "response buffer overflow");
-    // OptimizerStatus is a message with `bool ok = 1; string error = 2;`.
-    // §2 requires it present and Ok. Note `ok = true` is written explicitly
-    // rather than elided, a client reading an absent field sees `false`.
-    {
-        const os = w.beginNested(2, 2) catch return err(req, .internal, "response buffer overflow");
-        w.writeBoolField(1, true) catch return err(req, .internal, "response buffer overflow");
-        w.endNested(os) catch return err(req, .internal, "response buffer overflow");
-    }
+    writeHealth(&w, coll.health()) catch return err(req, .internal, "response buffer overflow");
     // §2's semantic gap: "single segment vs Qdrant's multi-segment
     // (`--segments 1` on the Qdrant side for the first comparisons)".
     w.writeVarintField(4, 1) catch return err(req, .internal, "response buffer overflow");

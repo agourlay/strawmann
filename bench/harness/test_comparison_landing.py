@@ -572,11 +572,12 @@ class UnarchivedReportTests(unittest.TestCase):
         for hhmm in ("0100", "0200"):
             (self.root / "bench/results" /
              f"report-scifact-sm-x-vs-qd-x-2026-10-14-{hhmm}.html").write_text(hhmm)
-        name = compare.archive_report("scifact", "sm-x", "qd-x")
-        self.assertEqual(name, "report-scifact-sm-x-vs-qd-x-2026-10-14-0200.html")
+        with compare.archive_report("scifact", "sm-x", "qd-x") as name:
+            self.assertEqual(name, "report-scifact-sm-x-vs-qd-x-2026-10-14-0200.html")
         self.assertEqual((self.root / "docs/reports" / name).read_text(), "0200")
         self.assertEqual(compare.published_report("scifact", "sm-x", "qd-x"), name)
-        self.assertIsNone(compare.archive_report("scifact", "sm-z", "qd-z"))
+        with compare.archive_report("scifact", "sm-z", "qd-z") as missing:
+            self.assertIsNone(missing)
 
     def test_nothing_rendered_says_nothing(self):
         compare = self.m["compare"]

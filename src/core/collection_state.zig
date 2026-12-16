@@ -164,6 +164,9 @@ pub const Error = error{
     NonFinite,
     DimensionMismatch,
     CapacityExceeded,
+    PayloadArenaFull,
+    MultivectorTooLarge,
+    MultivectorStoreFull,
     MapFull,
     OutOfMemory,
     /// A payload blob past `payload.max_blob`, or malformed map entries.
@@ -189,6 +192,51 @@ pub const Error = error{
 /// rows can be overwritten in place.
 pub const RowVersions = @import("row_versions.zig").RowVersions;
 
+const BuildHook = if (@import("builtin").is_test) ?*const fn (*Collection) void else void;
+
+pub const GraphLifecycle = struct {
+    /// Handle for an in-flight background build.
+    ///
+    /// The build thread writes into this collection's arenas, so it must be
+    /// joined before the collection is freed. A detached thread would keep
+    /// running against freed memory, a use-after-free that presents as a
+    /// leak report if you are lucky and as corruption if you are not.
+    build_thread: ?std.Thread = null,
+    /// Serialises `build_thread`'s join-then-store in `ensureIndexBuilding`.
+    ///
+    /// Winning the `.absent -> .building` compare-exchange elects one
+    /// spawner per build, but not one at a time across builds: a fast build
+    /// can complete and flip the state back to `.absent` before its spawner
+    /// has stored the handle, so a second poll wins the next exchange, reads
+    /// the *previous* handle (or none), and the first spawner then overwrites
+    /// the second's. One handle is joined twice, the other never, and the
+    /// never-joined thread outlives the collection. Holding this across the
+    /// join and the store makes the sequence "join what is there, spawn,
+    /// store" indivisible, whatever the state machine does meanwhile.
+    build_thread_lock: lock.Mutex = .{},
+
+    /// The background tail drainer (`drainTail`), joined like `build_thread`.
+    drain_thread: ?std.Thread = null,
+    /// Set by the spawner that wins it (`Engine.ensureTailDraining`) and
+    /// cleared as the drainer returns.
+    drain_running: std.atomic.Value(bool) = .init(false),
+
+    // A retry keeps the last error visible until a successful publication.
+    failure: std.atomic.Value(u16) = .init(0),
+
+    pub fn lastError(self: *const GraphLifecycle) ?anyerror {
+        const code = self.failure.load(.acquire);
+        return if (code == 0) null else @errorFromInt(code);
+    }
+
+    pub fn join(self: *GraphLifecycle) void {
+        if (self.build_thread) |t| t.join();
+        if (self.drain_thread) |t| t.join();
+        self.build_thread = null;
+        self.drain_thread = null;
+    }
+};
+
 /// An in-memory collection. §6.4 persistence lives in `persist.zig`.
 pub const Collection = struct {
     alloc: std.mem.Allocator,
@@ -199,8 +247,7 @@ pub const Collection = struct {
     id_space: ids.IdSpace,
 
     /// §3: "**Deletes**: tombstone bitmap only, no compaction."
-    deleted: std.bit_set.Dynamic,
-    deleted_count: usize = 0,
+    deleted: @import("tombstones.zig"),
 
     /// §3: "**Payload**: opaque, append-only blob per point", and M7's
     /// keyword index. Written under `write_lock` like the arena; read
@@ -333,25 +380,7 @@ pub const Collection = struct {
     /// What a lock-free reader of a row checks once rows can be overwritten.
     versions: RowVersions = .{},
 
-    /// Handle for an in-flight background build.
-    ///
-    /// The build thread writes into this collection's arenas, so it must be
-    /// joined before the collection is freed. A detached thread would keep
-    /// running against freed memory, a use-after-free that presents as a
-    /// leak report if you are lucky and as corruption if you are not.
-    build_thread: ?std.Thread = null,
-    /// Serialises `build_thread`'s join-then-store in `ensureIndexBuilding`.
-    ///
-    /// Winning the `.absent -> .building` compare-exchange elects one
-    /// spawner per build, but not one at a time across builds: a fast build
-    /// can complete and flip the state back to `.absent` before its spawner
-    /// has stored the handle, so a second poll wins the next exchange, reads
-    /// the *previous* handle (or none), and the first spawner then overwrites
-    /// the second's. One handle is joined twice, the other never, and the
-    /// never-joined thread outlives the collection. Holding this across the
-    /// join and the store makes the sequence "join what is there, spawn,
-    /// store" indivisible, whatever the state machine does meanwhile.
-    build_thread_lock: lock.Mutex = .{},
+    lifecycle: GraphLifecycle = .{},
 
     /// Held by whatever mutates or copies the published graph: a rebuild for
     /// its whole length (it copies the graph to extend it) and the tail
@@ -359,11 +388,6 @@ pub const Collection = struct {
     /// once, and a drainer waiting on a rebuild follows the graph it
     /// publishes. Taken before `write_lock` wherever both are.
     index_writer: lock.Mutex = .{},
-    /// The background tail drainer (`drainTail`), joined like `build_thread`.
-    drain_thread: ?std.Thread = null,
-    /// Set by the spawner that wins it (`Engine.ensureTailDraining`) and
-    /// cleared as the drainer returns.
-    drain_running: std.atomic.Value(bool) = .init(false),
     /// The end of the chunk the drainer is linking, set under `write_lock`
     /// before it reads a row. An in-place overwrite below it lands on a node
     /// the graph will hold at its old vector's position, so `noteOverwrite`
@@ -430,10 +454,10 @@ pub const Collection = struct {
     /// Test hook: called by `buildIndex` after the graph and codes are built
     /// and before either is published, so a test can land an overwrite in
     /// exactly the read-to-publish window without racing a thread.
-    build_hook: ?*const fn (*Collection) void = null,
+    build_hook: BuildHook = if (@import("builtin").is_test) null else {},
     /// Test hook: called by the payload-link phase of a build before each
     /// block is linked.
-    payload_link_hook: ?*const fn (*Collection) void = null,
+    payload_link_hook: BuildHook = if (@import("builtin").is_test) null else {},
 
     /// Counts of vectors the cosine short-circuit left untouched, for §8.3's
     /// conformance check. A divergence from Qdrant's count localises a
@@ -522,7 +546,7 @@ pub const Collection = struct {
             .multi = multi,
             .space = space,
             .id_space = id_space,
-            .deleted = deleted,
+            .deleted = .{ .bits = deleted },
             .payload = payload,
             .versions = .{ .rows = versions },
             .overwrite_log = .{ .rows = overwrite_log },
@@ -533,14 +557,7 @@ pub const Collection = struct {
     pub fn deinit(self: *Collection) void {
         // Join before freeing anything the build touches. Callers must have
         // stopped accepting requests first, so no new build can start here.
-        if (self.build_thread) |t| {
-            t.join();
-            self.build_thread = null;
-        }
-        if (self.drain_thread) |t| {
-            t.join();
-            self.drain_thread = null;
-        }
+        self.lifecycle.join();
         // Before the graph it points at, though it owns none of it: the
         // builder holds six of its own allocations and nothing else frees them.
         if (self.live_builder) |*b| {
@@ -564,7 +581,7 @@ pub const Collection = struct {
         self.space.deinit(self.alloc);
         self.alloc.free(self.versions.rows);
         self.id_space.deinit(self.alloc);
-        self.deleted.deinit(self.alloc);
+        self.deleted.bits.deinit(self.alloc);
         self.overwrite_log.rows.deinit(self.alloc);
         self.unlinked.deinit(self.alloc);
         self.payload.deinit(self.alloc);
@@ -574,7 +591,23 @@ pub const Collection = struct {
     }
 
     pub fn count(self: *const Collection) usize {
-        return self.id_space.count() - self.deleted_count;
+        return self.deleted.live.load(.acquire);
+    }
+
+    pub const Health = union(Status) { green, yellow, red: anyerror };
+
+    pub fn status(self: *const Collection) Status {
+        return std.meta.activeTag(self.health());
+    }
+
+    pub fn buildFailed(self: *Collection, cause: anyerror) void {
+        self.lifecycle.failure.store(@intFromError(cause), .release);
+        self.index_state.store(.absent, .release);
+    }
+
+    pub fn buildReady(self: *Collection) void {
+        self.lifecycle.failure.store(0, .release);
+        self.index_state.store(.ready, .release);
     }
 
     /// §2: "`wait_index` drives indexing semantics... We can accept upserts
@@ -601,7 +634,8 @@ pub const Collection = struct {
     /// triggers a rebuild, so `wait_index` after any post-build write waited
     /// forever for a Green that could not come. `indexed_vectors_count` still
     /// tells the truth about the tail.
-    pub fn status(self: *const Collection) Status {
+    pub fn health(self: *const Collection) Health {
+        if (self.lifecycle.lastError()) |cause| return .{ .red = cause };
         // An empty collection is trivially fully indexed.
         if (self.id_space.count() == 0) return .green;
         if (self.index_state.load(.acquire) != .ready) return .yellow;
@@ -631,15 +665,6 @@ pub const Collection = struct {
     /// reader that can see the point can see its payload.
     pub fn upsertWithPayload(self: *Collection, id: ExternalId, vec: []f32, payload: []const u8, map_field: u32) Error!u32 {
         return self.put(id, .{ .dense = vec }, null, payload, map_field);
-    }
-
-    /// `upsertWithPayload` for a multivector collection: `flat` is the
-    /// point's sub-vectors, `count · dim` floats, preprocessed here (cosine
-    /// normalises each). The arena row is the first sub-vector. A plain
-    /// `upsertWithPayload` into such a collection stores its vector as a set
-    /// of one, as Qdrant does with a dense vector sent to a multivector.
-    pub fn upsertMultiWithPayload(self: *Collection, id: ExternalId, flat: []f32, payload: []const u8, map_field: u32) Error!u32 {
-        return self.put(id, .{ .multi = flat }, null, payload, map_field);
     }
 
     pub const Vector = union(enum) { dense: []f32, multi: []f32 };
@@ -699,7 +724,7 @@ pub const Collection = struct {
         self.payload.set(self.alloc, r.offset, payload, map_field) catch |e| {
             return switch (e) {
                 error.OutOfMemory => Error.OutOfMemory,
-                error.PayloadArenaFull => Error.CapacityExceeded,
+                error.PayloadArenaFull => Error.PayloadArenaFull,
                 else => Error.PayloadRejected,
             };
         };
@@ -739,7 +764,6 @@ pub const Collection = struct {
         // upsert means.
         if (self.deleted.isSet(r.offset)) {
             self.deleted.unset(r.offset);
-            self.deleted_count -= 1;
             // `delete` counted it only if the graph links it.
             if (r.offset < self.graph_count.load(.acquire) and !self.unlinked.isSet(r.offset) and
                 self.deleted_since_build.load(.acquire) > 0)
@@ -755,6 +779,7 @@ pub const Collection = struct {
         if (self.sparse) |*sp| {
             if (pairs) |prepared| sp.commit(r.offset, prepared) else if (!r.is_new) sp.clear(r.offset);
         }
+        self.deleted.publish(self.id_space.count());
         return r.offset;
     }
 
@@ -775,7 +800,8 @@ pub const Collection = struct {
         return switch (e) {
             error.OutOfMemory => Error.OutOfMemory,
             error.Empty, error.Ragged => Error.DimensionMismatch,
-            error.TooMany, error.StoreFull => Error.CapacityExceeded,
+            error.TooMany => Error.MultivectorTooLarge,
+            error.StoreFull => Error.MultivectorStoreFull,
         };
     }
 
@@ -786,6 +812,7 @@ pub const Collection = struct {
         const off = self.id_space.lookup(id) orelse return false;
         if (self.deleted.isSet(off)) return false;
         self.payload.merge(self.alloc, off, payload, map_field) catch |e| return switch (e) {
+            error.PayloadArenaFull => Error.PayloadArenaFull,
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.PayloadRejected,
         };
@@ -807,7 +834,7 @@ pub const Collection = struct {
     pub fn createPayloadTextIndex(self: *Collection, name: []const u8, opts: text_mod.tokenizer.Options) Error!void {
         self.write_lock.lock();
         defer self.write_lock.unlock();
-        self.payload.createTextIndex(self.alloc, name, opts, self.id_space.count(), &self.deleted) catch |e| return switch (e) {
+        self.payload.createTextIndex(self.alloc, name, opts, self.id_space.count(), &self.deleted.bits) catch |e| return switch (e) {
             error.OutOfMemory => Error.OutOfMemory,
             error.IndexKindMismatch => Error.IndexKindMismatch,
             else => Error.PayloadRejected,
@@ -821,7 +848,7 @@ pub const Collection = struct {
         self.dropScrollOrder();
         if (self.deleted.isSet(off)) return false;
         self.deleted.set(off);
-        self.deleted_count += 1;
+        self.deleted.publish(self.id_space.count());
         if (off < self.graph_count.load(.acquire) and !self.unlinked.isSet(off))
             _ = self.deleted_since_build.fetchAdd(1, .release);
         // BM25's statistics are exact: a deleted point leaves N and df now,

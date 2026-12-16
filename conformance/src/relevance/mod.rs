@@ -78,12 +78,13 @@ pub struct Geometric {
     /// misses in every recall@k, and they are excluded from MRDE when they
     /// hold nothing to compare — so the count is printed rather than hidden.
     pub short_lists: usize,
+    pub malformed_lists: usize,
     /// Returned points whose reported score beats the k-th truth while the id
     /// is not in the truth: impossible for a correct engine, counted as misses
     /// (`Judgement::ImpossibleScore`).
     pub impossible_scores: usize,
-    /// Returned ids that are not rows of the base file, seen only when a
-    /// `Rescorer` was supplied. §4.3 makes ids row indices; these are misses.
+    /// Returned ids outside the base file. Row indices are checked even
+    /// when the evaluator has only the ground truth and no base vectors.
     pub unknown_ids: usize,
     /// docs/workloads.md W12 point 4: "The row reports how many points came
     /// back, and how many could have."
@@ -102,6 +103,10 @@ pub struct Geometric {
 }
 
 impl Geometric {
+    pub fn invalid(&self) -> bool {
+        self.malformed_lists != 0 || self.unknown_ids != 0 || self.impossible_scores != 0
+    }
+
     pub fn describe(&self) -> String {
         // NaN prints as "n/a": the request could not produce that recall, and
         // a number would misrepresent a limit as a measurement.
@@ -122,6 +127,9 @@ impl Geometric {
             fmt(self.recall_at_100),
             self.mean_relative_distance_error
         );
+        if self.malformed_lists > 0 {
+            s.push_str(&format!(" MALFORMED_LISTS={}", self.malformed_lists));
+        }
         if self.short_lists > 0 {
             s.push_str(&format!(" short_lists={}", self.short_lists));
         }
@@ -138,8 +146,9 @@ impl Geometric {
 /// What one query contributed, beyond its recall fractions.
 #[derive(Default)]
 struct Tally {
-    impossible_scores: usize,
-    unknown_ids: usize,
+    // The same hit can violate several cutoffs. Report each position once.
+    impossible_scores: std::collections::HashSet<(usize, usize)>,
+    unknown_ids: std::collections::HashSet<(usize, usize)>,
 }
 
 /// Recall@k for one query, using §4.3's boundary-tie rule.
@@ -208,7 +217,13 @@ fn recall_one(
     let exhaustive = depth < gt.k || gt.n_matching.is_some_and(|n| depth >= n);
     for i in 0..available.min(returned.ids.len()) {
         let id = returned.ids[i];
-        if !seen.insert(id) {
+        if id as usize >= gt.n_base
+            || !seen.insert(id)
+            || returned
+                .scores
+                .get(i)
+                .is_none_or(|score| !score.is_finite())
+        {
             continue;
         }
         // The oracle's own score for this point when the base vectors are to
@@ -217,7 +232,7 @@ fn recall_one(
             Some(r) => match r.score(qi, id) {
                 Some(s) => Some(s),
                 None => {
-                    tally.unknown_ids += 1;
+                    tally.unknown_ids.insert((qi, i));
                     continue;
                 }
             },
@@ -233,7 +248,9 @@ fn recall_one(
                 }
             }
             Judgement::Miss => {}
-            Judgement::ImpossibleScore => tally.impossible_scores += 1,
+            Judgement::ImpossibleScore => {
+                tally.impossible_scores.insert((qi, i));
+            }
         }
     }
     hits as f64 / available as f64
@@ -378,8 +395,23 @@ pub fn evaluate(
     let mut returned_total = 0usize;
     let mut asked_total = 0usize;
     let mut short_lists = 0usize;
+    let mut malformed_lists = 0;
 
     for (qi, r) in results.iter().enumerate().take(n) {
+        let mut unique = std::collections::HashSet::with_capacity(r.ids.len());
+        // Check the whole response, including hits past the deepest
+        // measurable recall cutoff (for example rank 11 at limit 20).
+        for (i, &id) in r.ids.iter().enumerate() {
+            if id as usize >= gt.n_base {
+                tally.unknown_ids.insert((qi, i));
+            }
+        }
+        if r.ids.len() != r.scores.len()
+            || r.scores.iter().any(|score| !score.is_finite())
+            || r.ids.iter().any(|id| !unique.insert(id))
+        {
+            malformed_lists += 1;
+        }
         // A query whose own truth is shorter than the page asks no more.
         let expected_len = expected_len.min(gt.depth(qi));
         returned_total += r.ids.len().min(limit);
@@ -426,13 +458,8 @@ pub fn evaluate(
         //
         // `r10_successes` is a sum of per-query recall *fractions*, not a count
         // of successes, so this is Wilson applied to a quantity it was not
-        // derived for. The direction is safe: a variable bounded in [0, 1] has
-        // variance at most p(1-p), which is exactly what Wilson assumes, so the
-        // interval is at least as wide as the truth. It therefore errs toward
-        // refusing a QPS comparison rather than licensing one, which is the
-        // right way for §7.4's gate to be wrong. Stated because T3's whole job
-        // is statistical rigour and an undocumented approximation there is
-        // indistinguishable from an error.
+        // derived for. Wider intervals make the overlap test easier to pass.
+        // Overlap is the reporting criterion, not proof of equivalence.
         // NaN, like the recall it brackets, when no query could measure it:
         // `wilson_interval(0, 1)` is [0, 0.79], a real-looking interval
         // around a number that was never taken.
@@ -442,11 +469,12 @@ pub fn evaluate(
             wilson_interval(r10_successes, cnt[1])
         },
         short_lists,
+        malformed_lists,
         returned: returned_total,
         asked: asked_total,
         n_matching: gt.n_matching,
-        impossible_scores: tally.impossible_scores,
-        unknown_ids: tally.unknown_ids,
+        impossible_scores: tally.impossible_scores.len(),
+        unknown_ids: tally.unknown_ids.len(),
     }
 }
 
@@ -454,12 +482,11 @@ pub fn evaluate(
 /// latency'*, backed by overlapping CIs at matched recall — never a raw QPS
 /// ratio."
 ///
-/// Returns true when the two recalls are statistically indistinguishable, which
-/// is the precondition for comparing their throughput at all.
+/// Require valid results and overlapping measured recall intervals.
 pub fn recall_is_matched(a: &Geometric, b: &Geometric) -> bool {
     // An unmeasurable recall cannot be "matched". Saying it is would license a
     // QPS comparison on the strength of a number that was never taken.
-    if a.recall_at_10.is_nan() || b.recall_at_10.is_nan() {
+    if a.invalid() || b.invalid() || !a.recall_at_10.is_finite() || !b.recall_at_10.is_finite() {
         return false;
     }
     a.recall_at_10_ci95.overlaps(&b.recall_at_10_ci95)
@@ -1132,6 +1159,28 @@ mod recall_depth_tests {
         assert!(out.describe().contains("short_lists=1"));
     }
 
+    #[test]
+    fn unknown_ids_outside_the_recall_prefix_still_block_comparisons() {
+        let mut ids: Vec<u32> = (0..10).collect();
+        ids.push(1000);
+        let scores: Vec<f64> = (0..11).map(f64::from).collect();
+        let g = evaluate(&gt100(), &[ret(&ids, &scores)], &abs_eps(1e-9), 11, None);
+        assert_eq!(g.recall_at_10, 1.0);
+        assert_eq!(g.unknown_ids, 1);
+        assert!(!recall_is_matched(&g, &g));
+    }
+
+    #[test]
+    fn malformed_results_cannot_match_themselves() {
+        for r in [
+            ret(&[0], &[f64::NAN]),
+            ret(&[0], &[]),
+            ret(&[0, 0], &[0., 0.]),
+        ] {
+            let g = evaluate(&gt100(), &[r], &abs_eps(1e-9), 10, None);
+            assert!(!recall_is_matched(&g, &g));
+        }
+    }
     #[test]
     fn a_duplicated_id_counts_once() {
         let gt = gt100();

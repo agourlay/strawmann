@@ -38,6 +38,8 @@ test {
     _ = core;
     _ = index;
     _ = api;
+    _ = @import("api/e2e_batches.zig");
+    _ = @import("api/e2e_nested.zig");
     _ = @import("api/e2e_rpc.zig");
     _ = @import("api/e2e_storage.zig");
     _ = @import("api/e2e_index.zig");

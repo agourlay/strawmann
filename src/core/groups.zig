@@ -321,8 +321,8 @@ pub const Run = struct {
     pub fn add(self: *Run, offset: u32, score: f32) !void {
         const s = self.s;
         if (!s.isSeen(offset)) {
-            s.seen_bits[offset / 64] |= @as(u64, 1) << @intCast(offset % 64);
             try s.seen.append(self.alloc, offset);
+            s.seen_bits[offset / 64] |= @as(u64, 1) << @intCast(offset % 64);
         }
         const blob = self.store.get(offset);
         // Every key usable, or the point joins no group.
@@ -662,4 +662,18 @@ test "groups: a seen table reset clears only what the last request set" {
     try s.reset(testing.allocator, 128);
     for (s.seen_bits) |w| try testing.expectEqual(@as(u64, 0), w);
     try testing.expectEqual(@as(usize, 0), s.groups.items.len);
+}
+
+test "a failed append does not exclude a point from the next grouping request" {
+    var store = try payload.Store.init(testing.allocator, 128);
+    defer store.deinit(testing.allocator);
+    try setKey(&store, 0, .{ .i = 1 });
+    var s = Scratch{};
+    defer s.deinit(testing.allocator);
+    try s.reset(testing.allocator, 128);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var run = Run.init(&s, failing.allocator(), &store, .{ .key = "k", .match = .all_empty }, &.{}, 3, 4, .by_score);
+    try testing.expectError(error.OutOfMemory, run.add(0, 1));
+    try s.reset(testing.allocator, 128);
+    try testing.expect(!s.isSeen(0));
 }

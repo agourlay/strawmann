@@ -1070,7 +1070,7 @@ fn drainWhileSearching(build_prefetch: bool) !void {
     var stop = std.atomic.Value(bool).init(false);
     const t1 = try std.Thread.spawn(.{}, H.searcher, .{ &c, stored, &dupes, &missing, &stop });
     const t2 = try std.Thread.spawn(.{}, H.searcher, .{ &c, stored, &dupes, &missing, &stop });
-    c.drain_running.store(true, .release);
+    c.lifecycle.drain_running.store(true, .release);
     drainTail(&c, 4);
     stop.store(true, .release);
     t1.join();
@@ -1086,7 +1086,7 @@ fn drainWhileSearching(build_prefetch: bool) !void {
     try testing.expectEqual(@as(usize, total), c.graph_count.load(.acquire));
     try testing.expectEqual(entry, g.entry_point);
     try testing.expectEqual(max_level, g.max_level);
-    try testing.expect(!c.drain_running.load(.acquire));
+    try testing.expect(!c.lifecycle.drain_running.load(.acquire));
     try testing.expectEqual(Status.green, c.status());
 
     // And the drained points are reached through the graph, not the tail:
@@ -1119,10 +1119,10 @@ test "the drainer leaves a tail past the rebuild ratio to the rebuild" {
         if (i == 499) try buildIndex(&c, .serial, 1);
     }
     try testing.expect(needsRebuild(&c));
-    c.drain_running.store(true, .release);
+    c.lifecycle.drain_running.store(true, .release);
     drainTail(&c, 2);
     try testing.expectEqual(@as(usize, 500), c.graph.?.count);
-    try testing.expect(!c.drain_running.load(.acquire));
+    try testing.expect(!c.lifecycle.drain_running.load(.acquire));
 }
 
 test "a drain that fails gives its chunk back to the tail" {

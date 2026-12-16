@@ -210,11 +210,11 @@ pub const Engine = struct {
 
         // The lock covers the compare-exchange *and* the handle bookkeeping,
         // so two winners of successive exchanges cannot interleave their
-        // join/store (see `Collection.build_thread_lock`). Nothing inside
+        // join/store (see `Collection.lifecycle.build_thread_lock`). Nothing inside
         // takes another lock: the join is of a thread that has already
         // flipped the state and is exiting, and the spawn does not block.
-        coll.build_thread_lock.lock();
-        defer coll.build_thread_lock.unlock();
+        coll.lifecycle.build_thread_lock.lock();
+        defer coll.lifecycle.build_thread_lock.unlock();
         if (coll.index_state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic) != null) return;
 
         const Task = struct {
@@ -229,29 +229,24 @@ pub const Engine = struct {
                 // Below the search workers, as Qdrant runs its HNSW builds:
                 // inherited by every thread the build spawns.
                 thread_place.lowerThreadPriority();
-                core.collection.buildIndex(c, mode, threads) catch {
-                    // A failed build must not leave the collection wedged in
-                    // `building` forever; returning it to `absent` lets the
-                    // next poll retry. `status()` is derived, so the collection
-                    // reports Yellow automatically for as long as it is not
-                    // actually indexed.
-                    c.index_state.store(.absent, .release);
+                core.collection.buildIndex(c, mode, threads) catch |cause| {
+                    c.buildFailed(cause);
                 };
             }
         };
         // Reap the previous build before starting another. Winning the
         // cmpxchg above means the prior build reached `ready` or `absent`, so
         // its thread has already exited and the join is immediate.
-        if (coll.build_thread) |prev| {
+        if (coll.lifecycle.build_thread) |prev| {
             prev.join();
-            coll.build_thread = null;
+            coll.lifecycle.build_thread = null;
         }
         coll.build_prefetch = self.build_prefetch;
-        const t = std.Thread.spawn(.{}, Task.run, .{ coll, self.build_mode, self.build_threads, self.build_cpus }) catch {
-            coll.index_state.store(.absent, .release);
+        const t = std.Thread.spawn(.{}, Task.run, .{ coll, self.build_mode, self.build_threads, self.build_cpus }) catch |cause| {
+            coll.buildFailed(cause);
             return;
         };
-        coll.build_thread = t;
+        coll.lifecycle.build_thread = t;
     }
 
     /// Start the tail drainer if a built graph has appends past it and none
@@ -260,13 +255,15 @@ pub const Engine = struct {
     /// build does, so the join-then-store cannot interleave.
     pub fn ensureTailDraining(self: *Engine, coll: *core.Collection) void {
         if (!self.drain_tail or build_options.live_insert) return;
-        if (coll.graph_count.load(.acquire) >= coll.count()) return;
-        if (coll.drain_running.load(.acquire)) return;
+        // Both bounds are physical offsets. Deleting a point in the graph
+        // does not shrink the tail or cancel an append.
+        if (coll.config.hnsw_m == 0 or coll.graph_count.load(.acquire) >= coll.id_space.count()) return;
+        if (coll.lifecycle.drain_running.load(.acquire)) return;
         if (coll.quant.load(.acquire) != null) return;
 
-        coll.build_thread_lock.lock();
-        defer coll.build_thread_lock.unlock();
-        if (coll.drain_running.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) return;
+        coll.lifecycle.build_thread_lock.lock();
+        defer coll.lifecycle.build_thread_lock.unlock();
+        if (coll.lifecycle.drain_running.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) return;
 
         const Task = struct {
             fn run(c: *core.Collection, threads: usize, cpus: ?[]const usize) void {
@@ -281,12 +278,12 @@ pub const Engine = struct {
         };
         // `drain_running` false means the previous drainer has returned, or
         // is returning, from `drainTail`: the join is immediate.
-        if (coll.drain_thread) |prev| {
+        if (coll.lifecycle.drain_thread) |prev| {
             prev.join();
-            coll.drain_thread = null;
+            coll.lifecycle.drain_thread = null;
         }
-        coll.drain_thread = std.Thread.spawn(.{}, Task.run, .{ coll, self.build_threads, self.build_cpus }) catch {
-            coll.drain_running.store(false, .release);
+        coll.lifecycle.drain_thread = std.Thread.spawn(.{}, Task.run, .{ coll, self.build_threads, self.build_cpus }) catch {
+            coll.lifecycle.drain_running.store(false, .release);
             return;
         };
     }
@@ -547,6 +544,7 @@ test "a poll on a built collection with a tail starts the drainer, and --no-drai
             _ = try c.upsert(.{ .num = i }, &v);
         }
         try core.collection.buildIndex(c, .parallel, 2);
+        for (0..50) |i| try testing.expect(c.delete(.{ .num = i }));
         for (1000..1050) |i| {
             for (&v) |*x| x.* = rnd.float(f32);
             _ = try c.upsert(.{ .num = i }, &v);
@@ -562,7 +560,7 @@ test "a poll on a built collection with a tail starts the drainer, and --no-drai
                 _ = std.os.linux.nanosleep(&ts, null);
             }
         } else {
-            try testing.expect(c.drain_thread == null);
+            try testing.expect(c.lifecycle.drain_thread == null);
             try testing.expectEqual(@as(usize, 1000), c.graph_count.load(.acquire));
         }
         // Either way the collection stays on the graph it has.
@@ -585,8 +583,8 @@ test "--build-prefetch reaches the scorer the engine's build and drainer use, an
             _ = try c.upsert(.{ .num = i }, &v);
         }
         e.ensureIndexBuilding(c);
-        c.build_thread.?.join();
-        c.build_thread = null;
+        c.lifecycle.build_thread.?.join();
+        c.lifecycle.build_thread = null;
         try testing.expectEqual(core.collection.IndexState.ready, c.index_state.load(.acquire));
         try testing.expectEqual(pf, core.collection.scorerFor(c).prefetch != null);
     }
@@ -664,9 +662,9 @@ test "ensureIndexBuilding under a storm of polls joins every build it spawns" {
 
     // Whatever is still running is the one build the collection knows about;
     // let it finish and confirm the state machine converged.
-    if (coll.build_thread) |t| {
+    if (coll.lifecycle.build_thread) |t| {
         t.join();
-        coll.build_thread = null;
+        coll.lifecycle.build_thread = null;
     }
     try testing.expect(coll.index_state.load(.acquire) != .building);
     try testing.expect(coll.graph != null);

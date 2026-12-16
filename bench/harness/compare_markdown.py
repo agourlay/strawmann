@@ -10,6 +10,8 @@ import re
 import sys
 from typing import NamedTuple
 
+from publication import publish_files
+
 import paths
 import procstat
 import recall as recall_mod
@@ -517,8 +519,8 @@ def banners(a_label: str, b_label: str) -> list[str]:
     out = []
     stale = stale_reasons(a_label, b_label)
     if stale:
-        out.append("STALE: the two result sets were not produced by the same harness "
-                   "configuration, so no ratio is printed. " + "; ".join(stale) + ".")
+        out.append("STALE: row provenance or run settings prevent a comparison. "
+                   "No ratio is printed. " + "; ".join(r.rstrip(".") for r in stale) + ".")
     lic = licence(a_label, b_label)
     if lic["banner"]:
         out.append(lic["banner"])
@@ -897,28 +899,49 @@ def conformance_badge(a_label: str, b_label: str, dataset: str) -> str:
             f'{"2ea44f" if ok else "lightgrey"}"></a>')
 
 
+def _block_contents(body: str, kind: str) -> slice | None:
+    begin, end = markers(kind)
+    if body.count(begin) != 1 or body.count(end) != 1:
+        return None
+    start, stop = body.index(begin) + len(begin), body.index(end)
+    return slice(start, stop) if start <= stop else None
+
+
 def splice_readme(blocks: dict[str, str], dataset: str) -> int:
-    rc = 0
-    for name, kind in blocks_targets(dataset):
-        path = ROOT / name
-        begin, end = markers(kind)
-        if kind == "compare-full" and not path.exists():
-            path.write_text(new_comparison_doc(dataset))
-            print(f"{name}: created for a dataset measured here for the first time")
-        s = path.read_text()
-        if begin not in s or end not in s:
-            print(f"{name} has no {begin} / {end} markers", file=sys.stderr)
-            rc = 1
-            continue
-        head, rest = s.split(begin, 1)
-        _, tail = rest.split(end, 1)
-        new = f"{head}{begin}\n{blocks[kind]}\n{end}{tail}"
-        if new == s:
-            print(f"{name}: {kind} already current")
-            continue
-        path.write_text(new)
-        print(f"{name}: {kind} updated")
-    return rc
+    originals = {}
+    pending = {}
+    try:
+        targets = blocks_targets(dataset)
+        for name, kind in targets:
+            path = ROOT / name
+            if path not in pending:
+                originals[path] = path.read_text() if path.exists() else None
+                if originals[path] is None and kind != "compare-full":
+                    raise FileNotFoundError(path)
+                pending[path] = (new_comparison_doc(dataset) if originals[path] is None
+                                 else originals[path])
+            body = pending[path]
+            span = _block_contents(body, kind)
+            if span is None:
+                print(f"{name} needs exactly one ordered {kind} marker pair", file=sys.stderr)
+                return 1
+            pending[path] = f"{body[:span.start]}\n{blocks[kind]}\n{body[span.stop:]}"
+        # A later block in the same file must not erase a nested one.
+        for name, kind in targets:
+            body = pending[ROOT / name]
+            span = _block_contents(body, kind)
+            if span is None or body[span] != f"\n{blocks[kind]}\n":
+                print(f"{name} has conflicting {kind} markers", file=sys.stderr)
+                return 1
+        changes = {p: text.encode() for p, text in pending.items() if text != originals[p]}
+        with publish_files(changes):
+            pass
+    except (OSError, UnicodeError, KeyError) as exc:
+        print(f"Cannot update comparison documents ({exc})", file=sys.stderr)
+        return 1
+    for path in pending:
+        print(f"{path.relative_to(ROOT)}: {'updated' if path in changes else 'already current'}")
+    return 0
 
 
 def readme_is_current(blocks: dict[str, str], have_results: bool,
@@ -950,22 +973,21 @@ def readme_is_current(blocks: dict[str, str], have_results: bool,
     publishable = not stale and bool(lic.get("comparative"))
     for name, kind in blocks_targets(dataset):
         path = ROOT / name
-        if kind == "compare-full" and not path.exists():
-            print(f"{name} does not exist; this dataset has not been rendered here",
-                  file=sys.stderr)
+        if not path.exists():
+            print(f"{name} does not exist", file=sys.stderr)
             problems += 1
             continue
         s = path.read_text()
-        begin, end = markers(kind)
-        if begin not in s or end not in s:
-            print(f"{name} is missing the {kind} markers", file=sys.stderr)
+        span = _block_contents(s, kind)
+        if span is None:
+            print(f"{name} needs exactly one ordered {kind} marker pair", file=sys.stderr)
             problems += 1
             continue
-        current = s.split(begin, 1)[1].split(end, 1)[0].strip()
-        if current != blocks[kind].strip():
+        if s[span].strip() != blocks[kind].strip():
             print(f"{name}'s {kind} table is stale.", file=sys.stderr)
-            print(f"Run: bench/harness/compare.py {a_label} {b_label} --write-readme",
-                  file=sys.stderr)
+            if publishable:
+                print(f"Run: bench/harness/compare.py {a_label} {b_label} --write-readme",
+                      file=sys.stderr)
             problems += 1
             continue
         print(f"ok: {name}'s {kind} table matches the measured results")

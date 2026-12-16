@@ -6,9 +6,12 @@ the archived report it links to.
 from __future__ import annotations
 
 import html
-import shutil
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+
+from publication import publish_files
 
 import paths
 from compare_licence import ROOT, conformance_tier, dataset_spec_of, gate_of, read_json
@@ -121,23 +124,22 @@ def published_report(dataset: str, a_label: str, b_label: str) -> str | None:
     return pages[-1].name if pages else None
 
 
-def archive_report(dataset: str, a_label: str, b_label: str) -> str | None:
-    """Copy this pair's newest rendered page into `docs/reports/`, and return
-    its name; `None` when nothing was rendered.
-
-    For a run whose numbers are about to be published (`fullrun.render`), so
-    its panel carries its link: every night's panels went out without one
-    until the page was copied by hand and `--write-readme` run again. The
-    copy is the operator's to commit, as the pages it links from are; a
-    superseded page of the same corpus stays until it is retired.
-    """
+def archive_plan(dataset: str, a_label: str, b_label: str) -> dict[Path, bytes]:
+    """The newest rendered page for this pair and its archive destination."""
     pages = _reports("bench/results", dataset, a_label, b_label)
     if not pages:
-        return None
+        return {}
     dest = ROOT / "docs/reports" / pages[-1].name
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(pages[-1], dest)
-    return dest.name
+    return {dest: pages[-1].read_bytes()}
+
+
+@contextmanager
+def archive_report(dataset: str, a_label: str, b_label: str) -> Iterator[str | None]:
+    """Make the archive visible to the link generator until publication commits."""
+    pages = archive_plan(dataset, a_label, b_label)
+    with publish_files(pages):
+        yield next((p.name for p in pages), None)
 
 
 def warn_unarchived(dataset: str, a_label: str, b_label: str) -> str | None:

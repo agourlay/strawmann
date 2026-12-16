@@ -197,7 +197,7 @@ pub fn admission(coll: *const Collection, extra: ?hnsw.Index.Filter, storage_: *
         storage_.* = .{ .coll = coll, .extra = e };
         return .{ .pred = Admission.pred, .ctx = storage_, .two_hop = e.two_hop };
     }
-    if (coll.deleted_count > 0) return .{ .pred = Admission.live, .ctx = coll };
+    if (coll.deleted.count() > 0) return .{ .pred = Admission.live, .ctx = coll };
     return null;
 }
 

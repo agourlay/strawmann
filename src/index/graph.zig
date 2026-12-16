@@ -283,6 +283,9 @@ pub const Graph = struct {
                 for (self.neighbours(node, lvl)) |n| mix(&h, n);
             }
         }
+        // Empty link sets can have a zero-filled offset table or no table.
+        // Both represent the same graph after a snapshot round trip.
+        if (self.payload_links.len == 0) return h;
         for (self.payload_offsets) |o| mix(&h, o);
         for (self.payload_links) |l| mix(&h, l);
         return h;

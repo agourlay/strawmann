@@ -33,6 +33,7 @@ mod relevance;
 mod report;
 mod score;
 mod text;
+mod text_inputs;
 
 use clap::{Parser, Subcommand};
 use collections::{run_collection_info, run_drop_collections, run_scroll_check};

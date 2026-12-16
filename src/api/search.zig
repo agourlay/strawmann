@@ -511,7 +511,7 @@ fn formulaFailure(e: core.formula.EvalError, detail: []const u8) []const u8 {
 
 /// Maximal marginal relevance, as Qdrant's `maximal_marginal_relevance`
 /// (lib/shard/src/query/mmr/mod.rs at dee95af44): the `candidates_limit`
-/// nearest (the request's `limit` by default), then greedily the one with
+/// nearest (the requested page depth by default), then greedily the one with
 /// the best `lambda * relevance - (1 - lambda) * max similarity to those
 /// already picked`, `lambda = 1 - diversity`. Relevance is each candidate's
 /// score against the query and similarity is between stored vectors, both
@@ -525,7 +525,7 @@ fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: ms
     const diversity: f32 = m.diversity orelse 0.5;
     if (!(diversity >= 0 and diversity <= 1)) return refuse(.invalid_argument, "MMR diversity must be in [0, 1]");
     const lambda = 1.0 - diversity;
-    const cands_want: usize = m.candidates_limit orelse std.math.cast(u32, q.limit) orelse Workspace.max_limit + 1;
+    const cands_want: usize = if (m.candidates_limit) |limit| limit else want;
     if (cands_want > Workspace.max_limit) return refuse(.invalid_argument, "MMR candidates_limit past the page bound");
     var stage = q;
     stage.query = .{ .nearest = m.nearest };

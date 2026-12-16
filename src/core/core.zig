@@ -39,6 +39,7 @@ test {
     _ = @import("exact_scan.zig");
     _ = quantized_search;
     _ = persist;
+    _ = @import("persist_test.zig");
     _ = quantized;
     _ = storage;
     _ = payload;

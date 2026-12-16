@@ -73,35 +73,43 @@ pub const Space = struct {
         self.alloc.free(self.name);
     }
 
-    /// Replace `point`'s vector with `indices`/`values`. Qdrant's validation:
-    /// the two the same length, no index twice; and finite values, as every
-    /// dense vector here must be.
-    fn set(self: *Space, point: u32, indices: []const u32, values: []const f32) Error!void {
-        self.commit(point, try self.prepare(.{ .indices = indices, .values = values }));
-    }
-
     pub const Input = struct {
         indices: []const u32,
         values: []const f32,
+        fn validate(input: Input) Error!bool {
+            const indices = input.indices;
+            const values = input.values;
+            if (indices.len != values.len) return error.LengthMismatch;
+            for (values) |v| if (!std.math.isFinite(v)) return error.NonFinite;
+
+            var sorted = true;
+            for (@min(1, indices.len)..indices.len) |i| {
+                if (indices[i] == indices[i - 1]) return error.DuplicateIndex;
+                if (indices[i] < indices[i - 1]) sorted = false;
+            }
+            return sorted;
+        }
+        fn fill(input: Input, pairs: []Pair, sorted: bool) Error!void {
+            const indices = input.indices;
+            const values = input.values;
+            for (pairs, indices, values) |*p, d, v| p.* = .{ .dim = d, .value = v };
+            if (sorted) return;
+            std.mem.sort(Pair, pairs, {}, struct {
+                fn lt(_: void, a: Pair, b: Pair) bool {
+                    return a.dim < b.dim;
+                }
+            }.lt);
+            for (@min(1, pairs.len)..pairs.len) |i| if (pairs[i].dim == pairs[i - 1].dim) return error.DuplicateIndex;
+        }
     };
 
     /// The collection serializes writers between prepare and commit. Release
     /// the index lock between them so an overlapping reader can finish.
     pub fn prepare(self: *Space, input: Input) Error![]Pair {
-        const indices = input.indices;
-        const values = input.values;
-        if (indices.len != values.len) return error.LengthMismatch;
-        for (values) |v| if (!std.math.isFinite(v)) return error.NonFinite;
-        const pairs = try self.alloc.alloc(Pair, indices.len);
+        const sorted = try input.validate();
+        const pairs = try self.alloc.alloc(Pair, input.indices.len);
         errdefer self.alloc.free(pairs);
-        for (pairs, indices, values) |*p, d, v| p.* = .{ .dim = d, .value = v };
-        std.mem.sort(Pair, pairs, {}, struct {
-            fn lt(_: void, a: Pair, b: Pair) bool {
-                return a.dim < b.dim;
-            }
-        }.lt);
-        for (@min(1, pairs.len)..pairs.len) |i| if (pairs[i].dim == pairs[i - 1].dim) return error.DuplicateIndex;
-
+        try input.fill(pairs, sorted);
         self.lock.lock();
         defer self.lock.unlock();
         // Room for every posting first, so a failure leaves the old vector.
@@ -163,6 +171,8 @@ pub const Space = struct {
     pub const Scratch = struct {
         scores: []f32,
         seen: []u64,
+        allocator: std.mem.Allocator,
+        pairs: std.ArrayList(Pair) = .empty,
 
         pub fn init(alloc: std.mem.Allocator, capacity: usize) !Scratch {
             const scores = try alloc.alloc(f32, capacity);
@@ -170,12 +180,13 @@ pub const Space = struct {
             @memset(scores, 0);
             const seen = try alloc.alloc(u64, (capacity + 63) / 64);
             @memset(seen, 0);
-            return .{ .scores = scores, .seen = seen };
+            return .{ .scores = scores, .seen = seen, .allocator = alloc };
         }
 
         pub fn deinit(self: *Scratch, alloc: std.mem.Allocator) void {
             alloc.free(self.scores);
             alloc.free(self.seen);
+            self.pairs.deinit(alloc);
         }
     };
 
@@ -189,7 +200,11 @@ pub const Space = struct {
         scratch: *Scratch,
         out: *heap.TopK,
     ) Error!void {
-        if (indices.len != values.len) return error.LengthMismatch;
+        const input: Input = .{ .indices = indices, .values = values };
+        if (!try input.validate()) {
+            try scratch.pairs.resize(scratch.allocator, indices.len);
+            try input.fill(scratch.pairs.items, false);
+        }
         self.lock.lockShared();
         defer self.lock.unlockShared();
         std.debug.assert(scratch.scores.len >= self.gens.len);
@@ -229,12 +244,16 @@ pub const Space = struct {
 
 const testing = std.testing;
 
+fn setForTest(self: *Space, point: u32, indices: []const u32, values: []const f32) Error!void {
+    self.commit(point, try self.prepare(.{ .indices = indices, .values = values }));
+}
+
 test "a sparse query scores the dot product over shared dimensions, exactly" {
     var s = try Space.init(testing.allocator, "sp", .none, 8);
     defer s.deinit();
-    try s.set(0, &.{ 1, 5 }, &.{ 1.0, 2.0 });
-    try s.set(1, &.{ 5, 9 }, &.{ 3.0, 1.0 });
-    try s.set(2, &.{7}, &.{4.0});
+    try setForTest(&s, 0, &.{ 1, 5 }, &.{ 1.0, 2.0 });
+    try setForTest(&s, 1, &.{ 5, 9 }, &.{ 3.0, 1.0 });
+    try setForTest(&s, 2, &.{7}, &.{4.0});
     var sc = try Space.Scratch.init(testing.allocator, 8);
     defer sc.deinit(testing.allocator);
     var buf: [8]heap.Candidate = undefined;
@@ -260,7 +279,7 @@ test "a first vector with many new dimensions fits the df map" {
         d.* = @intCast(i * 7);
         v.* = 1.0;
     }
-    try s.set(0, &dims, &vals);
+    try setForTest(&s, 0, &dims, &vals);
     try testing.expectEqual(@as(u32, 64), s.df.count());
     for (dims) |d| try testing.expectEqual(@as(u32, 1), s.df.get(d).?);
 }
@@ -268,9 +287,9 @@ test "a first vector with many new dimensions fits the df map" {
 test "an overwrite retires the old postings, a clear drops the point" {
     var s = try Space.init(testing.allocator, "sp", .none, 4);
     defer s.deinit();
-    try s.set(0, &.{1}, &.{1.0});
+    try setForTest(&s, 0, &.{1}, &.{1.0});
     try testing.expectEqual(@as(usize, 0), s.stale);
-    try s.set(0, &.{2}, &.{1.0});
+    try setForTest(&s, 0, &.{2}, &.{1.0});
     // The old posting is stale, so the search reads the generations again.
     try testing.expectEqual(@as(usize, 1), s.stale);
     var sc = try Space.Scratch.init(testing.allocator, 4);
@@ -301,8 +320,8 @@ test "the IDF modifier weighs a rare dimension over a common one, as Qdrant's fa
     var s = try Space.init(testing.allocator, "sp", .idf, 4);
     defer s.deinit();
     // Dimension 1 on every point, dimension 2 on point 3 only.
-    for (0..4) |i| try s.set(@intCast(i), &.{1}, &.{1.0});
-    try s.set(3, &.{ 1, 2 }, &.{ 1.0, 1.0 });
+    for (0..4) |i| try setForTest(&s, @intCast(i), &.{1}, &.{1.0});
+    try setForTest(&s, 3, &.{ 1, 2 }, &.{ 1.0, 1.0 });
     var sc = try Space.Scratch.init(testing.allocator, 4);
     defer sc.deinit(testing.allocator);
     var buf: [4]heap.Candidate = undefined;
@@ -316,11 +335,11 @@ test "the IDF modifier weighs a rare dimension over a common one, as Qdrant's fa
 test "a filter admits, a duplicate index and unequal lengths are refused" {
     var s = try Space.init(testing.allocator, "sp", .none, 4);
     defer s.deinit();
-    try testing.expectError(error.DuplicateIndex, s.set(0, &.{ 3, 3 }, &.{ 1.0, 2.0 }));
-    try testing.expectError(error.LengthMismatch, s.set(0, &.{3}, &.{ 1.0, 2.0 }));
-    try testing.expectError(error.NonFinite, s.set(0, &.{3}, &.{std.math.nan(f32)}));
-    try s.set(0, &.{3}, &.{1.0});
-    try s.set(1, &.{3}, &.{2.0});
+    try testing.expectError(error.DuplicateIndex, setForTest(&s, 0, &.{ 3, 3 }, &.{ 1.0, 2.0 }));
+    try testing.expectError(error.LengthMismatch, setForTest(&s, 0, &.{3}, &.{ 1.0, 2.0 }));
+    try testing.expectError(error.NonFinite, setForTest(&s, 0, &.{3}, &.{std.math.nan(f32)}));
+    try setForTest(&s, 0, &.{3}, &.{1.0});
+    try setForTest(&s, 1, &.{3}, &.{2.0});
     const Odd = struct {
         fn pred(_: *const anyopaque, n: u32) bool {
             return n % 2 == 0;
@@ -330,6 +349,8 @@ test "a filter admits, a duplicate index and unequal lengths are refused" {
     defer sc.deinit(testing.allocator);
     var buf: [4]heap.Candidate = undefined;
     var out = heap.TopK.init(&buf, 4);
+    try testing.expectError(error.NonFinite, s.search(&.{3}, &.{std.math.nan(f32)}, null, &sc, &out));
+    try testing.expectError(error.DuplicateIndex, s.search(&.{ 3, 1, 3 }, &.{ 1, 2, 3 }, null, &sc, &out));
     const ctx: u8 = 0;
     try s.search(&.{3}, &.{1.0}, .{ .pred = Odd.pred, .ctx = @ptrCast(&ctx) }, &sc, &out);
     const got = out.finish();
