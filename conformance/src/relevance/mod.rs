@@ -202,7 +202,11 @@ fn recall_one(
     let tol = eps.absolute_at(kth);
     let mut hits = 0usize;
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(k);
-    for i in 0..k.min(returned.ids.len()) {
+    // A short filtered truth is exhaustive. Extra results cannot
+    // replace a missing match, even at exactly the boundary score.
+    let depth = gt.depth(qi);
+    let exhaustive = depth < gt.k || gt.n_matching.is_some_and(|n| depth >= n);
+    for i in 0..available.min(returned.ids.len()) {
         let id = returned.ids[i];
         if !seen.insert(id) {
             continue;
@@ -223,7 +227,11 @@ fn recall_one(
         // has. Identical for the unfiltered case, where they are the same
         // number.
         match gt.judge_at(qi, available, id, returned.scores[i], oracle_score, tol) {
-            Judgement::Correct => hits += 1,
+            Judgement::Correct => {
+                if !exhaustive || gt.neighbours(qi)[..depth].contains(&id) {
+                    hits += 1;
+                }
+            }
             Judgement::Miss => {}
             Judgement::ImpossibleScore => tally.impossible_scores += 1,
         }
@@ -912,6 +920,28 @@ mod recall_depth_tests {
         gt.condition = Some("a in {keyword_0}".to_string());
         gt.n_matching = Some(n_matching);
         gt
+    }
+
+    #[test]
+    fn filtered_recall_never_credits_an_outsider_tied_at_the_cut() {
+        for n in 1..=10 {
+            let gt = gt_matching(n);
+            let mut ids = gt.ids[..n].to_vec();
+            let mut scores = gt.scores[..n].to_vec();
+            ids.push(900);
+            scores.push(scores[n - 1]);
+            for i in 0..=n {
+                ids.swap(i, n);
+                let out = evaluate(&gt, &[ret(&ids, &scores)], &abs_eps(1e-9), 10, None);
+                let expected = if i == n {
+                    1.0
+                } else {
+                    (n - 1) as f64 / n as f64
+                };
+                assert_eq!(out.recall_at_10, expected);
+                ids.swap(i, n);
+            }
+        }
     }
 
     #[test]
