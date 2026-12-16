@@ -270,9 +270,6 @@ Ranked by what a wrong or missing number costs.
   (decisions.md, "Order by, as Qdrant answers it"): bfb
   qdrant/bfb#201 (34fd4cd, stacked on #199) awaits review; then
   repin bfb, drop `order` from `BFB_LACKS` and run `FEATURES=order`.
-- **The scan gate test is flaky.** `the scan gate admits in ticket order
-  and never more than its cap at once` (core/collection.zig) fails about
-  one run in seven on main (6 of 40 at 4c1fb44), `out_of_order` 1.
 - **Qdrant: group-by keeps collecting after its best groups are known.**
   Profiled 2026-12-14 on W27's shape (sift 20k, `doc` of 1,000, 10 groups
   of 3): the driver (lib/shard/src/grouping/driver.rs) always runs its five

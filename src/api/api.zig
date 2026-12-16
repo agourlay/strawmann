@@ -24,8 +24,4 @@ pub const handle = handlers.handle;
 test {
     std.testing.refAllDecls(@This());
     _ = handlers;
-    // Test-only: the end-to-end suite and the client it drives the server
-    // with, referenced here so their tests run, not exported.
-    _ = @import("e2e.zig");
-    _ = @import("e2e_client.zig");
 }

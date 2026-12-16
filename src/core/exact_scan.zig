@@ -7,13 +7,13 @@ const heap = @import("../heap.zig");
 const hnsw = @import("../index/hnsw.zig");
 const lock = @import("../lock.zig");
 const testing = std.testing;
-const collection = @import("collection.zig");
-const vector_space = @import("vector_space.zig");
+const collection = @import("collection_state.zig");
+const vector_space = collection.Scoring;
 
 const Candidate = collection.Candidate;
 const Collection = collection.Collection;
 const SearchGuard = collection.SearchGuard;
-const makeCollection = collection.makeCollection;
+const makeCollection = @import("collection_testing.zig").makeCollection;
 const monotonicNs = collection.monotonicNs;
 const Probe = vector_space.Probe;
 
@@ -187,34 +187,39 @@ pub fn bruteForce(coll: *const Collection, query: []const f32, out: *heap.TopK) 
 pub const exact_scan_cap: u32 = 4;
 /// The scan size from which `exact_scan_cap` applies.
 pub const exact_scan_large_bytes: usize = 4 << 30;
-/// The slots, admitted in arrival order.
-///
-/// Was a compare-exchange on an in-flight count plus a 50 us sleep, which
-/// admits whichever waiter wakes first: a scan could lose every race, and on
-/// dbpedia 0930 W9's p99 rose to 1,505 ms and its max to 3,292 ms over a
-/// 576 ms p50 (findings 60). A ticket is admitted once fewer than `cap`
-/// tickets before it are still out, so a scan waits for at most the `cap`
-/// ahead of it, and waiters sleep on `served` rather than poll.
+/// Only the owner of the admission cursor can claim a slot. Completions
+/// may arrive in any order, but cannot pass an unadmitted ticket.
 pub const ScanGate = struct {
     cap: u32,
     next: std.atomic.Value(u32) = .init(0),
+    admitted: std.atomic.Value(u32) = .init(0),
     served: std.atomic.Value(u32) = .init(0),
 
     pub fn acquire(self: *ScanGate) u32 {
-        const ticket = self.next.fetchAdd(1, .acq_rel);
+        const ticket = self.next.fetchAdd(1, .monotonic);
+        self.enter(ticket);
+        return ticket;
+    }
+
+    fn enter(self: *ScanGate, ticket: u32) void {
+        while (true) {
+            const turn = self.admitted.load(.acquire);
+            if (turn == ticket) break;
+            lock.futexWait(&self.admitted, turn);
+        }
         while (true) {
             const done = self.served.load(.acquire);
-            // Wrapping: tickets and releases both count modulo 2^32.
-            if (ticket -% done < self.cap) return ticket;
+            if (ticket -% done < self.cap) break;
             lock.futexWait(&self.served, done);
         }
+        self.admitted.store(ticket +% 1, .release);
+        lock.futexWake(&self.admitted, lock.wake_all);
     }
 
     pub fn release(self: *ScanGate) void {
         _ = self.served.fetchAdd(1, .acq_rel);
-        // Every sleeper, not one: only the next ticket may enter, and a wake
-        // that reaches another leaves it asleep with nothing left to wake it.
-        lock.futexWake(&self.served, lock.wake_all);
+        // Only the owner of the admission cursor waits on completions.
+        lock.futexWake(&self.served, 1);
     }
 };
 
@@ -457,15 +462,12 @@ test "the scan gate admits in ticket order and never more than its cap at once" 
         var gate: ScanGate = .{ .cap = 3 };
         var in_flight = std.atomic.Value(u32).init(0);
         var worst = std.atomic.Value(u32).init(0);
-        var out_of_order = std.atomic.Value(u32).init(0);
+
         fn run() void {
             for (0..200) |_| {
-                const t = gate.acquire();
+                _ = gate.acquire();
                 const now = in_flight.fetchAdd(1, .acq_rel) + 1;
                 _ = worst.fetchMax(now, .acq_rel);
-                // Admitted only once every ticket `cap` or more before it has
-                // been released.
-                if (t -% gate.served.load(.acquire) >= gate.cap) _ = out_of_order.fetchAdd(1, .monotonic);
                 std.atomic.spinLoopHint();
                 _ = in_flight.fetchSub(1, .acq_rel);
                 gate.release();
@@ -476,7 +478,7 @@ test "the scan gate admits in ticket order and never more than its cap at once" 
     for (&handles) |*h| h.* = try std.Thread.spawn(.{}, G.run, .{});
     for (handles) |h| h.join();
     try testing.expect(G.worst.load(.acquire) <= 3);
-    try testing.expectEqual(@as(u32, 0), G.out_of_order.load(.acquire));
+    try testing.expectEqual(@as(u32, 1600), G.gate.admitted.load(.acquire));
     try testing.expectEqual(@as(u32, 1600), G.gate.served.load(.acquire));
 }
 
@@ -485,35 +487,34 @@ fn sleepMs(ms: u32) void {
     _ = std.os.linux.nanosleep(&ts, null);
 }
 
-test "the scan gate wakes the admissible ticket when it is not first in the futex queue" {
-    // dbpedia 1006: the differ's closed 32-query exact batch hung for 600 s.
-    // `release` woke one sleeper, and when that sleeper was not the next ticket
-    // it slept again, stranding the one that was: with no later arrival to
-    // release the gate, nothing woke it. Here ticket 2 sleeps before ticket 1,
-    // so a wake-one reaches the wrong ticket first.
-    const G = struct {
-        var gate: ScanGate = .{ .cap = 1 };
-        var done = std.atomic.Value(u32).init(0);
-        fn run() void {
+test "a delayed first ticket cannot be overtaken even with spare slots" {
+    const Worker = struct {
+        fn run(gate: *ScanGate) void {
             _ = gate.acquire();
             gate.release();
-            _ = done.fetchAdd(1, .acq_rel);
         }
     };
-    try testing.expectEqual(@as(u32, 0), G.gate.acquire());
-    G.gate.next.store(2, .release);
-    (try std.Thread.spawn(.{}, G.run, .{})).detach(); // ticket 2, asleep first
-    sleepMs(50);
-    G.gate.next.store(1, .release);
-    (try std.Thread.spawn(.{}, G.run, .{})).detach(); // ticket 1, asleep behind it
-    sleepMs(50);
-    G.gate.release();
-    var waited: usize = 0;
-    while (G.done.load(.acquire) < 2 and waited < 200) : (waited += 1) {
-        sleepMs(10);
-    }
-    // Detached rather than joined: on a regression ticket 1 never returns.
-    try testing.expectEqual(@as(u32, 2), G.done.load(.acquire));
+    var gate: ScanGate = .{ .cap = 4 };
+    const delayed = gate.next.fetchAdd(1, .monotonic);
+    const later = try std.Thread.spawn(.{}, Worker.run, .{&gate});
+    while (gate.next.load(.acquire) != 2) std.atomic.spinLoopHint();
+    try testing.expectEqual(@as(u32, 0), gate.admitted.load(.acquire));
+    gate.enter(delayed);
+    later.join();
+    gate.release();
+    try testing.expectEqual(@as(u32, 2), gate.served.load(.acquire));
+}
+
+test "scan admission and out of order completion wrap independently" {
+    const last = std.math.maxInt(u32);
+    var gate: ScanGate = .{ .cap = 2, .next = .init(last), .served = .init(last), .admitted = .init(last) };
+    try testing.expectEqual(last, gate.acquire());
+    try testing.expectEqual(0, gate.acquire());
+    gate.release();
+    try testing.expectEqual(1, gate.acquire());
+    gate.release();
+    gate.release();
+    try testing.expectEqual(2, gate.served.load(.acquire));
 }
 
 /// Per-thread scratch for the gather tests, sized as a worker's would be but

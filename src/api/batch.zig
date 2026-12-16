@@ -6,7 +6,7 @@ const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
 const core = @import("../core/core.zig");
 const index = @import("../index/index.zig");
-const dist = @import("../dist/dist.zig");
+const dense_search = @import("dense_search.zig");
 const wire = proto.wire;
 const msg = proto.messages;
 const grpc = net.grpc;
@@ -24,9 +24,7 @@ const notFound = reply_mod.notFound;
 const ok = reply_mod.ok;
 const decodeErr = reply_mod.decodeErr;
 const workspace_mod = @import("workspace.zig");
-const points_mod = @import("points.zig");
 const search_mod = @import("search.zig");
-const allFinite = points_mod.allFinite;
 const encodeOne = search_mod.encodeOne;
 const isOrderQuery = @import("order.zig").isOrderQuery;
 const max_limit_text = workspace_mod.max_limit_text;
@@ -163,15 +161,10 @@ fn runGatheredExact(
     while (it.next() catch return null) |q| {
         const raw = ctx.workspace.gather_queries[i * dim ..][0..dim];
         const dense = q.query.?.nearest.dense;
-        _ = dense.copyInto(raw) catch {
+        if (dense_search.prepareDense(coll, dense, raw)) |failure| {
             held.release();
-            return err(req, .invalid_argument, "query vector too large");
-        };
-        if (!allFinite(raw)) {
-            held.release();
-            return err(req, .invalid_argument, "query vector contains a NaN or infinite component");
+            return err(req, failure.status, failure.message);
         }
-        _ = dist.norm.preprocessInPlace(coll.config.datatype, coll.config.metric, raw);
         queries[i] = raw;
         wants[i] = pageWant(q.limit, q.offset).?;
         tops[i] = index.TopK.init(ctx.workspace.gather_results[i * Workspace.max_limit ..][0..wants[i]], wants[i]);

@@ -2165,3 +2165,29 @@ test "an idle connection gets a GOAWAY and is closed, but not while a request is
     try testing.expect(ended_ns != null);
     try testing.expectEqual(@as(?u32, @backingInt(h2.ErrorCode.no_error)), goaway);
 }
+
+test "advertised max_frame_size must fit the read buffer, or a legal frame stalls forever" {
+    // A frame larger than the connection's read buffer can never be assembled:
+    // the read loop fills the buffer, `readFrame` returns `need_more`, and
+    // compaction has nothing to remove. The connection then sits idle with
+    // bytes pending and no way to make progress, a silent hang from a
+    // perfectly legal client.
+    //
+    // The server therefore lowers `local.max_frame_size` to what its read
+    // buffer can hold. This test pins the invariant the two settings must
+    // satisfy, and the RFC floor that bounds it.
+    // The server's own clamp, not a restatement of its arithmetic: deleting
+    // the clamp used to leave this test green.
+    const read_buffer: usize = 256 * 1024;
+    const usable = read_buffer - h2.frame_header_len;
+    const advertised = advertisedMaxFrame(read_buffer);
+
+    try testing.expect(advertised <= usable);
+    // RFC 9113 §6.5.2 floors SETTINGS_MAX_FRAME_SIZE at 16384.
+    try testing.expect(advertised >= 16384);
+    try testing.expectEqual(@as(u32, 16384), advertisedMaxFrame(16384 + h2.frame_header_len));
+
+    // The default protocol maximum does *not* fit the default read buffer,
+    // which is exactly the mismatch that made this necessary.
+    try testing.expect(h2.Settings.default_max_frame > usable);
+}

@@ -6,7 +6,7 @@
 //! by subject without dividing it too.
 //!
 //! Six declarations are `pub` for that reason and no other. This module is
-//! reached only by `api.zig`'s test import; nothing ships it.
+//! reached only by `root.zig`'s test imports; nothing ships it.
 //! End-to-end tests: a real socket, a real HTTP/2 handshake, real gRPC frames.
 //!
 //! M1's exit criterion is "`bfb -n 100k -d 768 --search` completes end-to-end".

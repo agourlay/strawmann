@@ -334,15 +334,6 @@ pub fn normalizeInPlaceOn(path: Path, v: []f32) bool {
     return true;
 }
 
-/// Normalise from `src` into `dst`. Same semantics as `normalizeInPlace`,
-/// used on the query path where the source is a decoded protobuf frame we do
-/// not own.
-pub fn normalizeInto(dst: []f32, src: []const f32) bool {
-    std.debug.assert(dst.len == src.len);
-    @memcpy(dst, src);
-    return normalizeInPlace(dst);
-}
-
 /// Apply the storage type's ingest preprocessing for `metric`, if it has any.
 ///
 /// The single funnel through which every stored and every queried vector
@@ -563,20 +554,6 @@ test "preprocessInPlace tells a storage type with no preprocessing from a short-
     try std.testing.expectEqual(Preprocessed.not_applicable, preprocessInPlace(.uint8, .cosine, &bytes));
     try std.testing.expectEqual(Preprocessed.not_applicable, preprocessInPlace(.float32, .dot, &bytes));
     try std.testing.expectEqualSlices(f32, &.{ 3, 4, 0, 0 }, &bytes);
-}
-
-test "normalizeInto agrees with normalizeInPlace bit for bit" {
-    var prng = std.Random.DefaultPrng.init(0x1234);
-    const rnd = prng.random();
-    var src: [768]f32 = undefined;
-    for (&src) |*x| x.* = rnd.floatNorm(f32) * 3.0;
-
-    var a = src;
-    var b: [768]f32 = undefined;
-    const da = normalizeInPlace(&a);
-    const db = normalizeInto(&b, &src);
-    try std.testing.expectEqual(da, db);
-    try std.testing.expectEqualSlices(f32, &a, &b);
 }
 
 test "each squaredLength path is reproducible, and the paths differ" {

@@ -302,26 +302,10 @@ const Stream = struct {
 const testing = std.testing;
 const wire = @import("../wire.zig");
 
-const TestValue = union(enum) { s: []const u8, i: i64, list: []const TestValue, dbl: f64 };
+const test_values = @import("payload_testing.zig");
+const TestValue = test_values.TestValue;
+const writeValue = test_values.writeValue;
 
-fn writeValue(w: *wire.Writer, v: TestValue) !void {
-    switch (v) {
-        .s => |str| try w.writeStringField(payload.value_string, str),
-        .i => |n| try w.writeVarintFieldAlways(payload.value_integer, @bitCast(n)),
-        .dbl => |d| try w.writeDoubleField(payload.value_double, d),
-        .list => |items| {
-            const l = try w.beginNested(payload.value_list, 2);
-            for (items) |item| {
-                const e = try w.beginNested(1, 1);
-                try writeValue(w, item);
-                try w.endNested(e);
-            }
-            try w.endNested(l);
-        },
-    }
-}
-
-/// Upsert point `id` with payload `{ k: v }`.
 fn put(c: *Collection, id: u64, v: TestValue) !void {
     var ebuf: [256]u8 = undefined;
     var w = wire.Writer.init(&ebuf);

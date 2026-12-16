@@ -1656,33 +1656,6 @@ test "OutBuf refuses to overflow and beginFrame backfills the length" {
     try testing.expectEqual(@as(usize, frame_header_len + 5), out2.len);
 }
 
-test "advertised max_frame_size must fit the read buffer, or a legal frame stalls forever" {
-    // A frame larger than the connection's read buffer can never be assembled:
-    // the read loop fills the buffer, `readFrame` returns `need_more`, and
-    // compaction has nothing to remove. The connection then sits idle with
-    // bytes pending and no way to make progress, a silent hang from a
-    // perfectly legal client.
-    //
-    // The server therefore lowers `local.max_frame_size` to what its read
-    // buffer can hold. This test pins the invariant the two settings must
-    // satisfy, and the RFC floor that bounds it.
-    // The server's own clamp, not a restatement of its arithmetic: deleting
-    // the clamp used to leave this test green.
-    const server = @import("server.zig");
-    const read_buffer: usize = 256 * 1024;
-    const usable = read_buffer - frame_header_len;
-    const advertised = server.advertisedMaxFrame(read_buffer);
-
-    try testing.expect(advertised <= usable);
-    // RFC 9113 §6.5.2 floors SETTINGS_MAX_FRAME_SIZE at 16384.
-    try testing.expect(advertised >= 16384);
-    try testing.expectEqual(@as(u32, 16384), server.advertisedMaxFrame(16384 + frame_header_len));
-
-    // The default protocol maximum does *not* fit the default read buffer,
-    // which is exactly the mismatch that made this necessary.
-    try testing.expect(Settings.default_max_frame > usable);
-}
-
 test "DATA on a half-closed stream is refused, not dispatched twice" {
     // Without the state check this appended to a body already handed to a
     // worker and returned a *second* `.request` for the same slot: two workers

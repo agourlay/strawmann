@@ -38,6 +38,15 @@ test {
     _ = core;
     _ = index;
     _ = api;
+    _ = @import("api/e2e_rpc.zig");
+    _ = @import("api/e2e_storage.zig");
+    _ = @import("api/e2e_index.zig");
+    _ = @import("api/e2e_payload.zig");
+    _ = @import("api/e2e_transport.zig");
+    _ = @import("api/e2e_search.zig");
+    _ = @import("api/e2e_text.zig");
+    _ = @import("api/e2e_hybrid.zig");
+    _ = @import("api/e2e_results.zig");
     _ = quant;
     _ = text;
     _ = parallel;

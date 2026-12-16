@@ -76,7 +76,20 @@ pub const Space = struct {
     /// Replace `point`'s vector with `indices`/`values`. Qdrant's validation:
     /// the two the same length, no index twice; and finite values, as every
     /// dense vector here must be.
-    pub fn set(self: *Space, point: u32, indices: []const u32, values: []const f32) Error!void {
+    fn set(self: *Space, point: u32, indices: []const u32, values: []const f32) Error!void {
+        self.commit(point, try self.prepare(.{ .indices = indices, .values = values }));
+    }
+
+    pub const Input = struct {
+        indices: []const u32,
+        values: []const f32,
+    };
+
+    /// The collection serializes writers between prepare and commit. Release
+    /// the index lock between them so an overlapping reader can finish.
+    pub fn prepare(self: *Space, input: Input) Error![]Pair {
+        const indices = input.indices;
+        const values = input.values;
         if (indices.len != values.len) return error.LengthMismatch;
         for (values) |v| if (!std.math.isFinite(v)) return error.NonFinite;
         const pairs = try self.alloc.alloc(Pair, indices.len);
@@ -87,7 +100,7 @@ pub const Space = struct {
                 return a.dim < b.dim;
             }
         }.lt);
-        for (1..pairs.len) |i| if (pairs[i].dim == pairs[i - 1].dim) return error.DuplicateIndex;
+        for (@min(1, pairs.len)..pairs.len) |i| if (pairs[i].dim == pairs[i - 1].dim) return error.DuplicateIndex;
 
         self.lock.lock();
         defer self.lock.unlock();
@@ -100,6 +113,12 @@ pub const Space = struct {
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             try gop.value_ptr.ensureUnusedCapacity(self.alloc, 1);
         }
+        return pairs;
+    }
+
+    pub fn commit(self: *Space, point: u32, pairs: []Pair) void {
+        self.lock.lock();
+        defer self.lock.unlock();
         const old = self.vectors[point];
         for (old) |p| {
             const c = self.df.getPtr(p.dim).?;

@@ -330,7 +330,7 @@ pub const Rescorer = struct {
         const ahead = if (self.prefetch != null) self.prefetch_distance else 0;
         if (self.prefetch) |pf| for (candidates[0..@min(ahead, candidates.len)]) |c| pf(self.ctx, c);
         for (candidates, 0..) |c, i| {
-            if (self.prefetch) |pf| if (i + ahead < candidates.len) pf(self.ctx, candidates[i + ahead]);
+            if (self.prefetch) |pf| if (ahead < candidates.len - i) pf(self.ctx, candidates[i + ahead]);
             out[i] = .{ .id = c, .score = self.score(self.ctx, c) };
         }
         const slice = out[0..candidates.len];
@@ -477,28 +477,29 @@ test "every matrix dimension is a whole number of vector registers when stored" 
 
 test "a prefetching Rescorer ranks as one without, asking for each candidate once" {
     const Ctx = struct {
-        asked: [64]u8 = @splat(0),
+        asked: *[64]u8,
         fn score(_: *const anyopaque, node: u32) f32 {
             // Ties on purpose, so the order is the §8.7 tie-break's too.
             return @floatFromInt(node % 7);
         }
         fn prefetch(ctx: *const anyopaque, node: u32) void {
-            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
             self.asked[node] += 1;
         }
     };
     var ids: [40]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 13) % 64);
-    var plain_ctx = Ctx{};
+    var asked: [64]u8 = @splat(0);
+    const ctx = Ctx{ .asked = &asked };
     var plain_out: [40]Scored = undefined;
-    const plain = (Rescorer{ .score = Ctx.score, .ctx = @ptrCast(&plain_ctx) })
+    const plain = (Rescorer{ .score = Ctx.score, .ctx = @ptrCast(&ctx) })
         .run(&ids, 10, &plain_out);
-    for ([_]usize{ 1, 4, 40, 100 }) |distance| {
-        var ctx = Ctx{};
+    for ([_]usize{ 0, 1, 4, 40, 100, std.math.maxInt(usize) }) |distance| {
+        @memset(&asked, 0);
         var out: [40]Scored = undefined;
         const r = Rescorer{ .score = Ctx.score, .ctx = @ptrCast(&ctx), .prefetch = Ctx.prefetch, .prefetch_distance = distance };
         try testing.expectEqualSlices(Scored, plain, r.run(&ids, 10, &out));
-        for (ids) |id| try testing.expectEqual(@as(u8, 1), ctx.asked[id]);
+        for (ids) |id| try testing.expectEqual(@as(u8, 1), asked[id]);
     }
 }
 

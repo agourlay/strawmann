@@ -91,6 +91,7 @@ pub const TextIndex = struct {
     postings: std.ArrayList(std.ArrayList(Posting)) = .empty,
     df: std.ArrayList(u32) = .empty,
     docs: std.ArrayList(Doc) = .empty,
+    pending: Doc = .{},
     documents: u32 = 0,
     total_tokens: u64 = 0,
     /// Entries left behind by `remove`, never decreasing: postings are not
@@ -102,6 +103,7 @@ pub const TextIndex = struct {
     }
 
     pub fn deinit(self: *TextIndex) void {
+        self.cancel();
         var it = self.term_ids.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         self.term_ids.deinit(self.gpa);
@@ -143,7 +145,13 @@ pub const TextIndex = struct {
     /// Replace `point`'s document with the tokens of `values`: one string, an
     /// array's elements, or none.
     pub fn set(self: *TextIndex, point: u32, values: []const []const u8) !void {
-        self.remove(point);
+        try self.prepare(point, values);
+        self.commit(point);
+    }
+
+    /// One pending document per field, protected by the store's writer lock.
+    pub fn prepare(self: *TextIndex, point: u32, values: []const []const u8) !void {
+        std.debug.assert(!self.pending.live);
         if (point >= self.docs.items.len) {
             try self.docs.appendNTimes(self.gpa, .{}, point + 1 - self.docs.items.len);
         }
@@ -163,23 +171,31 @@ pub const TextIndex = struct {
         if (len == 0) return;
         const terms = try self.gpa.alloc(TermCount, counts.count());
         errdefer self.gpa.free(terms);
-        const d = &self.docs.items[point];
-        // A failure part-way leaves postings for a document that never went
-        // live: counted stale, under a generation the next `set` will not use.
-        var appended: u64 = 0;
-        errdefer if (appended > 0) {
-            self.stale_postings += appended;
-            d.gen +%= 1;
-        };
         for (counts.keys(), counts.values(), 0..) |term, tf, i| {
             terms[i] = .{ .term = term, .tf = tf };
-            try self.postings.items[term].append(self.gpa, .{ .point = point, .tf = tf, .gen = d.gen, .len = len });
-            appended += 1;
+            try self.postings.items[term].ensureUnusedCapacity(self.gpa, 1);
         }
-        for (terms) |tc| self.df.items[tc.term] += 1;
-        d.* = .{ .gen = d.gen, .live = true, .len = len, .terms = terms };
+        self.pending = .{ .live = true, .len = len, .terms = terms };
+    }
+
+    pub fn cancel(self: *TextIndex) void {
+        self.gpa.free(self.pending.terms);
+        self.pending = .{};
+    }
+
+    pub fn commit(self: *TextIndex, point: u32) void {
+        self.remove(point);
+        if (!self.pending.live) return;
+        const d = &self.docs.items[point];
+        self.pending.gen = d.gen;
+        d.* = self.pending;
+        self.pending = .{};
+        for (d.terms) |tc| {
+            self.postings.items[tc.term].appendAssumeCapacity(.{ .point = point, .tf = tc.tf, .gen = d.gen, .len = d.len });
+            self.df.items[tc.term] += 1;
+        }
         self.documents += 1;
-        self.total_tokens += len;
+        self.total_tokens += d.len;
     }
 
     /// `token`'s term id, null for a token no document has held.
@@ -435,7 +451,7 @@ test "a set that fails part-way leaves no posting a search scores" {
         try idx.set(0, texts(&.{"alpha beta gamma delta"}));
         try idx.set(1, texts(&.{"alpha"}));
         fa.fail_index = fa.alloc_index + fail_index;
-        idx.set(0, texts(&.{"eps zeta eta theta"})) catch |err| {
+        idx.set(1, texts(&.{"eps zeta eta theta"})) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             fa.fail_index = std.math.maxInt(usize);
             try testing.expectEqual(@as(usize, 0), (try testSearch(&idx, "eps zeta eta theta", null)).len);
@@ -450,11 +466,7 @@ test "a set that fails part-way leaves no posting a search scores" {
     try testing.expect(fail_index > 0);
 }
 
-test "a first set that fails part-way leaves no posting a search scores" {
-    // Nothing removed or overwritten before it, so only the failed set's own
-    // stale count turns on the generation check a search makes. Point 1 keeps
-    // a document live, or the search would return before reading a posting.
-    var reached = false;
+test "a failed replacement keeps the old document and publishes no postings" {
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var fa = std.testing.FailingAllocator.init(testing.allocator, .{});
@@ -463,20 +475,21 @@ test "a first set that fails part-way leaves no posting a search scores" {
         try idx.set(1, texts(&.{"alpha"}));
         try testing.expectEqual(@as(u64, 0), idx.stale_postings);
         fa.fail_index = fa.alloc_index + fail_index;
-        idx.set(0, texts(&.{"eps zeta eta theta"})) catch |err| {
+        idx.set(1, texts(&.{"eps zeta eta theta"})) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             fa.fail_index = std.math.maxInt(usize);
             // Counted from the lists, not `stale_postings`, which is under test.
             var postings: usize = 0;
             for (idx.postings.items) |list| postings += list.items.len;
-            if (postings > 1) reached = true;
+            try testing.expectEqual(1, postings);
+            try testing.expectEqual(1, (try testSearch(&idx, "alpha", null)).len);
+            try testing.expectEqual(0, idx.stale_postings);
             try testing.expectEqual(@as(usize, 0), (try testSearch(&idx, "eps zeta eta theta", null)).len);
             continue;
         };
         break;
     }
-    // Some failure fell after a posting went in, the case this is about.
-    try testing.expect(reached);
+    try testing.expect(fail_index > 0);
 }
 
 test "past the heap's fill, a tie with a smaller id still displaces the worst" {

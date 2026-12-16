@@ -1,14 +1,12 @@
-//! One query, answered: `searchOne` and its variants (text, sparse, fusion,
-//! formula, MMR, sample, order over stages), the encoding of its hits, and
-//! the Query and QueryGroups RPCs. Split out of `handlers.zig`.
-
+//! Query dispatch, grouping, prefetch stages and response encoding.
+const dense_search = @import("dense_search.zig");
+pub const exact_queries_gathered = &dense_search.exact_queries_gathered;
 const std = @import("std");
 const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
 const core = @import("../core/core.zig");
 const text_mod = @import("../text/text.zig");
 const index = @import("../index/index.zig");
-const dist = @import("../dist/dist.zig");
 const wire = proto.wire;
 const msg = proto.messages;
 const server = net.server;
@@ -16,11 +14,6 @@ const engine_mod = @import("engine.zig");
 const reply_mod = @import("reply.zig");
 const Workspace = engine_mod.Workspace;
 const Context = engine_mod.Context;
-const FilteredPlan = engine_mod.FilteredPlan;
-const plan_mod = @import("plan.zig");
-const fullScanPreferred = plan_mod.fullScanPreferred;
-const filteredPlan = plan_mod.filteredPlan;
-const effectiveEf = plan_mod.effectiveEf;
 const QueryFailure = reply_mod.QueryFailure;
 const err = reply_mod.err;
 const notFound = reply_mod.notFound;
@@ -36,23 +29,12 @@ const orderValuesOf = order_mod.orderValuesOf;
 const PredicateState = predicate_mod.PredicateState;
 const Searched = reply_mod.Searched;
 const Refusable = reply_mod.Refusable;
-const allFinite = points_mod.allFinite;
 const max_limit_text = workspace_mod.max_limit_text;
 const pageWant = workspace_mod.pageWant;
 const pathFailure = reply_mod.pathFailure;
 const refuse = reply_mod.refuse;
 const requestPredicate = predicate_mod.requestPredicate;
 const toPointId = points_mod.toPointId;
-
-/// Qdrant's default when a request does not say: rescore on, except for
-/// TurboQuant at 4 bits (`quantized_vectors.rs:198-203`), whose scores it
-/// serves as they are.
-fn defaultRescore(coll: *const core.Collection) bool {
-    return switch (coll.quant_mode) {
-        .turbo => |bits| bits != .b4,
-        else => true,
-    };
-}
 
 /// `Query`: one `QueryPoints`, answered as a `QueryBatch` of one is, its
 /// points straight in `QueryResponse.result = 1` with no `BatchResult`
@@ -233,173 +215,7 @@ pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want
         .order_by => |ob| return order_mod.orderSearchOne(ctx, coll, ob, filter_opt, want),
     };
     if (nearest == .sparse) return sparseSearchOne(ctx, coll, q, nearest.sparse, filter_opt, want);
-    // The dense space by its name, or unnamed; Qdrant's message otherwise.
-    if (q.using) |name| {
-        if (name.len > 0 and !std.mem.eql(u8, name, coll.config.dense_name)) {
-            return refuse(.invalid_argument, "Wrong input: Not existing vector name");
-        }
-    }
-    const raw: []f32 = switch (nearest) {
-        .dense => |dense| blk: {
-            if (dense.dim() != coll.config.dim) {
-                return refuse(.invalid_argument, "query dimension does not match collection");
-            }
-            const raw = ctx.workspace.query[0..coll.config.dim];
-            _ = dense.copyInto(raw) catch return refuse(.invalid_argument, "query vector too large");
-            break :blk raw;
-        },
-        // A dense query against a multivector collection is a set of one,
-        // as in Qdrant; a multivector against a dense one is refused.
-        .multi => |mv| blk: {
-            if (coll.multi == null) return refuse(.invalid_argument, "Wrong input: a multivector query against a vector that is not one");
-            const buf = ctx.workspace.ensureMulti(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
-            const n = mv.copyInto(buf, coll.config.dim) catch return refuse(.invalid_argument, "malformed multivector query");
-            break :blk buf[0..n];
-        },
-        .sparse => unreachable,
-        .id => return refuse(.unimplemented, "query by point id (phase 2)"),
-        .none => return refuse(.invalid_argument, "query.nearest.dense is required"),
-    };
-
-    // Decode into workspace, then preprocess exactly as ingest did.
-    //
-    // "Exactly as ingest did" is per *datatype*, not per metric
-    // (`dist/datatype.zig`): a uint8 cosine collection stores raw bytes
-    // and divides by the norms per comparison, because unit-vector
-    // components truncate to 0 or 1 in a byte. Normalising the query
-    // here anyway did just that: `Probe.init` converted the unit query to
-    // u8, every component but the largest became 0, and every score was 0
-    // (or NaN-guarded to 0). `Collection.prepareQuery` is the same funnel
-    // for the in-process callers.
-    // A NaN score compares false both ways in the heaps (`heap.zig`
-    // `better`), so one non-finite component poisons the whole result
-    // set. Qdrant refuses these too.
-    if (!allFinite(raw)) return refuse(.invalid_argument, "query vector contains a NaN or infinite component");
-    // Each sub-vector of a multivector, as ingest did.
-    var i: usize = 0;
-    while (i < raw.len) : (i += coll.config.dim) _ = dist.norm.preprocessInPlace(coll.config.datatype, coll.config.metric, raw[i .. i + coll.config.dim]);
-
-    // A query is as good a reason to start the build as a poll is. Builds
-    // used to start only from `Collections/Get`, because that is what
-    // bfb's `wait_index` loop calls; with `--skip-wait-index --search`
-    // nothing ever called it, so the collection answered every query by
-    // brute force for the whole run and reported Yellow throughout. One
-    // atomic load per query when the index is already `.ready` or
-    // `.building`, which is the steady state; the spawn happens once.
-    //
-    // Only for a query that would *use* the graph. An `exact` query never
-    // does, and W9 (`--search-exact`) is the bandwidth measurement: a
-    // background build it did not ask for, running on `build_threads`
-    // cores while it scans, is exactly the confound §7.1 forbids.
-    // §2: `params.hnsw_ef` and `params.exact` are the two knobs bfb sets.
-    // `exact` forces brute force, it is the recall ground truth (§6.5) and
-    // W9's benchmark, so the approximate path must never serve it.
-    //
-    // Not the only reason for a plain scan: Qdrant 1.19 answers an
-    // unfiltered query with a plain scan whenever the collection is
-    // smaller than `hnsw_config.full_scan_threshold` (`fullScanPreferred`
-    // below), and a comparison of Qdrant-exact against strawmann-
-    // approximate on a small collection is not a comparison of engines.
-    // `m: 0` has no main graph, so an unfiltered query scans
-    // (`hnsw.Index.searchBlocks`), and so does a filter the block walk below
-    // cannot start on.
-    const no_main_graph = coll.config.hnsw_m == 0;
-    var exact = q.params.exact or fullScanPreferred(coll) or (no_main_graph and filter_opt == null);
-    // The build trigger keys on the *computed* `exact`, not the flag: a
-    // collection under the full-scan threshold would never use the graph
-    // either, and spawning a build for it is the same confound.
-    if (!exact and coll.count() > 0) ctx.engine.ensureIndexBuilding(coll);
-    //
-    // `hnsw_ef` is client-controlled and must be clamped to the preallocated
-    // scratch. §6.3 forbids allocating on the query path, so the frontier
-    // and result heaps are sized once at `Workspace.max_ef`; an unclamped
-    // `hnsw_ef` of 10^9 would index past them. §4's sweep tops out at
-    // ef=512, so the ceiling is far above any legitimate request.
-    //
-    // Absent means the collection's `ef_construct`, which is Qdrant's
-    // rule (`HnswGraphConfig::new`: `ef: ef_construct`; then
-    // `search_with_graph`: `params.hnsw_ef.unwrap_or(self.config.ef)`,
-    // then `max(ef, top)`, VERIFIED in `lib/segment/src/index/hnsw_index/`).
-    // It was 128 here, so a query with no `hnsw_ef` ran at a width
-    // unrelated to how the graph was built and different from what
-    // Qdrant would use for the same request, a recall difference with no
-    // flag behind it.
-    const ef = effectiveEf(q.params.hnsw_ef, coll.config.hnsw_ef_construct, want);
-    var top = index.TopK.init(ctx.workspace.results, want);
-
-    // The filter, as the traversal's admission predicate, or, when scoring
-    // the matching set outright is cheaper, as the whole search
-    // (`filteredPlan`). `select` verified every admitted point against its
-    // blob, so the plain path is exact over the set.
-    // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
-    var pred_state: PredicateState = undefined;
-    var pred: ?index.hnsw.Index.Filter = null;
-    if (requestPredicate(ctx, coll, &filter_opt, &pred_state)) |prepared| {
-        pred = prepared.filter;
-        if (no_main_graph and prepared.selected == null) exact = true;
-        if (prepared.selected) |n| {
-            const m0 = coll.config.hnsw_m * 2;
-            // Without a main graph, only a payload block links the matching
-            // set, and a value is a block from `full_scan_threshold` points
-            // up: below that Qdrant's own planner scans too.
-            const plan: FilteredPlan = if (exact)
-                .scan
-            else if (no_main_graph)
-                (if (n < core.collection.fullScanThresholdPoints(coll)) .scan else .walk)
-            else
-                ctx.engine.filtered_plan orelse filteredPlan(n, prepared.bound, ef, m0, coll.config.dim);
-            switch (plan) {
-                .scan => {
-                    core.collection.searchSelected(coll, raw, ctx.workspace.filter_bits, @intCast(prepared.bound), &top);
-                    return .{ .ok = top.finish() };
-                },
-                .two_hop => pred.?.two_hop = true,
-                .walk => {},
-            }
-        }
-    }
-
-    // findings 10: concurrent exact scans of a 6 GB arena share no cache
-    // lines, so separate requests' queries share one pass instead. Unfiltered
-    // only; a filtered exact query scans the ordinary way.
-    if (exact and pred == null and ctx.engine.exact_gather and
-        core.collection.exact_gather.applies(coll))
-    {
-        ctx.workspace.ensureGather(ctx.engine.alloc, coll) catch
-            return refuse(.internal, "workspace allocation failed");
-        const scratch: core.collection.ExactGather.Scratch = .{
-            .probe = ctx.workspace.gather_probe,
-            .parts = ctx.workspace.gather_results,
-        };
-        if (core.collection.exact_gather.search(coll, raw, scratch, &top)) |_| {
-            _ = exact_queries_gathered.fetchAdd(1, .monotonic);
-            return .{ .ok = top.finish() };
-        }
-    }
-
-    if (coll.quant.load(.acquire) != null and !exact) {
-        // §6.7's two-stage path. `rescore` absent means the collection
-        // default, which is on: silently skipping it would report a recall
-        // the configuration cannot deliver (see the measured frontier in
-        // core/collection.zig).
-        const qp = core.quantized_search.QuantParams{
-            .use = if (q.params.quantization.ignore orelse false) .ignore else .use,
-            .rescore = q.params.quantization.rescore orelse defaultRescore(coll),
-            .oversampling = q.params.quantization.oversampling orelse 1.0,
-            .rescore_prefetch = ctx.engine.rescore_prefetch,
-        };
-        ctx.workspace.ensureQuant(ctx.engine.alloc, coll.config.dim) catch
-            return refuse(.internal, "workspace allocation failed");
-        core.quantized_search.searchQuantized(
-            coll,
-            .{ .query = raw, .ef = ef, .limit = want, .quant = qp, .filter = pred },
-            ctx.workspace.searchScratch(ctx.engine.alloc),
-            &top,
-        ) catch return refuse(.internal, "quantized search failed");
-    } else {
-        core.collection.searchFiltered(coll, raw, ef, if (exact) .exact else .approximate, ctx.workspace.hnsw, pred, &top);
-    }
-    return .{ .ok = top.finish() };
+    return dense_search.run(ctx, coll, q, nearest, filter_opt, want);
 }
 
 /// Qdrant dev's `text` query: BM25 over the text index of the payload field
@@ -499,19 +315,12 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
         };
         return refuse(.invalid_argument, std.fmt.bufPrint(&weights_detail, "{s} weights length ({d}) does not match number of prefetches ({d})", .{ method, w.len, n }) catch "fusion weights do not match the prefetches");
     };
-    const buf = ctx.workspace.ensureFusion(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
-    var total: usize = 0;
+    const stages = switch (collectStages(ctx, coll, q)) {
+        .ok => |hits| hits,
+        .refused => |r| return .{ .refused = r },
+    };
     for (0..n) |i| {
-        const run = switch (runStage(ctx, coll, q, i)) {
-            .ok => |h| h,
-            .refused => |r| return .{ .refused = r },
-        };
-        const from = total;
-        for (run.hits) |c| {
-            buf[total] = .{ .id = c.id, .score = reportedScore(coll, run.stage, c.score) };
-            total += 1;
-        }
-        const ranked = buf[from..total];
+        const ranked = stages.slice(i);
         // Checked above: one weight per stage, or none and every stage 1.
         const weight: f32 = if (fusion.weightsSlice()) |w| w[i] else 1.0;
         switch (fusion.kind) {
@@ -525,7 +334,7 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
         }
     }
     // Summed per point: sorted by id, each run one point.
-    const all = buf[0..total];
+    const all = stages.hits;
     sortById(all);
     var top = index.TopK.init(ctx.workspace.results, want);
     var i: usize = 0;
@@ -537,6 +346,37 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
         i = j;
     }
     return .{ .ok = top.finish() };
+}
+
+const Stages = struct {
+    hits: []index.Candidate,
+    starts: [msg.max_prefetch + 1]usize = @splat(0),
+
+    fn slice(self: *const Stages, i: usize) []index.Candidate {
+        return self.hits[self.starts[i]..self.starts[i + 1]];
+    }
+};
+
+/// A stage borrows the result heap until the next search. Copy it once
+/// with its reported scores and remember the boundary even for empty stages.
+fn collectStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Refusable(Stages) {
+    const buf = ctx.workspace.ensureFusion(ctx.engine.alloc) catch
+        return .{ .refused = .{ .status = .internal, .message = "workspace allocation failed" } };
+    var stages: Stages = .{ .hits = buf };
+    var total: usize = 0;
+    for (0..q.prefetch_len) |i| {
+        const stage = switch (runStage(ctx, coll, q, i)) {
+            .ok => |h| h,
+            .refused => |r| return .{ .refused = r },
+        };
+        for (stage.hits) |c| {
+            buf[total] = .{ .id = c.id, .score = reportedScore(coll, stage.stage, c.score) };
+            total += 1;
+        }
+        stages.starts[i + 1] = total;
+    }
+    stages.hits = buf[0..total];
+    return .{ .ok = stages };
 }
 
 /// One prefetch stage of `q`, as every query over stages runs it: the root
@@ -565,17 +405,10 @@ fn sortById(c: []index.Candidate) void {
 /// Every point `q`'s prefetch stages return, once each, sorted by id, in
 /// the fusion buffer: what `sample` and `order_by` over stages read.
 fn distinctStageHits(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Searched {
-    const buf = ctx.workspace.ensureFusion(ctx.engine.alloc) catch return .{ .refused = .{ .status = .internal, .message = "workspace allocation failed" } };
-    var total: usize = 0;
-    for (0..q.prefetch_len) |i| {
-        const run = switch (runStage(ctx, coll, q, i)) {
-            .ok => |h| h,
-            .refused => |r| return .{ .refused = r },
-        };
-        @memcpy(buf[total..][0..run.hits.len], run.hits);
-        total += run.hits.len;
-    }
-    const all = buf[0..total];
+    const all = switch (collectStages(ctx, coll, q)) {
+        .ok => |stages| stages.hits,
+        .refused => |r| return .{ .refused = r },
+    };
     sortById(all);
     var distinct: usize = 0;
     for (all, 0..) |c, i| {
@@ -630,22 +463,14 @@ fn formulaSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, b
     var f: core.formula.Formula = .{};
     msg.decodeFormula(bytes, &f) catch |e| return .{ .refused = decodeFailure(e, "malformed formula", "malformed formula") };
     if (f.conds.hasText()) coll.payload.bindText(&f.conds);
-    const buf = ctx.workspace.ensureFusion(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
-    // Each hit's stage in the id's high bits would not fit a u32; the
-    // stage rides in the candidate order instead: `stage_of[k]` for `buf[k]`.
+    const stages = switch (collectStages(ctx, coll, q)) {
+        .ok => |hits| hits,
+        .refused => |r| return .{ .refused = r },
+    };
+    const buf = stages.hits;
+    const total = buf.len;
     var stage_of: [msg.max_prefetch * Workspace.max_limit]u8 = undefined;
-    var total: usize = 0;
-    for (0..q.prefetch_len) |i| {
-        const run = switch (runStage(ctx, coll, q, i)) {
-            .ok => |h| h,
-            .refused => |r| return .{ .refused = r },
-        };
-        for (run.hits) |c| {
-            buf[total] = .{ .id = c.id, .score = reportedScore(coll, run.stage, c.score) };
-            stage_of[total] = @intCast(i);
-            total += 1;
-        }
-    }
+    for (0..q.prefetch_len) |i| @memset(stage_of[stages.starts[i]..stages.starts[i + 1]], @intCast(i));
     // Grouped by point; a stable sort keeps each point's stages in order.
     var order: [msg.max_prefetch * Workspace.max_limit]u32 = undefined;
     for (order[0..total], 0..) |*o, k| o.* = @intCast(k);
@@ -912,10 +737,6 @@ pub fn encodeOne(
     if (batch) |b| resp.endBatch(b) catch return overflow;
     return null;
 }
-
-/// Exact queries answered through `collection.exact_gather`, for the tests
-/// that pin `--exact-gather` on and off.
-pub var exact_queries_gathered: std.atomic.Value(u64) = .init(0);
 
 /// Whether one more `BatchResult` of `points` scored points fits in the
 /// `remaining` bytes of the response buffer, at the worst-case encoding.

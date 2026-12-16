@@ -408,7 +408,7 @@ test "the active vtable resolves and dispatches" {
         y.* = rnd.floatNorm(f32);
     }
     const via_vtable = active.get(.dot)(&a, &b);
-    const direct = @import("dist.zig").native.dot(&a, &b);
+    const direct = dot_f32.native.call(&a, &b);
     // The active vtable on an `auto` build is the native width, so this should
     // be exactly equal, not merely close. A mismatch means the vtable and the
     // direct path disagree about what "native" means.

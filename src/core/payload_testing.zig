@@ -259,3 +259,22 @@ pub fn wildcardPath(comptime k: usize) [1 + 2 * k]u8 {
 
 /// 2024-01-01T00:00:00Z.
 pub const new_year = Instant{ .secs = 1_704_067_200, .micros = 0 };
+
+pub const TestValue = union(enum) { s: []const u8, i: i64, list: []const TestValue, dbl: f64 };
+
+pub fn writeValue(w: *wire.Writer, v: TestValue) !void {
+    switch (v) {
+        .s => |str| try w.writeStringField(value_string, str),
+        .i => |n| try w.writeVarintFieldAlways(value_integer, @bitCast(n)),
+        .dbl => |d| try w.writeDoubleField(value_double, d),
+        .list => |items| {
+            const l = try w.beginNested(value_list, 2);
+            for (items) |item| {
+                const e = try w.beginNested(1, 1);
+                try writeValue(w, item);
+                try w.endNested(e);
+            }
+            try w.endNested(l);
+        },
+    }
+}

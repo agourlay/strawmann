@@ -132,41 +132,6 @@ pub const Path = struct {
     }
 };
 
-/// Test scaffolding: a successful unary response in one go, HEADERS, DATA,
-/// trailers.
-///
-/// `body` is the encoded protobuf message *without* the gRPC prefix; this
-/// function writes the prefix. It requires the whole body to fit the send
-/// windows and the output buffer right now, and fails with `WindowExhausted`
-/// or `OutputFull` otherwise, having written nothing.
-///
-/// Not `pub`, and not a path the server has: the server writes the pieces
-/// separately through `writeResponseHeaders`, `writeData` and `writeTrailers`
-/// so a body that outruns the window or the buffer is parked and resumed
-/// rather than refused. It stayed exported long enough to read as the
-/// ordinary way to answer a call, which is the one thing it is not; the tests
-/// below keep it because composing the three pieces by hand in each of them
-/// tests the same three calls with more room to get them wrong.
-fn writeResponse(conn: *h2.Connection, out: *h2.OutBuf, idx: usize, body: []const u8) !void {
-    const stream_id = conn.streams[idx].id;
-    const total = prefix_len + body.len;
-    const frames = (total + conn.peer.max_frame_size - 1) / conn.peer.max_frame_size;
-    if (out.available() < total + h2.OutBuf.reserve + (frames + 2) * h2.frame_header_len + 64) return Error.OutputFull;
-    const win: i64 = @min(conn.send_window, conn.streams[idx].window);
-    if (win < total) return Error.WindowExhausted;
-
-    try writeResponseHeaders(out, stream_id);
-    var off: usize = 0;
-    while (off < total) {
-        const next = writeData(conn, out, idx, body, off);
-        // Ruled out by the checks above; guards the loop rather than the
-        // arithmetic.
-        if (next == off) return Error.OutputFull;
-        off = next;
-    }
-    try writeTrailers(out, stream_id, .ok, "");
-}
-
 /// Write as much of a response body as may go out right now, in DATA frames
 /// no larger than the peer's SETTINGS_MAX_FRAME_SIZE and within both send
 /// windows (RFC 9113 §6.9), charging the windows for what was written.
@@ -371,6 +336,41 @@ fn percentEncode(out: []u8, s: []const u8) []const u8 {
 // =========================================================================
 
 const testing = std.testing;
+
+/// Test scaffolding: a successful unary response in one go, HEADERS, DATA,
+/// trailers.
+///
+/// `body` is the encoded protobuf message *without* the gRPC prefix; this
+/// function writes the prefix. It requires the whole body to fit the send
+/// windows and the output buffer right now, and fails with `WindowExhausted`
+/// or `OutputFull` otherwise, having written nothing.
+///
+/// Not `pub`, and not a path the server has: the server writes the pieces
+/// separately through `writeResponseHeaders`, `writeData` and `writeTrailers`
+/// so a body that outruns the window or the buffer is parked and resumed
+/// rather than refused. It stayed exported long enough to read as the
+/// ordinary way to answer a call, which is the one thing it is not; the tests
+/// below keep it because composing the three pieces by hand in each of them
+/// tests the same three calls with more room to get them wrong.
+fn writeResponse(conn: *h2.Connection, out: *h2.OutBuf, idx: usize, body: []const u8) !void {
+    const stream_id = conn.streams[idx].id;
+    const total = prefix_len + body.len;
+    const frames = (total + conn.peer.max_frame_size - 1) / conn.peer.max_frame_size;
+    if (out.available() < total + h2.OutBuf.reserve + (frames + 2) * h2.frame_header_len + 64) return Error.OutputFull;
+    const win: i64 = @min(conn.send_window, conn.streams[idx].window);
+    if (win < total) return Error.WindowExhausted;
+
+    try writeResponseHeaders(out, stream_id);
+    var off: usize = 0;
+    while (off < total) {
+        const next = writeData(conn, out, idx, body, off);
+        // Ruled out by the checks above; guards the loop rather than the
+        // arithmetic.
+        if (next == off) return Error.OutputFull;
+        off = next;
+    }
+    try writeTrailers(out, stream_id, .ok, "");
+}
 
 test "message prefix round-trips" {
     var buf: [prefix_len + 16]u8 = undefined;

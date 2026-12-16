@@ -24,6 +24,14 @@ pub const Status = collection.Status;
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("collection_test.zig");
+    _ = @import("index_build_test.zig");
+    _ = @import("vector_space_test.zig");
+    _ = @import("path_test.zig");
+    _ = @import("filter_test.zig");
+    _ = @import("value_test.zig");
+    _ = @import("field_index_test.zig");
+    _ = @import("store_test.zig");
     _ = ids;
     _ = collection;
     _ = @import("vector_space.zig");

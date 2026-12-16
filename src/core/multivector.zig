@@ -64,7 +64,13 @@ pub const Store = struct {
 
     /// Store `flat`, `count · dim` floats, as `offset`'s multivector. Under
     /// the collection's write lock; published to readers by the slot store.
-    pub fn set(self: *Store, offset: u32, flat: []const f32) Error!void {
+    fn set(self: *Store, offset: u32, flat: []const f32) Error!void {
+        self.commit(offset, try self.prepare(flat));
+    }
+
+    /// The caller serializes writers until commit. An abandoned run occupies
+    /// no space and never changes the point's published slot.
+    pub fn prepare(self: *Store, flat: []const f32) Error!u64 {
         if (flat.len == 0) return Error.Empty;
         if (flat.len % self.dim != 0) return Error.Ragged;
         const count = flat.len / self.dim;
@@ -81,8 +87,12 @@ pub const Store = struct {
         };
         const at = (start % self.chunk_rows) * self.dim;
         @memcpy(base[at .. at + flat.len], flat);
-        self.next = start + count;
-        self.slots[offset].store(@as(u64, start) << count_bits | count, .release);
+        return @as(u64, start) << count_bits | count;
+    }
+
+    pub fn commit(self: *Store, offset: u32, slot: u64) void {
+        self.next = (slot >> count_bits) + (slot & ((1 << count_bits) - 1));
+        self.slots[offset].store(slot, .release);
     }
 
     /// `offset`'s sub-vectors, `count · dim` floats; empty when it has none.

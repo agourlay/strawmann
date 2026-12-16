@@ -17,7 +17,6 @@ const Filter = filter_mod.Filter;
 const FloatEntry = field_index_mod.FloatEntry;
 const KeyElem = value_mod.KeyElem;
 const KeyKinds = filter_mod.KeyKinds;
-const Kind = field_index_mod.Kind;
 const Match = filter_mod.Match;
 const OrderKind = field_index_mod.OrderKind;
 const PathError = path_mod.PathError;
@@ -235,11 +234,7 @@ pub const Store = struct {
             pos += e.len;
         }
         std.debug.assert(pos == total);
-        // Index first, publish second: a slot published before its posting
-        // left a point the bitset path could not find if the insert then
-        // failed, and nothing repaired it.
-        try self.indexBlob(alloc, offset, dst.bytes);
-        self.publish(offset, (@as(u64, dst.offset) << len_bits) | @as(u64, total));
+        try self.commitBlob(alloc, offset, dst);
     }
 
     /// `SetPayload`: merge the entries in `entries` over the existing payload,
@@ -278,8 +273,15 @@ pub const Store = struct {
         }
         const dst = try self.reserve(alloc, framed.len);
         @memcpy(dst.bytes, framed);
+        try self.commitBlob(alloc, offset, dst);
+    }
+
+    /// The writer owns this reservation until publication. A failed index
+    /// update leaves the bytes available for the next write.
+    fn commitBlob(self: *Store, alloc: std.mem.Allocator, offset: u32, dst: Reserved) !void {
         try self.indexBlob(alloc, offset, dst.bytes);
-        self.publish(offset, (@as(u64, dst.offset) << len_bits) | @as(u64, framed.len));
+        self.used += dst.bytes.len;
+        self.publish(offset, (dst.offset << len_bits) | @as(u64, dst.bytes.len));
     }
 
     const Reserved = struct { bytes: []u8, offset: u64 };
@@ -295,7 +297,6 @@ pub const Store = struct {
         }
         const chunk = self.chunks[self.chunk_count - 1].load(.monotonic).?;
         const start = self.used;
-        self.used += n;
         return .{
             .bytes = chunk[start..][0..n],
             .offset = @as(u64, (self.chunk_count - 1)) * chunk_size + start,
@@ -334,7 +335,13 @@ pub const Store = struct {
         // A failure part-way leaves postings for a blob that is never
         // published, and a later write to the offset will not remove them.
         errdefer self.exact_postings.store(false, .release);
-        for (self.fields.items) |*f| try f.addBlob(alloc, offset, blob);
+        errdefer for (self.fields.items) |*f| {
+            if (f.index == .text) f.index.text.cancel();
+        };
+        for (self.fields.items) |*f| try f.prepareBlob(alloc, offset, blob);
+        for (self.fields.items) |*f| {
+            if (f.index == .text) f.index.text.commit(offset);
+        }
     }
 
     /// Drop `offset`'s documents from every text index: its payload was
@@ -388,7 +395,8 @@ pub const Store = struct {
             if (deleted) |d| if (d.isSet(off)) continue;
             const blob = self.get(off);
             if (blob.len == 0) continue;
-            try f.addBlob(alloc, off, blob);
+            try f.prepareBlob(alloc, off, blob);
+            if (f.index == .text) f.index.text.commit(off);
         }
         self.index_lock.lock();
         defer self.index_lock.unlock();
@@ -974,520 +982,3 @@ pub const EvalCtx = struct {
         return self.store.matches(node, self.filter);
     }
 };
-
-// -------------------------------------------------------------------------
-// Tests
-// -------------------------------------------------------------------------
-
-const pt = @import("payload_testing.zig");
-const boundText = pt.boundText;
-const entryBytes = pt.entryBytes;
-const entry_key = value_mod.entry_key;
-const entry_value = value_mod.entry_value;
-const keywordFilter = pt.keywordFilter;
-const mapBytes = pt.mapBytes;
-const testing = std.testing;
-const textFilter = pt.textFilter;
-const value_double = value_mod.value_double;
-const value_integer = value_mod.value_integer;
-const value_list = value_mod.value_list;
-const value_string = value_mod.value_string;
-const wire = @import("../wire.zig");
-
-test "a payload round-trips as the bytes it arrived as, and a bare upsert clears it" {
-    var store = try Store.init(testing.allocator, 8);
-    defer store.deinit(testing.allocator);
-    var e1: [64]u8 = undefined;
-    var e2: [64]u8 = undefined;
-    var m: [256]u8 = undefined;
-    const a = entryBytes(&e1, "a", value_string, "keyword_7");
-    const b = entryBytes(&e2, "n", value_integer, -3);
-    try store.set(testing.allocator, 2, mapBytes(&m, &.{ a, b }), 3);
-    try testing.expect(store.has(2));
-    try testing.expect(!store.has(1));
-    try testing.expectEqual(@as(usize, 1), store.with_payload);
-
-    var it = BlobIterator.init(store.get(2));
-    try testing.expectEqualSlices(u8, a, it.next().?);
-    try testing.expectEqualSlices(u8, b, it.next().?);
-    try testing.expect(it.next() == null);
-
-    // Overwrite with nothing: gone, as a Qdrant upsert without a payload does.
-    try store.set(testing.allocator, 2, &.{}, 3);
-    try testing.expect(!store.has(2));
-    try testing.expectEqual(@as(usize, 0), store.with_payload);
-    try testing.expectEqual(@as(usize, 0), store.get(2).len);
-}
-
-test "payload blocks: values reaching the threshold, verified, and overlapping float runs" {
-    const n = 40;
-    var store = try Store.init(testing.allocator, n);
-    defer store.deinit(testing.allocator);
-    var e1: [64]u8 = undefined;
-    var e2: [64]u8 = undefined;
-    var m: [256]u8 = undefined;
-    // `k`: "big" on 30 points, "mid" on 8, "tiny" on 2. `x`: the offset.
-    for (0..n) |i| {
-        const kw: []const u8 = if (i < 30) "big" else if (i < 38) "mid" else "tiny";
-        const a = entryBytes(&e1, "k", value_string, kw);
-        const b = entryBytes(&e2, "x", value_double, @as(f64, @floatFromInt(i)));
-        try store.set(testing.allocator, @intCast(i), mapBytes(&m, &.{ a, b }), 3);
-    }
-    try store.createIndex(testing.allocator, "k", .keyword, n);
-    // A stale posting: point 0 is "mid" now, so "big"'s block drops it and
-    // "mid"'s takes it.
-    try store.set(testing.allocator, 0, mapBytes(&m, &.{
-        entryBytes(&e1, "k", value_string, "mid"),
-        entryBytes(&e2, "x", value_double, @as(f64, 0)),
-    }), 3);
-    try store.createIndex(testing.allocator, "x", .float, n);
-
-    const Sink = struct {
-        got: std.ArrayList([]u32) = .empty,
-        pub fn block(self: *@This(), points: []const u32) !void {
-            try self.got.append(testing.allocator, try testing.allocator.dupe(u32, points));
-        }
-    };
-    var sink: Sink = .{};
-    defer {
-        for (sink.got.items) |b| testing.allocator.free(b);
-        sink.got.deinit(testing.allocator);
-    }
-    // Threshold 8, at most 30 postings a block.
-    try store.forEachPayloadBlock(testing.allocator, 8, 30, &sink);
-    const got = sink.got.items;
-    // `k` first, by name: "big" (30 postings, 29 verified) and "mid" (9).
-    // "tiny" is under the threshold.
-    // The two values come in the map's order.
-    try testing.expect(got.len >= 2);
-    const big = if (got[0].len == 29) got[0] else got[1];
-    const mid = if (got[0].len == 29) got[1] else got[0];
-    try testing.expectEqual(@as(usize, 29), big.len);
-    try testing.expectEqual(@as(u32, 1), big[0]);
-    try testing.expectEqual(@as(usize, 9), mid.len);
-    try testing.expectEqual(@as(u32, 0), mid[0]);
-    try testing.expectEqual(@as(u32, 30), mid[1]);
-    // Then `x`: runs of 4 over 40 values, each block two runs, overlapping.
-    const floats = got[2..];
-    try testing.expectEqual(@as(usize, 9), floats.len);
-    for (floats, 0..) |b, k| {
-        try testing.expectEqual(@as(usize, 8), b.len);
-        try testing.expectEqual(@as(u32, @intCast(4 * k)), b[0]);
-    }
-}
-
-test "the index selects exactly the matching points, whether built before or after the writes" {
-    var store = try Store.init(testing.allocator, 128);
-    defer store.deinit(testing.allocator);
-    var m: [128]u8 = undefined;
-    var e: [64]u8 = undefined;
-    var nbuf: [16]u8 = undefined;
-    // 64 points, keyword `a` = "k<i % 4>", indexed after the first half.
-    for (0..64) |i| {
-        if (i == 32) try store.createIndex(testing.allocator, "a", .keyword, 32);
-        const s = try std.mem.print(&nbuf, "k{d}", .{i % 4});
-        try store.set(testing.allocator, @intCast(i), mapBytes(&m, &.{entryBytes(&e, "a", value_string, s)}), 3);
-    }
-    var bits: [2]u64 = undefined;
-    const sel = store.select(&keywordFilter("a", "k1"), &bits, 64).?;
-    try testing.expectEqual(@as(usize, 16), sel.count);
-    for (0..64) |i| try testing.expectEqual(i % 4 == 1, testBit(&bits, @intCast(i)));
-
-    // A value nobody has: an empty selection, not null.
-    try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "k9"), &bits, 64).?.count);
-    // An unindexed key: null, so the caller evaluates blobs.
-    try testing.expect(store.select(&keywordFilter("zzz", "k1"), &bits, 64) == null);
-    // A bound below the postings: offsets past it are not admitted.
-    try testing.expectEqual(@as(usize, 4), store.select(&keywordFilter("a", "k1"), &bits, 16).?.count);
-
-    // The same kind again is a no-op; another kind on the name is refused.
-    try store.createIndex(testing.allocator, "a", .keyword, 64);
-    try testing.expectError(error.IndexKindMismatch, store.createIndex(testing.allocator, "a", .integer, 64));
-    try testing.expectEqual(@as(usize, 1), store.fields.items.len);
-}
-
-test "a text field and a keyword field refuse each other's name, and a text field selects nothing" {
-    var store = try Store.init(testing.allocator, 8);
-    defer store.deinit(testing.allocator);
-    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 8);
-    defer deleted.deinit(testing.allocator);
-    var m: [64]u8 = undefined;
-    var e: [32]u8 = undefined;
-    try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "t", value_string, "k1")}), 3);
-    try store.createTextIndex(testing.allocator, "t", .{}, 1, &deleted);
-    try store.createIndex(testing.allocator, "a", .keyword, 1);
-    try testing.expectError(error.IndexKindMismatch, store.createIndex(testing.allocator, "t", .keyword, 1));
-    try testing.expectError(error.IndexKindMismatch, store.createTextIndex(testing.allocator, "a", .{}, 1, &deleted));
-    try testing.expectEqual(Kind.text, store.field("t").?.kind());
-    try testing.expectEqual(Kind.keyword, store.field("a").?.kind());
-    // A keyword match on the text field has no posting list to read.
-    var bits: [1]u64 = undefined;
-    try testing.expect(store.select(&keywordFilter("t", "k1"), &bits, 1) == null);
-}
-
-test "a full-text match reads an indexed field with the index's tokenizer, and the index selects its candidates" {
-    var store = try Store.init(testing.allocator, 8);
-    defer store.deinit(testing.allocator);
-    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 8);
-    defer deleted.deinit(testing.allocator);
-    var m: [128]u8 = undefined;
-    var e: [96]u8 = undefined;
-    const docs = [_][]const u8{ "the runners running", "a quiet morning run", "nothing here", "running late again" };
-    for (docs, 0..) |d, i| try store.set(testing.allocator, @intCast(i), mapBytes(&m, &.{entryBytes(&e, "t", value_string, d)}), 3);
-    for (docs, 0..) |d, i| try store.set(testing.allocator, @intCast(i + 4), mapBytes(&m, &.{entryBytes(&e, "u", value_string, d)}), 3);
-    var bits: [1]u64 = undefined;
-
-    // Unindexed: the default tokenizer, no stemming, read from the blobs.
-    var unindexed = textFilter("t", "running", .all);
-    store.bindText(&unindexed);
-    try testing.expect(store.select(&unindexed, &bits, 8) == null);
-    try testing.expect(store.matches(0, &unindexed));
-    try testing.expect(!store.matches(1, &unindexed));
-    try testing.expect(store.matches(3, &unindexed));
-
-    // Indexed with the English stemmer: "running" is "run", in both sides.
-    try store.createTextIndex(testing.allocator, "t", .{ .english_stemmer = true, .scoring = false, .phrase_matching = true }, 8, &deleted);
-    var stemmed = textFilter("t", "running", .all);
-    store.bindText(&stemmed);
-    try testing.expect(stemmed.must[0].match.text.opts.english_stemmer);
-    const sel = store.select(&stemmed, &bits, 8).?;
-    try testing.expectEqual(@as(usize, 3), sel.count);
-    for (0..8) |i| try testing.expectEqual(i == 0 or i == 1 or i == 3, testBit(&bits, @intCast(i)));
-    // The field `u` is not indexed: the condition binds nothing there.
-    var other = textFilter("u", "running", .all);
-    store.bindText(&other);
-    try testing.expect(!other.must[0].match.text.opts.english_stemmer);
-
-    // `any` reads every token's postings, a phrase the rarest token's, and
-    // each candidate is decided on its text.
-    try testing.expectEqual(@as(usize, 2), store.select(&boundText(&store, "t", "late quiet", .any), &bits, 8).?.count);
-    try testing.expectEqual(@as(usize, 1), store.select(&boundText(&store, "t", "running late", .phrase), &bits, 8).?.count);
-    try testing.expectEqual(@as(usize, 0), store.select(&boundText(&store, "t", "late running", .phrase), &bits, 8).?.count);
-    // A token the index has never seen: an empty selection.
-    try testing.expectEqual(@as(usize, 0), store.select(&boundText(&store, "t", "running zebra", .all), &bits, 8).?.count);
-
-    // A rewrite: the old document's tokens no longer match it.
-    try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "t", value_string, "walking")}), 3);
-    try testing.expectEqual(@as(usize, 2), store.select(&stemmed, &bits, 8).?.count);
-    try testing.expect(!testBit(&bits, 0));
-}
-
-/// `{ key: [s, ...] }`.
-fn stringsEntry(buf: []u8, key: []const u8, strings: []const []const u8) []const u8 {
-    var w = wire.Writer.init(buf);
-    w.writeStringField(entry_key, key) catch @panic("test entry exceeds its buffer");
-    const val = w.beginNested(entry_value, 2) catch @panic("test entry exceeds its buffer");
-    const list = w.beginNested(value_list, 2) catch @panic("test entry exceeds its buffer");
-    for (strings) |str| {
-        const v = w.beginNested(1, 2) catch @panic("test entry exceeds its buffer");
-        w.writeStringField(value_string, str) catch @panic("test entry exceeds its buffer");
-        w.endNested(v) catch @panic("test entry exceeds its buffer");
-    }
-    w.endNested(list) catch @panic("test entry exceeds its buffer");
-    w.endNested(val) catch @panic("test entry exceeds its buffer");
-    return w.written();
-}
-
-test "an array of strings: one string at a time unindexed, one document indexed, as Qdrant reads each" {
-    var store = try Store.init(testing.allocator, 8);
-    defer store.deinit(testing.allocator);
-    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 8);
-    defer deleted.deinit(testing.allocator);
-    var m: [256]u8 = undefined;
-    var e: [192]u8 = undefined;
-    try store.set(testing.allocator, 0, mapBytes(&m, &.{stringsEntry(&e, "t", &.{ "red apple", "green pear" })}), 3);
-    try store.set(testing.allocator, 1, mapBytes(&m, &.{stringsEntry(&e, "t", &.{"red pear"})}), 3);
-    var bits: [1]u64 = undefined;
-
-    // Unindexed (`ValueChecker` per element): "apple pear" is in no one string.
-    try testing.expect(!store.matches(0, &boundText(&store, "t", "apple pear", .all)));
-    try testing.expect(store.matches(0, &boundText(&store, "t", "green pear", .phrase)));
-
-    try store.createTextIndex(testing.allocator, "t", .{ .scoring = false, .phrase_matching = true }, 2, &deleted);
-    // Indexed: the array is one document, so "apple pear" holds across its
-    // elements, but a phrase does not run from one into the next.
-    const all = boundText(&store, "t", "apple pear", .all);
-    try testing.expect(store.matches(0, &all));
-    try testing.expect(!store.matches(1, &all));
-    try testing.expect(!store.matches(0, &boundText(&store, "t", "apple green", .phrase)));
-    // The index decides it alike (nothing rewritten, so trusted) ...
-    try testing.expect(store.exact_postings.load(.acquire));
-    try testing.expectEqual(@as(usize, 1), store.select(&all, &bits, 2).?.count);
-    try testing.expect(testBit(&bits, 0));
-    try testing.expectEqual(@as(usize, 2), store.select(&boundText(&store, "t", "apple pear", .any), &bits, 2).?.count);
-    try testing.expectEqual(@as(usize, 0), store.select(&boundText(&store, "t", "apple green", .phrase), &bits, 2).?.count);
-    // ... and once a rewrite makes it untrusted, from the stored text.
-    try store.set(testing.allocator, 1, mapBytes(&m, &.{stringsEntry(&e, "t", &.{ "pear", "apple" })}), 3);
-    try testing.expect(!store.exact_postings.load(.acquire));
-    try testing.expectEqual(@as(usize, 2), store.select(&all, &bits, 2).?.count);
-}
-
-test "a phrase on a text index without positions matches nothing, as in Qdrant" {
-    var store = try Store.init(testing.allocator, 8);
-    defer store.deinit(testing.allocator);
-    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 8);
-    defer deleted.deinit(testing.allocator);
-    var m: [128]u8 = undefined;
-    var e: [96]u8 = undefined;
-    try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "t", value_string, "green pear")}), 3);
-    var bits: [1]u64 = undefined;
-    try testing.expect(store.matches(0, &boundText(&store, "t", "green pear", .phrase)));
-    // `phrase_matching` off, as Qdrant's default and its BM25 index leave it.
-    try store.createTextIndex(testing.allocator, "t", .{}, 1, &deleted);
-    const phrase = boundText(&store, "t", "green pear", .phrase);
-    try testing.expect(!store.matches(0, &phrase));
-    try testing.expectEqual(@as(usize, 0), store.select(&phrase, &bits, 1).?.count);
-    // `all` and `any` need no positions.
-    try testing.expectEqual(@as(usize, 1), store.select(&boundText(&store, "t", "pear green", .all), &bits, 1).?.count);
-}
-
-test "an overwrite leaves a stale posting that verification drops" {
-    var store = try Store.init(testing.allocator, 8);
-    defer store.deinit(testing.allocator);
-    try store.createIndex(testing.allocator, "a", .keyword, 0);
-    var m: [128]u8 = undefined;
-    var e: [64]u8 = undefined;
-    try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "a", value_string, "old")}), 3);
-    try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "a", value_string, "new")}), 3);
-    var bits: [1]u64 = undefined;
-    // The "old" posting still names offset 0; the blob says otherwise.
-    try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "old"), &bits, 1).?.count);
-    try testing.expectEqual(@as(usize, 1), store.select(&keywordFilter("a", "new"), &bits, 1).?.count);
-    // A point whose payload was cleared drops out of every selection.
-    try store.set(testing.allocator, 0, &.{}, 3);
-    try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "new"), &bits, 1).?.count);
-}
-
-test "postings stay exact until a payload is rewritten, and select trusts them only then" {
-    var store = try Store.init(testing.allocator, 8);
-    defer store.deinit(testing.allocator);
-    try store.createIndex(testing.allocator, "a", .keyword, 0);
-    try store.createIndex(testing.allocator, "b", .keyword, 0);
-    var m: [128]u8 = undefined;
-    var e1: [64]u8 = undefined;
-    var e2: [64]u8 = undefined;
-    // Append-only: 0 is (x, y), 1 is (x, z), 2 has no payload.
-    try store.set(testing.allocator, 0, mapBytes(&m, &.{
-        entryBytes(&e1, "a", value_string, "x"), entryBytes(&e2, "b", value_string, "y"),
-    }), 3);
-    try store.set(testing.allocator, 1, mapBytes(&m, &.{
-        entryBytes(&e1, "a", value_string, "x"), entryBytes(&e2, "b", value_string, "z"),
-    }), 3);
-    try store.set(testing.allocator, 2, &.{}, 3);
-    try testing.expect(store.exact_postings.load(.acquire));
-    var bits: [1]u64 = undefined;
-    try testing.expectEqual(@as(usize, 2), store.select(&keywordFilter("a", "x"), &bits, 3).?.count);
-    try testing.expectEqual(@as(u64, 0b11), bits[0]);
-    // Two conditions: the postings answer one of them, so the blobs still
-    // decide, and only point 0 satisfies both.
-    var both = keywordFilter("a", "x");
-    try both.add(.must, .{ .key = "b", .match = .{ .keyword = "y" } });
-    try testing.expectEqual(@as(usize, 1), store.select(&both, &bits, 3).?.count);
-    try testing.expectEqual(@as(u64, 0b01), bits[0]);
-    // A must_not is not answered by a posting either.
-    var not_y = keywordFilter("a", "x");
-    try not_y.add(.must_not, .{ .key = "b", .match = .{ .keyword = "y" } });
-    try testing.expectEqual(@as(usize, 1), store.select(&not_y, &bits, 3).?.count);
-    try testing.expectEqual(@as(u64, 0b10), bits[0]);
-
-    // Rewriting 1 leaves its "x" posting stale: from here the blobs decide.
-    try store.set(testing.allocator, 1, mapBytes(&m, &.{entryBytes(&e1, "a", value_string, "w")}), 3);
-    try testing.expect(!store.exact_postings.load(.acquire));
-    try testing.expectEqual(@as(usize, 1), store.select(&keywordFilter("a", "x"), &bits, 3).?.count);
-    try testing.expectEqual(@as(u64, 0b01), bits[0]);
-}
-
-test "a dense posting answers as its list does, and only for published points" {
-    var store = try Store.init(testing.allocator, 4096);
-    defer store.deinit(testing.allocator);
-    try store.createIndex(testing.allocator, "a", .keyword, 0);
-    var m: [64]u8 = undefined;
-    var e: [32]u8 = undefined;
-    // 200 points of "dense", past capacity / 32, and 4 of "sparse".
-    var off: u32 = 0;
-    while (off < 204) : (off += 1) {
-        const v = if (off < 200) "dense" else "sparse";
-        try store.set(testing.allocator, off, mapBytes(&m, &.{entryBytes(&e, "a", value_string, v)}), 3);
-    }
-    const field = &store.fields.items[0];
-    try testing.expect(field.index.keyword.get("dense").?.dense.len != 0);
-    try testing.expectEqual(@as(usize, 0), field.index.keyword.get("sparse").?.dense.len);
-    var bits: [64]u64 = undefined;
-    try testing.expectEqual(@as(usize, 200), store.select(&keywordFilter("a", "dense"), &bits, 204).?.count);
-    try testing.expectEqual(~@as(u64, 0), bits[0]);
-    try testing.expectEqual(@as(u64, 0xff), bits[3]);
-    try testing.expectEqual(@as(usize, 4), store.select(&keywordFilter("a", "sparse"), &bits, 204).?.count);
-    // Indexed but not yet published: the dense answer leaves it out, as
-    // `has` leaves a list's out.
-    const blob = mapBytes(&m, &.{entryBytes(&e, "a", value_string, "dense")});
-    var framed: [64]u8 = undefined;
-    const n = writeVarint(&framed, blob.len);
-    @memcpy(framed[n..][0..blob.len], blob);
-    try store.indexBlob(testing.allocator, 300, framed[0 .. n + blob.len]);
-    try testing.expectEqual(@as(usize, 200), store.select(&keywordFilter("a", "dense"), &bits, 301).?.count);
-    // A bound below the points cuts the answer at the bound.
-    try testing.expectEqual(@as(usize, 70), store.select(&keywordFilter("a", "dense"), &bits, 70).?.count);
-    try testing.expectEqual(@as(u64, 0x3f), bits[1]);
-}
-
-test "a first payload keeps the postings exact; a clear or a merge does not" {
-    var m: [128]u8 = undefined;
-    var e: [64]u8 = undefined;
-    // Clearing a published payload.
-    {
-        var store = try Store.init(testing.allocator, 4);
-        defer store.deinit(testing.allocator);
-        try store.createIndex(testing.allocator, "a", .keyword, 0);
-        try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "a", value_string, "x")}), 3);
-        try testing.expect(store.exact_postings.load(.acquire));
-        try store.set(testing.allocator, 0, &.{}, 3);
-        try testing.expect(!store.exact_postings.load(.acquire));
-        var bits: [1]u64 = undefined;
-        try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "x"), &bits, 1).?.count);
-    }
-    // Merging over a published payload.
-    {
-        var store = try Store.init(testing.allocator, 4);
-        defer store.deinit(testing.allocator);
-        try store.createIndex(testing.allocator, "a", .keyword, 0);
-        try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "a", value_string, "x")}), 3);
-        try store.merge(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "a", value_string, "y")}), 3);
-        try testing.expect(!store.exact_postings.load(.acquire));
-        var bits: [1]u64 = undefined;
-        try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "x"), &bits, 1).?.count);
-        try testing.expectEqual(@as(usize, 1), store.select(&keywordFilter("a", "y"), &bits, 1).?.count);
-    }
-}
-
-test "a refused oversized payload leaves the postings exact, by set or by merge" {
-    var m: [128]u8 = undefined;
-    var e: [64]u8 = undefined;
-    var store = try Store.init(testing.allocator, 4);
-    defer store.deinit(testing.allocator);
-    try store.createIndex(testing.allocator, "a", .keyword, 0);
-    try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "a", value_string, "x")}), 3);
-    // One entry of `max_blob` bytes, past it once framed. Its contents are
-    // never read: the size alone refuses it.
-    const big = try testing.allocator.alloc(u8, max_blob + 8);
-    defer testing.allocator.free(big);
-    @memset(big, 0);
-    var w = wire.Writer.init(big);
-    try w.tag(3, .length_delimited);
-    try w.varint(max_blob);
-    const entries = big[0 .. w.pos + max_blob];
-    try testing.expectError(error.PayloadTooLarge, store.set(testing.allocator, 0, entries, 3));
-    try testing.expectError(error.PayloadTooLarge, store.merge(testing.allocator, 0, entries, 3));
-    try testing.expect(store.exact_postings.load(.acquire));
-}
-
-test "SetPayload merges by key and indexes the merged values" {
-    var store = try Store.init(testing.allocator, 8);
-    defer store.deinit(testing.allocator);
-    try store.createIndex(testing.allocator, "n", .integer, 0);
-    var m: [256]u8 = undefined;
-    var e1: [64]u8 = undefined;
-    var e2: [64]u8 = undefined;
-    try store.set(testing.allocator, 3, mapBytes(&m, &.{
-        entryBytes(&e1, "a", value_string, "red"),
-        entryBytes(&e2, "n", value_integer, 1),
-    }), 3);
-    // Set `n` to 2 and add `c`: `a` survives, `n` is replaced, `c` appended.
-    var e3: [64]u8 = undefined;
-    var e4: [64]u8 = undefined;
-    try store.merge(testing.allocator, 3, mapBytes(&m, &.{
-        entryBytes(&e3, "n", value_integer, 2),
-        entryBytes(&e4, "c", value_string, "z"),
-    }), 3);
-    try testing.expect(store.matches(3, &keywordFilter("a", "red")));
-    try testing.expect(store.matches(3, &keywordFilter("c", "z")));
-    var f1 = Filter{};
-    try f1.add(.must, .{ .key = "n", .match = .{ .integer = 1 } });
-    var f2 = Filter{};
-    try f2.add(.must, .{ .key = "n", .match = .{ .integer = 2 } });
-    try testing.expect(!store.matches(3, &f1));
-    try testing.expect(store.matches(3, &f2));
-    var bits: [1]u64 = undefined;
-    try testing.expectEqual(@as(usize, 1), store.select(&f2, &bits, 4).?.count);
-    try testing.expectEqual(@as(usize, 0), store.select(&f1, &bits, 4).?.count);
-    // Exactly three entries, `a` first as it was stored.
-    var it = BlobIterator.init(store.get(3));
-    var n: usize = 0;
-    while (it.next()) |entry| : (n += 1) {
-        const kv = splitEntry(entry).?;
-        const want: []const u8 = switch (n) {
-            0 => "a",
-            1 => "n",
-            2 => "c",
-            else => unreachable,
-        };
-        try testing.expectEqualStrings(want, kv.key);
-    }
-    try testing.expectEqual(@as(usize, 3), n);
-}
-
-test "blobs cross chunk boundaries without moving what readers hold" {
-    var store = try Store.init(testing.allocator, 4);
-    defer store.deinit(testing.allocator);
-    // One entry of ~half a chunk, written three times: the third opens a
-    // second chunk, and the first two stay readable where they were.
-    const big = try testing.allocator.alloc(u8, chunk_size / 2 - 64);
-    defer testing.allocator.free(big);
-    @memset(big, 'x');
-    const ebuf = try testing.allocator.alloc(u8, big.len + 64);
-    defer testing.allocator.free(ebuf);
-    var w = wire.Writer.init(ebuf);
-    try w.writeStringField(entry_key, "blob");
-    const val = try w.beginNested(entry_value, 4);
-    try w.writeStringField(value_string, big);
-    try w.endNested(val);
-    const entry = w.written();
-    const mbuf = try testing.allocator.alloc(u8, entry.len + 16);
-    defer testing.allocator.free(mbuf);
-    const map = mapBytes(mbuf, &.{entry});
-    try store.set(testing.allocator, 0, map, 3);
-    const first = store.get(0);
-    try store.set(testing.allocator, 1, map, 3);
-    try store.set(testing.allocator, 2, map, 3);
-    try testing.expectEqual(@as(usize, 2), store.chunk_count);
-    try testing.expectEqual(first.ptr, store.get(0).ptr);
-    var it = BlobIterator.init(store.get(2));
-    try testing.expectEqualSlices(u8, entry, it.next().?);
-}
-
-test "a trusted all match ANDs its terms' holders when given scratch, and selects what the per-entry check selects" {
-    var store = try Store.init(testing.allocator, 200);
-    defer store.deinit(testing.allocator);
-    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 200);
-    defer deleted.deinit(testing.allocator);
-    var m: [256]u8 = undefined;
-    var e: [200]u8 = undefined;
-    var doc: [96]u8 = undefined;
-    var prng = std.Random.DefaultPrng.init(3);
-    const rnd = prng.random();
-    try store.createTextIndex(testing.allocator, "t", .{}, 200, &deleted);
-    for (0..130) |i| {
-        var len: usize = 0;
-        for (0..4) |_| len += (try std.fmt.bufPrint(doc[len..], "w_{d} ", .{rnd.uintLessThan(u32, 4)})).len;
-        try store.set(testing.allocator, @intCast(i), mapBytes(&m, &.{entryBytes(&e, "t", value_string, doc[0..len])}), 3);
-    }
-    // SAFETY: `select` clears the words it reads.
-    var two: [8]u64 = undefined;
-    // SAFETY: as above.
-    var one: [3]u64 = undefined;
-    const queries = [_][]const u8{ "w_1 w_2", "w_2", "w_1 w_1 w_3", "w_0 w_1 w_2 w_3", "w_9", "w_1 w_9" };
-    for (0..2) |round| {
-        for (queries) |q| {
-            const f = boundText(&store, "t", q, .all);
-            const a = store.select(&f, &one, 130).?;
-            const b = store.select(&f, &two, 130).?;
-            try testing.expectEqual(a.count, b.count);
-            try testing.expectEqualSlices(u64, one[0..3], two[0..3]);
-            if (round == 0 and std.mem.eql(u8, q, "w_2")) try testing.expect(a.count > 0);
-        }
-        // A cleared payload leaves its postings behind while they stay
-        // trusted, so the holders must skip the stale ones.
-        if (round == 0) for (0..40) |i| store.forgetPoint(@intCast(i * 3));
-        try testing.expect(store.exact_postings.load(.acquire));
-        try testing.expect(store.field("t").?.index.text.stale_postings > 0);
-    }
-}

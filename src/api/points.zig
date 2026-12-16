@@ -61,13 +61,11 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     while (it.next() catch |e| return decodeErr(req, e)) |pt| {
         // The dense vector, unnamed or under the dense space's name, and the
         // sparse one under the sparse space's (`core/sparse.zig`).
-        var dense_opt: ?msg.DenseVector = null;
-        var multi_opt: ?msg.MultiDenseVector = null;
+        var primary: ?msg.Vector = null;
         var sparse_opt: ?msg.SparseVector = null;
         switch (pt.vectors) {
             .single => |v| switch (v) {
-                .dense => |d| dense_opt = d,
-                .multi => |m| multi_opt = m,
+                .dense, .multi => primary = v,
                 .sparse => return err(req, .invalid_argument, "a sparse vector must be sent under its name"),
             },
             .named => |bytes| {
@@ -82,48 +80,40 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
                         return err(req, .invalid_argument, "Wrong input: Not existing vector name");
                     }
                     switch (e.vector) {
-                        .dense => |d| dense_opt = d,
-                        .multi => |m| multi_opt = m,
+                        .dense, .multi => primary = e.vector,
                         .sparse => return err(req, .invalid_argument, "a sparse vector under the dense vector's name"),
                     }
                 }
             },
             .none => return err(req, .invalid_argument, "point has no vector"),
         }
-        // A multivector, for a multivector collection (`core/multivector.zig`).
-        var multi_n: usize = 0;
-        if (multi_opt) |mv| {
-            if (coll.multi == null) return err(req, .invalid_argument, "Wrong input: a multivector sent to a vector that is not one");
-            const buf = ctx.workspace.ensureMulti(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
-            multi_n = mv.copyInto(buf, coll.config.dim) catch |e| return decodeErr(req, e);
-            if (!allFinite(buf[0..multi_n])) return err(req, .invalid_argument, "vector contains a NaN or infinite component");
-            // The arena row is the first sub-vector; `dense` below stands for it.
-            dense_opt = .{ .raw = std.mem.sliceAsBytes(buf[0..coll.config.dim]) };
-        }
-        // A point holding only some of its named vectors is legal in Qdrant;
-        // every point here has a row in the dense arena.
-        const dense = dense_opt orelse return err(req, .unimplemented, "a point without the collection's dense vector");
+        // Every point needs an arena row. A multivector's first row
+        // already lives in mutable scratch, just like a decoded dense row.
+        const input = primary orelse return err(req, .unimplemented, "a point without the collection's dense vector");
+        const vector: core.Collection.Vector = switch (input) {
+            .multi => |mv| blk: {
+                if (coll.multi == null) return err(req, .invalid_argument, "Wrong input: a multivector sent to a vector that is not one");
+                const buf = ctx.workspace.ensureMulti(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
+                const n = mv.copyInto(buf, coll.config.dim) catch |e| return decodeErr(req, e);
+                break :blk .{ .multi = buf[0..n] };
+            },
+            .dense => |dense| blk: {
+                if (dense.dim() != coll.config.dim) return err(req, .invalid_argument, "vector dimension does not match collection");
+                const scratch = ctx.workspace.query[0..coll.config.dim];
+                _ = dense.copyInto(scratch) catch return err(req, .invalid_argument, "vector too large");
+                break :blk .{ .dense = scratch };
+            },
+            .sparse => unreachable,
+        };
+        const components = switch (vector) {
+            inline else => |v| v,
+        };
+        if (!allFinite(components)) return err(req, .invalid_argument, "vector contains a NaN or infinite component");
         var sparse_n: usize = 0;
         if (sparse_opt) |sv| {
             ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
             sparse_n = sv.read(ctx.workspace.sparse_indices, ctx.workspace.sparse_values) catch |e| return decodeErr(req, e);
-            // Refused before anything of the point is written: checked after
-            // the dense row went in, a bad sparse vector left the point with
-            // the new row and payload and the old sparse vector.
-            if (sparseRefusal(ctx.workspace.sparse_indices[0..sparse_n], ctx.workspace.sparse_values[0..sparse_n])) |m|
-                return err(req, .invalid_argument, m);
         }
-        if (dense.dim() != coll.config.dim) {
-            return err(req, .invalid_argument, "vector dimension does not match collection");
-        }
-
-        // Copy out of the frame into the workspace, preprocess, then into the
-        // arena. The workspace hop exists because cosine normalisation mutates
-        // the vector and the frame buffer is shared, immutable input.
-        const scratch = ctx.workspace.query[0..coll.config.dim];
-        _ = dense.copyInto(scratch) catch return err(req, .invalid_argument, "vector too large");
-        if (!allFinite(scratch)) return err(req, .invalid_argument, "vector contains a NaN or infinite component");
-
         const external = toExternalId(pt.id) orelse
             return err(req, .invalid_argument, "malformed point id");
 
@@ -131,29 +121,20 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
         // wire bytes of its map entries; an upsert without one clears what
         // the point had, which is what Qdrant's does.
         const payload_bytes = pt.payload_raw orelse &.{};
-        const upserted = if (multi_opt != null)
-            coll.upsertMultiWithPayload(external, ctx.workspace.multi[0..multi_n], payload_bytes, msg.PointStruct.payload_field)
-        else
-            coll.upsertWithPayload(external, scratch, payload_bytes, msg.PointStruct.payload_field);
-        const off = upserted catch |e| return switch (e) {
+        const sparse: ?core.sparse.Space.Input = if (sparse_opt != null) .{
+            .indices = ctx.workspace.sparse_indices[0..sparse_n],
+            .values = ctx.workspace.sparse_values[0..sparse_n],
+        } else null;
+        _ = coll.put(external, vector, sparse, payload_bytes, msg.PointStruct.payload_field) catch |e| return switch (e) {
+            error.DuplicateIndex => err(req, .invalid_argument, "sparse vector has a duplicate index"),
+            error.NonFinite => err(req, .invalid_argument, "sparse vector contains a NaN or infinite value"),
+            error.OutOfMemory => err(req, .resource_exhausted, "out of memory writing point"),
             core.collection.Error.CapacityExceeded => err(req, .resource_exhausted, "collection at preallocated capacity (§3)"),
             core.collection.Error.DimensionMismatch => err(req, .invalid_argument, "vector dimension does not match collection"),
             core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
             else => err(req, .internal, "upsert failed"),
         };
-        // The dense row is in: the point counts as written whatever follows,
-        // so the index is invalidated for it.
         written += 1;
-        // An upsert replaces the whole point: one sent without its sparse
-        // vector no longer has one. Validated above, so only memory can fail.
-        if (coll.sparse) |*sp| {
-            if (sparse_opt != null) {
-                sp.set(off, ctx.workspace.sparse_indices[0..sparse_n], ctx.workspace.sparse_values[0..sparse_n]) catch |e| return switch (e) {
-                    error.OutOfMemory => err(req, .resource_exhausted, "out of memory indexing a sparse vector"),
-                    error.DuplicateIndex, error.LengthMismatch, error.NonFinite => unreachable,
-                };
-            } else sp.clear(off);
-        } else std.debug.assert(sparse_opt == null);
     }
 
     // §2: "**`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour
@@ -162,28 +143,6 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     // changes only which status we report.
     const status: msg.UpdateStatus = if (up.wait) .completed else .acknowledged;
     return writeOperationResponse(req, out, coll, status);
-}
-
-/// Why `sparse.Space.set` would refuse these pairs, or null: a value that is
-/// not finite, an index twice. Sorts the pairs by index in place, which
-/// `set` does to its own copy anyway.
-fn sparseRefusal(indices: []u32, values: []f32) ?[]const u8 {
-    std.debug.assert(indices.len == values.len);
-    for (values) |v| if (!std.math.isFinite(v)) return "sparse vector contains a NaN or infinite value";
-    const Pairs = struct {
-        idx: []u32,
-        val: []f32,
-        pub fn lessThan(self: @This(), a: usize, b: usize) bool {
-            return self.idx[a] < self.idx[b];
-        }
-        pub fn swap(self: @This(), a: usize, b: usize) void {
-            std.mem.swap(u32, &self.idx[a], &self.idx[b]);
-            std.mem.swap(f32, &self.val[a], &self.val[b]);
-        }
-    };
-    std.sort.pdqContext(0, indices.len, Pairs{ .idx = indices, .val = values });
-    for (1..indices.len) |i| if (indices[i] == indices[i - 1]) return "sparse vector has a duplicate index";
-    return null;
 }
 
 /// `PointsOperationResponse`, with the collection's next operation id.
