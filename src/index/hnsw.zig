@@ -137,7 +137,7 @@ pub const Index = struct {
         scratch: *Scratch,
         out: *heap.TopK,
         filter: ?Filter,
-    ) void {
+    ) QueryWalk.Outcome {
         // `ef == 0` would make `out.isFull()` true while empty, and
         // `peekWorst` reads an unwritten slot. Not reachable from the API
         // (the handler takes `max(hnsw_ef, limit)` with `limit >= 1`), so
@@ -145,7 +145,7 @@ pub const Index = struct {
         // client.
         std.debug.assert(ef >= 1);
         out.reset(ef);
-        self.walk(scratch).searchLayer(scratch.frontier, entries, level, out, filter);
+        return self.walk(scratch).searchLayer(scratch.frontier, entries, level, out, filter);
     }
 
     pub const Filter = graph_walk.Filter;
@@ -185,7 +185,7 @@ pub const Index = struct {
         var results = heap.TopK.init(scratch.results, ef);
         var plain = f;
         plain.two_hop = false;
-        self.searchLayer(seeds[0..k], 0, ef, scratch, &results, plain);
+        if (self.searchLayer(seeds[0..k], 0, ef, scratch, &results, plain) != .complete) unreachable;
         for (results.items[0..results.len]) |c| out.push(c);
     }
 
@@ -205,7 +205,7 @@ pub const Index = struct {
         scratch.vis.beginQuery();
         var results = heap.TopK.init(scratch.results, ef);
         const entries = [_]Candidate{.{ .id = entry, .score = self.scorer.call(self.scorer.ctx, entry) }};
-        self.searchLayer(&entries, 0, ef, scratch, &results, null);
+        if (self.searchLayer(&entries, 0, ef, scratch, &results, null) != .complete) unreachable;
         for (results.items[0..results.len]) |c| out.push(c);
     }
 
@@ -245,11 +245,19 @@ pub const Index = struct {
         // filter accepts.
         var results = heap.TopK.init(scratch.results, ef);
         const entries = [_]Candidate{.{ .id = entry, .score = entry_score }};
-        self.searchLayer(&entries, 0, ef, scratch, &results, filter);
+        if (self.searchLayer(&entries, 0, ef, scratch, &results, filter) == .scan) {
+            // Nothing from the partial walk has reached out. Score only the
+            // covered prefix, leaving the pending tail to the caller.
+            const end = @min(self.bound, @atomicLoad(usize, &g.count, .acquire));
+            for (0..end) |i| {
+                const id: u32 = @intCast(i);
+                if (filter.?.admits(id)) out.push(.{ .id = id, .score = self.scorer.call(self.scorer.ctx, id) });
+            }
+            return;
+        }
 
-        // A two-hop walk whose heap is not full ran out of frontier: it only
-        // queues admitted points, so once none is within two hops of what it
-        // holds it stops, and returns what it met (findings 55, laion 1111:
+        // Even with bridges and payload links, a two-hop walk can run out
+        // of frontier before filling its heap (findings 55, laion 1111:
         // W16's `similarity > x` ranges came back with fewer than 10 hits at
         // ef 32 on 32 of 2,530 conditioned tests, where Qdrant had none). In
         // process, a range correlated with the vector, admitting 33% to 1.2%
@@ -257,16 +265,13 @@ pub const Index = struct {
         // the unfiltered descent lands where nothing within two hops is
         // admitted. The plain walk expands rejected nodes too, so it stops
         // only on a full heap or a spent graph, and none of those queries
-        // came back short under it. Qdrant gets the same guarantee another
-        // way, starting its filtered walk on an admitted entry point or on
-        // filtered seeds (`graph.rs`, `get_entry_point`) over a graph with
-        // per-payload-block links; strawmANN has neither, so a stranded walk
-        // is redone plain. Only stranded queries pay for it.
+        // came back short under it. Retry only stranded walks. A walk that
+        // spent its bridge budget already returned the exact prefix above.
         if (filter) |f| if (f.two_hop and results.len < ef) {
             scratch.vis.beginQuery();
             var plain = f;
             plain.two_hop = false;
-            self.searchLayer(&entries, 0, ef, scratch, &results, plain);
+            if (self.searchLayer(&entries, 0, ef, scratch, &results, plain) != .complete) unreachable;
         };
 
         // Copy into the caller's heap, which may want fewer than `ef`.
@@ -360,6 +365,51 @@ test "a two-hop walk crosses rejected points to an admitted one more than two ho
     out = heap.TopK.init(&buf, 1);
     idx.searchFiltered(1, &scratch, &out, .{ .pred = Ctx.admits, .ctx = @ptrCast(&ctx) });
     try testing.expectEqual(@as(u32, 6), out.finish()[0].id);
+}
+
+test "a bridge-limited walk discards partial hits and scans only the covered prefix" {
+    const Ctx = struct {
+        pub fn score(_: *const anyopaque, node: u32) f32 {
+            return @floatFromInt(node);
+        }
+        pub fn admits(_: *const anyopaque, node: u32) bool {
+            return node == 0 or node >= 4;
+        }
+    };
+    var g = try Graph.init(testing.allocator, Params.fromM(4, 8, 1), 8);
+    defer g.deinit();
+    g.count = 8;
+    g.entry_point = 0;
+    g.level0Slice(0)[0] = 1;
+    g.level0Slice(1)[0] = 0;
+    const ctx: u8 = 0;
+    const idx = Index{ .graph = &g, .bound = 7, .scorer = .{ .ctx = &ctx, .call = Ctx.score } };
+    var scratch = try Index.Scratch.init(testing.allocator, 8, 8);
+    defer scratch.deinit(testing.allocator);
+    var buf: [6]Candidate = undefined;
+    var out = heap.TopK.init(&buf, 1);
+    var filter = Index.Filter{ .pred = Ctx.admits, .ctx = &ctx, .two_hop = true };
+    filter.limitBridges(5);
+    try testing.expectEqual(1, filter.bridge_limit);
+    // Crossing 0 -> 1 uses the one allowed bridge. The edge back to 0
+    // needs no bridge, so the walk finishes without scanning 4..6.
+    idx.searchFiltered(1, &scratch, &out, filter);
+    try testing.expectEqual(0, out.finish()[0].id);
+
+    // Now 1 -> 2 requires a second bridge. Keep a spare slot so a leaked
+    // partial hit or a second copy of the caller's tail hit is visible.
+    g.level0Slice(1)[0] = 2;
+    out = heap.TopK.init(&buf, 6);
+    out.push(.{ .id = 7, .score = 7 });
+    idx.searchFiltered(6, &scratch, &out, filter);
+    const got = out.finish();
+    try testing.expectEqual(5, got.len);
+    for (got, [_]u32{ 7, 6, 5, 4, 0 }) |hit, id| try testing.expectEqual(id, hit.id);
+
+    // A forced two-hop walk has no limit and cannot reach 4..6 here.
+    out = heap.TopK.init(&buf, 1);
+    idx.searchFiltered(1, &scratch, &out, .{ .pred = Ctx.admits, .ctx = &ctx, .two_hop = true });
+    try testing.expectEqual(0, out.finish()[0].id);
 }
 
 test "a filtered walk follows payload-block links, an unfiltered one does not" {

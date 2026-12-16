@@ -198,7 +198,10 @@ fn resolve(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, ef: usize,
                 ctx.engine.filtered_plan orelse filteredPlan(n, prepared.bound, ef, m0, coll.config.dim);
             switch (plan) {
                 .scan => return .{ .selected = @intCast(prepared.bound) },
-                .two_hop => pred.*.?.two_hop = true,
+                .two_hop => {
+                    pred.*.?.two_hop = true;
+                    if (ctx.engine.filtered_plan == null) pred.*.?.limitBridges(n);
+                },
                 .walk => {},
             }
         }

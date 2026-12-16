@@ -44,6 +44,13 @@ pub const Filter = struct {
     /// is a bit test; one that reads a payload blob would pay it for every
     /// two-hop neighbour, so it stays off there, and for tombstones.
     two_hop: bool = false,
+    /// An exact count lets the automatic two-hop plan bound the work it
+    /// spends crossing regions without a single admitted neighbour.
+    bridge_limit: u32 = std.math.maxInt(u32),
+
+    pub fn limitBridges(self: *Filter, matches: usize) void {
+        self.bridge_limit = @intCast(matches / bridge_width);
+    }
 
     pub fn admits(self: Filter, node: u32) bool {
         return self.pred(self.ctx, node);
@@ -130,6 +137,7 @@ pub fn Walk(comptime S: type, comptime Visited: type) type {
         /// What `searchLayer` takes for a filter: nothing at all for an
         /// unfiltered walk.
         pub const FilterArg = if (S.filtered) ?Filter else void;
+        pub const Outcome = if (S.filtered) enum { complete, scan } else void;
 
         graph: *const Graph,
         vis: *Visited,
@@ -193,12 +201,13 @@ pub fn Walk(comptime S: type, comptime Visited: type) type {
             level: u8,
             out: *heap.TopK,
             filter: FilterArg,
-        ) void {
+        ) Outcome {
             // `isFull` at k == 0 is true at length 0, and `peekWorst` would
             // then read an unwritten slot.
             std.debug.assert(out.k >= 1);
             var frontier = heap.Frontier.init(frontier_buf);
             const hop = if (comptime S.filtered) filter != null and filter.?.two_hop else false;
+            var bridges: usize = 0;
 
             // An entry past the bound is still a way in: a live insert
             // promotes the entry point before it publishes the count
@@ -235,6 +244,11 @@ pub fn Walk(comptime S: type, comptime Visited: type) type {
                 if (comptime S.filtered) {
                     if (hop) {
                         if (w.noneAdmitted(ns, filter.?) and w.noneAdmitted(extra, filter.?)) {
+                            // Each bridge can score bridge_width rejected rows.
+                            // Once that budget reaches a scan of all matches,
+                            // let the caller discard the partial walk (item 77).
+                            if (bridges >= filter.?.bridge_limit) return .scan;
+                            bridges += 1;
                             w.bridge(ns, &frontier, out, filter.?);
                         } else {
                             w.expandTwoHop(ns, level, &frontier, out, filter.?);
@@ -258,6 +272,7 @@ pub fn Walk(comptime S: type, comptime Visited: type) type {
                     if (filter) |f| w.expandPayloadLinks(extra, &frontier, out, f);
                 }
             }
+            if (comptime S.filtered) return .complete;
         }
 
         /// A node's payload-block links, admitted ones only, as Qdrant's

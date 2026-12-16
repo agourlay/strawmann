@@ -233,7 +233,10 @@ pub fn searchFiltered(
     defer guard.end();
     // SAFETY: `admission` fills it whenever the filter it returns points into it.
     var adm: Admission = undefined;
-    const filter = admission(coll, extra, &adm);
+    var filter = admission(coll, extra, &adm);
+    // Only the original-vector search can replace a walk with an exact
+    // scan. Quantized searches share admission but retain their own plan.
+    if (extra) |f| filter.?.bridge_limit = f.bridge_limit;
 
     switch (choosePath(coll, exact, .ignore)) {
         .exact, .brute => {},

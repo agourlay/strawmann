@@ -25,6 +25,7 @@ pair of each corpus is STALE against these by design.
 | 74 | SQ8 lead lost at high `ef` | dbpedia, h-and-m | twice Qdrant's demand DRAM per query | engine work |
 | 75 | Per-query cost on wide rows | laion, h-and-m | what bounds IPC, and the cores a batch loses | engine work |
 | 76 | W14-2bit carries no ratio | sift1m | none on this side | qdrant#11882, then a repin |
+| 77 | Cost of crossing rejected points | h-and-m W16 | how far to walk before scanning | validate the bridge limit on W16 and W12 |
 | 7 | 1% selectivity has no recall trade | h-and-m | occupancy; whether to offer a trade | a decision |
 | 8 | Pending tail at d=1536 | dbpedia | the drainer's `ef_construct` search | engine work |
 | 11 | W11's rebuild takes over | dbpedia | a tail that outruns the drainer | engine work (item 8) |
@@ -120,6 +121,66 @@ Ranked by what a wrong or missing number costs.
   2026-12-09 pin (dee95af44) does not carry one.
 
 ### P2. What the licensed numbers are made of, and what the run costs
+
+**77. When should a two-hop walk give up and scan the matches?**
+
+- **Now.** h-and-m W16 ran at 0.18x to 0.38x Qdrant's throughput on 1201.
+  The 2026-12-16 local A/B compared strawmANN `3e38083` against itself with
+  the automatic planner. The published Qdrant comparison is unchanged.
+- **Known, W16.** Both run orders favoured the default `payload_m=16` over
+  `PAYLOAD_M=0`. Medians of two builds per setting from
+  `bench/results/hnm-blocks-1216/` (off / on, client p99 at saturation):
+
+  | ef | Queries/s | Gain | Recall@10 | p99 (ms) |
+  |----|-----------|------|-----------|----------|
+  | 32 | 2,072 / 2,175 | 5.0% | 0.99548 / 0.99825 | 99.7 / 96.8 |
+  | 64 | 1,675 / 1,816 | 8.4% | 0.99811 / 0.99927 | 125.3 / 123.6 |
+  | 128 | 1,503 / 1,637 | 8.9% | 0.99934 / 0.99972 | 135.8 / 129.5 |
+  | 256 | 1,680 / 1,994 | 18.7% | 0.99974 / 0.99985 | 108.8 / 91.9 |
+  | 512 | 1,254 / 1,551 | 23.7% | 0.99984 / 0.99994 | 144.7 / 120.1 |
+
+  Blocks saved 5 to 19% of cycles and 7 to 17% of demand DRAM per query.
+  The 148 blocks added 6.22M links, about 144 MiB of peak RSS and 48 s
+  per rebuild (21 to 69 s). At ef 256 the extra build time pays back
+  after about 515,000 queries at saturation if building and serving run
+  sequentially.
+- **Known, W12.** At 10,000 KiB the minimum block holds 1,250 points.
+  The 100 keywords average 1,051 points each. The default pair built zero
+  blocks and throughput differed by at most 1.3%. At 7,000 KiB all 100
+  values qualified. Across two pairs, blocks cost W12-sel10 11 to 30%
+  throughput and 23 to 55% more demand DRAM at fixed ef. With blocks,
+  ef 64 reached 4,030 q/s at 0.99948 recall against 3,330 at 0.99897
+  for ef 128 without blocks. Keyword assignments varied by upload and
+  recall used fixed keywords while the load client drew random ones.
+- **Ruled out.** The ef 256 rebound also occurs with blocks disabled.
+  Blocks alone cannot explain it.
+- **Known, the rebound.** A separate trace on 1216 confirmed all 285
+  predicted switches from two-hop at ef 128 to scan at 256 (4,501 to
+  5,156 matches). Their summed search time fell from 15.85 to 1.19 s
+  while the other 9,715 queries rose from 24.79 to 31.82 s. Just 100
+  queries on two shoe filters took 33% of the total at ef 128. Across
+  the 285, 94% of expansions crossed rejected neighbours. Forced two-hop
+  ran at 117 and 103 q/s on the subset. Forced scans had perfect recall
+  but both timing runs exceeded the foreign-load budget.
+- **Taken.** For counted filters on the automatic, original-vector
+  path, scan if the walk needs more than one bridge per four matches. Each
+  bridge can score up to four neighbours. The first full W16 pass
+  measured 2,415 q/s at ef 256 and 1,971 at 512 (+21% and +27% over
+  the earlier medians). The host flagged ef 32, 64 and 128 on this
+  pass. Both ef 128 candidate timings (2,774 and 2,746 q/s) and the
+  fresh control (1,562 q/s) were flagged, so the ef 128 gain still
+  needs a quiet rerun. Recall@10 held across the ladder. Local
+  measurements and flags are in `bench/results/hnm-plan-1216/`.
+- **Known, Qdrant source review (dev `dee95af44`).** The W16 harness
+  leaves ACORN off. Qdrant chooses a scan or graph search from cardinality
+  estimates and, when needed, sampling (`hnsw/read_view/dispatch.rs`).
+  It can start at a matching entry point or filtered seeds (`graph.rs`).
+  ACORN limits work per expansion in both `graph_layers.rs` and
+  `graph_layers_batched.rs`. We found no switch back to a scan based on
+  cumulative traversal work. Whether either graph path has the same
+  slowdown on the 285 queries remains unmeasured.
+- **Open.** How does the bridge limit trade work already spent walking
+  against the cost of scanning the covered prefix on other distributions?
 
 **7. At 1% selectivity strawmANN offers only the exact answer.**
 
@@ -233,13 +294,23 @@ Ranked by what a wrong or missing number costs.
 
 ### To build
 
-- **Measure the payload blocks on W16 and W12.** Built 2026-12-11
-  (decisions.md, "Qdrant's payload blocks are built"), unmeasured. h-and-m's
-  W16 read 0.18x to 0.38x on 1201: its filters match a median 1,712 of
-  105,100 points and do not follow the query, and the two-hop walk cost 11.7M
-  instructions a query at ef 32 against Qdrant's 0.94M. The planner
-  (`plan.filteredPlan`) was fitted without the blocks, so a `planner_ab`
-  ladder on h-and-m W16, with `PAYLOAD_M=0` as the control arm, comes first.
+- **Validate the bridge limit (item 77).** Repeat the h-and-m W16 ladder
+  in reverse build order on a quiet host. Check laion W16 and h-and-m
+  W12 with blocks on and off. Reuse identical W12 assignments and query
+  filters for throughput and recall across arms. Check broad filters
+  and concurrent writes, including a graph with a pending tail.
+- **Check Qdrant on the same filters (item 77).** Replay the 285 queries
+  at ef 128 and 256 on the full h-and-m index. Report the 100 shoe queries
+  separately. Compare default filtered HNSW, explicit ACORN and exact scan
+  at the same top 10. Use the conformance client to send ACORN on dataset
+  queries and verify which path ran. Compare recall, latency, filter
+  checks and distance computations. Only prototype a cumulative work
+  limit if a graph path repeatedly costs more than scanning the matches.
+- **Price the extra links (item 77).** Compare `PAYLOAD_M=4` and `8` with
+  0 and 16 at matched recall, including build time and peak RSS. Test
+  skipping redundant blocks during construction and limiting link
+  expansion during search separately. Keep the current defaults pending
+  those checks, then rerun the h-and-m pair against pinned Qdrant.
 - **Run W17 (sparse) on a night.** Built 2026-12-11 (decisions.md, "Sparse
   vectors are served"), unmeasured: `FEATURES=sparse` on any vector corpus.
   strawmANN scores term at a time with no pruning; Qdrant's posting-list
