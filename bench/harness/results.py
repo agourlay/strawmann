@@ -31,6 +31,7 @@ import os
 import re
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 SCHEMA = """
@@ -149,9 +150,13 @@ class RejectedRow(Exception):
 
 def connect(path):
     db = sqlite3.connect(path)
-    db.execute("PRAGMA foreign_keys = ON")
-    db.executescript(SCHEMA)
-    _migrate(db)
+    try:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.executescript(SCHEMA)
+        _migrate(db)
+    except BaseException:
+        db.close()
+        raise
     return db
 
 
@@ -621,7 +626,11 @@ def _self_test() -> int:
     passes a test suite that only ever feeds it bad rows, and then silently
     blocks the pipeline it was meant to guard.
     """
-    db = connect(":memory:")
+    with closing(connect(":memory:")) as db:
+        return _check_sink(db)
+
+
+def _check_sink(db):
     conf = {
         "hash": "abc123", "dataset": "sift1m", "metric": "Euclid", "dim": 128,
         "qdrant_version": "1.19.0", "strawmann_commit": "deadbeef",
@@ -750,7 +759,11 @@ def main():
     args = ap.parse_args()
     root = Path(args.root) if getattr(args, "root", None) else \
         Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
-    db = connect(db_path(args.db, root))
+    with closing(connect(db_path(args.db, root))) as db:
+        return _dispatch(db, args, root)
+
+
+def _dispatch(db, args, root):
 
     if args.cmd == "compare":
         compare(db, args.workload)

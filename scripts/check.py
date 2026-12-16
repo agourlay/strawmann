@@ -297,9 +297,7 @@ def check_harness_unit() -> int:
     test is not a passed one, so a run that skips fails here and says why,
     rather than the gate reporting green on the stdlib half alone.
     """
-    # Discovery, not a file path: the suite is `test_compare`, `test_workloads`,
-    # `test_report`, `test_results` and `test_paths`, and naming one of them
-    # here is how a sixth would be written and never run.
+    # Discover every test module, including new suites added after this gate.
     discover = ["-m", "unittest", "discover", "-s", str(ROOT / "bench/harness"),
                 "-t", str(ROOT / "bench/harness"), "-p", "test_*.py", "-q"]
     if shutil.which("uv"):

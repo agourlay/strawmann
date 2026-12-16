@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import perfstat
@@ -50,6 +51,7 @@ from runner import (
     settle_for_retry,
 )
 from tables import bfb_common, by_id, rows_writing_dead_collections, table
+from tables_features import feature_identity
 from w11 import w11_append_rate, w11_n, w11_steady_n
 
 import paths
@@ -58,7 +60,7 @@ import provenance
 from bfb_output import WAIT_INDEX_FLOOR_S, latency_of, wall_qps_of
 from identity import stamp_hash
 from row_schema import Gate, Result, Status
-from workload_types import Placement, RpsSource, SegmentPolicy
+from workload_types import Placement, RpsSource, SegmentPolicy, Workload
 
 
 def arm_started(results: Path, now: str | None, session: str | None) -> str | None:
@@ -146,14 +148,15 @@ def harness_stamp() -> dict:
     def git(*args: str) -> str | None:
         return provenance.run_out(["git", *args], cwd=CTX.ROOT) or None
 
+    rows = table()
     return {
         "commit": git("log", "-1", "--format=%H", "--", "bench/harness/workloads.py"),
         "head": provenance.git_head(CTX.ROOT) or None,
         "dirty": bool(git("status", "--porcelain", "--", "bench/harness")),
         "dataset": CTX.DATASET,
         "metric": CTX.METRIC,
-        "query_source": {w.id: ("dataset:" + w.query_strategy if w.query_collection
-                                else "random") for w in table() if not w.upload_only},
+        "query_source": {w.id: w.query_source for w in rows if not w.upload_only},
+        **feature_identity(rows),
         "upload_n": upload_n(), "w11_n": w11_n(), "w12_n": w12_n(),
         "queries": CTX.QUERIES, "exact_queries": CTX.EXACT_QUERIES,
         # The settle discipline, as the numbers that define it rather than a
@@ -191,12 +194,12 @@ def harness_stamp() -> dict:
         "collection": collection_settings(),
         # Hashed, so the two quantized experiments can never share a table.
         "oversampling_policy": str(CTX.OVERSAMPLING_POLICY),
-        "ef": {w.id: ef_of(w) for w in table() if not w.upload_only},
+        "ef": {w.id: ef_of(w) for w in rows if not w.upload_only},
         # Hashed: requests in flight decide how many cores a row can use, and
         # W5 moved 3.6x on them with nothing in the stamp to say so.
         "client": {w.id: [client_concurrency(w)[k] for k in
                           ("client_parallel", "client_threads", "client_connections")]
-                   for w in table() if not w.upload_only},
+                   for w in rows if not w.upload_only},
         "qps_definition": ("n_queries / duration_secs from bfb's JSON (qps_bfb_median kept beside it); "
                            "a mixed row's is the searches completed while its writer ran over the "
                            "writer's span (qps_basis write-window, qps_search the whole search)"),
@@ -246,7 +249,11 @@ def write_report(label: str) -> None:
     if not report.exists():
         return
     cmd = ["uv", "run", "--project", str(CTX.ROOT / "bench"), str(report), label]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        print("report generation skipped: uv is unavailable, results saved", file=sys.stderr)
+        return
     if r.returncode == 0:
         print("\n" + r.stdout.strip())
     else:
@@ -356,16 +363,44 @@ def backfill(label: str) -> int:
     return 0
 
 
-#: The boolean flags `run` accepts. Anything else is an error, not a no-op.
+def merge_rows(results: Path, out: list[Result]) -> None:
+    # One machine-readable record per run, merged with anything already there so
+    # a re-measured row updates in place rather than truncating the history.
+    path = results / "rows.json"
+    prev = {}
+    if path.exists():
+        try:
+            prev = {r["id"]: r for r in json.loads(path.read_text())}
+        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+            # The merge exists so a re-measured row updates in place instead of
+            # truncating the history. Silently starting from {} on a parse error
+            # truncates exactly that history, which is the thing this code is
+            # for. Keep the damaged file and say so.
+            broken = path.with_suffix(".json.broken")
+            suffix = 1
+            while broken.exists():
+                broken = path.with_suffix(f".json.broken.{suffix}")
+                suffix += 1
+            path.rename(broken)
+            print(f"  !! {path.name} is unreadable ({exc.__class__.__name__}); "
+                  f"moved to {broken.name}. Rows already measured in earlier runs "
+                  f"are NOT in this file.", file=sys.stderr)
+            prev = {}
+    for r in out:
+        prev[r.id] = r.__dict__
+    # A later invocation can enable a different feature table.
+    order = dict.fromkeys([*(w.id for w in table() if w.id in prev), *prev])
+    with tempfile.TemporaryDirectory(dir=results) as staging:
+        pending = Path(staging) / path.name
+        with pending.open("w") as tmp:
+            json.dump([prev[i] for i in order], tmp, indent=1)
+            tmp.write("\n")
+        if path.exists():
+            pending.chmod(path.stat().st_mode & 0o777)
+        pending.replace(path)
 
 
-def main(argv: list[str]) -> int:
-    # Python block-buffers stdout when it is not a tty, so a run redirected to a
-    # file shows nothing until it exits. A sweep is 50 minutes; watching it is
-    # how a stall gets noticed before it wastes the whole run.
-    with contextlib.suppress(AttributeError):
-        sys.stdout.reconfigure(line_buffering=True)
-
+def argument_parser() -> argparse.ArgumentParser:
     # argparse, like every other driver here. Was ~95 lines of hand-rolled argv
     # scanning plus a separate flag set and usage string — three copies of one
     # list, which is how `--min-durations` came to run the table without
@@ -465,6 +500,17 @@ def main(argv: list[str]) -> int:
                           "missed, and every thread-summed counter is withheld "
                           "below 0.95")
 
+    return ap
+
+
+def main(argv: list[str]) -> int:
+    # Python block-buffers stdout when it is not a tty, so a run redirected to a
+    # file shows nothing until it exits. A sweep is 50 minutes; watching it is
+    # how a stall gets noticed before it wastes the whole run.
+    with contextlib.suppress(AttributeError):
+        sys.stdout.reconfigure(line_buffering=True)
+
+    ap = argument_parser()
     # argparse raises on a bad argument; `main` returns a code. Callers and
     # tests use the latter, and a driver that raises where it used to return
     # turns an argument typo into a traceback in the middle of a sweep.
@@ -479,31 +525,39 @@ def main(argv: list[str]) -> int:
     if data_dir:
         paths.use_data_dir(data_dir)
 
-    session = getattr(args, "session", None)
-    if session:
-        CTX.SESSION = session
-    if args.cmd == "run":
-        if args.segment_policy:
-            use_segment_policy(args.segment_policy)
-        storage = args.storage
-        rps_reference = args.rps_reference
-        memory_vectors = args.memory_vectors
-        n_factor = max(1, args.n_factor)
-        perf_set = args.perf
-        sched_sampler = args.sched_sampler
+    if args.cmd == "backfill":
+        return backfill(args.label)
+    if args.cmd == "run" and args.segment_policy:
+        use_segment_policy(args.segment_policy)
+    try:
+        workloads = table()
+    except ValueError as exc:
+        print(f"invalid workload configuration: {exc}", file=sys.stderr)
+        return 2
 
     if args.cmd == "list":
-        for w in table():
+        for w in workloads:
             kind = "load" if w.upload_only else "search"
             print(f"  {w.id:<12} {kind:<7} {w.purpose}")
         return 0
 
-    if args.cmd == "backfill":
-        return backfill(args.label)
+    return run_rows(args, workloads)
+
+
+def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
+    session = args.session
+    if session:
+        CTX.SESSION = session
+    storage = args.storage
+    rps_reference = args.rps_reference
+    memory_vectors = args.memory_vectors
+    n_factor = max(1, args.n_factor)
+    perf_set = args.perf
+    sched_sampler = args.sched_sampler
 
     uri, label = args.uri, args.label
     wanted = set(args.rows)
-    unknown_ids = sorted(wanted - {w.id for w in table()})
+    unknown_ids = sorted(wanted - {w.id for w in workloads})
     if unknown_ids:
         # `W3x` used to select nothing, run nothing and exit 0.
         print(f"unknown workload id(s): {' '.join(unknown_ids)}; "
@@ -699,7 +753,7 @@ def main(argv: list[str]) -> int:
 
     common = bfb_common()
 
-    rows = [w for w in table() if not wanted or w.id in wanted]
+    rows = [w for w in workloads if not wanted or w.id in wanted]
     # `--min-duration`'s verdict from this arm's first pass, if there was one.
     n_pin_path = Path(n_pin) if (n_pin := getattr(args, "n_pin", None)) else None
     n_pins: dict[str, int] = {}
@@ -895,10 +949,7 @@ def main(argv: list[str]) -> int:
         elif r.status == Status.no_output:
             print(f"    NO OUTPUT after {r.seconds}s: {r.detail}")
         elif r.status == Status.not_applicable:
-            print("    n/a, engine declines this workload, as documented:")
-            print(f"      {r.detail}")
-            print("      (§12 requires UNIMPLEMENTED naming the construct; see §1 for a "
-                  "permanent non-goal, §2/§10 M7 for an unbuilt phase)")
+            print(f"    declined by engine: {r.detail}")
         else:
             print(f"    FAILED after {r.seconds}s:")
             for line in r.detail.splitlines():
@@ -909,38 +960,23 @@ def main(argv: list[str]) -> int:
             print(f"    !! FOREIGN LOAD during this row: {r.foreign}")
             print("       this row is not comparable to one taken on an idle host")
 
-    # One machine-readable record per run, merged with anything already there so
-    # a re-measured row updates in place rather than truncating the history.
-    path = results / "rows.json"
-    prev = {}
-    if path.exists():
-        try:
-            prev = {r["id"]: r for r in json.loads(path.read_text())}
-        except (json.JSONDecodeError, KeyError, TypeError) as exc:
-            # The merge exists so a re-measured row updates in place instead of
-            # truncating the history. Silently starting from {} on a parse error
-            # truncates exactly that history, which is the thing this code is
-            # for. Keep the damaged file and say so.
-            broken = path.with_suffix(".json.broken")
-            path.rename(broken)
-            print(f"  !! {path.name} is unreadable ({exc.__class__.__name__}); "
-                  f"moved to {broken.name}. Rows already measured in earlier runs "
-                  f"are NOT in this file.", file=sys.stderr)
-            prev = {}
-    for r in out:
-        prev[r.id] = r.__dict__
-    order = [w.id for w in table() if w.id in prev]
-    path.write_text(json.dumps([prev[i] for i in order], indent=1) + "\n")
+    return finish_run(results, out, label, gate_ok, sink=args.sink, report=args.report)
+
+
+def finish_run(results: Path, out: list[Result], label: str, gate_ok: bool, *,
+               sink: bool, report: bool) -> int:
+    merge_rows(results, out)
+    sink_rc = 0
 
     # §8's gate, run rather than described. `results.py` refuses a perf row
     # without a green conformance row, and until this call existed nothing ever
     # asked it to, so the rule held only in the documentation.
-    if args.sink:
+    if sink:
         print("\n=== results sink (§8) ===")
-        subprocess.run([sys.executable, str(CTX.ROOT / "bench/harness/results.py"),
-                        "ingest", label])
+        sink_rc = subprocess.run([sys.executable, str(CTX.ROOT / "bench/harness/results.py"),
+                                  "ingest", label]).returncode
 
-    if args.report:
+    if report:
         write_report(label)
 
     print(f"\nresults in {results}  (gate: {Gate.passed if gate_ok else Gate.failed})")
@@ -955,4 +991,4 @@ def main(argv: list[str]) -> int:
         print(f"  {len(unmeasured)} row(s) did not measure: "
               f"{', '.join(unmeasured[:8])}", file=sys.stderr)
         return 1
-    return 0
+    return int(sink_rc != 0)

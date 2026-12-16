@@ -24,7 +24,7 @@ from qdrant_config import (
 from tables_features import feature_scroll_config, feature_search_config, feature_upload_config
 
 from row_schema import Status
-from workload_types import Workload
+from workload_types import DatasetOperation, FeatureOperation, FeatureSpec, TextSpec, Workload
 
 
 def _placement_of(args: list) -> tuple[str | None, list[str]]:
@@ -52,30 +52,32 @@ def command_for(w: Workload, uri: str, results: Path, common: list[str]) -> list
     `--json` are all read from `Args` by the config processor.
     """
     base = [str(CTX.BFB), *common, "--uri", uri, "--json", str(results / f"{w.id}.json")]
-    if w.text is not None:
+    if w.spec is not None:
         memory, args = _placement_of(w.args)
-        cfg = results / f"{w.id}.{w.text.kind}.yaml"
-        cfg.write_text(text_upload_config(W15_COLLECTION, memory) if w.text.kind == "upload"
-                       else text_search_config(W15_COLLECTION, w.text))
-        return [*base, w.text.kind, "--file", str(cfg), *args]
-    if w.dataset_tests is not None:
-        memory, args = _placement_of(w.args)
-        cfg = results / f"{w.id}.{w.dataset_tests}.yaml"
-        cfg.write_text(tests_upload_config(W16_COLLECTION, memory)
-                       if w.dataset_tests == "upload" else tests_search_config(W16_COLLECTION))
-        return [*base, w.dataset_tests, "--file", str(cfg), *args]
-    if w.feature is not None and w.feature.kind == "delete":
-        # The flag path: an existing collection, nothing created or uploaded.
-        _memory, args = _placement_of(w.args)
-        return [*base, "--collection-name", w.feature.collection,
-                "--skip-create", "--skip-upload", *args]
-    if w.feature is not None:
-        memory, args = _placement_of(w.args)
-        cfg = results / f"{w.id}.{w.feature.kind}.yaml"
-        cfg.write_text(feature_upload_config(w.feature, memory) if w.feature.kind == "upload"
-                       else feature_scroll_config(w.feature) if w.feature.kind == "scroll"
-                       else feature_search_config(w.feature))
-        return [*base, w.feature.kind, "--file", str(cfg), *args]
+        match w.spec:
+            case TextSpec(kind=kind) as text:
+                body = (text_upload_config(W15_COLLECTION, memory) if kind == DatasetOperation.upload
+                        else text_search_config(W15_COLLECTION, text))
+            case DatasetOperation() as kind:
+                body = (tests_upload_config(W16_COLLECTION, memory) if kind == DatasetOperation.upload
+                        else tests_search_config(W16_COLLECTION))
+            case FeatureSpec(kind=FeatureOperation.delete) as spec:
+                return [*base, "--collection-name", spec.collection, "--skip-create", "--skip-upload", *args]
+            case FeatureSpec(kind=kind) as spec:
+                match kind:
+                    case FeatureOperation.upload:
+                        body = feature_upload_config(spec, memory)
+                    case FeatureOperation.scroll:
+                        body = feature_scroll_config(spec)
+                    case FeatureOperation.search:
+                        body = feature_search_config(spec)
+                    case _:
+                        raise ValueError(f"Unknown operation {kind}")
+            case _:
+                raise ValueError(f"Unknown workload {w.id}")
+        cfg = results / f"{w.id}.{kind}.yaml"
+        cfg.write_text(body)
+        return [*base, kind, "--file", str(cfg), *args]
     if w.query_collection is None:
         return base + w.args
     cfg = results / f"{w.id}.search.yaml"

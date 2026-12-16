@@ -28,7 +28,7 @@ from w11 import W11_BATCH, w11_n, w11_steady_n, w11_throttle
 
 import paths
 from identity import COLLECTIONS as SEARCH_COLLECTIONS
-from workload_types import OversamplingPolicy, TextSpec, Workload, flags
+from workload_types import DatasetOperation, OversamplingPolicy, TextSpec, Workload, flags
 
 
 def collections_read_after_rows() -> set[str]:
@@ -252,23 +252,23 @@ def text_table() -> list[Workload]:
     rows = [
         Workload("W15-upload", "text: load the corpus and build its BM25 index",
                  flags("-n", upload_n(), "-b", 100, "-t", 8, "-p", 8), upload_only=True,
-                 text=TextSpec("upload")),
+                 spec=TextSpec(DatasetOperation.upload)),
         Workload("W15", "text: BM25 query, single client",
                  flags("-n", CTX.QUERIES, "--search-limit", 10, "-p", 1),
-                 query_collection=coll, text=TextSpec("search")),
+                 query_collection=coll, spec=TextSpec(DatasetOperation.search)),
         Workload("W15-sat", "text: BM25 query, saturating (closed loop)",
                  flags("-n", CTX.QUERIES, "--search-limit", 10, *CTX.SATURATING_CLIENT),
-                 query_collection=coll, text=TextSpec("search")),
+                 query_collection=coll, spec=TextSpec(DatasetOperation.search)),
         Workload("W15-filtered", "text: BM25 query filtered to half the points",
                  flags("-n", CTX.QUERIES, "--search-limit", 10, *CTX.SATURATING_CLIENT),
-                 query_collection=coll, text=TextSpec("search", parity_filter=True),
+                 query_collection=coll, spec=TextSpec(DatasetOperation.search, parity_filter=True),
                  needs_payload_index=True),
     ]
     for suffix, k1, b in W15_LADDER:
         rows.append(Workload(
             f"W15-{suffix}", f"text: BM25 query at k1 {k1}, b {b}, saturating",
             flags("-n", CTX.QUERIES, "--search-limit", 10, *CTX.SATURATING_CLIENT),
-            query_collection=coll, text=TextSpec("search", k1=k1, b=b)))
+            query_collection=coll, spec=TextSpec(DatasetOperation.search, k1=k1, b=b)))
     return rows
 
 
@@ -285,7 +285,7 @@ def tests_table() -> list[Workload]:
     rows = [Workload("W16-upload", f"real filters: load the corpus with its whole payload, "
                                    f"indexing {fields}",
                      flags("-n", w16_n(), "-b", 100, "-t", 8, "-p", 8),
-                     upload_only=True, dataset_tests="upload")]
+                     upload_only=True, spec=DatasetOperation.upload)]
     for ef in W16_EF:
         rows.append(Workload(
             f"W16-ef{ef}", f"filtered search under each test's own condition, ef={ef}",
@@ -293,7 +293,7 @@ def tests_table() -> list[Workload]:
                   "--search-hnsw-ef", ef, *CTX.SATURATING_CLIENT,
                   *(("--acorn",) if W16_ACORN else ())),
             query_collection=W16_COLLECTION, query_strategy="tests",
-            needs_payload_index=True, dataset_tests="search"))
+            needs_payload_index=True, spec=DatasetOperation.search))
     return rows
 
 

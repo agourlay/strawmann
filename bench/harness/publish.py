@@ -297,6 +297,7 @@ def render(labels: list[str], dataset: str, lax: bool = False,
         # Not "no report was written": `report.py` renders for ungated and
         # refused runs on purpose, since the page carries its own banner. A
         # non-zero exit here means it could not render, and it says why above.
+        reasons.append(f"report.py exited {code}, so there is no verified report for this run")
         print(f"  !! report.py exited {code}; see its output above", file=sys.stderr)
         rc |= 1
 

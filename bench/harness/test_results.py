@@ -1383,9 +1383,20 @@ class ResultsSinkTests(unittest.TestCase):
             "isa_build": "avx512", "tier_reached": "T1", "licenses_perf": True,
             "base_checksum": "7bf7", "query_checksum": "1eb6", "detail": ""}
 
+    def test_migration_failure_closes_the_database(self):
+        db = self.res.sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        with mock.patch.object(self.res.sqlite3, "connect", return_value=db), \
+                mock.patch.object(self.res, "_migrate", side_effect=RuntimeError("migration")), \
+                self.assertRaisesRegex(RuntimeError, "migration"):
+            self.res.connect(":memory:")
+        with self.assertRaises(self.res.sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+
     def test_insert_perf_refuses_mismatched_commit_and_version(self):
         res = self.res
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         res.insert_conformance(db, self.CONF)
         good = {"workload": "W0", "engine": "strawmann", "dataset": "sift1m",
                 "isa_build": "avx512", "env_hash": "e", "conformance_hash": "c1", "qps": 1.0,
@@ -1406,6 +1417,7 @@ class ResultsSinkTests(unittest.TestCase):
         is NOT NULL, so the row crashed ingest instead of recording a refusal."""
         res = self.res
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "tier_reached": None, "licenses_perf": False})
         self.assertEqual(db.execute("SELECT tier_reached, licenses_perf FROM conformance").fetchone(),
                          ("none", 0))
@@ -1426,6 +1438,7 @@ class ResultsSinkTests(unittest.TestCase):
         # A container names a release, and has no binary of its own here.
         self.assertEqual(res.qdrant_identity({"version": "1.19.0", "binary_sha256": None}), "1.19.0")
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "qdrant_version": new})
         good = {"workload": "W0", "engine": "qdrant", "dataset": "sift1m", "isa_build": "avx512",
                 "env_hash": "e", "conformance_hash": "c1", "qps": 1.0, "strawmann_commit": None}
@@ -1438,6 +1451,7 @@ class ResultsSinkTests(unittest.TestCase):
         only; re-ingesting those runs must not refuse them."""
         res = self.res
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "qdrant_version": "1.19.0"})
         res.insert_perf(db, {"workload": "W0", "engine": "qdrant", "dataset": "sift1m",
                              "isa_build": "avx512", "env_hash": "e", "conformance_hash": "c1",
@@ -1492,6 +1506,7 @@ class ResultsSinkTests(unittest.TestCase):
                 "points": [{"ef": 128, "recall_at_10": recall, "recall_at_1": 1.0,
                             "n_matching": 2000, "returned": 100, "asked": 100}]}))
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             rc = res.ingest_run(db, "arm", root)
@@ -1522,6 +1537,7 @@ class ResultsSinkTests(unittest.TestCase):
             "rescore": None, "points": [{"ef": 128, "recall_at_10": 0.98,
                                          "recall_at_1": 0.99}]}))
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             res.ingest_run(db, "arm", root)
@@ -1545,6 +1561,7 @@ class ResultsSinkTests(unittest.TestCase):
             "k1.2-b0.75": {"k1": 1.2, "b": 0.75, "parity": None, "limit": 10, "recall": 1.0,
                            "semantic": {"ndcg_at_10": 0.6886, "mrr_at_10": 0.6503}}}}))
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(res.ingest_run(db, "arm", root), 0)
         self.assertEqual(db.execute("SELECT recall_at_10, ndcg_at_10 FROM perf "
@@ -1563,6 +1580,7 @@ class ResultsSinkTests(unittest.TestCase):
             _row("W11", 1200.0, collection="bench2", recall_joinable=False),
             _row("W12", 26.0, collection="bench12")])
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             self.assertEqual(res.ingest_run(db, "arm", root), 1)
@@ -1592,6 +1610,7 @@ class ResultsSinkTests(unittest.TestCase):
         self._sift_label("arm", [
             _row("W11", 1200.0, collection="bench2", recall_joinable=False)])
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             res.ingest_run(db, "arm", root)
@@ -1611,6 +1630,7 @@ class ResultsSinkTests(unittest.TestCase):
                  ratio_policy="range filter over bfb's random values; no recall join"),
             _row("W12", 26.0, collection="bench12")])
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             res.ingest_run(db, "arm", root)
@@ -1631,6 +1651,7 @@ class ResultsSinkTests(unittest.TestCase):
         meta = self.SIFT_META
         self._label("arm", meta, self.CONF)
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(res.ingest_run(db, "arm", root), 0)
         self.assertEqual(db.execute("SELECT isa_build FROM perf").fetchall(), [("avx512",)])
@@ -1652,6 +1673,7 @@ class ResultsSinkTests(unittest.TestCase):
         # A pre-UNIQUE database: the rebuild renames, recreates and used to
         # leave the new table without `perf_by_workload`.
         db = res.sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
         old = res.SCHEMA.split("CREATE TABLE IF NOT EXISTS perf")[0]
         old += """CREATE TABLE IF NOT EXISTS perf (
             id INTEGER PRIMARY KEY AUTOINCREMENT, workload TEXT NOT NULL, engine TEXT NOT NULL,
@@ -1684,6 +1706,7 @@ class ResultsSinkTests(unittest.TestCase):
         meta = {"dataset": {"name": "sift1m"}, "strawmann": {"commit": "abcdef123456", "dirty": True}}
         self._label("noisa", meta, {**self.CONF, "isa_build": "native"})
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             self.assertEqual(res.ingest_run(db, "noisa", root), 1)
@@ -1693,6 +1716,7 @@ class ResultsSinkTests(unittest.TestCase):
         qmeta = {"dataset": {"name": "sift1m"}, "qdrant": {"version": "1.19.0"}}
         self._label("qd", qmeta, {**self.CONF, "isa_build": "native"})
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(res.ingest_run(db, "qd", root), 0)
         self.assertEqual(db.execute("SELECT isa_build FROM perf").fetchall(), [("native",)])
@@ -1700,6 +1724,7 @@ class ResultsSinkTests(unittest.TestCase):
         self._sift_label("stamped", [_row("W0", 100.0, ef=None, collection="bench0",
                                           isa_build="avx2")])
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             self.assertEqual(res.ingest_run(db, "stamped", root), 1)
@@ -1709,6 +1734,7 @@ class ResultsSinkTests(unittest.TestCase):
             _row("W0", 100.0, ef=None, collection="bench0", engine_binary="1111", isa_build="avx512"),
             _row("W3", 100.0, engine_binary="2222", isa_build="avx512")])
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             self.assertEqual(res.ingest_run(db, "mixed", root), 1)
@@ -1720,6 +1746,7 @@ class ResultsSinkTests(unittest.TestCase):
         import io
         res = self.res
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "tier_reached": "T3", "licenses_comparative": True})
         base = {"workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
                 "strawmann_commit": "abcdef123456-dirty", "recall_at_10": 0.98}
@@ -1751,6 +1778,7 @@ class ResultsSinkTests(unittest.TestCase):
         res = self.res
         root = Path(self.tmp.name)
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         for label, meta in (
                 ("sm-sift-perf-1109", {"engine_comm": "strawmann", "isa_build": "avx512",
                                        "strawmann": {"commit": "abcdef123456", "dirty": True}}),
@@ -1768,6 +1796,7 @@ class ResultsSinkTests(unittest.TestCase):
         against 0.0265, equal within tolerance and both wrong."""
         res = self.res
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "tier_reached": "T3", "licenses_comparative": True})
         base = {"workload": "W7", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
                 "strawmann_commit": "abcdef123456-dirty", "measured_at": "2026-02-01T00:00:00Z"}
@@ -1787,6 +1816,7 @@ class ResultsSinkTests(unittest.TestCase):
         import compare
         res = self.res
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "tier_reached": "T3", "licenses_comparative": True})
         base = {"workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
                 "strawmann_commit": "abcdef123456-dirty", "measured_at": "2026-02-01T00:00:00Z"}
@@ -1808,6 +1838,7 @@ class ResultsSinkTests(unittest.TestCase):
         import io
         res = self.res
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "tier_reached": "T3", "licenses_comparative": True})
         base = {"workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
                 "strawmann_commit": "abcdef123456-dirty", "recall_at_10": 0.98,
@@ -1839,6 +1870,7 @@ class ResultsSinkTests(unittest.TestCase):
             sw.update(oversampling=ovs, rescore=True)
             (d / f"recall.sift1m.{coll}.json").write_text(json.dumps(sw))
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             res.ingest_run(db, "w7", root)
         got = dict(db.execute("SELECT workload, recall_at_10 FROM perf").fetchall())
@@ -1849,6 +1881,7 @@ class ResultsSinkTests(unittest.TestCase):
         sw.update(oversampling=4.0, rescore=True)
         (d / "recall.sift1m.bench7.json").write_text(json.dumps(sw))
         db = res.connect(":memory:")
+        self.addCleanup(db.close)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             res.ingest_run(db, "w7", root)
         got = dict(db.execute("SELECT workload, recall_at_10 FROM perf").fetchall())

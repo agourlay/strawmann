@@ -30,7 +30,7 @@ import json
 #: serves a 28.16% floor over rows whose spread is 0.66%.
 STAMP_KEYS = ["metric", "query_source", "upload_n", "w11_n", "queries",
               "exact_queries", "collection", "ef", "bfb_pin", "engine_settle",
-              "oversampling_policy", "w11_append_rate", "client", "w12"]
+              "oversampling_policy", "w11_append_rate", "client", "w12", "features"]
 
 #: Keys that did *not* earn the invalidation above, so a stamp from before one
 #: of them hashes exactly as its rows were hashed when they were measured.
@@ -45,7 +45,7 @@ STAMP_KEYS = ["metric", "query_source", "upload_n", "w11_n", "queries",
 #: was, and the label-level check refuses a ratio across the two eras.
 #: `w12` as well, and a new key rather than `w12_n` hashed: every stamp
 #: already records `w12_n`, so hashing it would re-key every published row.
-STAMP_KEYS_SINCE = ("oversampling_policy", "w11_append_rate", "client", "w12")
+STAMP_KEYS_SINCE = ("oversampling_policy", "w11_append_rate", "client", "w12", "features")
 
 
 def stamp_hash(stamp: dict) -> str:

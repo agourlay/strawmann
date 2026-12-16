@@ -488,6 +488,8 @@ def run_one(req: RowRequest) -> Result:
         if bg.poll() is None:  # the reaper died before it reaped
             bg.kill()
             bg.wait()
+        if bg.stdout is not None:
+            bg.stdout.close()
         bg_rc = 1 if bg_err else bg.returncode
         (results / f"{w.id}-write.stdout").write_text(bg_text or "")
 

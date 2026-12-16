@@ -19,7 +19,19 @@
     <h1>strawm<em>ANN</em> benchmark report</h1>
     <p class="lede">{{ runs | map(attribute='label') | join(' against ') }}
       &middot; {{ cpu }} &middot; generated {{ stamp }}</p>
-    {%- if glance %}
+    {%- if glance and glance.features is defined %}
+    <h2>Feature collections</h2>
+    <p>Source corpus · {{ glance.dataset }}. Counts reflect the collection at capture time.
+      Dense settings can describe a placeholder alongside a sparse index.
+      These workloads have no recall comparison.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Run</th><th>Collection</th><th>Points</th><th>Dense dimensions</th><th>Dense metric</th></tr></thead>
+      <tbody>{% for c in glance.features %}
+        <tr><td>{{ c.run }}</td><td>{{ c.name }}</td><td class="num">{{ c.points }}</td>
+          <td class="num">{{ c.dim }}</td><td>{{ c.metric }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {%- elif glance %}
     {#- The subject of the measurement. Everything below is a claim about
         *this* corpus at *this* width in *this* storage format, and a reader
         who has to assemble that from four sections has to already know to
@@ -40,11 +52,6 @@
     {%- endif %}
     <div class="meta">
       {%- for r in runs %}
-      {#- Declines are counted apart from failures. `25/27 ok` says two rows
-          went wrong; on strawmANN both are W12, which the engine refused by
-          name because filtered search is not built. A reader scanning the
-          header should be able to tell "two rows broke" from "two rows are
-          out of scope", and the old count could not. -#}
       <span class="pill {{ 'ok' if r.gate_pass else 'bad' }}">
         {{ r.label }}: {{ r.n_ok }}/{{ r.n_measured }} ok
         {%- if r.n_declined %} · {{ r.n_declined }} declined{% endif %}</span>
@@ -69,8 +76,8 @@
     <b>Host gate passed</b> for every run here.
     {%- endif %}
     {%- if licence.comparative %}
-    Conformance passed through tier {{ licence.tier }}: the two engines return the same
-    answers at equal recall, so they may be compared.
+    Conformance passed through tier {{ licence.tier }}.
+    Compare throughput at equal recall only where a row reports a recall match.
     {%- else %}
     <b>{{ licence.headline }}</b> {{ licence.detail }}
     {%- endif %}

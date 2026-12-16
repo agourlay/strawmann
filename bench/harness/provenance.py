@@ -35,6 +35,7 @@ import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import time
 import urllib.error
@@ -462,7 +463,15 @@ def _proc_stdout_head(pid: int, limit: int = 65536) -> str:
     """The first bytes of what the process writes to stdout, when that is a
     file: the harness points a native Qdrant's stdout at its server log."""
     try:
-        with open(f"/proc/{pid}/fd/1", "rb") as fh:
+        path = f"/proc/{pid}/fd/1"
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return ""
+        # Recheck the opened descriptor in case the process redirected
+        # stdout between stat and open. Never wait for a pipe writer.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return ""
             return fh.read(limit).decode(errors="replace")
     except OSError:
         return ""
@@ -645,7 +654,7 @@ def qdrant_native_build(pid: int | None) -> dict:
     port = qdrant_rest_port()
     try:
         got = qdrant_rest_root(port)
-        out.update(version=str(got.get("version")) or None,
+        out.update(version=str(got["version"]) if got.get("version") else None,
                    version_source=f"server REST :{port}")
     except Exception:  # noqa: BLE001  (no server answering is a missing version)
         pass

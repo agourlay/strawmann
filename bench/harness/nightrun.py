@@ -330,7 +330,7 @@ def dirty_summary(status: str) -> str:
     return out
 
 
-def run_reference(dataset: str, pair: list[str]) -> float | None:
+def run_reference(dataset: str, pair: list[str], features_only: bool = False) -> float | None:
     """The `--rps-reference` the run below will resolve, asked as it asks it.
 
     `fullrun.startup_rps_reference` with the flags `main` passes: `--perf`'s
@@ -340,7 +340,8 @@ def run_reference(dataset: str, pair: list[str]) -> float | None:
     a BM25 night that would take none.
     """
     import fullrun
-    cfg = fullrun.RunConfig(dataset=dataset, perf_set="default", segment_policy="equal-work")
+    cfg = fullrun.RunConfig(dataset=dataset, perf_set="default", segment_policy="equal-work",
+                            features_only=features_only)
     return fullrun.startup_rps_reference(os.environ.get("RPS_REFERENCE") or None, pair, cfg)
 
 
@@ -386,7 +387,7 @@ def main(argv: list[str], root: Path = ROOT) -> int:
         # thing this flag prints there.
         with contextlib.redirect_stdout(sys.stderr):
             try:
-                ref = run_reference(args.dataset, [sm, qd])
+                ref = run_reference(args.dataset, [sm, qd], args.features_only)
             except ValueError as e:
                 print(e)
                 ref = None

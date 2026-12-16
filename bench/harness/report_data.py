@@ -133,6 +133,27 @@ _QUANT_NAMES = {"scalar": "SQ8 scalar", "binary": "binary (1 bit/dim)",
 _DEFAULTS = {"datatype": "float32 (default)"}
 
 
+def _feature_summary(runs: list[Run]) -> list[dict]:
+    """Describe the collections the engines actually reported, including
+    post-vacuum counts. Older feature runs lack per-feature stamp metadata."""
+    ids = {row["id"] for run in runs for row in run.rows}
+    if not ids or not all(re.match(r"^W(?:1[7-9]|2[0-8])(?:-|$)", wid) for wid in ids):
+        return []
+    summary = []
+    for run in runs:
+        captured = (run.collections or {}).get("collections") or []
+        by_name = {c["collection"]: c for c in captured}
+        names = {r["collection"] for r in run.rows if r.get("collection")} | by_name.keys()
+        for name in sorted(names or {"unknown"}):
+            c = by_name.get(name, {})
+            n = c.get("points_count")
+            summary.append({"run": run.label, "name": name,
+                            "points": f"{n:,}" if isinstance(n, int) else "unreported",
+                            "dim": c.get("vector_size") or "unreported",
+                            "metric": c.get("distance") or "unreported"})
+    return summary
+
+
 def glance_of(runs: list[Run]) -> dict | None:
     """The four facts a reader needs before any number means anything.
 
@@ -149,6 +170,8 @@ def glance_of(runs: list[Run]) -> dict | None:
     left blank, because a blank reads as fp32 to anyone who assumes a default.
     """
     ds = next((r.meta.get("dataset") for r in runs if r.meta.get("dataset")), None)
+    if features := _feature_summary(runs):
+        return {"features": features, "dataset": (ds or {}).get("name") or "unknown"}
     if not ds:
         return None
     if is_text_pair(runs):

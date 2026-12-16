@@ -124,12 +124,30 @@ class Direction(StrEnum):
 
 
 
+class FeatureOperation(StrEnum):
+    upload = "upload"
+    search = "search"
+    scroll = "scroll"
+    delete = "delete"
+
+
+class VectorSource(StrEnum):
+    placeholder = "placeholder"
+    corpus = "corpus"
+    multivector = "multivector"
+
+
+class DatasetOperation(StrEnum):
+    upload = "upload"
+    search = "search"
+
+
 @dataclass(frozen=True)
 class TextSpec:
     """What a W15 row does on bfb's config path (decisions.md, 2026-10-07)."""
 
     #: `upload` (the corpus, and its text index built) or `search`.
-    kind: str
+    kind: DatasetOperation
     #: BM25's `k1` and `b` the query sends, `None` for the server's 1.2 / 0.75.
     k1: float | None = None
     b: float | None = None
@@ -202,16 +220,29 @@ class Workload:
     #: with a fraction and no `--rps` is unrunnable on purpose: no default rate
     #: means anything.
     rps_fraction: float | None = None
-    #: W15: a row on bfb's config path for a text corpus, uploaded from its
-    #: `bfb/` layout or searched with `kind: text` (`TextSpec`).
-    text: TextSpec | None = None
-    #: W16: a row on bfb's config path over the dataset's own vector-db-benchmark
-    #: bundle, `upload` (vectors, whole payload, field indexes) or `search` (each
-    #: query under its own test's condition). See `tests_table`.
-    dataset_tests: str | None = None
-    #: A Qdrant feature beyond §4's table (`feature_table`): the row's own
-    #: collection, uploaded or searched on bfb's config path.
-    feature: FeatureSpec | None = None
+    #: One config variant per row. Plain dense rows use the flag path.
+    spec: TextSpec | DatasetOperation | FeatureSpec | None = None
+
+    @property
+    def text(self) -> TextSpec | None:
+        return self.spec if isinstance(self.spec, TextSpec) else None
+
+    @property
+    def dataset_tests(self) -> DatasetOperation | None:
+        return self.spec if isinstance(self.spec, DatasetOperation) else None
+
+    @property
+    def feature(self) -> FeatureSpec | None:
+        return self.spec if isinstance(self.spec, FeatureSpec) else None
+
+    @property
+    def query_source(self) -> str:
+        if self.feature:
+            if self.feature.kind == FeatureOperation.scroll:
+                return "scroll"
+            if self.feature.name in {"multivector", "hybrid", "sparse"}:
+                return "random"
+        return "dataset:" + self.query_strategy if self.query_collection else "random"
 
 
 def flags(*parts: object) -> list[str]:
@@ -224,9 +255,7 @@ class FeatureSpec:
 
     #: The `FEATURES` name the row belongs to.
     name: str
-    #: `upload` (creates and fills `collection`), `search`, or `scroll` (bfb's
-    #: scroll subcommand: `body` is its `mode:` line and requests).
-    kind: str
+    kind: FeatureOperation
     collection: str
     #: The upload config's lines after the dense vector, indented under
     #: `collection:` (sparse vectors, fields), or a search's one request,
@@ -234,15 +263,10 @@ class FeatureSpec:
     body: str
     #: Lines under `hnsw:` in place of `payload_m_config()`, or None.
     hnsw: str | None = None
-    #: Whether the dense vector is the corpus's own (from its fbin, so the
-    #: queries are the dataset's) rather than the 4-d placeholder.
-    corpus_vectors: bool = False
+    source: VectorSource = VectorSource.placeholder
     #: The dense vector's name, None for the unnamed default. A prefetch
     #: stage names the vector it searches, so a fused collection names it.
     dense_name: str | None = None
-    #: Sub-vectors per point when the dense vector is a multivector (random,
-    #: `MULTI_DIM` each, cosine), or None.
-    multivector: int | None = None
     #: The dense vector's placement, in place of the run's, or None for the
     #: run's.
     memory: str | None = None

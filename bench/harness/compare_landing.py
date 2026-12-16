@@ -8,6 +8,7 @@ from __future__ import annotations
 import html
 import shutil
 import sys
+from pathlib import Path
 
 import paths
 from compare_licence import ROOT, conformance_tier, dataset_spec_of, gate_of, read_json
@@ -103,6 +104,10 @@ def landing_text_note(note: str, labels: tuple[str, ...]) -> str:
     return note.replace("Every ratio on this page", "Every ratio in this panel")
 
 
+def _reports(directory: str, dataset: str, a_label: str, b_label: str) -> list[Path]:
+    return sorted((ROOT / directory).glob(f"report-{dataset}-{a_label}-vs-{b_label}-*.html"))
+
+
 def published_report(dataset: str, a_label: str, b_label: str) -> str | None:
     """The file name of this pair's page in `docs/reports/`, or `None`.
 
@@ -112,7 +117,7 @@ def published_report(dataset: str, a_label: str, b_label: str) -> str | None:
     published and `--write-readme` runs again. The newest wins if a pair was
     published twice.
     """
-    pages = sorted((ROOT / "docs/reports").glob(f"report-{dataset}-{a_label}-vs-{b_label}-*.html"))
+    pages = _reports("docs/reports", dataset, a_label, b_label)
     return pages[-1].name if pages else None
 
 
@@ -126,8 +131,7 @@ def archive_report(dataset: str, a_label: str, b_label: str) -> str | None:
     copy is the operator's to commit, as the pages it links from are; a
     superseded page of the same corpus stays until it is retired.
     """
-    pages = sorted((ROOT / "bench/results").glob(
-        f"report-{dataset}-{a_label}-vs-{b_label}-*.html"))
+    pages = _reports("bench/results", dataset, a_label, b_label)
     if not pages:
         return None
     dest = ROOT / "docs/reports" / pages[-1].name
@@ -143,8 +147,7 @@ def warn_unarchived(dataset: str, a_label: str, b_label: str) -> str | None:
     panel goes out with no report link and nothing said: three panels lost
     theirs that way on 1012 and four on 1014. The page is the newest render.
     """
-    pages = sorted((ROOT / "bench/results").glob(
-        f"report-{dataset}-{a_label}-vs-{b_label}-*.html"))
+    pages = _reports("bench/results", dataset, a_label, b_label)
     if not pages:
         return None
     msg = (f"!! {dataset}: the landing panel has no report link: "

@@ -97,6 +97,7 @@ from identity import (  # noqa: F401  re-exported
 )
 from row_schema import Gate, LoadMode, Result, Status  # noqa: F401  re-exported
 from workload_types import (  # noqa: F401  re-exported
+    DatasetOperation,
     Direction,
     FeatureSpec,
     OversamplingPolicy,
