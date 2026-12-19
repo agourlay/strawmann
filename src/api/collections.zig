@@ -212,6 +212,27 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         }
     }
 
+    // Metadata uses the same map<string, Value> encoding as a point's
+    // payload. Keep only the entries, even if other fields separate them.
+    var metadata: std.ArrayList(u8) = .empty;
+    defer metadata.deinit(ctx.engine.alloc);
+    if (cc.has_metadata) {
+        var entries = core.payload.WireEntries.init(body, msg.CreateCollection.metadata_field);
+        var entry_count: usize = 0;
+        while (entries.next() catch |e| return decodeErr(req, e)) |entry| {
+            msg.validateEntry(entry) catch |e| return decodeErr(req, e);
+            core.payload.frameInto(&metadata, ctx.engine.alloc, entry) catch
+                return err(req, .resource_exhausted, "out of memory storing collection metadata");
+            entry_count += 1;
+        }
+        // Get adds a one-byte tag per map entry. Its enclosing message
+        // reserves three varint bytes. Bound the fixed fields separately.
+        const names_len = cc.dense_name.len + if (cc.sparse_name) |sn| sn.len else 0;
+        const budget = @min(out.available().len, (1 << 21) - 1);
+        if (metadata.items.len + entry_count + names_len + 1024 > budget)
+            return err(req, .resource_exhausted, "collection metadata exceeds the response budget");
+    }
+
     const cfg = core.Config{
         .dim = @intCast(p.size),
         .metric = metric,
@@ -227,6 +248,9 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         .vacuum_min_vector_number = @intCast(@min(cc.vacuum_min_vector_number, @as(u64, std.math.maxInt(usize)))),
         .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| @intCast(e) else 100,
         .hnsw_payload_m = if (p.hnsw_payload_m) |m| @intCast(m) else null,
+        .metadata = metadata.items,
+        .strict_enabled = cc.strict_enabled,
+        .max_query_limit = cc.max_query_limit,
         .dense_name = cc.dense_name,
         .sparse_name = cc.sparse_name,
         .sparse_modifier = if (cc.sparse_idf) .idf else .none,
@@ -437,7 +461,7 @@ pub fn getCollectionInfo(ctx: *Context, req: *const server.Request, body: []cons
 /// are omitted: they describe machinery strawmann does not have, and an empty
 /// message would read as "configured to all defaults", which is a claim.
 fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Writer.Error!void {
-    const cfg = try w.beginNested(7, 2);
+    const cfg = try w.beginNested(7, 3);
     {
         const params = try w.beginNested(1, 2);
         // §2's declared gaps, reported as what they are: one shard, one
@@ -462,6 +486,7 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
             try w.endNested(vc);
         }
         try w.writeVarintField(6, 1);
+        try w.writeVarintField(7, 1);
         // `SparseVectorConfig sparse_vectors_config = 10`: `map<string,
         // SparseVectorParams> map = 1`, `SparseVectorParams { optional
         // SparseIndexConfig index = 1; optional Modifier modifier = 2; }`.
@@ -540,6 +565,13 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
             try w.endNested(qc);
         },
     }
+    if (coll.config.strict_enabled != null or coll.config.max_query_limit != null) {
+        const strict = try w.beginNested(6, 1);
+        if (coll.config.strict_enabled) |enabled| try w.writeVarintFieldAlways(1, @intFromBool(enabled));
+        if (coll.config.max_query_limit) |limit| try w.writeVarintFieldAlways(2, limit);
+        try w.endNested(strict);
+    }
+    try msg.writePayloadEntries(w, 7, coll.config.metadata);
     try w.endNested(cfg);
 }
 

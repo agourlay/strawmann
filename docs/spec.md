@@ -80,6 +80,15 @@ These are the non-obvious bits that make the difference between "bfb connects" a
 - `SearchParams.indexed_only = true` is `UNIMPLEMENTED` by name: honouring it would mean skipping the unindexed tail, which this engine cannot do.
 - `/qdrant.Points/Search` and `/SearchBatch` are answered as legacy aliases of `QueryBatch` (`UNIMPLEMENTED`, message naming the implemented endpoint), not as §1 non-goals. `/qdrant.Points/Query` is answered since 2026-12-13, as a `QueryBatch` of one with its points straight in `QueryResponse.result`: bfb's scroll subcommand sends `sample: random` through it (`decisions.md`). `/qdrant.Points/QueryGroups` is answered since 2026-12-13, Qdrant's group-by driver over the same searches (`decisions.md`); `lookup_from` and `with_lookup` are refused by name. `order_by` is answered since 2026-12-14, in a Scroll and as a query, from an index that orders (integer with its range index, float, datetime) as Qdrant's two plans answer it (`decisions.md`).
 
+### Write and query guarantees
+
+- Upsert validates and stages every point before publishing the first one, for both values of `wait`. A rejected batch preserves existing vectors and payloads. A successful batch publishes in request order, so concurrent readers can see a prefix. Repeating an ID uses the same slot and the last value wins.
+- Delete and SetPayload validate the complete list of IDs before applying it. A well-formed ID that is missing during SetPayload follows Qdrant's chunk semantics. The server applies the other updates in that chunk of 32 and reports `NOT_FOUND`.
+- Create and Get round-trip collection metadata and the strict options `enabled` and `max_query_limit`. The limit applies when enabled, including batch members, prefetch stages, group count times group size, and scroll pages. Other strict constraints return `UNIMPLEMENTED`. Saving a snapshot with metadata or strict settings returns `ConfigNotPersisted`.
+- Query timeouts include queue time and are checked at work boundaries. An individual scan can finish after the deadline, in which case the server returns `DEADLINE_EXCEEDED` and discards the hits.
+- `QueryBatch.on_error = FailQuery` preserves successful results alongside missing point and text index errors. Request validation, strict limits and execution failures still fail the batch. Searching by an existing point ID and requesting `with_prefetch_scores` return `UNIMPLEMENTED`.
+- Explicit `params.acorn.enable` and `max_selectivity` constrain the two-hop walk on indexed filters. Without ACORN settings the planner chooses automatically. A selectivity threshold defaults to 0.4 when enabled.
+
 ### Deliberate semantic gaps to document
 
 Any of these silently diverging would poison the comparison, so each must be a loud, documented flag in the results table:
@@ -87,7 +96,7 @@ Any of these silently diverging would poison the comparison, so each must be a l
 - ~~payload storage/filtering absent in phase 1 (run with `--skip-field-indices` and no `-k`)~~. Built 2026-09-03 (`core/payload.zig`): the payload is stored as the wire bytes of its map entries, `CreateFieldIndex` builds keyword and integer posting lists, and a `must`/`must_not`/`should` filter of `keyword`/`integer`/`boolean`/`keywords`/`integers` matches is evaluated on every search path. Range, geo, full-text, `has_id`, `is_empty`/`is_null` and nested conditions are refused by name. W12 asks for its index on both engines,
 - single segment vs Qdrant's multi-segment (`--segments 1` on the Qdrant side for the first comparisons),
 - no on-disk **payload** (`--on-disk-payload false`); vector placement is no longer a gap: `VectorParams.memory` is honoured for the vector arena in all three of Qdrant's values (`Pinned`/`Cached`/`Cold`, see `core/storage.zig`), and since 2026-12-11 the HNSW graph's links (`hnsw_config.memory` / `on_disk`) and the quantized codes (the quantization's `memory` / `always_ram`, else the vectors' placement, Qdrant's rule) are placed the same way. Note the *defaults* still differ: unstated is `Pinned` here and `Cached` on Qdrant, so a run that does not set it is comparing two residencies,
-- `replication_factor` / `shards` accepted and ignored, only value `1` supported.
+- One shard, one replica and one write acknowledgement. Setting `shard_number`, `replication_factor` or `write_consistency_factor` to zero returns `INVALID_ARGUMENT`. Values above one return `UNIMPLEMENTED`.
 
 ---
 

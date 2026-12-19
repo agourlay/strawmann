@@ -101,6 +101,39 @@ pub const OrderBy = struct {
         return at.secs *% 1_000_000 +% at.micros;
     }
 };
+/// All, majority and quorum coincide for a single replica.
+pub fn readConsistency(r: *Reader) DecodeError!void {
+    var sub = try r.nested();
+    while (!sub.atEnd()) {
+        const t = try sub.tag();
+        switch (t.field) {
+            1 => if (try sub.varint() > 2) return invalidArgument("unknown read_consistency type"),
+            2 => switch (try sub.varint()) {
+                0 => return invalidArgument("read_consistency.factor must be at least 1"),
+                1 => {},
+                else => return unimplemented("read_consistency.factor above one replica"),
+            },
+            else => try sub.skip(t.wire_type),
+        }
+    }
+}
+
+fn queryTimeout(r: *Reader) DecodeError!u64 {
+    const seconds = try r.varint();
+    if (seconds == 0) return invalidArgument("timeout must be at least 1");
+    return seconds;
+}
+
+fn withPrefetchScores(r: *Reader) DecodeError!bool {
+    var sub = try r.nested();
+    var enabled = false;
+    while (!sub.atEnd()) {
+        const t = try sub.tag();
+        if (t.field == 1) enabled = try sub.boolean() else try sub.skip(t.wire_type);
+    }
+    return enabled;
+}
+
 /// `SearchParams { uint64 hnsw_ef = 1; bool exact = 2;
 ///                 QuantizationSearchParams quantization = 3;
 ///                 bool indexed_only = 4; }`
@@ -108,6 +141,8 @@ pub const SearchParams = struct {
     hnsw_ef: ?u64 = null,
     exact: bool = false,
     indexed_only: bool = false,
+    /// Absent leaves the planner alone. Zero disables its two-hop walk.
+    acorn_max_selectivity: ?f64 = null,
     quantization: QuantizationSearchParams = .{},
 
     pub fn decode(r: *Reader) DecodeError!SearchParams {
@@ -122,9 +157,34 @@ pub const SearchParams = struct {
                     out.quantization = try QuantizationSearchParams.decode(&sub);
                 },
                 4 => out.indexed_only = try r.boolean(),
+                5 => {
+                    var acorn = try r.nested();
+                    var enable = false;
+                    var maximum: f64 = 0.4;
+                    while (!acorn.atEnd()) {
+                        const field = try acorn.tag();
+                        switch (field.field) {
+                            1 => enable = try acorn.boolean(),
+                            2 => maximum = try acorn.double(),
+                            else => try acorn.skip(field.wire_type),
+                        }
+                    }
+                    if (!(maximum >= 0 and maximum <= 1)) return invalidArgument("params.acorn.max_selectivity must be in [0, 1]");
+                    out.acorn_max_selectivity = if (enable) maximum else 0;
+                },
+                6 => {
+                    var idf = try r.nested();
+                    while (!idf.atEnd()) {
+                        const field = try idf.tag();
+                        if (field.field == 1) return unimplemented("params.idf.corpus");
+                        try idf.skip(field.wire_type);
+                    }
+                },
+                7 => return unimplemented("params.max_sparse_dims"),
                 else => try r.skip(t.wire_type),
             }
         }
+        if (out.hnsw_ef == 0) return invalidArgument("hnsw_ef must be at least 1");
         return out;
     }
 };
@@ -423,6 +483,7 @@ pub const Query = union(enum) {
 /// (VERIFIED, points.proto; the constants below are the source of truth and
 /// this comment used to disagree with them.)
 pub const QueryPoints = struct {
+    timeout: ?u64 = null,
     collection_name: []const u8 = &.{},
     query: ?Query = null,
     using: ?[]const u8 = null,
@@ -474,9 +535,13 @@ pub const QueryPoints = struct {
                 f_offset => out.offset = try r.varint(),
                 f_with_vectors => out.with_vectors = try decodeWithVectorsSelector(r),
                 f_with_payload => out.with_payload = try decodeWithPayloadSelector(r),
+                12 => try readConsistency(r),
                 // Refused as `Scroll` refuses it: a query scoped to a shard
                 // answered from all data is the silent degradation §1 forbids.
                 f_shard_key_selector => return unimplemented("sharding (§1 non-goal)"),
+                14 => return unimplemented("lookup_from"),
+                15 => out.timeout = try queryTimeout(r),
+                16 => if (try withPrefetchScores(r)) return unimplemented("with_prefetch_scores"),
                 else => try r.skip(t.wire_type),
             }
         }
@@ -539,7 +604,6 @@ pub const QueryPoints = struct {
             }
         }
         if (out.limit == 0) return invalidArgument("prefetch limit must be at least 1");
-        out.limit *|= self.prefetch_limit_scale;
         return out;
     }
 
@@ -612,7 +676,9 @@ pub const QueryPointGroups = struct {
                 11 => q.limit = try r.varint(),
                 12 => out.group_size = try r.varint(),
                 13 => out.group_by = try r.bytes(),
+                14 => try readConsistency(r),
                 15 => return unimplemented("with_lookup"),
+                16 => q.timeout = try queryTimeout(r),
                 17 => return unimplemented("sharding (§1 non-goal)"),
                 else => try r.skip(t.wire_type),
             }
@@ -630,6 +696,9 @@ pub const QueryPointGroups = struct {
 ///
 /// §2: "**`bfb` searches via `QueryBatch`, not `Search`.**"
 pub const QueryBatchPoints = struct {
+    pub const ErrorMode = enum { fail_batch, fail_query };
+    on_error: ErrorMode = .fail_batch,
+    timeout: ?u64 = null,
     collection_name: []const u8 = &.{},
     body: []const u8 = &.{},
 
@@ -640,6 +709,13 @@ pub const QueryBatchPoints = struct {
             const t = try r.tag();
             switch (t.field) {
                 1 => out.collection_name = try r.bytes(),
+                3 => try readConsistency(r),
+                4 => out.timeout = try queryTimeout(r),
+                5 => out.on_error = switch (try r.varint()) {
+                    0 => .fail_batch,
+                    1 => .fail_query,
+                    else => return invalidArgument("unknown QueryBatchPoints.on_error"),
+                },
                 else => try r.skip(t.wire_type),
             }
         }

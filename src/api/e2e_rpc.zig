@@ -1120,3 +1120,101 @@ test "e2e: Scroll refuses what it cannot answer rather than answering emptily" {
         }
     }
 }
+
+test "e2e: rejected upsert leaves inserts and replacements invisible for both wait settings" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    const axis = &[_]f32{ 1, 0 };
+    const other = &[_]f32{ 0, 1 };
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Collections/Create", try buildCreateCollection(&buf, "atomic", 2, 3), &out)).status);
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/Upsert", try buildUpsert(&buf, "atomic", true, &.{1}, &.{axis}), &out)).status);
+    const empty = try buildUpsert(&buf, "atomic", true, &.{}, &.{});
+    try testing.expectEqual(grpc.Status.invalid_argument, (try c.call("/qdrant.Points/Upsert", empty, &out)).status);
+    for ([_]bool{ true, false }) |wait| {
+        const bad = try buildUpsert(&buf, "atomic", wait, &.{ 1, 2, 3 }, &.{ other, other, &.{1} });
+        try testing.expectEqual(grpc.Status.invalid_argument, (try c.call("/qdrant.Points/Upsert", bad, &out)).status);
+        try testing.expectEqual(1, (try getInfo(&c, "atomic", &buf, &out)).points);
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildQuery(&buf, "atomic", axis, .{ .exact = true }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        var ids: [2]u64 = undefined;
+        var scores: [2]f32 = undefined;
+        try testing.expectEqual(1, try readFirstBatch(resp.body, &ids, &scores));
+        try testing.expectEqual(1, ids[0]);
+        try testing.expectEqual(1, scores[0]);
+    }
+}
+
+test "e2e: strict limits apply to query batches and scroll, metadata survives request reuse" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    const create = try buildCreateCollection(&buf, "limited", 2, 3);
+    var w = wire.Writer.init(buf[create.len..]);
+    const entry = "\x0a\x03key\x12\x07\x22\x05value";
+    try w.writeStringField(18, entry);
+    const mode = try w.beginNested(17, 1);
+    try w.writeBoolField(1, true);
+    try w.writeVarintField(2, 3);
+    try w.endNested(mode);
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Collections/Create", buf[0 .. create.len + w.pos], &out)).status);
+    @memset(&buf, 0);
+    w = wire.Writer.init(&buf);
+    try w.writeStringField(1, "limited");
+    const info = try c.call("/qdrant.Collections/Get", w.written(), &out);
+    try testing.expectEqual(grpc.Status.ok, info.status);
+    try testing.expect(std.mem.indexOf(u8, info.body, "\x3a\x0e" ++ entry) != null);
+    try testing.expectEqual(grpc.Status.invalid_argument, (try c.call("/qdrant.Points/Scroll", w.written(), &out)).status);
+    try w.writeVarintField(4, 3);
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/Scroll", w.written(), &out)).status);
+    const qs = [_][]const f32{ &.{ 1, 0 }, &.{ 0, 1 } };
+    for ([_]u64{ 3, 4 }) |limit| {
+        const request = try buildQueryBatch(&buf, "limited", &qs, limit);
+        const resp = try c.call("/qdrant.Points/QueryBatch", request, &out);
+        try testing.expectEqual(if (limit == 3) grpc.Status.ok else grpc.Status.invalid_argument, resp.status);
+    }
+}
+
+test "e2e: FailQuery keeps good results beside a missing point, validation still fails the batch" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    const axis = &[_]f32{ 1, 0 };
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Collections/Create", try buildCreateCollection(&buf, "errors", 2, 3), &out)).status);
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/Upsert", try buildUpsert(&buf, "errors", true, &.{7}, &.{axis}), &out)).status);
+
+    const good = try buildQuery(&buf, "errors", axis, .{ .limit = 1 });
+    var w = wire.Writer.init(buf[good.len..]);
+    const qp = try w.beginNested(2, 2);
+    try w.writeStringField(1, "errors");
+    const q = try w.beginNested(3, 2);
+    const nearest = try w.beginNested(1, 2);
+    try client_mod.writePointId(&w, 999);
+    try w.endNested(nearest);
+    try w.endNested(q);
+    try w.endNested(qp);
+    const rpc = "/qdrant.Points/QueryBatch";
+    try testing.expectEqual(grpc.Status.not_found, (try c.call(rpc, buf[0 .. good.len + w.pos], &out)).status);
+    try w.writeVarintField(5, 1);
+    const resp = try c.call(rpc, buf[0 .. good.len + w.pos], &out);
+    try testing.expectEqual(grpc.Status.ok, resp.status);
+    var ids: [1]u64 = undefined;
+    var scores: [1]f32 = undefined;
+    try testing.expectEqual(1, try readFirstBatch(resp.body, &ids, &scores));
+    try testing.expectEqual(7, ids[0]);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "No point with id 999 found") != null);
+
+    const invalid = try buildQueryBatch(&buf, "errors", &.{ axis, &.{1} }, 1);
+    w = wire.Writer.init(buf[invalid.len..]);
+    try w.writeVarintField(5, 1);
+    try testing.expectEqual(grpc.Status.invalid_argument, (try c.call(rpc, buf[0 .. invalid.len + w.pos], &out)).status);
+}

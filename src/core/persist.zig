@@ -322,7 +322,8 @@ fn refuseUnpersisted(coll: *const Collection) !void {
     if (coll.graph) |g| if (g.payload_links.len > 0) return error.PayloadLinksNotPersisted;
     const c = coll.config;
     const d: collection.Config = .{ .dim = c.dim, .metric = c.metric, .capacity = c.capacity };
-    if (c.dense_name.len > 0 or
+    if (c.dense_name.len > 0 or c.metadata.len > 0 or
+        c.strict_enabled != null or c.max_query_limit != null or
         c.hnsw_payload_m != d.hnsw_payload_m or
         c.hnsw_full_scan_threshold_kb != d.hnsw_full_scan_threshold_kb or
         c.deleted_threshold != d.deleted_threshold or
@@ -506,7 +507,7 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
         // offset a tombstone and its new one live (`Collection.unlinked`).
         coll.id_space.map.clear();
         for (0..n) |i| {
-            coll.id_space.map.put(coll.id_space.table.ids[i], @intCast(i));
+            try coll.id_space.map.put(coll.id_space.table.ids[i], @intCast(i));
         }
     }
 

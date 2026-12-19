@@ -38,6 +38,7 @@ pub const default_b: f32 = 0.75;
 
 pub const Posting = struct { point: u32, tf: u32, gen: u32, len: u32 };
 
+const PostingList = @import("../reserved_list.zig").ReservedList(Posting);
 const TermCount = struct { term: u32, tf: u32 };
 
 const Doc = struct {
@@ -88,10 +89,11 @@ pub const TextIndex = struct {
     gpa: std.mem.Allocator,
     opts: tokenizer.Options,
     term_ids: std.StringHashMapUnmanaged(u32) = .empty,
-    postings: std.ArrayList(std.ArrayList(Posting)) = .empty,
+    postings: std.ArrayList(PostingList) = .empty,
     df: std.ArrayList(u32) = .empty,
     docs: std.ArrayList(Doc) = .empty,
-    pending: Doc = .{},
+    pending: std.ArrayList(Doc) = .empty,
+    committed: usize = 0,
     documents: u32 = 0,
     total_tokens: u64 = 0,
     /// Entries left behind by `remove`, never decreasing: postings are not
@@ -104,10 +106,11 @@ pub const TextIndex = struct {
 
     pub fn deinit(self: *TextIndex) void {
         self.cancel();
+        self.pending.deinit(self.gpa);
         var it = self.term_ids.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         self.term_ids.deinit(self.gpa);
-        for (self.postings.items) |*p| p.deinit(self.gpa);
+        for (self.postings.items) |*p| p.list.deinit(self.gpa);
         self.postings.deinit(self.gpa);
         self.df.deinit(self.gpa);
         for (self.docs.items) |d| self.gpa.free(d.terms);
@@ -119,7 +122,7 @@ pub const TextIndex = struct {
         if (gop.found_existing) return gop.value_ptr.*;
         errdefer self.term_ids.removeByPtr(gop.key_ptr);
         const id: u32 = @intCast(self.postings.items.len);
-        try self.postings.append(self.gpa, .empty);
+        try self.postings.append(self.gpa, .{});
         errdefer _ = self.postings.pop();
         try self.df.append(self.gpa, 0);
         errdefer _ = self.df.pop();
@@ -149,9 +152,9 @@ pub const TextIndex = struct {
         self.commit(point);
     }
 
-    /// One pending document per field, protected by the store's writer lock.
+    /// Documents are committed in preparation order under the index lock.
     pub fn prepare(self: *TextIndex, point: u32, values: []const []const u8) !void {
-        std.debug.assert(!self.pending.live);
+        try self.pending.ensureUnusedCapacity(self.gpa, 1);
         if (point >= self.docs.items.len) {
             try self.docs.appendNTimes(self.gpa, .{}, point + 1 - self.docs.items.len);
         }
@@ -168,30 +171,46 @@ pub const TextIndex = struct {
                 len += 1;
             }
         }
-        if (len == 0) return;
+        if (len == 0) {
+            self.pending.appendAssumeCapacity(.{});
+            return;
+        }
         const terms = try self.gpa.alloc(TermCount, counts.count());
         errdefer self.gpa.free(terms);
+        var reserved: usize = 0;
+        errdefer for (terms[0..reserved]) |tc| self.postings.items[tc.term].cancel();
         for (counts.keys(), counts.values(), 0..) |term, tf, i| {
             terms[i] = .{ .term = term, .tf = tf };
-            try self.postings.items[term].ensureUnusedCapacity(self.gpa, 1);
+            try self.postings.items[term].reserve(self.gpa);
+            reserved += 1;
         }
-        self.pending = .{ .live = true, .len = len, .terms = terms };
+        self.pending.appendAssumeCapacity(.{ .live = true, .len = len, .terms = terms });
     }
 
     pub fn cancel(self: *TextIndex) void {
-        self.gpa.free(self.pending.terms);
-        self.pending = .{};
+        for (self.pending.items[self.committed..]) |d| {
+            for (d.terms) |tc| self.postings.items[tc.term].cancel();
+            self.gpa.free(d.terms);
+        }
+        self.pending.clearRetainingCapacity();
+        self.committed = 0;
     }
 
     pub fn commit(self: *TextIndex, point: u32) void {
+        const pending = self.pending.items[self.committed];
+        self.committed += 1;
+        if (self.committed == self.pending.items.len) {
+            self.pending.clearRetainingCapacity();
+            self.committed = 0;
+        }
         self.remove(point);
-        if (!self.pending.live) return;
+        if (!pending.live) return;
         const d = &self.docs.items[point];
-        self.pending.gen = d.gen;
-        d.* = self.pending;
-        self.pending = .{};
+        const gen = d.gen;
+        d.* = pending;
+        d.gen = gen;
         for (d.terms) |tc| {
-            self.postings.items[tc.term].appendAssumeCapacity(.{ .point = point, .tf = tc.tf, .gen = d.gen, .len = d.len });
+            self.postings.items[tc.term].commit(.{ .point = point, .tf = tc.tf, .gen = d.gen, .len = d.len });
             self.df.items[tc.term] += 1;
         }
         self.documents += 1;
@@ -205,7 +224,7 @@ pub const TextIndex = struct {
 
     /// `term`'s postings, stale entries included (`current`).
     pub fn postingsOf(self: *const TextIndex, term: u32) []const Posting {
-        return self.postings.items[term].items;
+        return self.postings.items[term].list.items;
     }
 
     /// Whether `p` belongs to its point's live document, not one a rewrite
@@ -287,7 +306,7 @@ pub const TextIndex = struct {
         // postings are a new point. A point is new at most once, and the write
         // lands at most at the postings walked so far, hence the capacity.
         var postings: usize = 0;
-        for (scratch.terms.items) |term| postings += self.postings.items[term].items.len;
+        for (scratch.terms.items) |term| postings += self.postings.items[term].list.items.len;
         try scratch.touched.ensureTotalCapacity(scratch.gpa, @min(postings, self.docs.items.len + 1));
         const may_be_stale = self.stale_postings > 0;
         for (scratch.terms.items) |term| {
@@ -295,7 +314,7 @@ pub const TextIndex = struct {
             // A zero contribution would leave the point looking untouched, and
             // the next term would append it to `touched` a second time.
             if (term_idf == 0) continue;
-            for (self.postings.items[term].items) |p| {
+            for (self.postings.items[term].list.items) |p| {
                 if (may_be_stale) {
                     const d = self.docs.items[p.point];
                     if (!d.live or d.gen != p.gen) continue;
@@ -480,7 +499,7 @@ test "a failed replacement keeps the old document and publishes no postings" {
             fa.fail_index = std.math.maxInt(usize);
             // Counted from the lists, not `stale_postings`, which is under test.
             var postings: usize = 0;
-            for (idx.postings.items) |list| postings += list.items.len;
+            for (idx.postings.items) |term| postings += term.list.items.len;
             try testing.expectEqual(1, postings);
             try testing.expectEqual(1, (try testSearch(&idx, "alpha", null)).len);
             try testing.expectEqual(0, idx.stale_postings);

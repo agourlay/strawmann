@@ -72,6 +72,10 @@ pub const Config = struct {
     /// §6.5 / §12: `hnsw_config { m, ef_construct, full_scan_threshold }`.
     hnsw_m: usize = 16,
     hnsw_ef_construct: usize = 100,
+    /// Create-time collection options, also returned by Collections/Get.
+    metadata: []const u8 = &.{},
+    strict_enabled: ?bool = null,
+    max_query_limit: ?u32 = null,
     /// The dense space's name: empty for the unnamed default, or the one
     /// name of a single-entry `params_map`. Borrowed until `init` copies it.
     dense_name: []const u8 = "",
@@ -168,7 +172,6 @@ pub const Error = error{
     PayloadArenaFull,
     MultivectorTooLarge,
     MultivectorStoreFull,
-    MapFull,
     OutOfMemory,
     /// A payload blob past `payload.max_blob`, or malformed map entries.
     PayloadRejected,
@@ -529,7 +532,10 @@ pub const Collection = struct {
         else
             null;
         errdefer if (multi) |*m| m.deinit();
+        const metadata = try alloc.dupe(u8, config.metadata);
+        errdefer alloc.free(metadata);
         var stored = config;
+        stored.metadata = metadata;
         stored.dense_name = dense_name;
         stored.sparse_name = null;
 
@@ -582,6 +588,7 @@ pub const Collection = struct {
         self.payload.deinit(self.alloc);
         if (self.sparse) |*sp| sp.deinit();
         if (self.multi) |*m| m.deinit();
+        self.alloc.free(self.config.metadata);
         self.alloc.free(self.config.dense_name);
     }
 
@@ -640,6 +647,11 @@ pub const Collection = struct {
         return if (needsRebuild(self)) .yellow else .green;
     }
 
+    pub fn exceedsQueryLimit(self: *const Collection, limit: u64) bool {
+        if (self.config.strict_enabled != true) return false;
+        return limit > (self.config.max_query_limit orelse return false);
+    }
+
     /// Upsert one point.
     ///
     /// `vec` is consumed by value into the arena; the caller may reuse its
@@ -666,54 +678,123 @@ pub const Collection = struct {
 
     /// Replace all components of a point in one writer critical section.
     pub fn put(self: *Collection, id: ExternalId, vector: Vector, sparse: ?sparse_mod.Space.Input, payload: []const u8, map_field: u32) Error!u32 {
-        const dim = self.config.dim;
-        const flat = switch (vector) {
-            .dense => |v| if (v.len == dim) v else return Error.DimensionMismatch,
-            .multi => |v| if (self.multi != null and v.len != 0 and v.len % dim == 0) v else return Error.DimensionMismatch,
-        };
-        if (sparse != null and self.sparse == null) return Error.DimensionMismatch;
-        var i: usize = dim;
-        while (i < flat.len) : (i += dim) _ = dist.norm.preprocessInPlace(self.config.datatype, self.config.metric, flat[i .. i + dim]);
-        _ = payload_mod.framedTotal(payload, map_field) catch return Error.PayloadRejected;
-        std.debug.assert(self.id_space.count() <= self.config.capacity);
+        var one: [1]PreparedPoint = undefined;
+        var batch = self.beginWrite(&one);
+        defer batch.end();
+        const off = try batch.stage(id, vector, sparse, payload, map_field);
+        try batch.commit();
+        return off;
+    }
 
+    pub const PreparedPoint = point_write.Prepared;
+
+    pub fn beginWrite(self: *Collection, storage_buf: []PreparedPoint) WriteBatch {
         self.write_lock.lock();
-        defer self.write_lock.unlock();
-        self.dropScrollOrder();
+        return .{
+            .coll = self,
+            .points = storage_buf,
+            .scratch = std.heap.ArenaAllocator.init(self.alloc),
+            .payload_mark = self.payload.checkpoint(),
+            .multi_mark = if (self.multi) |*m| m.next else 0,
+        };
+    }
 
-        const point = try self.preparePoint(id, flat, sparse);
-        errdefer if (point.pairs) |prepared| self.sparse.?.alloc.free(prepared);
-        const off = point.mutation.offset();
-        // Last fallible component. Leave old postings and vectors intact on failure.
-        self.payload.set(self.alloc, off, payload, map_field) catch |e| return switch (e) {
+    /// The writer owns unpublished tail rows and append-only arena cursors.
+    /// No fallible work remains when the first row is published. Readers
+    /// retain the usual per-point visibility during a successful commit.
+    pub const WriteBatch = struct {
+        coll: *Collection,
+        points: []PreparedPoint,
+        len: usize = 0,
+        scratch: std.heap.ArenaAllocator,
+        destinations: point_write.Destinations = .{},
+        payload_mark: payload_mod.Store.Checkpoint,
+        multi_mark: usize,
+        overwrites: bool = false,
+        committed: bool = false,
+
+        pub fn end(self: *WriteBatch) void {
+            const c = self.coll;
+            defer c.write_lock.unlock();
+            defer self.scratch.deinit();
+            if (self.committed) return;
+            for (self.points[0..self.len]) |pt| if (pt.pairs) |pairs| c.sparse.?.cancel(pairs);
+            c.payload.rewind(c.alloc, self.payload_mark);
+            if (c.multi) |*m| m.next = self.multi_mark;
+        }
+
+        pub fn stage(self: *WriteBatch, id: ExternalId, vector: Vector, sparse: ?sparse_mod.Space.Input, payload: []const u8, map_field: u32) Error!u32 {
+            std.debug.assert(!self.committed and self.len < self.points.len);
+            const c = self.coll;
+            const dim = c.config.dim;
+            const flat = switch (vector) {
+                .dense => |v| if (v.len == dim) v else return Error.DimensionMismatch,
+                .multi => |v| if (c.multi != null and v.len != 0 and v.len % dim == 0) v else return Error.DimensionMismatch,
+            };
+            if (sparse != null and c.sparse == null) return Error.DimensionMismatch;
+            const alloc = self.scratch.allocator();
+            const multiple = self.points.len > 1;
+            const mutation = try self.destinations.reserve(alloc, &c.id_space, id, &c.unlinked, multiple);
+            const off = mutation.offset();
+            const blob = c.payload.stage(c.alloc, payload, map_field) catch |e| return payloadError(e);
+            const vec = flat[0..dim];
+            const preprocessing = dist.norm.preprocessInPlace(c.config.datatype, c.config.metric, vec);
+            var i: usize = dim;
+            while (i < flat.len) : (i += dim) _ = dist.norm.preprocessInPlace(c.config.datatype, c.config.metric, flat[i .. i + dim]);
+            const slot = if (c.multi) |*m| m.prepare(flat) catch |e| return multiError(e) else null;
+            // New rows are outside the published count. Only an overwrite
+            // needs to retain its input across reuse of the decoder scratch.
+            var replacement: []const f32 = &.{};
+            if (mutation == .overwrite) {
+                self.overwrites = true;
+                replacement = if (multiple) try alloc.dupe(f32, vec) else vec;
+            } else c.space.write(off, vec);
+            const pairs = if (sparse) |input| c.sparse.?.prepare(input) catch |e| switch (e) {
+                error.LengthMismatch => return Error.DimensionMismatch,
+                else => |other| return other,
+            } else null;
+            self.points[self.len] = .{
+                .id = id,
+                .mutation = mutation,
+                .vec = replacement,
+                .payload = blob,
+                .preprocessing = preprocessing,
+                .slot = slot,
+                .pairs = pairs,
+            };
+            self.len += 1;
+            return off;
+        }
+
+        pub fn commit(self: *WriteBatch) Error!void {
+            std.debug.assert(!self.committed and self.len == self.points.len);
+            const c = self.coll;
+            // Drain pre-overwrite readers before locking the payload index.
+            // A reader may itself be waiting to acquire its shared side.
+            if (self.overwrites) beginInPlace(c);
+            const indexed = c.payload.fields.items.len != 0;
+            if (indexed) c.payload.index_lock.lock();
+            defer if (indexed) c.payload.index_lock.unlock();
+            if (indexed) for (self.points) |pt| {
+                c.payload.prepareIndexes(c.alloc, pt.mutation.offset(), pt.payload.bytes) catch |e| return payloadError(e);
+            };
+            c.dropScrollOrder();
+            for (self.points) |pt| c.commitPoint(pt);
+            self.committed = true;
+        }
+    };
+
+    fn payloadError(e: anyerror) Error {
+        return switch (e) {
             error.OutOfMemory => Error.OutOfMemory,
             error.PayloadArenaFull => Error.PayloadArenaFull,
             else => Error.PayloadRejected,
         };
-        try self.commitPoint(id, point);
-        return off;
     }
 
-    fn preparePoint(self: *Collection, id: ExternalId, flat: []f32, sparse: ?sparse_mod.Space.Input) Error!point_write.Prepared {
-        const mutation = try point_write.Mutation.reserve(&self.id_space, id, &self.unlinked);
-        const vec = flat[0..self.config.dim];
-        // §8.3 normalises cosine at ingest so the search path is a plain dot
-        // product, but that rule belongs to the *storage type*, not to the
-        // metric alone: a uint8 collection cannot hold normalised components,
-        // since everything in [-1, 1] truncates to 0 or 1. Qdrant's byte
-        // cosine therefore preprocesses with the identity and pays for the
-        // norms per comparison, and this matches it (`dist/datatype.zig`).
-        const preprocessing = dist.norm.preprocessInPlace(self.config.datatype, self.config.metric, vec);
-        const slot = if (self.multi) |*m| m.prepare(flat) catch |e| return multiError(e) else null;
-        const pairs = if (sparse) |input| self.sparse.?.prepare(input) catch |e| switch (e) {
-            error.LengthMismatch => return Error.DimensionMismatch,
-            else => |other| return other,
-        } else null;
-        return .{ .vec = vec, .mutation = mutation, .preprocessing = preprocessing, .slot = slot, .pairs = pairs };
-    }
-
-    fn commitPoint(self: *Collection, id: ExternalId, point: point_write.Prepared) Error!void {
+    fn commitPoint(self: *Collection, point: PreparedPoint) void {
         const off = point.mutation.offset();
+        self.payload.commitReplacement(off, point.payload);
         const vec = point.vec;
         const slot = point.slot;
         switch (point.preprocessing) {
@@ -723,12 +804,8 @@ pub const Collection = struct {
         }
         switch (point.mutation) {
             .insert, .move => {
-                self.space.write(off, vec);
                 if (slot) |prepared| self.multi.?.commit(off, prepared);
-                (if (point.mutation == .move) self.id_space.publishMoved(id, off) else self.id_space.publish(id, off)) catch |e| return switch (e) {
-                    error.MapFull => Error.MapFull,
-                    error.CapacityExceeded => Error.CapacityExceeded,
-                };
+                self.id_space.publish(point.id, off);
                 // `-Dlive-insert`: join the published graph now instead of waiting
                 // in the pending tail for a rebuild of the whole corpus. Off by
                 // default until W11 says what the trade is worth (decisions.md).
@@ -739,7 +816,6 @@ pub const Collection = struct {
                 // now. `beginInPlace` makes that visible to readers and drains the
                 // ones already inside; the version bump either side of the write
                 // is what lets a reader detect that it read across it.
-                beginInPlace(self);
                 const ver = &self.versions.rows[off];
                 const v = ver.load(.monotonic);
                 ver.store(v + 1, .release);
@@ -801,11 +877,7 @@ pub const Collection = struct {
         defer self.write_lock.unlock();
         const off = self.id_space.lookup(id) orelse return false;
         if (self.deleted.isSet(off)) return false;
-        self.payload.merge(self.alloc, off, payload, map_field) catch |e| return switch (e) {
-            error.PayloadArenaFull => Error.PayloadArenaFull,
-            error.OutOfMemory => Error.OutOfMemory,
-            else => Error.PayloadRejected,
-        };
+        self.payload.merge(self.alloc, off, payload, map_field) catch |e| return payloadError(e);
         return true;
     }
 

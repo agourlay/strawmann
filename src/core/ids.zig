@@ -164,7 +164,7 @@ pub const IdMap = struct {
         var i = id.hash() & self.mask;
         while (true) {
             // Acquire, pairing with the writers' release: a slot seen full
-            // has its key written (`put`, `getOrInsert`).
+            // has its key written (`put`).
             const slot = @atomicLoad(u32, &self.slots[i], .acquire);
             if (slot == empty_slot) return null;
             if (self.keys[i].eql(id)) return slot;
@@ -179,42 +179,16 @@ pub const IdMap = struct {
         is_new: bool,
     };
 
-    /// Look up `id`, inserting `next_offset` if absent.
-    ///
-    /// Returns the existing offset when the ID is known, so the caller
-    /// overwrites that slot rather than appending. The caller only advances its
-    /// offset counter when `is_new`.
-    pub fn getOrInsert(self: *IdMap, id: ExternalId, next_offset: u32) error{MapFull}!InsertResult {
-        // One slot always stays empty: `get` terminates on an empty slot and
-        // nothing else, so a table filled to the last slot would loop forever
-        // on an absent key. `capacityFor` keeps the load under 0.7 through
-        // `IdSpace`; this is the guard for a direct caller.
-        if (self.count + 1 >= self.slots.len) return error.MapFull;
-        var i = id.hash() & self.mask;
-        while (true) {
-            const slot = self.slots[i];
-            if (slot == empty_slot) {
-                // The key before the slot, with release, as `put` does: a
-                // lock-free `get` that sees the slot full reads this key.
-                self.keys[i] = id;
-                @atomicStore(u32, &self.slots[i], next_offset, .release);
-                self.count += 1;
-                return .{ .offset = next_offset, .is_new = true };
-            }
-            if (self.keys[i].eql(id)) return .{ .offset = slot, .is_new = false };
-            i = (i + 1) & self.mask;
-        }
-    }
-
     /// `id` now names `offset`: inserted if absent, rebound if present. A
     /// rebind is one aligned store, so a reader sees the old offset or the
     /// new one.
-    pub fn put(self: *IdMap, id: ExternalId, offset: u32) void {
+    pub fn put(self: *IdMap, id: ExternalId, offset: u32) error{MapFull}!void {
         var i = id.hash() & self.mask;
         while (true) {
             const slot = self.slots[i];
             if (slot == empty_slot) {
-                std.debug.assert(self.count + 1 < self.slots.len);
+                // Keep one slot empty so a miss always terminates.
+                if (self.count + 1 >= self.slots.len) return error.MapFull;
                 self.keys[i] = id;
                 @atomicStore(u32, &self.slots[i], offset, .release);
                 self.count += 1;
@@ -275,7 +249,7 @@ pub const IdSpace = struct {
         self.table.deinit(alloc);
     }
 
-    pub const Error = error{ MapFull, CapacityExceeded };
+    pub const Error = error{CapacityExceeded};
 
     /// Resolve an upsert to an internal offset, *without publishing it*.
     ///
@@ -301,30 +275,18 @@ pub const IdSpace = struct {
         return .{ .offset = @intCast(n), .is_new = true };
     }
 
-    /// The next offset, for a known point moving to the tail (a point a
-    /// vacuum left out, upserted again). Published with `publishMoved`.
-    pub fn reserveFresh(self: *IdSpace) Error!u32 {
-        const n = self.next.load(.monotonic);
+    /// The next tail offset after earlier reservations in this batch.
+    pub fn reserveFresh(self: *IdSpace, pending: usize) Error!u32 {
+        const n = self.next.load(.monotonic) + pending;
         if (n >= self.capacity) return Error.CapacityExceeded;
         return @intCast(n);
     }
 
-    /// `publish` for a point that already has an offset: it now names
-    /// `offset`, and its old offset keeps its id in the table, unreachable
-    /// by id.
-    pub fn publishMoved(self: *IdSpace, id: ExternalId, offset: u32) Error!void {
-        self.map.put(id, offset);
-        self.table.set(offset, id);
-        self.next.store(@as(usize, offset) + 1, .release);
-    }
-
-    /// Make a reserved offset visible, after its row has been written.
-    ///
-    /// The release store pairs with the acquire load in `count`, so a reader
-    /// that can see the offset can also see every byte of its vector.
-    pub fn publish(self: *IdSpace, id: ExternalId, offset: u32) Error!void {
-        const r = try self.map.getOrInsert(id, offset);
-        std.debug.assert(r.offset == offset);
+    /// Publish a reserved tail row, inserting the id or rebinding a
+    /// vacuumed row. The map is preallocated beyond the row capacity.
+    pub fn publish(self: *IdSpace, id: ExternalId, offset: u32) void {
+        std.debug.assert(offset == self.count() and offset < self.capacity);
+        self.map.put(id, offset) catch @panic("id map smaller than collection capacity");
         self.table.set(offset, id);
         self.next.store(@as(usize, offset) + 1, .release);
     }
@@ -355,7 +317,7 @@ const testing = std.testing;
 /// contents against its visibility.
 fn upsertBoth(sp: *IdSpace, id: ExternalId) !IdMap.InsertResult {
     const r = try sp.reserve(id);
-    if (r.is_new) try sp.publish(id, r.offset);
+    if (r.is_new) sp.publish(id, r.offset);
     return r;
 }
 
@@ -367,7 +329,7 @@ test "numeric ids map densely and monotonically" {
         const r = try sp.reserve(.{ .num = i * 7 });
         try testing.expect(r.is_new);
         try testing.expectEqual(@as(u32, @intCast(i)), r.offset);
-        try sp.publish(.{ .num = i * 7 }, r.offset);
+        sp.publish(.{ .num = i * 7 }, r.offset);
     }
     try testing.expectEqual(@as(usize, 100), sp.count());
 
@@ -401,8 +363,8 @@ test "the map keeps one slot empty so a miss terminates" {
     var map = try IdMap.init(testing.allocator, 4);
     defer map.deinit(testing.allocator);
     const room = map.slots.len - 1;
-    for (0..room) |i| _ = try map.getOrInsert(.{ .num = i * 7919 }, @intCast(i));
-    try testing.expectError(error.MapFull, map.getOrInsert(.{ .num = 999_999 }, 0));
+    for (0..room) |i| try map.put(.{ .num = i * 7919 }, @intCast(i));
+    try testing.expectError(error.MapFull, map.put(.{ .num = 999_999 }, 0));
     try testing.expectEqual(@as(?u32, null), map.get(.{ .num = 999_999 }));
 }
 
@@ -506,12 +468,7 @@ test "map survives heavy collision pressure" {
             found += 1;
         }
     }
-    var next: u32 = 0;
-    for (keys) |k| {
-        const r = try map.getOrInsert(.{ .num = k }, next);
-        try testing.expect(r.is_new);
-        next += 1;
-    }
+    for (keys, 0..) |k, i| try map.put(.{ .num = k }, @intCast(i));
     for (keys, 0..) |k, i| {
         try testing.expectEqual(@as(?u32, @intCast(i)), map.get(.{ .num = k }));
     }
@@ -530,9 +487,9 @@ test "capacityFor keeps the load factor under 0.7" {
 test "put inserts a new id and rebinds a known one" {
     var map = try IdMap.init(testing.allocator, 16);
     defer map.deinit(testing.allocator);
-    map.put(.{ .num = 7 }, 3);
+    try map.put(.{ .num = 7 }, 3);
     try testing.expectEqual(@as(?u32, 3), map.get(.{ .num = 7 }));
-    map.put(.{ .num = 7 }, 11);
+    try map.put(.{ .num = 7 }, 11);
     try testing.expectEqual(@as(?u32, 11), map.get(.{ .num = 7 }));
     try testing.expectEqual(@as(usize, 1), map.count);
 }

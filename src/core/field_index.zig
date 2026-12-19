@@ -348,6 +348,8 @@ pub const Field = struct {
     /// Postings written, which over-counts overwritten points the same way
     /// the postings do. Reported as `PayloadSchemaInfo.points`.
     points: usize = 0,
+    /// Unpublished postings must not inflate the count returned by Get.
+    pending_points: usize = 0,
     /// The store's capacity, which a dense posting's bitset spans.
     capacity: usize = 0,
 
@@ -459,6 +461,21 @@ pub const Field = struct {
         try self.index.text.prepare(offset, strings.items);
     }
 
+    pub fn cancelPending(self: *Field) void {
+        self.pending_points = 0;
+        if (self.index == .text) self.index.text.cancel();
+    }
+
+    /// The caller holds the index lock until the entire batch is visible.
+    /// Scalar counts can publish together. Text documents commit in order.
+    pub fn commitBlob(self: *Field, offset: u32, has_blob: bool) void {
+        self.points += self.pending_points;
+        self.pending_points = 0;
+        if (self.index == .text) {
+            if (has_blob) self.index.text.commit(offset) else self.index.text.remove(offset);
+        }
+    }
+
     const IndexVisitor = struct {
         f: *Field,
         alloc: std.mem.Allocator,
@@ -491,7 +508,7 @@ pub const Field = struct {
                 const at = parseDatetime(s) orelse return;
                 try di.sorted.add(alloc, microsKey(at), offset);
                 if (at.micros >= 1_000_000) di.leap = true;
-                self.points += 1;
+                self.pending_points += 1;
             },
             else => {},
         }
@@ -512,7 +529,7 @@ pub const Field = struct {
             gop.value_ptr.* = .{};
         }
         try gop.value_ptr.append(alloc, offset, self.capacity);
-        self.points += 1;
+        self.pending_points += 1;
     }
 
     /// An integer value: a posting on an integer field, an `f64` entry on a
@@ -536,7 +553,7 @@ pub const Field = struct {
     fn addFloat(self: *Field, alloc: std.mem.Allocator, offset: u32, v: f64) IndexError!void {
         if (std.math.isNan(v)) return;
         try self.index.float.add(alloc, v, offset);
-        self.points += 1;
+        self.pending_points += 1;
     }
 
     fn addInteger(self: *Field, alloc: std.mem.Allocator, offset: u32, v: i64) !void {
@@ -545,6 +562,6 @@ pub const Field = struct {
         if (!gop.found_existing) gop.value_ptr.* = .{};
         try gop.value_ptr.append(alloc, offset, self.capacity);
         try ii.sorted.add(alloc, @floatFromInt(v), offset);
-        self.points += 1;
+        self.pending_points += 1;
     }
 };

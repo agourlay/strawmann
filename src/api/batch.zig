@@ -21,7 +21,6 @@ const fullScanPreferred = plan_mod.fullScanPreferred;
 const QueryFailure = reply_mod.QueryFailure;
 const err = reply_mod.err;
 const notFound = reply_mod.notFound;
-const ok = reply_mod.ok;
 const decodeErr = reply_mod.decodeErr;
 const workspace_mod = @import("workspace.zig");
 const search_mod = @import("search.zig");
@@ -47,6 +46,7 @@ pub fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, o
     var r = wire.Reader.init(body);
     const qb = msg.QueryBatchPoints.decode(&r) catch |e| return decodeErr(req, e);
 
+    if (reply_mod.queryExpired(req, qb.timeout)) |failure| return failure;
     const held = ctx.engine.acquire(qb.collection_name) orelse return notFound(req);
     const coll = held.coll;
 
@@ -68,7 +68,9 @@ pub fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, o
 
     // Fan out when there is more than one query and room to hold the
     // results; otherwise the plain sequential path below.
-    if (ctx.engine.batch_fanout) {
+    // A fan-out job records a single refusal for the entire batch.
+    // Encode individual errors in order on the sequential path.
+    if (qb.on_error == .fail_batch and ctx.engine.batch_fanout) {
         if (BatchJob.plan(req, qb)) |job| return runBatchJob(ctx, req, job, held);
     }
     defer held.release();
@@ -82,15 +84,49 @@ pub fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, o
             return err(req, .invalid_argument, "limit + offset exceeds this server's maximum of " ++ max_limit_text);
         const results = switch (searchOne(ctx, coll, q, want)) {
             .ok => |hits| hits,
-            .refused => |f| return err(req, f.status, f.message),
+            .refused => |f| {
+                if (qb.on_error == .fail_batch or f.per_query == null) return err(req, f.status, f.message);
+                writeQueryError(&resp, f) catch return err(req, .resource_exhausted, "batch error exceeds response buffer");
+                continue;
+            },
         };
+        if (reply_mod.queryExpired(req, q.timeout)) |failure| return failure;
         if (encodeOne(coll, q, results, orderValuesOf(ctx, q, results), &w, &resp)) |f| return err(req, f.status, f.message);
     }
 
     // `time` is filled in by the I/O thread from the measured elapsed time
     // (§2: "measured honestly at the RPC boundary"), so the handler writes
     // nothing here. See `finishCompletion` in server.zig.
-    return ok(req, out.commit(w.pos));
+    return reply_mod.queryResult(req, out.commit(w.pos), qb.timeout);
+}
+
+/// BatchResult.error = 2, QueryBatchError { code = 1, message = 2, point_id = 3 }.
+fn writeQueryError(resp: *msg.QueryBatchResponseWriter, failure: QueryFailure) wire.Writer.Error!void {
+    const batch = try resp.beginBatch();
+    const w = resp.w;
+    const detail = try w.beginNested(2, 2);
+    switch (failure.per_query.?) {
+        .bad_request => {
+            try w.writeVarintField(1, 3);
+            try w.writeStringField(2, failure.message);
+        },
+        .point_not_found => |external| {
+            var uuid: [36]u8 = undefined;
+            const id = @import("points.zig").toPointId(external, &uuid);
+            var buf: [80]u8 = undefined;
+            const message = switch (id) {
+                .num => |n| std.fmt.bufPrint(&buf, "No point with id {d} found", .{n}),
+                .uuid => |s| std.fmt.bufPrint(&buf, "No point with id {s} found", .{s}),
+            } catch return error.BufferTooSmall;
+            try w.writeVarintField(1, 1);
+            try w.writeStringField(2, message);
+            const pid = try w.beginNested(3, 1);
+            try id.encode(w);
+            try w.endNested(pid);
+        },
+    }
+    try w.endNested(detail);
+    try resp.endBatch(batch);
 }
 
 /// Answer an all-exact, unfiltered `QueryBatch` in one pass of the arena.
@@ -128,6 +164,7 @@ fn runGatheredExact(
         if (q.params.indexed_only or q.with_vectors) return null;
         if (q.using) |name| if (name.len > 0) return null;
         if (q.prefetch_len > 0) return null;
+        if (coll.exceedsQueryLimit(q.limit)) return null;
         const want = pageWant(q.limit, q.offset) orelse return null;
         if (want == 0 or want > Workspace.max_limit) return null;
         const query = q.query orelse return null;
@@ -186,10 +223,11 @@ fn runGatheredExact(
     i = 0;
     it = qb.queryIterator();
     while (it.next() catch |e| return decodeErr(req, e)) |q| {
+        if (reply_mod.queryExpired(req, q.timeout)) |failure| return failure;
         if (encodeOne(coll, q, tops[i].finish(), &.{}, &w, &resp)) |f| return err(req, f.status, f.message);
         i += 1;
     }
-    return ok(req, out.commit(w.pos));
+    return reply_mod.queryResult(req, out.commit(w.pos), qb.timeout);
 }
 
 /// A `QueryBatch` fanned out across the worker pool.
@@ -408,9 +446,10 @@ fn finishBatchJob(req: *const server.Request, job: *BatchJob) void {
             std.debug.assert(i < job.n);
             const slot = job.slots[i];
             const results = job.candidates[slot.off..][0..slot.len];
+            if (reply_mod.queryExpired(&parent, q.timeout)) |failure| break :blk failure;
             if (encodeOne(coll, q, results, &.{}, &w, &resp)) |f| break :blk err(&parent, f.status, f.message);
         }
-        break :blk ok(&parent, rb.commit(w.pos));
+        break :blk reply_mod.queryResult(&parent, rb.commit(w.pos), qb.timeout);
     };
     // The dispatching worker's handle, held for the job's lifetime so the
     // collection could not be dropped under a sub-request. Copied out before

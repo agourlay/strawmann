@@ -43,6 +43,7 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     const held = ctx.engine.acquire(sp.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
+    if (coll.exceedsQueryLimit(sp.limit)) return err(req, .invalid_argument, "limit exceeds strict_mode_config.max_query_limit");
 
     // Everything we do not store is refused rather than ignored. Returning a
     // page with the vectors field simply absent would read as "these points
@@ -90,6 +91,7 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     }
     // `time` is field 3 here, not the 2 every other response in §12 uses, and
     // the worker appends it after the handler returns.
+    if (reply_mod.queryExpired(req, sp.timeout)) |failure| return failure;
     var completion = ok(req, out.commit(w.pos));
     completion.result.success.time_field = 3;
     return completion;
@@ -133,6 +135,7 @@ fn scrollOrdered(ctx: *Context, req: *const server.Request, coll: *core.Collecti
         const blob: []const u8 = if (sp.with_payload) coll.payload.get(row.off) else &.{};
         if (writeRetrievedPoint(req, &w, .{ .id = toPointId(coll.id_space.external(row.off), &uuid_buf), .payload = blob, .order_value = row.value })) |refused| return refused;
     }
+    if (reply_mod.queryExpired(req, sp.timeout)) |failure| return failure;
     var completion = ok(req, out.commit(w.pos));
     completion.result.success.time_field = 3;
     return completion;

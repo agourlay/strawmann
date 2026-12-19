@@ -29,6 +29,12 @@ pub const Modifier = enum(u8) { none = 0, idf = 1 };
 /// One dimension of a sparse vector.
 pub const Pair = struct { dim: u32, value: f32 };
 
+const PostingList = @import("../reserved_list.zig").ReservedList(Posting);
+const Dimension = struct {
+    rows: PostingList = .{},
+    /// Live vectors holding this dimension, for the IDF.
+    df: u32 = 0,
+};
 const Posting = struct { point: u32, gen: u32, value: f32 };
 
 pub const Error = error{ OutOfMemory, DuplicateIndex, LengthMismatch, NonFinite };
@@ -37,9 +43,7 @@ pub const Space = struct {
     alloc: std.mem.Allocator,
     name: []u8,
     modifier: Modifier,
-    postings: std.AutoHashMapUnmanaged(u32, std.ArrayList(Posting)) = .empty,
-    /// Points whose current vector holds each dimension, for the IDF.
-    df: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    dimensions: std.AutoHashMapUnmanaged(u32, Dimension) = .empty,
     /// Each point's current vector, owned, empty when it has none.
     vectors: [][]Pair,
     /// Each point's generation; a posting counts only at its point's current one.
@@ -63,10 +67,9 @@ pub const Space = struct {
     }
 
     pub fn deinit(self: *Space) void {
-        var it = self.postings.valueIterator();
-        while (it.next()) |l| l.deinit(self.alloc);
-        self.postings.deinit(self.alloc);
-        self.df.deinit(self.alloc);
+        var it = self.dimensions.valueIterator();
+        while (it.next()) |d| d.rows.list.deinit(self.alloc);
+        self.dimensions.deinit(self.alloc);
         for (self.vectors) |v| self.alloc.free(v);
         self.alloc.free(self.vectors);
         self.alloc.free(self.gens);
@@ -112,35 +115,50 @@ pub const Space = struct {
         try input.fill(pairs, sorted);
         self.lock.lock();
         defer self.lock.unlock();
-        // Room for every posting first, so a failure leaves the old vector.
-        // The df map needs a slot per new dimension, reserved at once: a
-        // per-pair reserve of one only ever holds one spare slot.
-        try self.df.ensureUnusedCapacity(self.alloc, @intCast(pairs.len));
+        var reserved: usize = 0;
+        errdefer self.releaseReservations(pairs[0..reserved]);
         for (pairs) |p| {
-            const gop = try self.postings.getOrPut(self.alloc, p.dim);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            try gop.value_ptr.ensureUnusedCapacity(self.alloc, 1);
+            const gop = try self.dimensions.getOrPut(self.alloc, p.dim);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            errdefer if (!gop.found_existing) self.dimensions.removeByPtr(gop.key_ptr);
+            try gop.value_ptr.rows.reserve(self.alloc);
+            reserved += 1;
         }
         return pairs;
+    }
+
+    fn releaseReservations(self: *Space, pairs: []const Pair) void {
+        for (pairs) |p| {
+            const rows = &self.dimensions.getPtr(p.dim).?.rows;
+            rows.cancel();
+            if (rows.pending == 0 and rows.list.items.len == 0) {
+                rows.list.deinit(self.alloc);
+                _ = self.dimensions.remove(p.dim);
+            }
+        }
+    }
+
+    pub fn cancel(self: *Space, pairs: []Pair) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.releaseReservations(pairs);
+        self.alloc.free(pairs);
     }
 
     pub fn commit(self: *Space, point: u32, pairs: []Pair) void {
         self.lock.lock();
         defer self.lock.unlock();
         const old = self.vectors[point];
-        for (old) |p| {
-            const c = self.df.getPtr(p.dim).?;
-            c.* -= 1;
-        }
+        for (old) |p| self.dimensions.getPtr(p.dim).?.df -= 1;
         if (old.len > 0) self.holders -= 1;
         self.stale += old.len;
         self.alloc.free(old);
         const gen = self.gens[point] +% 1;
         self.gens[point] = gen;
         for (pairs) |p| {
-            self.postings.getPtr(p.dim).?.appendAssumeCapacity(.{ .point = point, .gen = gen, .value = p.value });
-            const gop = self.df.getOrPutAssumeCapacity(p.dim);
-            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+            const dimension = self.dimensions.getPtr(p.dim).?;
+            dimension.rows.commit(.{ .point = point, .gen = gen, .value = p.value });
+            dimension.df += 1;
         }
         self.vectors[point] = pairs;
         if (pairs.len > 0) self.holders += 1;
@@ -151,7 +169,7 @@ pub const Space = struct {
         self.lock.lock();
         defer self.lock.unlock();
         const old = self.vectors[point];
-        for (old) |p| self.df.getPtr(p.dim).?.* -= 1;
+        for (old) |p| self.dimensions.getPtr(p.dim).?.df -= 1;
         if (old.len > 0) self.holders -= 1;
         self.stale += old.len;
         self.alloc.free(old);
@@ -217,12 +235,12 @@ pub const Space = struct {
         // list and the test before each bit cost 4.6 ns a posting.
         const fresh = self.stale == 0;
         for (indices, values) |d, qv| {
-            const list = self.postings.getPtr(d) orelse continue;
+            const dimension = self.dimensions.getPtr(d) orelse continue;
             const w = switch (self.modifier) {
                 .none => qv,
-                .idf => qv * idf(self.holders, self.df.get(d) orelse 0),
+                .idf => qv * idf(self.holders, dimension.df),
             };
-            for (list.items) |e| {
+            for (dimension.rows.list.items) |e| {
                 if (!fresh and self.gens[e.point] != e.gen) continue;
                 scratch.seen[e.point / 64] |= @as(u64, 1) << @intCast(e.point % 64);
                 scratch.scores[e.point] += w * e.value;
@@ -270,7 +288,7 @@ test "a sparse query scores the dot product over shared dimensions, exactly" {
     for (sc.scores) |x| try testing.expectEqual(@as(f32, 0), x);
 }
 
-test "a first vector with many new dimensions fits the df map" {
+test "a first vector registers the frequency of every dimension" {
     var s = try Space.init(testing.allocator, "sp", .idf, 4);
     defer s.deinit();
     var dims: [64]u32 = undefined;
@@ -280,8 +298,8 @@ test "a first vector with many new dimensions fits the df map" {
         v.* = 1.0;
     }
     try setForTest(&s, 0, &dims, &vals);
-    try testing.expectEqual(@as(u32, 64), s.df.count());
-    for (dims) |d| try testing.expectEqual(@as(u32, 1), s.df.get(d).?);
+    try testing.expectEqual(@as(u32, 64), s.dimensions.count());
+    for (dims) |d| try testing.expectEqual(@as(u32, 1), s.dimensions.get(d).?.df);
 }
 
 test "an overwrite retires the old postings, a clear drops the point" {
@@ -306,7 +324,7 @@ test "an overwrite retires the old postings, a clear drops the point" {
     try s.search(&.{2}, &.{1.0}, null, &sc, &out);
     try testing.expectEqual(@as(usize, 0), out.finish().len);
     try testing.expectEqual(@as(usize, 0), s.holders);
-    try testing.expectEqual(@as(u32, 0), s.df.get(2).?);
+    try testing.expectEqual(@as(u32, 0), s.dimensions.get(2).?.df);
     try testing.expectEqual(@as(usize, 2), s.stale);
     // The scratch is clean for the next query.
     for (sc.scores) |x| try testing.expectEqual(@as(f32, 0), x);
@@ -356,4 +374,30 @@ test "a filter admits, a duplicate index and unequal lengths are refused" {
     const got = out.finish();
     try testing.expectEqual(@as(usize, 1), got.len);
     try testing.expectEqual(@as(u32, 0), got[0].id);
+}
+
+test "aborting sparse reservations drops only unused dimensions, including on allocation failure" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{});
+        var s = try Space.init(fa.allocator(), "s", .idf, 3);
+        defer s.deinit();
+        try setForTest(&s, 0, &.{1}, &.{2});
+        const first = try s.prepare(.{ .indices = &.{ 1, 2 }, .values = &.{ 1, 1 } });
+        fa.fail_index = fa.alloc_index + fail_index;
+        const second = s.prepare(.{ .indices = &.{ 2, 3, 4 }, .values = &.{ 1, 1, 1 } }) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            try testing.expectEqual(2, s.dimensions.count());
+            try testing.expectEqual(1, s.dimensions.get(2).?.rows.pending);
+            s.cancel(first);
+            try testing.expectEqual(1, s.dimensions.count());
+            continue;
+        };
+        s.cancel(first);
+        try testing.expectEqual(1, s.dimensions.get(2).?.rows.pending);
+        s.cancel(second);
+        try testing.expectEqual(1, s.dimensions.count());
+        try testing.expectEqual(1, s.dimensions.get(1).?.df);
+        break;
+    }
 }

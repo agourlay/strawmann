@@ -217,14 +217,31 @@ pub const Store = struct {
     /// collection's write lock. Empty entries clear the payload, which is what
     /// an upsert without one means.
     pub fn set(self: *Store, alloc: std.mem.Allocator, offset: u32, entries: []const u8, map_field: u32) !void {
-        const total = try framedTotal(entries, map_field);
-        // After the refusal above: a refused write rewrites nothing.
-        self.noteRewrite(offset);
-        if (total == 0) {
-            self.forgetPoint(offset);
-            self.publish(offset, 0);
-            return;
+        const mark = self.checkpoint();
+        errdefer self.rewind(alloc, mark);
+        const dst = try self.stage(alloc, entries, map_field);
+        try self.commitBlob(alloc, offset, dst);
+    }
+
+    /// Only the writer can reach bytes beyond this cursor until publication.
+    pub const Checkpoint = struct { chunks: usize, used: usize };
+
+    pub fn checkpoint(self: *const Store) Checkpoint {
+        return .{ .chunks = self.chunk_count, .used = self.used };
+    }
+
+    pub fn rewind(self: *Store, alloc: std.mem.Allocator, mark: Checkpoint) void {
+        for (self.chunks[mark.chunks..self.chunk_count]) |*chunk| {
+            const base = chunk.swap(null, .monotonic).?;
+            alloc.free(base[0..chunk_size]);
         }
+        self.chunk_count = mark.chunks;
+        self.used = mark.used;
+    }
+
+    pub fn stage(self: *Store, alloc: std.mem.Allocator, entries: []const u8, map_field: u32) !Reserved {
+        const total = try framedTotal(entries, map_field);
+        if (total == 0) return .{};
         const dst = try self.reserve(alloc, total);
         var pos: usize = 0;
         var it = WireEntries.init(entries, map_field);
@@ -234,7 +251,7 @@ pub const Store = struct {
             pos += e.len;
         }
         std.debug.assert(pos == total);
-        try self.commitBlob(alloc, offset, dst);
+        return dst;
     }
 
     /// `SetPayload`: merge the entries in `entries` over the existing payload,
@@ -265,26 +282,22 @@ pub const Store = struct {
     /// Replace `offset`'s payload with an already framed blob.
     pub fn setFramed(self: *Store, alloc: std.mem.Allocator, offset: u32, framed: []const u8) !void {
         if (framed.len > max_blob) return error.PayloadTooLarge;
-        self.noteRewrite(offset);
-        if (framed.len == 0) {
-            self.forgetPoint(offset);
-            self.publish(offset, 0);
-            return;
-        }
-        const dst = try self.reserve(alloc, framed.len);
+        const mark = self.checkpoint();
+        errdefer self.rewind(alloc, mark);
+        const dst = if (framed.len == 0) Reserved{} else try self.reserve(alloc, framed.len);
         @memcpy(dst.bytes, framed);
         try self.commitBlob(alloc, offset, dst);
     }
 
-    /// The writer owns this reservation until publication. A failed index
-    /// update leaves the bytes available for the next write.
     fn commitBlob(self: *Store, alloc: std.mem.Allocator, offset: u32, dst: Reserved) !void {
-        try self.indexBlob(alloc, offset, dst.bytes);
-        self.used += dst.bytes.len;
-        self.publish(offset, (dst.offset << len_bits) | @as(u64, dst.bytes.len));
+        const indexed = self.fields.items.len != 0;
+        if (indexed) self.index_lock.lock();
+        defer if (indexed) self.index_lock.unlock();
+        if (indexed) try self.prepareIndexes(alloc, offset, dst.bytes);
+        self.commitReplacement(offset, dst);
     }
 
-    const Reserved = struct { bytes: []u8, offset: u64 };
+    pub const Reserved = struct { bytes: []u8 = &.{}, offset: u64 = 0 };
 
     fn reserve(self: *Store, alloc: std.mem.Allocator, n: usize) !Reserved {
         std.debug.assert(n <= chunk_size);
@@ -297,6 +310,7 @@ pub const Store = struct {
         }
         const chunk = self.chunks[self.chunk_count - 1].load(.monotonic).?;
         const start = self.used;
+        self.used += n;
         return .{
             .bytes = chunk[start..][0..n],
             .offset = @as(u64, (self.chunk_count - 1)) * chunk_size + start,
@@ -305,9 +319,7 @@ pub const Store = struct {
 
     /// A write to `offset` that replaces a published blob leaves the old
     /// value's postings behind (the module doc), so the postings stop being
-    /// exact. Called before the new postings go in: a `select` between the
-    /// index insert and the publish would otherwise trust a posting for a
-    /// value the published blob does not yet hold.
+    /// exact. The index lock excludes readers until publication.
     fn noteRewrite(self: *Store, offset: u32) void {
         if (self.slots[offset].load(.monotonic) != 0) self.exact_postings.store(false, .release);
     }
@@ -325,23 +337,21 @@ pub const Store = struct {
         if (!had and slot != 0) self.with_payload += 1;
     }
 
-    /// Add a blob's values to every indexed field. Under the exclusive lock
-    /// for the whole blob: `fields.items` is read here and appended to by
-    /// `createIndex`, and the postings behind it are rehashed as they grow.
-    pub fn indexBlob(self: *Store, alloc: std.mem.Allocator, offset: u32, blob: []const u8) !void {
-        if (self.fields.items.len == 0) return;
-        self.index_lock.lock();
-        defer self.index_lock.unlock();
-        // A failure part-way leaves postings for a blob that is never
-        // published, and a later write to the offset will not remove them.
+    /// Hold index_lock exclusively from the first preparation through
+    /// the last commit. Scalar postings are hints. If preparation fails
+    /// they must be checked against the unchanged blobs. Text statistics
+    /// are exact, so cancel every pending document across all fields.
+    pub fn prepareIndexes(self: *Store, alloc: std.mem.Allocator, offset: u32, blob: []const u8) !void {
+        if (blob.len == 0) return;
         errdefer self.exact_postings.store(false, .release);
-        errdefer for (self.fields.items) |*f| {
-            if (f.index == .text) f.index.text.cancel();
-        };
+        errdefer for (self.fields.items) |*f| f.cancelPending();
         for (self.fields.items) |*f| try f.prepareBlob(alloc, offset, blob);
-        for (self.fields.items) |*f| {
-            if (f.index == .text) f.index.text.commit(offset);
-        }
+    }
+
+    pub fn commitReplacement(self: *Store, offset: u32, dst: Reserved) void {
+        self.noteRewrite(offset);
+        for (self.fields.items) |*f| f.commitBlob(offset, dst.bytes.len != 0);
+        self.publish(offset, (dst.offset << len_bits) | @as(u64, dst.bytes.len));
     }
 
     /// Drop `offset`'s documents from every text index: its payload was
@@ -396,7 +406,7 @@ pub const Store = struct {
             const blob = self.get(off);
             if (blob.len == 0) continue;
             try f.prepareBlob(alloc, off, blob);
-            if (f.index == .text) f.index.text.commit(off);
+            f.commitBlob(off, true);
         }
         self.index_lock.lock();
         defer self.index_lock.unlock();

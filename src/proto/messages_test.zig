@@ -1354,3 +1354,47 @@ test "fragmented packed vectors preserve wire order and check both destinations"
         try testing.expectEqualSlices(f32, &.{ 1, 2 }, &vals);
     }
 }
+
+fn decodeOptions(comptime T: type, bytes: []const u8) DecodeError!T {
+    var r = Reader.init(bytes);
+    return T.decode(&r);
+}
+
+test "query options distinguish absent, disabled, invalid and unsupported" {
+    try testing.expect((try decodeOptions(SearchParams, &.{})).hnsw_ef == null);
+    try testing.expectError(DecodeError.InvalidArgument, decodeOptions(SearchParams, &.{ 8, 0 }));
+    try testing.expectError(DecodeError.InvalidArgument, decodeOptions(QueryPoints, &.{ 0x78, 0 }));
+    try testing.expectError(DecodeError.Unimplemented, decodeOptions(QueryPoints, &.{ 0x72, 0 }));
+    _ = try decodeOptions(QueryPoints, &.{ 0x82, 1, 2, 8, 0 });
+    try testing.expectError(DecodeError.Unimplemented, decodeOptions(QueryPoints, &.{ 0x82, 1, 2, 8, 1 }));
+    try testing.expectEqual(.fail_batch, (try decodeOptions(QueryBatchPoints, &.{ 0x28, 0 })).on_error);
+    try testing.expectEqual(.fail_query, (try decodeOptions(QueryBatchPoints, &.{ 0x28, 1 })).on_error);
+    try testing.expectError(DecodeError.InvalidArgument, decodeOptions(QueryBatchPoints, &.{ 0x28, 9 }));
+}
+
+test "collection options reject zero factors and unsupported strict constraints" {
+    for ([_]u8{ 7, 11, 12 }) |field| {
+        var r = Reader.init(&.{ field << 3, 0 });
+        try testing.expectError(DecodeError.InvalidArgument, messages.CreateCollection.decode(&r));
+    }
+    var r = Reader.init(&.{ 0x8a, 1, 2, 0x18, 5 });
+    try testing.expectError(DecodeError.Unimplemented, messages.CreateCollection.decode(&r));
+}
+
+test "query timeouts, read consistency and ACORN bounds" {
+    try testing.expectError(DecodeError.InvalidArgument, decodeOptions(QueryBatchPoints, &.{ 0x20, 0 }));
+    try testing.expectError(DecodeError.InvalidArgument, decodeOptions(messages.QueryPointGroups, &.{ 0x80, 1, 0 }));
+    try testing.expectEqual(7, (try decodeOptions(QueryPoints, &.{ 0x78, 7 })).timeout.?);
+    try testing.expectError(DecodeError.Unimplemented, decodeOptions(QueryPoints, &.{ 0x62, 2, 0x10, 2 }));
+    try testing.expectEqual(0.4, (try decodeOptions(SearchParams, &.{ 0x2a, 2, 8, 1 })).acorn_max_selectivity.?);
+    try testing.expectEqual(0, (try decodeOptions(SearchParams, &.{ 0x2a, 2, 8, 0 })).acorn_max_selectivity.?);
+    try testing.expectError(DecodeError.Unimplemented, decodeOptions(SearchParams, &.{ 0x32, 2, 10, 0 }));
+    try testing.expectError(DecodeError.Unimplemented, decodeOptions(SearchParams, &.{ 0x38, 1 }));
+}
+
+test "wire map validation checks nested values before storage" {
+    try messages.validateEntry("\x0a\x01k\x12\x05\x22\x03abc");
+    try testing.expectError(error.InvalidWireType, messages.validateEntry("\x12\x06\x3a\x04\x0a\x02\x1a\x00"));
+    try testing.expectError(error.InvalidArgument, messages.validateEntry("\x12\x03\x22\x01\xff"));
+    try testing.expectError(error.InvalidArgument, messages.validateEntry("\x0a\x01\xff"));
+}

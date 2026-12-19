@@ -99,16 +99,51 @@ pub const RepeatedField = vector_mod.RepeatedField;
 // Upsert
 // =========================================================================
 
+/// Entries are echoed verbatim. Validate even unindexed values before
+/// storing them so one malformed entry cannot break every future read.
+pub fn validateEntry(entry: []const u8) DecodeError!void {
+    try validateEntryAt(entry, 0);
+}
+
+fn validateEntryAt(entry: []const u8, depth: usize) DecodeError!void {
+    var r = Reader.init(entry);
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        switch (t.field) {
+            value_mod.entry_key, value_mod.entry_value => {
+                if (t.wire_type != .length_delimited) return error.InvalidWireType;
+                const bytes = try r.bytes();
+                if (t.field == value_mod.entry_key) {
+                    if (!std.unicode.utf8ValidateSlice(bytes)) return invalidArgument("map key is not valid UTF-8");
+                } else try validateValue(bytes, depth);
+            },
+            else => try r.skip(t.wire_type),
+        }
+    }
+}
+
+fn validateValue(bytes: []const u8, depth: usize) DecodeError!void {
+    if (depth > wire.max_depth) return error.TooDeep;
+    switch (try value_mod.decode(bytes)) {
+        .string => |s| if (!std.unicode.utf8ValidateSlice(s)) return invalidArgument("string value is not valid UTF-8"),
+        .list => |list| {
+            var elems = value_mod.Elems.init(list);
+            while (try elems.next()) |elem| try validateValue(elem, depth + 1);
+        },
+        .@"struct" => |obj| {
+            var entries = value_mod.Elems.init(obj);
+            while (try entries.next()) |entry| try validateEntryAt(entry, depth + 1);
+        },
+        else => {},
+    }
+}
+
 /// `PointStruct { PointId id = 1; map<string, Value> payload = 3; Vectors vectors = 4; }`
 pub const PointStruct = struct {
     id: PointId,
     vectors: Vectors,
-    /// Borrowed, undecoded: the bytes of the message from the first `payload`
-    /// map entry to the end of the last, tags included, so
-    /// `payload.WireEntries` can walk them. The store keeps entries as they
-    /// arrived (§3: an opaque blob), so nothing here decodes a `Value`. It
-    /// used to be `r.bytes()` of *one* entry, which for a two-key payload was
-    /// the second key only.
+    /// Borrow the span from the first validated payload entry through
+    /// the last, tags included, for `payload.WireEntries`.
     payload_raw: ?[]const u8 = null,
 
     /// `map<string, Value> payload = 3`.
@@ -129,7 +164,8 @@ pub const PointStruct = struct {
                     id = try PointId.decode(&sub);
                 },
                 payload_field => {
-                    _ = try r.bytes();
+                    if (t.wire_type != .length_delimited) return error.InvalidWireType;
+                    try validateEntry(try r.bytes());
                     if (payload_start == null) payload_start = before;
                     payload_end = r.pos;
                 },
@@ -181,6 +217,7 @@ pub const ScrollPoints = struct {
     with_vectors: bool = false,
     order_by: ?OrderBy = null,
     has_shard_key: bool = false,
+    timeout: ?u64 = null,
 
     pub fn decode(r: *Reader) DecodeError!ScrollPoints {
         var out: ScrollPoints = .{};
@@ -215,7 +252,11 @@ pub const ScrollPoints = struct {
                     var sub = try r.nested();
                     out.order_by = try OrderBy.decode(&sub);
                 },
-                // 8 read_consistency, 11 timeout: accepted and ignored.
+                8 => try queries_mod.readConsistency(r),
+                11 => {
+                    const seconds = try r.varint();
+                    if (seconds != 0) out.timeout = seconds;
+                },
                 else => try r.skip(t.wire_type),
             }
         }
@@ -290,12 +331,10 @@ pub fn payloadEncodedBound(blob: []const u8) usize {
 ///                 repeated PointStruct points = 3; WriteOrdering ordering = 4;
 ///                 ShardKeySelector shard_key_selector = 5; }`
 ///
-/// Points are **not** decoded eagerly into a list. `points_raw` is the
-/// remaining frame bytes and the handler iterates them, decoding each point
-/// straight into the arena, §6.2: "Upsert decode writes **directly into final
-/// storage**, the point's vector lands in `vectors.bin`'s mapped arena, not in
-/// an intermediate `Vec<f32>`."
+/// Count point envelopes here to size the batch. The handler decodes
+/// each point once and stages new vectors in unpublished arena rows.
 pub const UpsertPoints = struct {
+    point_count: usize = 0,
     collection_name: []const u8 = &.{},
     /// §2: "**`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour
     /// it as 'visible to subsequent reads', not as 'fsynced'."
@@ -310,7 +349,13 @@ pub const UpsertPoints = struct {
             switch (t.field) {
                 1 => out.collection_name = try r.bytes(),
                 2 => out.wait = try r.boolean(),
-                3 => try r.skip(t.wire_type), // iterated separately
+                3 => {
+                    if (t.wire_type != .length_delimited) return DecodeError.InvalidArgument;
+                    // At minimum an id and a vector envelope. Reject short
+                    // entries before allocating the staging array.
+                    if ((try r.bytes()).len < 4) return DecodeError.InvalidArgument;
+                    out.point_count += 1;
+                },
                 4 => try r.skip(t.wire_type), // WriteOrdering: accepted, ignored
                 // Fields that change what an upsert *does*, refused by name
                 // rather than skipped: `update_mode: update_only` answered
@@ -582,7 +627,8 @@ pub const SetPayloadPoints = struct {
                 1 => out.collection_name = try r.bytes(),
                 2 => out.wait = try r.boolean(),
                 payload_field => {
-                    _ = try r.bytes();
+                    if (t.wire_type != .length_delimited) return error.InvalidWireType;
+                    try validateEntry(try r.bytes());
                     if (payload_start == null) payload_start = before;
                     payload_end = r.pos;
                 },

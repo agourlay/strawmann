@@ -17,7 +17,6 @@ const Context = engine_mod.Context;
 const QueryFailure = reply_mod.QueryFailure;
 const err = reply_mod.err;
 const notFound = reply_mod.notFound;
-const ok = reply_mod.ok;
 const decodeErr = reply_mod.decodeErr;
 const decodeFailure = reply_mod.decodeFailure;
 const predicate_mod = @import("predicate.zig");
@@ -43,6 +42,7 @@ const toPointId = points_mod.toPointId;
 pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     var r = wire.Reader.init(body);
     const q = msg.QueryPoints.decode(&r) catch |e| return decodeErr(req, e);
+    if (reply_mod.queryExpired(req, q.timeout)) |failure| return failure;
     const held = ctx.engine.acquire(q.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
@@ -57,7 +57,7 @@ pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, 
     var w = wire.Writer.init(out.available());
     var resp = msg.QueryBatchResponseWriter{ .w = &w, .flat = true };
     if (encodeOne(coll, q, results, orderValuesOf(ctx, q, results), &w, &resp)) |f| return err(req, f.status, f.message);
-    return ok(req, out.commit(w.pos));
+    return reply_mod.queryResult(req, out.commit(w.pos), q.timeout);
 }
 
 /// `QueryGroups`: the query run in rounds by `core.groups.Run`, as Qdrant's
@@ -110,6 +110,7 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
     ws.group_run = &run;
     defer ws.group_run = null;
     while (run.next() catch return err(req, .internal, "group allocation failed")) {
+        if (reply_mod.queryExpired(req, qg.query.timeout)) |failure| return failure;
         const results = switch (searchOne(ctx, coll, q, per_round)) {
             .ok => |hits| hits,
             .refused => |f| return err(req, f.status, f.message),
@@ -142,7 +143,7 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
         return err(req, .resource_exhausted, "QueryGroups response would exceed the response buffer; lower limit or group_size, or omit payloads");
     encodeGroups(coll, q, &run, with_payload, &w) catch
         return err(req, .internal, "response buffer overflow");
-    return ok(req, out.commit(w.pos));
+    return reply_mod.queryResult(req, out.commit(w.pos), qg.query.timeout);
 }
 
 fn encodeGroups(coll: *core.Collection, q: msg.QueryPoints, run: *const core.groups.Run, with_payload: bool, w: *wire.Writer) wire.Writer.Error!void {
@@ -192,6 +193,9 @@ fn encodeGroups(coll: *core.Collection, q: msg.QueryPoints, run: *const core.gro
 ///
 /// Aligned because the graph walk is inlined here: see `dot_f32.Dot.call`.
 pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) align(64) Searched {
+    if (coll.exceedsQueryLimit(q.limit)) return refuse(.invalid_argument, "limit exceeds strict_mode_config.max_query_limit");
+    if (q.score_threshold != null and q.query != null and q.query.? == .order_by)
+        return refuse(.invalid_argument, "score_threshold cannot be used with order_by");
     // An *empty* `Filter{}` is a filter with no conditions, which Qdrant
     // answers as no filter at all (`QueryPoints.filter`); a condition this
     // engine cannot evaluate is refused by name at decode.
@@ -218,6 +222,10 @@ pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want
     return dense_search.run(ctx, coll, q, nearest, filter_opt, want);
 }
 
+fn textRequestError(message: []const u8) Searched {
+    return .{ .refused = .{ .status = .invalid_argument, .message = message, .per_query = .bad_request } };
+}
+
 /// Qdrant dev's `text` query: BM25 over the text index of the payload field
 /// `using` names (decisions.md, 2026-10-07). The checks are Qdrant's
 /// (`collection_query.rs`, `check_text_query`), in its order and with its
@@ -231,7 +239,7 @@ fn textSearchOne(
     want: usize,
 ) Searched {
     const field = q.using orelse "";
-    if (field.len == 0) return refuse(.invalid_argument, "A text query needs `using` to name the payload field to search");
+    if (field.len == 0) return textRequestError("A text query needs `using` to name the payload field to search");
     const k1 = tq.k orelse text_mod.index.default_k1;
     const b = tq.b orelse text_mod.index.default_b;
     if (!std.math.isFinite(k1) or k1 < 0) return refuse(.invalid_argument, "`k` must be non-negative");
@@ -246,7 +254,7 @@ fn textSearchOne(
         return refuse(.internal, "workspace allocation failed");
     var top = index.TopK.init(ctx.workspace.results, want);
     coll.textSearch(scratch, field, tq.query, k1, b, pred, &top) catch |e| return switch (e) {
-        error.NoTextIndex => refuse(.invalid_argument, "A text query needs a scoring text index on the field `using` names, which has none"),
+        error.NoTextIndex => textRequestError("A text query needs a scoring text index on the field `using` names, which has none"),
         error.InvalidUtf8 => refuse(.invalid_argument, "text query is not valid UTF-8"),
         error.OutOfMemory => refuse(.resource_exhausted, "out of memory scoring a text query"),
     };
@@ -295,7 +303,7 @@ threadlocal var weights_detail: [96]u8 = undefined;
 /// One level of prefetch; the query's filter applies to every stage, as
 /// Qdrant merges it into them.
 fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) Searched {
-    const query = q.query orelse return refuse(.unimplemented, "prefetch stages without a query (ordering by id)");
+    const query = q.query orelse return refuse(.invalid_argument, "a query is needed to merge prefetch stages");
     const fusion = switch (query) {
         .fusion => |f| f,
         .formula => |bytes| return formulaSearchOne(ctx, coll, q, bytes, want),
@@ -386,7 +394,7 @@ fn runStage(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, i: usize)
     if (stage.score_threshold != null) return .{ .refused = .{ .status = .unimplemented, .message = "a prefetch stage's score_threshold" } };
     if (stage.filter_raw != null and q.filter_raw != null) return .{ .refused = .{ .status = .unimplemented, .message = "a filter on both a prefetch stage and its query" } };
     if (stage.filter_raw == null) stage.filter_raw = q.filter_raw;
-    const stage_want = std.math.cast(usize, stage.limit) orelse Workspace.max_limit + 1;
+    const stage_want = std.math.cast(usize, stage.limit *| q.prefetch_limit_scale) orelse Workspace.max_limit + 1;
     if (stage_want > Workspace.max_limit) return .{ .refused = .{ .status = .invalid_argument, .message = "prefetch limit past the page bound" } };
     return switch (searchOne(ctx, coll, stage, stage_want)) {
         .ok => |h| .{ .ok = .{ .stage = stage, .hits = h } },
@@ -529,7 +537,6 @@ fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: ms
     if (cands_want > Workspace.max_limit) return refuse(.invalid_argument, "MMR candidates_limit past the page bound");
     var stage = q;
     stage.query = .{ .nearest = m.nearest };
-    stage.limit = cands_want;
     stage.offset = 0;
     const hits = switch (searchOne(ctx, coll, stage, cands_want)) {
         .ok => |h| h,

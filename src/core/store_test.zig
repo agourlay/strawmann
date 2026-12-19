@@ -356,7 +356,7 @@ test "a dense posting answers as its list does, and only for published points" {
     var framed: [64]u8 = undefined;
     const n = writeVarint(&framed, blob.len);
     @memcpy(framed[n..][0..blob.len], blob);
-    try store.indexBlob(testing.allocator, 300, framed[0 .. n + blob.len]);
+    try store.prepareIndexes(testing.allocator, 300, framed[0 .. n + blob.len]);
     try testing.expectEqual(@as(usize, 200), store.select(&keywordFilter("a", "dense"), &bits, 301).?.count);
     // A bound below the points cuts the answer at the bound.
     try testing.expectEqual(@as(usize, 70), store.select(&keywordFilter("a", "dense"), &bits, 70).?.count);

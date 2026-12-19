@@ -25,13 +25,8 @@ const testing = std.testing;
 // qdrant.Points/Upsert
 // =========================================================================
 
-/// §6.2: "Upsert decode writes **directly into final storage**, the point's
-/// vector lands in `vectors.bin`'s mapped arena, not in an intermediate
-/// `Vec<f32>`."
-///
-/// The one unavoidable copy is the memcpy out of the network frame into the
-/// arena row, which `DenseVector.copyInto` performs. There is no intermediate
-/// list of points and no per-point allocation.
+/// One batch owns the collection writer lock until it commits or aborts.
+/// New dense rows go straight into the unpublished tail (§6.2).
 pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     var r = wire.Reader.init(body);
     const up = msg.UpsertPoints.decode(&r) catch |e| return decodeErr(req, e);
@@ -40,105 +35,90 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     defer held.release();
     const coll = held.coll;
 
-    var it = up.pointIterator();
-    var written: usize = 0;
-    // Every exit from the loop below must invalidate, not just the successful
-    // one. A batch that fails partway, a dimension mismatch, a bad id, or
-    // hitting the preallocated capacity, has already written points, and
-    // returning without invalidating leaves the collection `.ready` with
-    // `graph_count < count()`. `status()` then reports Yellow forever *and*
-    // `ensureIndexBuilding` can never win its compare-exchange, so no rebuild
-    // ever runs and the ingested points are permanently unsearchable.
-    defer if (written > 0) {
-        core.collection.invalidateIndex(coll);
-        // Only from `.ready`: `ensureIndexBuilding` would start builds during
-        // bulk ingest. Before this the drainer started only from a read, so a
-        // write-only stretch left its tail for the next rebuild (findings 8:
-        // 179,100 points on sift1m 0930 once W11's search had stopped).
-        if (coll.index_state.load(.acquire) == .ready) ctx.engine.ensureTailDraining(coll);
-    };
+    if (up.point_count == 0) return err(req, .invalid_argument, "Empty update request");
+    var one: [1]core.Collection.PreparedPoint = undefined;
+    const points = if (up.point_count == 1) &one else ctx.engine.alloc.alloc(core.Collection.PreparedPoint, up.point_count) catch
+        return err(req, .resource_exhausted, "out of memory preparing upsert");
+    defer if (up.point_count > 1) ctx.engine.alloc.free(points);
 
-    while (it.next() catch |e| return decodeErr(req, e)) |pt| {
-        // The dense vector, unnamed or under the dense space's name, and the
-        // sparse one under the sparse space's (`core/sparse.zig`).
-        var primary: ?msg.Vector = null;
-        var sparse_opt: ?msg.SparseVector = null;
-        switch (pt.vectors) {
-            .single => |v| switch (v) {
-                .dense, .multi => primary = v,
-                .sparse => return err(req, .invalid_argument, "a sparse vector must be sent under its name"),
-            },
-            .named => |bytes| {
-                var nit = msg.NamedVectorIterator.init(bytes);
-                while (nit.next() catch |e| return decodeErr(req, e)) |e| {
-                    if (coll.sparse) |*sp| if (std.mem.eql(u8, e.name, sp.name)) {
-                        if (e.vector != .sparse) return err(req, .invalid_argument, "a dense vector under the sparse vector's name");
-                        sparse_opt = e.vector.sparse;
-                        continue;
-                    };
-                    if (!std.mem.eql(u8, e.name, coll.config.dense_name)) {
-                        return err(req, .invalid_argument, "Wrong input: Not existing vector name");
+    {
+        var batch = coll.beginWrite(points);
+        defer batch.end();
+        var it = up.pointIterator();
+        while (it.next() catch |e| return decodeErr(req, e)) |pt| {
+            // The dense vector, unnamed or under the dense space's name, and the
+            // sparse one under the sparse space's (`core/sparse.zig`).
+            var primary: ?msg.Vector = null;
+            var sparse_opt: ?msg.SparseVector = null;
+            switch (pt.vectors) {
+                .single => |v| switch (v) {
+                    .dense, .multi => primary = v,
+                    .sparse => return err(req, .invalid_argument, "a sparse vector must be sent under its name"),
+                },
+                .named => |bytes| {
+                    var nit = msg.NamedVectorIterator.init(bytes);
+                    while (nit.next() catch |e| return decodeErr(req, e)) |e| {
+                        if (coll.sparse) |*sp| if (std.mem.eql(u8, e.name, sp.name)) {
+                            if (e.vector != .sparse) return err(req, .invalid_argument, "a dense vector under the sparse vector's name");
+                            sparse_opt = e.vector.sparse;
+                            continue;
+                        };
+                        if (!std.mem.eql(u8, e.name, coll.config.dense_name)) {
+                            return err(req, .invalid_argument, "Wrong input: Not existing vector name");
+                        }
+                        switch (e.vector) {
+                            .dense, .multi => primary = e.vector,
+                            .sparse => return err(req, .invalid_argument, "a sparse vector under the dense vector's name"),
+                        }
                     }
-                    switch (e.vector) {
-                        .dense, .multi => primary = e.vector,
-                        .sparse => return err(req, .invalid_argument, "a sparse vector under the dense vector's name"),
-                    }
-                }
-            },
-            .none => return err(req, .invalid_argument, "point has no vector"),
-        }
-        // Every point needs an arena row. A multivector's first row
-        // already lives in mutable scratch, just like a decoded dense row.
-        const input = primary orelse return err(req, .unimplemented, "a point without the collection's dense vector");
-        const vector: core.Collection.Vector = switch (input) {
-            .multi => |mv| blk: {
-                if (coll.multi == null) return err(req, .invalid_argument, "Wrong input: a multivector sent to a vector that is not one");
-                const buf = ctx.workspace.ensureMulti(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
-                const n = mv.copyInto(buf, coll.config.dim) catch |e| return decodeErr(req, e);
-                break :blk .{ .multi = buf[0..n] };
-            },
-            .dense => |dense| blk: {
-                if (dense.dim() != coll.config.dim) return err(req, .invalid_argument, "vector dimension does not match collection");
-                const scratch = ctx.workspace.query[0..coll.config.dim];
-                _ = dense.copyInto(scratch) catch return err(req, .invalid_argument, "vector too large");
-                break :blk .{ .dense = scratch };
-            },
-            .sparse => unreachable,
-        };
-        const components = switch (vector) {
-            inline else => |v| v,
-        };
-        if (!allFinite(components)) return err(req, .invalid_argument, "vector contains a NaN or infinite component");
-        var sparse_n: usize = 0;
-        if (sparse_opt) |sv| {
-            ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
-            sparse_n = sv.read(ctx.workspace.sparse_indices, ctx.workspace.sparse_values) catch |e| return decodeErr(req, e);
-        }
-        const external = toExternalId(pt.id) orelse
-            return err(req, .invalid_argument, "malformed point id");
+                },
+                .none => return err(req, .invalid_argument, "point has no vector"),
+            }
+            // Every point needs an arena row. A multivector's first row
+            // already lives in mutable scratch, just like a decoded dense row.
+            const input = primary orelse return err(req, .unimplemented, "a point without the collection's dense vector");
+            const vector: core.Collection.Vector = switch (input) {
+                .multi => |mv| blk: {
+                    if (coll.multi == null) return err(req, .invalid_argument, "Wrong input: a multivector sent to a vector that is not one");
+                    const buf = ctx.workspace.ensureMulti(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
+                    const n = mv.copyInto(buf, coll.config.dim) catch |e| return decodeErr(req, e);
+                    break :blk .{ .multi = buf[0..n] };
+                },
+                .dense => |dense| blk: {
+                    if (dense.dim() != coll.config.dim) return err(req, .invalid_argument, "vector dimension does not match collection");
+                    const scratch = ctx.workspace.query[0..coll.config.dim];
+                    _ = dense.copyInto(scratch) catch return err(req, .invalid_argument, "vector too large");
+                    break :blk .{ .dense = scratch };
+                },
+                .sparse => unreachable,
+            };
+            const components = switch (vector) {
+                inline else => |v| v,
+            };
+            if (!allFinite(components)) return err(req, .invalid_argument, "vector contains a NaN or infinite component");
+            var sparse_n: usize = 0;
+            if (sparse_opt) |sv| {
+                ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
+                sparse_n = sv.read(ctx.workspace.sparse_indices, ctx.workspace.sparse_values) catch |e| return decodeErr(req, e);
+            }
+            const external = toExternalId(pt.id) orelse
+                return err(req, .invalid_argument, "malformed point id");
 
-        // The payload goes in with the vector (§3: a blob per point), as the
-        // wire bytes of its map entries; an upsert without one clears what
-        // the point had, which is what Qdrant's does.
-        const payload_bytes = pt.payload_raw orelse &.{};
-        const sparse: ?core.sparse.Space.Input = if (sparse_opt != null) .{
-            .indices = ctx.workspace.sparse_indices[0..sparse_n],
-            .values = ctx.workspace.sparse_values[0..sparse_n],
-        } else null;
-        _ = coll.put(external, vector, sparse, payload_bytes, msg.PointStruct.payload_field) catch |e| return switch (e) {
-            error.MultivectorTooLarge => err(req, .invalid_argument, "too many sub-vectors for one point"),
-            error.MultivectorStoreFull => err(req, .resource_exhausted, "multivector storage is full"),
-            error.DuplicateIndex => err(req, .invalid_argument, "sparse vector has a duplicate index"),
-            error.NonFinite => err(req, .invalid_argument, "sparse vector contains a NaN or infinite value"),
-            error.OutOfMemory => err(req, .resource_exhausted, "out of memory writing point"),
-            core.collection.Error.CapacityExceeded => err(req, .resource_exhausted, "collection at preallocated capacity (§3)"),
-            core.collection.Error.DimensionMismatch => err(req, .invalid_argument, "vector dimension does not match collection"),
-            error.PayloadArenaFull => err(req, .resource_exhausted, "payload storage is full"),
-            core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
-            else => err(req, .internal, "upsert failed"),
-        };
-        written += 1;
+            // The payload goes in with the vector (§3: a blob per point), as the
+            // wire bytes of its map entries; an upsert without one clears what
+            // the point had, which is what Qdrant's does.
+            const payload_bytes = pt.payload_raw orelse &.{};
+            const sparse: ?core.sparse.Space.Input = if (sparse_opt != null) .{
+                .indices = ctx.workspace.sparse_indices[0..sparse_n],
+                .values = ctx.workspace.sparse_values[0..sparse_n],
+            } else null;
+            _ = batch.stage(external, vector, sparse, payload_bytes, msg.PointStruct.payload_field) catch |e| return writeFailure(req, e);
+        }
+        batch.commit() catch |e| return writeFailure(req, e);
     }
+
+    core.collection.invalidateIndex(coll);
+    if (coll.index_state.load(.acquire) == .ready) ctx.engine.ensureTailDraining(coll);
 
     // §2: "**`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour
     // it as 'visible to subsequent reads', not as 'fsynced'." Writes land in
@@ -146,6 +126,21 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     // changes only which status we report.
     const status: msg.UpdateStatus = if (up.wait) .completed else .acknowledged;
     return writeOperationResponse(req, out, coll, status);
+}
+
+fn writeFailure(req: *const server.Request, e: core.collection.Error) server.Completion {
+    return switch (e) {
+        error.MultivectorTooLarge => err(req, .invalid_argument, "too many sub-vectors for one point"),
+        error.MultivectorStoreFull => err(req, .resource_exhausted, "multivector storage is full"),
+        error.DuplicateIndex => err(req, .invalid_argument, "sparse vector has a duplicate index"),
+        error.NonFinite => err(req, .invalid_argument, "sparse vector contains a NaN or infinite value"),
+        error.OutOfMemory => err(req, .resource_exhausted, "out of memory writing point"),
+        core.collection.Error.CapacityExceeded => err(req, .resource_exhausted, "collection at preallocated capacity (§3)"),
+        core.collection.Error.DimensionMismatch => err(req, .invalid_argument, "vector dimension does not match collection"),
+        error.PayloadArenaFull => err(req, .resource_exhausted, "payload storage is full"),
+        core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
+        else => err(req, .internal, "upsert failed"),
+    };
 }
 
 /// `PointsOperationResponse`, with the collection's next operation id.
@@ -266,6 +261,16 @@ fn textIndexOptions(params: ?msg.TextIndexParams) TextIndexParse {
     } };
 }
 
+/// Validate the entire selector before applying its first id. The second
+/// pass reads the same immutable bytes without allocating an id array.
+fn validateIds(req: *const server.Request, ids: msg.SetPayloadPoints.IdIterator) ?server.Completion {
+    var it = ids;
+    while (it.next() catch |e| return decodeErr(req, e)) |pid| {
+        if (toExternalId(pid) == null) return err(req, .invalid_argument, "malformed point id");
+    }
+    return null;
+}
+
 /// `/qdrant.Points/Delete` by a list of ids. A deleted point leaves search at
 /// once, and a text index's BM25 statistics with it (`Collection.delete`).
 /// An id the collection does not hold is not an error, as in Qdrant.
@@ -280,14 +285,14 @@ pub fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8,
     if (dp.ids_raw == null) return err(req, .invalid_argument, "points selector is required");
 
     var it = dp.idIterator();
+    if (validateIds(req, it)) |failure| return failure;
     // As an upsert does: a delete that makes a vacuum due must take the
     // collection out of `.ready`, or the poll that would start the rebuild
     // (`ensureIndexBuilding`) never does (`core.collection.vacuumDue`).
     var deleted: usize = 0;
     defer if (deleted > 0) core.collection.invalidateIndex(coll);
     while (it.next() catch |e| return decodeErr(req, e)) |pid| {
-        const external = toExternalId(pid) orelse
-            return err(req, .invalid_argument, "malformed point id");
+        const external = toExternalId(pid).?;
         if (coll.delete(external)) deleted += 1;
     }
     return writeOperationResponse(req, out, coll, if (dp.wait) .completed else .acknowledged);
@@ -315,9 +320,9 @@ pub fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, o
     var missing = false;
     var i: usize = 0;
     var it = sp.idIterator();
+    if (validateIds(req, it)) |failure| return failure;
     while (it.next() catch |e| return decodeErr(req, e)) |pid| : (i += 1) {
-        const external = toExternalId(pid) orelse
-            return err(req, .invalid_argument, "malformed point id");
+        const external = toExternalId(pid).?;
         const found = coll.setPayload(external, sp.payload_raw orelse &.{}, msg.SetPayloadPoints.payload_field) catch |e| return switch (e) {
             error.PayloadArenaFull => err(req, .resource_exhausted, "payload storage is full"),
             core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),

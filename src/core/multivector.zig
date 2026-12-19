@@ -62,8 +62,8 @@ pub const Store = struct {
         return @min(self.chunk_rows, (1 << count_bits) - 1);
     }
 
-    /// The caller serializes writers until commit. An abandoned run occupies
-    /// no space and never changes the point's published slot.
+    /// The writer can stage several runs before publishing any slot. On
+    /// failure it restores the original cursor, retaining chunks for reuse.
     pub fn prepare(self: *Store, flat: []const f32) Error!u64 {
         if (flat.len == 0) return Error.Empty;
         if (flat.len % self.dim != 0) return Error.Ragged;
@@ -81,11 +81,11 @@ pub const Store = struct {
         };
         const at = (start % self.chunk_rows) * self.dim;
         @memcpy(base[at .. at + flat.len], flat);
+        self.next = start + count;
         return @as(u64, start) << count_bits | count;
     }
 
     pub fn commit(self: *Store, offset: u32, slot: u64) void {
-        self.next = (slot >> count_bits) + (slot & ((1 << count_bits) - 1));
         self.slots[offset].store(slot, .release);
     }
 

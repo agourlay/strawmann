@@ -584,13 +584,15 @@ test "save refuses what it would drop: a sparse space, multivectors, unpersisted
         defer c.deinit();
         try testing.expectError(error.ConfigNotPersisted, save(&c, dir));
     }
-    // Where the bytes live: `load` would bring each back pinned.
-    const placed = [_]collection.Config{
+    const unsupported = [_]collection.Config{
+        .{ .dim = 4, .metric = .dot, .capacity = 8, .strict_enabled = true, .max_query_limit = 3 },
+        .{ .dim = 4, .metric = .dot, .capacity = 8, .metadata = "\x00" },
+        // Where the bytes live: `load` would bring each back pinned.
         .{ .dim = 4, .metric = .dot, .capacity = 8, .placement = .cold, .dir = "/tmp" },
         .{ .dim = 4, .metric = .dot, .capacity = 8, .graph_placement = .cold, .dir = "/tmp" },
         .{ .dim = 4, .metric = .dot, .capacity = 8, .huge_pages = false },
     };
-    for (placed) |cfg| {
+    for (unsupported) |cfg| {
         var c = try Collection.init(testing.allocator, "t", cfg);
         defer c.deinit();
         try testing.expectError(error.ConfigNotPersisted, save(&c, dir));

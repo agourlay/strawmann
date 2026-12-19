@@ -1176,3 +1176,54 @@ test "deletion and revival publish bounded counts while readers scan" {
     try testing.expectEqual(0, c.count());
     try testing.expect(c.deleted.isSet(0));
 }
+
+test "upsert batch rolls back arena and posting reservations, reuses duplicate ids at capacity" {
+    const n = 20;
+    var c = try Collection.init(testing.allocator, "mixed", .{ .dim = 2, .metric = .dot, .capacity = n, .sparse_name = "s", .multivector = true });
+    defer c.deinit();
+    try c.createPayloadTextIndex("key", .{});
+    const blob = "\x1a\x0e\x0a\x03key\x12\x07\x22\x05value";
+    var flat = [_]f32{ 1, 0, 0, 1 };
+    var points: [n + 1]Collection.PreparedPoint = undefined;
+    for ([_]bool{ false, true }) |duplicate| {
+        try testing.expectEqual(0, c.multi.?.next);
+        try testing.expectEqual(0, c.payload.chunk_count);
+        var batch = c.beginWrite(&points);
+        defer batch.end();
+        for (0..n) |i| {
+            _ = try batch.stage(.{ .num = i }, .{ .multi = &flat }, .{ .indices = &.{5}, .values = &.{1} }, blob, 3);
+        }
+        try testing.expectEqual(0, c.count());
+        if (!duplicate) {
+            try testing.expectError(error.CapacityExceeded, batch.stage(.{ .num = n }, .{ .multi = &flat }, null, &.{}, 0));
+            continue;
+        }
+        var last = [_]f32{ 3, 4 };
+        _ = try batch.stage(.{ .num = 0 }, .{ .dense = &last }, null, &.{}, 0);
+        try batch.commit();
+    }
+    try testing.expectEqual(n, c.count());
+    try testing.expectEqualSlices(f32, &.{ 3, 4 }, c.multi.?.get(0));
+    try testing.expectEqual(n - 1, c.sparse.?.dimensions.get(5).?.df);
+    try testing.expectEqual(n - 1, c.payload.with_payload);
+    const ti = c.payload.fields.items[0].index.text;
+    try testing.expectEqual(n - 1, ti.df.items[ti.lookup("value").?]);
+
+    try c.createPayloadIndex("other", .keyword);
+    const indexed = "\x1a\x10\x0a\x05other\x12\x07\x22\x05value";
+    // Fail during index preparation, after the first document is queued.
+    // The second entry has a length-delimited integer instead of a varint.
+    {
+        var batch = c.beginWrite(points[0..2]);
+        defer batch.end();
+        _ = try batch.stage(.{ .num = 0 }, .{ .multi = &flat }, null, blob ++ indexed, 3);
+        _ = try batch.stage(.{ .num = 1 }, .{ .multi = &flat }, null, "\x1a\x0e\x0a\x03key\x12\x07\x1a\x05value", 3);
+        try testing.expectError(error.PayloadRejected, batch.commit());
+    }
+    try testing.expectEqualSlices(f32, &.{ 3, 4 }, c.multi.?.get(0));
+    try testing.expectEqual(0, c.payload.get(0).len);
+    try testing.expectEqual(n - 1, ti.documents);
+    try testing.expectEqual(0, ti.pending.items.len);
+    try testing.expectEqual(0, c.payload.field("other").?.points);
+    try testing.expectEqual(n - 1, c.sparse.?.holders);
+}

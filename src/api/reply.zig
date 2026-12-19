@@ -10,11 +10,13 @@ const index = @import("../index/index.zig");
 
 pub const Status = @import("../net/grpc.zig").Status;
 
-/// Why one query of a batch was refused. Qdrant fails a `QueryBatch` as a
-/// whole, so the first refusal is the batch's answer whichever query it was.
+/// Only failures attributable to a single query during resolution can
+/// become BatchResult.error. Validation, execution and strict mode errors
+/// still fail the batch, even in FailQuery mode.
 pub const QueryFailure = struct {
     status: Status,
     message: []const u8,
+    per_query: ?union(enum) { point_not_found: core.ExternalId, bad_request } = null,
 };
 
 pub fn err(req: *const server.Request, status: Status, message: []const u8) server.Completion {
@@ -30,6 +32,19 @@ pub fn err(req: *const server.Request, status: Status, message: []const u8) serv
 /// that acquires one answers it.
 pub fn notFound(req: *const server.Request) server.Completion {
     return err(req, .not_found, "collection not found");
+}
+
+/// Include worker queue time in the query budget. Check at work boundaries
+/// and before returning hits, without a clock read on untimed requests.
+pub fn queryExpired(req: *const server.Request, seconds: ?u64) ?server.Completion {
+    const limit = seconds orelse return null;
+    const now = @import("../sysinfo.zig").monotonicNs();
+    if (now -| req.started_ns < limit *| std.time.ns_per_s) return null;
+    return err(req, .deadline_exceeded, "query timeout exceeded");
+}
+
+pub fn queryResult(req: *const server.Request, body: []const u8, seconds: ?u64) server.Completion {
+    return queryExpired(req, seconds) orelse ok(req, body);
 }
 
 pub fn ok(req: *const server.Request, body: []const u8) server.Completion {

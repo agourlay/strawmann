@@ -207,6 +207,10 @@ pub const HnswConfigDiff = struct {
 /// (`api.collections.createCollection`).
 pub const CreateCollection = struct {
     name: []const u8 = &.{},
+    strict_enabled: ?bool = null,
+    max_query_limit: ?u32 = null,
+    has_metadata: bool = false,
+
     /// The one dense space's parameters, as sent; `vectorParams` merges the
     /// collection-level config under them.
     params: ?VectorParams = null,
@@ -230,6 +234,20 @@ pub const CreateCollection = struct {
     quantization_raw: ?[]const u8 = null,
     deleted_threshold: f64 = 0.2,
     vacuum_min_vector_number: u64 = 1000,
+
+    pub const metadata_field = 18;
+
+    fn strictMode(self: *CreateCollection, r: *Reader) DecodeError!void {
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => self.strict_enabled = try r.boolean(),
+                2 => self.max_query_limit = std.math.cast(u32, try r.varint()) orelse return invalidArgument("max_query_limit exceeds uint32"),
+                // Accepting an unknown constraint would promise enforcement.
+                else => return unimplemented("strict_mode_config supports only enabled and max_query_limit"),
+            }
+        }
+    }
 
     pub fn decode(r: *Reader) DecodeError!CreateCollection {
         var out: CreateCollection = .{};
@@ -311,12 +329,41 @@ pub const CreateCollection = struct {
                         }
                     }
                 },
-                // §2's deliberate semantic gaps: accepted and ignored, but only at
-                // value 1. A sharded or replicated request must not silently run as
-                // a single shard. shard_number=7, replication_factor=11.
-                7, 11 => {
+                // One shard, one replica and one acknowledgement.
+                7, 11, 12 => {
                     const v = try r.varint();
+                    if (v == 0) return invalidArgument(switch (t.field) {
+                        7 => "shard_number must be at least 1",
+                        11 => "replication_factor must be at least 1",
+                        else => "write_consistency_factor must be at least 1",
+                    });
                     if (v > 1) return unimplemented("sharding and replication (§1 non-goal); only value 1 is supported");
+                },
+                8 => if (try r.boolean()) return unimplemented("on_disk_payload"),
+                15 => if (try r.varint() != 0) return unimplemented("custom sharding_method"),
+                19, 20 => {
+                    var opts = try r.nested();
+                    while (!opts.atEnd()) {
+                        const field = try opts.tag();
+                        if (field.field != 1) {
+                            try opts.skip(field.wire_type);
+                            continue;
+                        }
+                        const memory = try opts.varint();
+                        if (memory == 0) continue;
+                        if (t.field == 19) return unimplemented("payload.memory");
+                        if (memory != 3) return unimplemented("id_tracker.memory other than Pinned");
+                    }
+                },
+                21 => if (try r.varint() > 2) return invalidArgument("unknown rescoring_strategy"),
+                17 => {
+                    var sub = try r.nested();
+                    try out.strictMode(&sub);
+                },
+                metadata_field => {
+                    if (t.wire_type != .length_delimited) return invalidArgument("expected a collection metadata entry");
+                    _ = try r.bytes();
+                    out.has_metadata = true;
                 },
                 // `optional QuantizationConfig quantization_config = 14`
                 // (VERIFIED, collections.proto).

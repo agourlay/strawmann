@@ -11,7 +11,6 @@ const Context = engine_mod.Context;
 const FilteredPlan = engine_mod.FilteredPlan;
 const plan_mod = @import("plan.zig");
 const fullScanPreferred = plan_mod.fullScanPreferred;
-const filteredPlan = plan_mod.filteredPlan;
 const effectiveEf = plan_mod.effectiveEf;
 const QueryFailure = reply_mod.QueryFailure;
 const predicate_mod = @import("predicate.zig");
@@ -82,7 +81,16 @@ pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, nearest: m
             break :blk buf[0..n];
         },
         .sparse => unreachable,
-        .id => return refuse(.unimplemented, "query by point id (phase 2)"),
+        .id => |pid| {
+            const id = points_mod.toExternalId(pid) orelse return refuse(.invalid_argument, "malformed point id");
+            const off = coll.id_space.lookup(id);
+            if (off == null or coll.deleted.isSet(off.?)) return .{ .refused = .{
+                .status = .not_found,
+                .message = "referenced point not found",
+                .per_query = .{ .point_not_found = id },
+            } };
+            return refuse(.unimplemented, "query by existing point id (phase 2)");
+        },
         .none => return refuse(.invalid_argument, "query.nearest.dense is required"),
     };
 
@@ -195,7 +203,7 @@ fn resolve(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, ef: usize,
             else if (no_main_graph)
                 (if (n < core.collection.fullScanThresholdPoints(coll)) .scan else .walk)
             else
-                ctx.engine.filtered_plan orelse filteredPlan(n, prepared.bound, ef, m0, coll.config.dim);
+                ctx.engine.filtered_plan orelse plan_mod.requestedPlan(n, prepared.bound, ef, m0, coll.config.dim, q.params.acorn_max_selectivity);
             switch (plan) {
                 .scan => return .{ .selected = @intCast(prepared.bound) },
                 .two_hop => {

@@ -764,6 +764,25 @@ test "e2e: SetPayload merges keys, and a filter sees the merged value" {
     for (&vecs) |*v| v.* = &v0;
     _ = try c.call("/qdrant.Points/Upsert", try buildUpsertWithPayload(&req_buf, "sp", &ids, &vecs, &kws, &ints), &out);
 
+    // A malformed second id must not change point 0. The filtered
+    // readback below must still find only the subsequent update to id 3.
+    for ([_]bool{ false, true }) |deleting| {
+        var bad = wire.Writer.init(&req_buf);
+        try bad.writeStringField(1, "sp");
+        if (!deleting) try writePayloadEntry(&bad, "a", "zzz");
+        const selector = try bad.beginNested(if (deleting) 3 else 5, 2);
+        const ids_list = try bad.beginNested(1, 2);
+        try writePointId(&bad, 0);
+        const broken = try bad.beginNested(1, 2);
+        try bad.writeStringField(2, "bad-uuid");
+        try bad.endNested(broken);
+        try bad.endNested(ids_list);
+        try bad.endNested(selector);
+        const method = if (deleting) "/qdrant.Points/Delete" else "/qdrant.Points/SetPayload";
+        try testing.expectEqual(grpc.Status.invalid_argument, (try c.call(method, bad.written(), &out)).status);
+    }
+    try testing.expectEqual(4, (try helpers.getInfo(&c, "sp", &req_buf, &out)).points);
+
     // `SetPayloadPoints { collection_name = 1; wait = 2; payload = 3;
     // points_selector = 5 { PointsIdsList points = 1 { ids = 1 } } }`.
     var w = wire.Writer.init(&req_buf);

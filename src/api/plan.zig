@@ -43,6 +43,22 @@ pub fn fullScanPreferred(coll: *const core.Collection) bool {
 const selective_scan_below = 20;
 const selective_scan_bias = 3;
 
+/// An explicit ACORN setting limits when a two-hop walk is permitted.
+/// It never forces a graph walk when the planner prefers an exact scan.
+pub fn requestedPlan(selected: usize, bound: usize, ef: usize, m0: usize, dim: usize, acorn_max: ?f64) FilteredPlan {
+    const plan = filteredPlan(selected, bound, ef, m0, dim);
+    if (plan != .two_hop) return plan;
+    const maximum = acorn_max orelse return plan;
+    if (@as(f64, @floatFromInt(selected)) <= maximum * @as(f64, @floatFromInt(bound))) return plan;
+    return if (plainFilteredSearch(selected, bound, ef, m0)) .scan else .walk;
+}
+
+test "ACORN search options constrain the two-hop plan" {
+    try std.testing.expectEqual(FilteredPlan.two_hop, requestedPlan(20_000, 200_000, 128, 32, 1536, 0.1));
+    try std.testing.expect(requestedPlan(20_000, 200_000, 128, 32, 1536, 0.09) != .two_hop);
+    try std.testing.expect(requestedPlan(20_000, 200_000, 128, 32, 1536, 0) != .two_hop);
+}
+
 /// The plan for a filter the index counted exactly.
 ///
 /// The two-hop walk scores only admitted points, so its cost does not grow as
