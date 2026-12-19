@@ -1381,7 +1381,8 @@ test "query timeouts, read consistency and ACORN bounds" {
     try testing.expectError(DecodeError.InvalidArgument, decodeOptions(QueryBatchPoints, &.{ 0x20, 0 }));
     try testing.expectError(DecodeError.InvalidArgument, decodeOptions(messages.QueryPointGroups, &.{ 0x80, 1, 0 }));
     try testing.expectEqual(7, (try decodeOptions(QueryPoints, &.{ 0x78, 7 })).timeout.?);
-    try testing.expectError(DecodeError.Unimplemented, decodeOptions(QueryPoints, &.{ 0x62, 2, 0x10, 2 }));
+    try testing.expectError(DecodeError.InvalidArgument, decodeOptions(QueryPoints, &.{ 0x62, 2, 0x10, 0 }));
+    _ = try decodeOptions(QueryPoints, &.{ 0x62, 2, 0x10, 2 });
     try testing.expectEqual(0.4, (try decodeOptions(SearchParams, &.{ 0x2a, 2, 8, 1 })).acorn_max_selectivity.?);
     try testing.expectEqual(0, (try decodeOptions(SearchParams, &.{ 0x2a, 2, 8, 0 })).acorn_max_selectivity.?);
     try testing.expectError(DecodeError.Unimplemented, decodeOptions(SearchParams, &.{ 0x32, 2, 10, 0 }));

@@ -26,8 +26,12 @@ pub const Input = struct {
         switch (pt.vectors) {
             .single => |v| switch (v) {
                 .dense, .multi => {
-                    if (coll.config.dense_name.len != 0) return err(req, .invalid_argument, "a named vector needs its name");
-                    self.primary = v;
+                    if (coll.config.dense_name.len == 0) {
+                        self.primary = v;
+                    } else if (coll.extraIndex("")) |i| {
+                        self.extra[i] = v;
+                        self.changed.extra |= columns.Mask.bit(i);
+                    } else return err(req, .invalid_argument, "a named vector needs its name");
                 },
                 .sparse => return err(req, .invalid_argument, "a sparse vector must be sent under its name"),
             },
@@ -103,20 +107,35 @@ pub const Input = struct {
             .values = ctx.workspace.sparse_values[0..sparse_n],
         } else null;
         if (vectors_only and self.changed.empty()) return err(req, .invalid_argument, "must specify vectors to update for point");
-        if (skip) return null;
-        _ = batch.stage(external, vector, sparse, payload_bytes, msg.PointStruct.payload_field) catch |e| return writeFailure(req, e);
-        const staged = &batch.points[batch.len - 1];
-        if (vectors_only) staged.patch = self.changed;
-        if (self.changed.extra != 0) {
-            staged.extra = batch.scratch.allocator().alloc(columns.Row, coll.extra.len) catch return err(req, .resource_exhausted, "out of memory staging vectors");
-            @memset(staged.extra, .none);
-            for (coll.extra, 0..) |*column, i| if (self.changed.extra & columns.Mask.bit(i) != 0) {
-                const input = self.extra[i];
-                staged.extra[i] = prepareExtra(ctx, column, input) catch |e| return switch (e) {
-                    error.OutOfMemory => err(req, .resource_exhausted, "out of memory staging vectors"),
-                    else => err(req, .invalid_argument, "invalid named vector"),
+        // The condition selects writes, not which inputs must be valid.
+        // Validate skipped vectors without reserving any published rows.
+        var extra: []columns.Row = &.{};
+        if (skip) {
+            if (sparse) |s| {
+                const pairs = s.toPairs(coll.alloc) catch |e| return switch (e) {
+                    error.OutOfMemory => err(req, .resource_exhausted, "out of memory validating sparse vectors"),
+                    else => err(req, .invalid_argument, "invalid sparse vector"),
                 };
+                coll.alloc.free(pairs);
+            }
+        } else {
+            _ = batch.stage(external, vector, sparse, payload_bytes, msg.PointStruct.payload_field) catch |e| return writeFailure(req, e);
+            const staged = &batch.points[batch.len - 1];
+            if (vectors_only) staged.patch = self.changed;
+            if (self.changed.extra != 0) {
+                extra = batch.scratch.allocator().alloc(columns.Row, coll.extra.len) catch return err(req, .resource_exhausted, "out of memory staging vectors");
+                @memset(extra, .none);
+                staged.extra = extra;
+            }
+        }
+        if (self.changed.extra == 0) return null;
+        for (coll.extra, 0..) |*column, i| {
+            if (self.changed.extra & columns.Mask.bit(i) == 0) continue;
+            const row = prepareExtra(ctx, column, self.extra[i]) catch |e| return switch (e) {
+                error.OutOfMemory => err(req, .resource_exhausted, "out of memory staging vectors"),
+                else => err(req, .invalid_argument, "invalid named vector"),
             };
+            if (skip) row.free(coll.alloc) else extra[i] = row;
         }
         return null;
     }
@@ -138,10 +157,7 @@ fn prepareExtra(ctx: *Context, column: *const columns.Column, input: msg.Vector)
             try ctx.workspace.ensureSparseBuffers(alloc);
             const n = try input.sparse.read(ctx.workspace.sparse_indices, ctx.workspace.sparse_values);
             const data: core.sparse.Space.Input = .{ .indices = ctx.workspace.sparse_indices[0..n], .values = ctx.workspace.sparse_values[0..n] };
-            const pairs = try alloc.alloc(core.sparse.Pair, n);
-            errdefer alloc.free(pairs);
-            try data.fill(pairs, try data.validate());
-            return .{ .sparse = pairs };
+            return .{ .sparse = try data.toPairs(alloc) };
         },
     }
 }

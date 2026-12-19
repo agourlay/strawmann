@@ -30,7 +30,7 @@ const visitPath = path_mod.visitPath;
 /// `Match { oneof match_value { string keyword = 1; int64 integer = 2;
 /// bool boolean = 3; string text = 4; RepeatedStrings keywords = 5;
 /// RepeatedIntegers integers = 6; ... } }` (VERIFIED, points.proto). `text`,
-/// `phrase`, `prefix` and the `except_*` forms are refused by name at decode.
+/// `phrase` and `text_any` use the text matcher. Prefix and except are refused.
 pub const Match = union(enum) {
     substring: []const u8,
     keyword: []const u8,
@@ -243,7 +243,9 @@ pub const Filter = struct {
         sparse: ?[]const u8,
     };
 
-    fn hasExtra(point: Point, name: []const u8) bool {
+    fn hasVector(point: Point, name: []const u8) bool {
+        if (point.dense) |dense| if (std.mem.eql(u8, name, dense)) return true;
+        if (point.sparse) |sparse| if (std.mem.eql(u8, name, sparse)) return true;
         for (point.columns) |*c| if (std.mem.eql(u8, name, c.name)) return c.has(point.offset);
         return false;
     }
@@ -263,8 +265,8 @@ pub const Filter = struct {
             const matched = switch (node.test_value) {
                 .group => self.group(i, node.end, object, point, null),
                 .minimum => |min| self.group(i, node.end, object, point, min),
-                .ids => |raw| containsId(raw, point.id) catch false,
-                .vector => |name| hasExtra(point, name) or (point.dense != null and std.mem.eql(u8, name, point.dense.?)) or (point.sparse != null and std.mem.eql(u8, name, point.sparse.?)),
+                .ids => |raw| !object.nested and (containsId(raw, point.id) catch false),
+                .vector => |name| !object.nested and hasVector(point, name),
                 .field => |slot| conditionOn(object, self.must[slot], self.restOf(self.must[slot])),
                 .nested => |slot| blk: {
                     const c = self.must[slot];
@@ -291,11 +293,8 @@ pub const Filter = struct {
         end: u8,
         point: Point,
         pub fn visit(self: *Nested, raw: []const u8) bool {
-            var it = Scalars.init(raw) catch return false;
-            while (it.next() catch return false) |item| {
-                if (item == .@"struct" and self.filter.group(self.start, self.end, .{ .bytes = item.@"struct", .nested = true }, self.point, null)) return true;
-            }
-            return false;
+            const item = decode(raw) catch return false;
+            return item == .@"struct" and self.filter.group(self.start, self.end, .{ .bytes = item.@"struct", .nested = true }, self.point, null);
         }
     };
     // SAFETY: only the first node_count nodes are traversed.

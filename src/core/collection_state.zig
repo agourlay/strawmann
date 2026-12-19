@@ -77,11 +77,13 @@ pub const Config = struct {
     hnsw_ef_construct: usize = 100,
     /// Create-time collection options, also returned by Collections/Get.
     metadata: []const u8 = &.{},
+    rescoring: quant_mod.RescoringStrategy = .auto,
     strict_enabled: ?bool = null,
     max_query_limit: ?u32 = null,
     /// The dense space's name: empty for the unnamed default, or the one
     /// name of a single-entry `params_map`. Borrowed until `init` copies it.
     dense_name: []const u8 = "",
+    dense_map: bool = false,
     /// A named sparse space beside the dense one (`core/sparse.zig`), and its
     /// modifier. Borrowed until `init` copies it into the space.
     sparse_name: ?[]const u8 = null,

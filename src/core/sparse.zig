@@ -92,6 +92,14 @@ pub const Space = struct {
             }
             return sorted;
         }
+        pub fn toPairs(input: Input, alloc: std.mem.Allocator) Error![]Pair {
+            const sorted = try input.validate();
+            const pairs = try alloc.alloc(Pair, input.indices.len);
+            errdefer alloc.free(pairs);
+            try input.fill(pairs, sorted);
+            return pairs;
+        }
+
         pub fn fill(input: Input, pairs: []Pair, sorted: bool) Error!void {
             const indices = input.indices;
             const values = input.values;
@@ -109,10 +117,8 @@ pub const Space = struct {
     /// The collection serializes writers between prepare and commit. Release
     /// the index lock between them so an overlapping reader can finish.
     pub fn prepare(self: *Space, input: Input) Error![]Pair {
-        const sorted = try input.validate();
-        const pairs = try self.alloc.alloc(Pair, input.indices.len);
+        const pairs = try input.toPairs(self.alloc);
         errdefer self.alloc.free(pairs);
-        try input.fill(pairs, sorted);
         self.lock.lock();
         defer self.lock.unlock();
         var reserved: usize = 0;

@@ -319,19 +319,205 @@ test "e2e: a nested filter must match the same array element" {
     try w.endNested(payload);
     try w.endNested(pt);
     _ = try call(&c, "/qdrant.Points/Upsert", w, &out);
-    for ([_][]const u8{ "no", "yes" }, 0..) |like, expected| {
+    // Only an array supplies nested objects. A point's ID does not
+    // become the ID of every object in it.
+    for ([_][]const u8{ "diet", "diet[]", "diet[0]", "diet" }, 0..) |key, i| {
+        w = try start(&buf);
+        const filter = try w.beginNested(2, 2);
+        const must = try w.beginNested(2, 2);
+        const nested = try w.beginNested(6, 2);
+        try w.writeStringField(1, key);
+        const child = try w.beginNested(2, 2);
+        try helpers.writeKeywordCondition(&w, 2, "food", "apple");
+        try helpers.writeKeywordCondition(&w, 2, "like", if (i == 0) "no" else "yes");
+        if (i == 3) try message(&w, 2, "\x1a\x04\x0a\x02\x08\x01");
+        try w.endNested(child);
+        try w.endNested(nested);
+        try w.endNested(must);
+        try w.endNested(filter);
+        try testing.expectEqual(@as(u64, @intFromBool(i == 1)), try count(&c, w, &out));
+    }
+
+    // Projection walks arrays at the wildcard path, even for an indexed selector.
+    for ([_][]const u8{ "diet[0].food", "diet[].food", "diet[].food.more" }, 0..) |key, i| {
+        w = try start(&buf);
+        try message(&w, 2, "\x08\x01");
+        const projection = try w.beginNested(4, 2);
+        const include = try w.beginNested(2, 2);
+        try w.writeStringField(1, key);
+        try w.endNested(include);
+        try w.endNested(projection);
+        const arr = try fieldAt(try call(&c, "/qdrant.Points/Get", w, &out), &.{ 1, 2, 2, 7 });
+        if (i == 0) {
+            try testing.expectEqual(0, arr.len);
+        } else {
+            try testing.expectEqualStrings("apple", try fieldAt(arr, &.{ 1, 6, 1, 2, 4 }));
+        }
+    }
+
+    // A case-sensitive index is registered at the absolute array path.
+    w = try start(&buf);
+    try w.writeStringField(3, "diet[].food");
+    try w.writeVarintField(4, 4);
+    try message(&w, 5, "\x0a\x04\x08\x03\x10\x00");
+    _ = try call(&c, "/qdrant.Points/CreateFieldIndex", w, &out);
+    for ([_][]const u8{ "APPLE", "apple" }, 0..) |term, expected| {
         w = try start(&buf);
         const filter = try w.beginNested(2, 2);
         const must = try w.beginNested(2, 2);
         const nested = try w.beginNested(6, 2);
         try w.writeStringField(1, "diet");
         const child = try w.beginNested(2, 2);
-        try helpers.writeKeywordCondition(&w, 2, "food", "apple");
-        try helpers.writeKeywordCondition(&w, 2, "like", like);
+        const cond = try w.beginNested(2, 2);
+        const field = try w.beginNested(1, 2);
+        try w.writeStringField(1, "food");
+        const match = try w.beginNested(2, 2);
+        try w.writeStringField(4, term);
+        try w.endNested(match);
+        try w.endNested(field);
+        try w.endNested(cond);
         try w.endNested(child);
         try w.endNested(nested);
         try w.endNested(must);
         try w.endNested(filter);
         try testing.expectEqual(expected, try count(&c, w, &out));
+    }
+}
+
+test "e2e: collection info retains named spaces beyond a two-byte length" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [24000]u8 = undefined;
+    var out: [24000]u8 = undefined;
+    var w = try start(&buf);
+    const config = try w.beginNested(10, 3);
+    const params = try w.beginNested(2, 3);
+    for ([_][]const u8{ "base", &@as([16384]u8, @splat('a')) }) |name| {
+        const entry = try w.beginNested(1, 3);
+        try w.writeStringField(1, name);
+        try message(&w, 2, "\x08\x02\x10\x03");
+        try w.endNested(entry);
+    }
+    try w.endNested(params);
+    try w.endNested(config);
+    _ = try call(&c, "/qdrant.Collections/Create", w, &out);
+    const info = try call(&c, "/qdrant.Collections/Get", try start(&buf), &out);
+    var entries = proto.messages.RepeatedField.init(try fieldAt(info, &.{ 1, 7, 1, 5, 2 }), 1);
+    _ = try entries.nextNested();
+    try testing.expectEqual(16384, (try fieldAt((try entries.nextNested()).?.buf, &.{1})).len);
+}
+
+fn namedCollection(w: *wire.Writer, reverse: bool) !void {
+    const config = try w.beginNested(10, 2);
+    const params = try w.beginNested(2, 2);
+    for ([_]bool{ reverse, !reverse }) |special| {
+        const entry = try w.beginNested(1, 2);
+        if (special) try w.writeStringField(1, "image");
+        const vp = try w.beginNested(2, 2);
+        try w.writeVarintField(1, 2);
+        try w.writeVarintField(2, 3);
+        if (special) try w.writeVarintField(6, 2); // Uint8
+        try w.endNested(vp);
+        try w.endNested(entry);
+    }
+    try w.endNested(params);
+    try w.endNested(config);
+    const sparse = try w.beginNested(16, 2);
+    for ([_]bool{ reverse, !reverse }) |idf| {
+        const entry = try w.beginNested(1, 2);
+        try w.writeStringField(1, if (idf) "idf" else "plain");
+        try message(w, 2, if (idf) "\x10\x01" else "");
+        try w.endNested(entry);
+    }
+    try w.endNested(sparse);
+}
+
+test "named vector map order preserves storage options, default vector and rescoring policy" {
+    var buf: [4096]u8 = undefined;
+    for ([_]bool{ false, true }) |reverse| {
+        var w = try start(&buf);
+        try namedCollection(&w, reverse);
+        var r = wire.Reader.init(w.written());
+        const cc = try proto.messages.CreateCollection.decode(&r);
+        try testing.expectEqualStrings("image", cc.dense_name);
+        try testing.expectEqual(2, cc.params.?.datatype);
+        try testing.expectEqualStrings("idf", cc.sparse_name.?);
+        try testing.expect(cc.sparse_idf);
+        try testing.expectEqual(2, cc.extra_len);
+        try testing.expectEqualStrings("", cc.extra[0].name);
+        try testing.expectEqualStrings("plain", cc.extra[1].name);
+    }
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var out: [4096]u8 = undefined;
+    var w = try start(&buf);
+    try namedCollection(&w, false);
+    try w.writeVarintField(21, 2);
+    _ = try call(&c, "/qdrant.Collections/Create", w, &out);
+    const info = try call(&c, "/qdrant.Collections/Get", try start(&buf), &out);
+    try testing.expectEqual(2, try number(try fieldAt(info, &.{ 1, 7 }), 8));
+
+    // The unnamed space is stored in a separate float32 column.
+    w = try start(&buf);
+    for ([_][2]f32{ .{ 3, 2 }, .{ 2, 1 }, .{ 1, -5 } }, 1..) |v, id| try add(&w, id, "ok", &v);
+    _ = try call(&c, "/qdrant.Points/Upsert", w, &out);
+    w = try start(&buf);
+    try message(&w, 2, "\x08\x02");
+    try message(&w, 5, "\x08\x01");
+    const data = try fieldAt(try call(&c, "/qdrant.Points/Get", w, &out), &.{ 1, 4, 1, 101, 1 });
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&[_]f32{ 2, 1 }), data);
+
+    w = try start(&buf);
+    try w.writeVarintField(8, 2);
+    const query = try w.beginNested(3, 2);
+    const mmr = try w.beginNested(9, 2);
+    const nearest = try w.beginNested(1, 2);
+    const dense = try w.beginNested(2, 2);
+    try w.writePackedFloats(1, &.{ 1, 0 });
+    try w.endNested(dense);
+    try w.endNested(nearest);
+    const opts = try w.beginNested(2, 2);
+    try w.writeFloatField(2, 0.9);
+    try w.writeVarintField(3, 3);
+    try w.endNested(opts);
+    try w.endNested(mmr);
+    try w.endNested(query);
+    var hits = proto.messages.RepeatedField.init(try call(&c, "/qdrant.Points/Query", w, &out), 1);
+    for ([_]u64{ 1, 3 }) |id| {
+        const hit = (try hits.nextNested()).?;
+        try testing.expectEqual(id, try number(try fieldAt(hit.buf, &.{1}), 1));
+    }
+
+    // A skipped row still validates before the preceding insert can commit.
+    for ([_][]const u8{ "", "plain", "idf" }) |key| {
+        w = try start(&buf);
+        try w.writeVarintField(8, 1);
+        try add(&w, 4, "new", &.{ 1, 0 });
+        const pt = try w.beginNested(3, 2);
+        try client.writePointId(&w, 1);
+        const vectors = try w.beginNested(4, 2);
+        const names = try w.beginNested(2, 2);
+        if (key.len == 0) {
+            try named(&w, key, &.{1});
+        } else {
+            const entry = try w.beginNested(1, 2);
+            try w.writeStringField(1, key);
+            const vector = try w.beginNested(2, 2);
+            const sparse = try w.beginNested(102, 2);
+            try w.writePackedFloats(1, &.{ 1, 2, 3 });
+            try message(&w, 2, "\x01\x03\x01");
+            try w.endNested(sparse);
+            try w.endNested(vector);
+            try w.endNested(entry);
+        }
+        try w.endNested(names);
+        try w.endNested(vectors);
+        try w.endNested(pt);
+        try testing.expectEqual(.invalid_argument, (try c.call("/qdrant.Points/Upsert", w.written(), &out)).status);
+        try testing.expectEqual(3, try count(&c, try start(&buf), &out));
     }
 }

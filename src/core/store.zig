@@ -188,18 +188,52 @@ pub const Store = struct {
         const rw: *RwLock = @constCast(&self.index_lock);
         rw.lockShared();
         defer rw.unlockShared();
+        if (filter.node_count != 0) {
+            var steps: [max_path_steps + 1]PathStep = undefined;
+            self.bindGroup(filter, 0, filter.node_count, &steps, 0);
+            return;
+        }
         for ([_]struct { []Condition, usize }{
             .{ &filter.must, filter.must_len },
             .{ &filter.must_not, filter.must_not_len },
             .{ &filter.should, filter.should_len },
         }) |arr| {
             for (arr[0][0..arr[1]]) |*c| {
-                if (c.match != .text) continue;
-                const f = self.fieldAt(c.key, filter.restOf(c.*)) orelse continue;
-                if (f.index == .text) {
-                    c.match.text.opts = f.index.text.opts;
-                    c.match.text.indexed = true;
-                }
+                if (c.match == .text) self.bindField(c, c.key, filter.restOf(c.*));
+            }
+        }
+    }
+
+    fn bindField(self: *const Store, c: *Condition, first: []const u8, rest: []const PathStep) void {
+        const f = self.fieldAt(first, rest) orelse return;
+        if (f.index == .text) {
+            c.match.text.opts = f.index.text.opts;
+            c.match.text.indexed = true;
+        }
+    }
+
+    // Nested predicates evaluate relative paths, but their text indexes
+    // are registered on the full path, including every enclosing array.
+    fn bindGroup(self: *const Store, filter: *Filter, start: u8, end: u8, steps: []PathStep, depth: usize) void {
+        var i = start;
+        while (i < end) {
+            const node = filter.nodes[i];
+            defer i = node.end;
+            switch (node.test_value) {
+                .group, .minimum => self.bindGroup(filter, i + 1, node.end, steps, depth),
+                .ids, .vector => {},
+                .nested, .field => |slot| {
+                    const c = &filter.must[slot];
+                    if (node.test_value == .field and c.match != .text) continue;
+                    const rest = filter.restOf(c.*);
+                    const len = depth + 1 + rest.len;
+                    if (len > steps.len) continue; // too deep to have an index
+                    steps[depth] = .{ .key = c.key };
+                    @memcpy(steps[depth + 1 .. len], rest);
+                    if (node.test_value == .nested) {
+                        self.bindGroup(filter, i + 1, node.end, steps, len);
+                    } else self.bindField(c, steps[0].key, steps[1..len]);
+                },
             }
         }
     }

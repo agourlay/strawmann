@@ -41,11 +41,17 @@ fn writeVectors(w: *Writer, field: u32, coll: *core.Collection, off: u32, select
     const dense = selection.mask.dense and coll.hasDense(off);
     const sparse = selection.mask.sparse and coll.hasSparse(off);
     const outer = try w.beginNested(field, 4);
-    const extra = for (coll.extra, 0..) |*column, i| {
-        if (selection.mask.extra & selector_mod.Mask.bit(i) != 0 and column.has(off)) break true;
-    } else false;
-    if (dense and !sparse and !extra and coll.config.dense_name.len == 0) {
+    var extra_count: usize = 0;
+    var unnamed: ?[]const f32 = null;
+    for (coll.extra, 0..) |*column, i| {
+        if (selection.mask.extra & selector_mod.Mask.bit(i) == 0 or !column.has(off)) continue;
+        extra_count += 1;
+        if (column.name.len == 0) unnamed = column.rows[off].dense;
+    }
+    if (dense and !sparse and extra_count == 0 and coll.config.dense_name.len == 0) {
         try writeDense(w, 1, coll, off);
+    } else if (!dense and !sparse and extra_count == 1 and unnamed != null) {
+        try writeFloats(w, 1, unnamed.?);
     } else {
         const named = try w.beginNested(2, 4);
         if (dense) {
@@ -65,13 +71,7 @@ fn writeVectors(w: *Writer, field: u32, coll: *core.Collection, off: u32, select
             const entry = try w.beginNested(1, 4);
             try w.writeStringField(1, column.name);
             switch (column.rows[off]) {
-                .dense => |v| {
-                    const vector = try w.beginNested(2, 4);
-                    const data = try w.beginNested(101, 4);
-                    try w.writePackedFloats(1, v);
-                    try w.endNested(data);
-                    try w.endNested(vector);
-                },
+                .dense => |v| try writeFloats(w, 2, v),
                 .sparse => |pairs| try writeSparse(w, pairs),
                 .none => unreachable,
             }
@@ -80,6 +80,14 @@ fn writeVectors(w: *Writer, field: u32, coll: *core.Collection, off: u32, select
         try w.endNested(named);
     }
     try w.endNested(outer);
+}
+
+fn writeFloats(w: *Writer, field: u32, v: []const f32) Writer.Error!void {
+    const vector = try w.beginNested(field, 4);
+    const data = try w.beginNested(101, 4);
+    try w.writePackedFloats(1, v);
+    try w.endNested(data);
+    try w.endNested(vector);
 }
 
 fn writeDense(w: *Writer, field: u32, coll: *core.Collection, off: u32) Writer.Error!void {

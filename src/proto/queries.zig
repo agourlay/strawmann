@@ -108,17 +108,21 @@ pub fn readConsistency(r: *Reader) DecodeError!void {
         const t = try sub.tag();
         switch (t.field) {
             1 => if (try sub.varint() > 2) return invalidArgument("unknown read_consistency type"),
-            2 => switch (try sub.varint()) {
-                0 => return invalidArgument("read_consistency.factor must be at least 1"),
-                1 => {},
-                else => return unimplemented("read_consistency.factor above one replica"),
-            },
+            // Qdrant clamps a valid factor to the replica count
+            // (execute_read_operation.rs). This collection has one.
+            2 => if (try sub.varint() == 0) return invalidArgument("read_consistency.factor must be at least 1"),
             else => try sub.skip(t.wire_type),
         }
     }
 }
 
-fn queryTimeout(r: *Reader) DecodeError!u64 {
+/// Scroll, Count and Get treat zero as an unset timeout.
+pub fn readTimeout(r: *Reader) DecodeError!?u64 {
+    const seconds = try r.varint();
+    return if (seconds == 0) null else seconds;
+}
+
+pub fn queryTimeout(r: *Reader) DecodeError!u64 {
     const seconds = try r.varint();
     if (seconds == 0) return invalidArgument("timeout must be at least 1");
     return seconds;

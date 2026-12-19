@@ -20,6 +20,11 @@ pub const binary = @import("binary.zig");
 pub const pq = @import("pq.zig");
 pub const turbo = @import("turbo.zig");
 
+/// Qdrant splits a rescoring budget across segments. With one segment
+/// both policies spend the full budget there. Retain the explicit choice
+/// for collection info, omitting the automatic default.
+pub const RescoringStrategy = enum(u8) { auto = 0, by_segment = 1, by_shard = 2 };
+
 /// The five PQ compression ratios, as one closed set.
 ///
 /// Named rather than carried as a bare `usize`, because the same set was

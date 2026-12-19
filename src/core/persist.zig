@@ -323,6 +323,7 @@ fn refuseUnpersisted(coll: *const Collection) !void {
     const c = coll.config;
     const d: collection.Config = .{ .dim = c.dim, .metric = c.metric, .capacity = c.capacity };
     if (!c.has_dense or coll.optional_dense.load(.acquire) or c.dense_name.len > 0 or c.metadata.len > 0 or
+        c.dense_map or coll.extra.len != 0 or c.rescoring != .auto or
         c.strict_enabled != null or c.max_query_limit != null or
         c.hnsw_payload_m != d.hnsw_payload_m or
         c.hnsw_full_scan_threshold_kb != d.hnsw_full_scan_threshold_kb or

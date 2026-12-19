@@ -248,9 +248,6 @@ pub const ScrollPoints = struct {
                     if (v > std.math.maxInt(u32)) return invalidArgument("limit exceeds uint32");
                     out.limit = @intCast(v);
                 },
-                // The same rule as `QueryPoints`: `enable` answers, an
-                // include/exclude selector is refused by name rather than
-                // answered with every field.
                 6 => out.with_payload = try queries_mod.decodeWithPayloadSelector(r, &out.payload_selector),
                 7 => out.with_vectors = try queries_mod.decodeWithVectorsSelector(r),
                 9 => {
@@ -262,10 +259,7 @@ pub const ScrollPoints = struct {
                     out.order_by = try OrderBy.decode(&sub);
                 },
                 8 => try queries_mod.readConsistency(r),
-                11 => {
-                    const seconds = try r.varint();
-                    if (seconds != 0) out.timeout = seconds;
-                },
+                11 => out.timeout = try queries_mod.readTimeout(r),
                 else => try r.skip(t.wire_type),
             }
         }

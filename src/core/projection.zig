@@ -24,7 +24,6 @@ pub const Selector = struct {
             const parsed = path.parsePath(name, &steps) catch @panic("validated selector changed");
             if (!std.mem.eql(u8, parsed.first, trail[0].key) or parsed.steps < trail.len - 1) continue;
             for (trail[1..], steps[0 .. trail.len - 1]) |actual, wanted| {
-                if (wanted == .wildcard and actual == .index) continue;
                 if (!wanted.eql(actual)) break;
             } else {
                 if (parsed.steps == trail.len - 1) return if (self.include) .copy else .skip;
@@ -61,19 +60,21 @@ pub const Selector = struct {
     fn descend(self: Selector, w: *Writer, field: u32, raw: []const u8, trail: []path.PathStep, depth: usize) Writer.Error!bool {
         const decoded = value.decode(raw) catch return false;
         if (decoded != .@"struct" and decoded != .list) {
-            if (!self.include) try copy(w, field, raw);
-            return !self.include;
+            // Qdrant keeps a selected scalar even if the path continues.
+            try copy(w, field, raw);
+            return true;
         }
         const outer = try w.beginNested(field, 4);
         const object = decoded == .@"struct";
         const inner = try w.beginNested(if (object) value.value_struct else value.value_list, 4);
         var it = value.Elems.init(if (object) decoded.@"struct" else decoded.list);
-        var i: usize = 0;
-        while (it.next() catch null) |elem| : (i += 1) {
+        while (it.next() catch null) |elem| {
             if (object) {
                 try self.mapEntry(w, 1, elem, trail, depth);
             } else {
-                trail[depth] = .{ .index = i };
+                // Projection walks arrays at [] regardless of position.
+                // Numeric indices still apply to filter and update paths.
+                trail[depth] = .wildcard;
                 switch (self.action(trail[0 .. depth + 1])) {
                     .skip => {},
                     .copy => try copy(w, 1, elem),

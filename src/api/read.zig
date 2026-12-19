@@ -37,15 +37,17 @@ const Request = struct {
                 .get => switch (t.field) {
                     4 => request.payload = try query.decodeWithPayloadSelector(&r, &request.selector),
                     5 => request.vectors = try query.decodeWithVectorsSelector(&r),
+                    6 => try query.readConsistency(&r),
                     7 => return error.ShardKey,
-                    8 => request.timeout = try r.varint(),
+                    8 => request.timeout = try query.readTimeout(&r),
                     else => try r.skip(t.wire_type),
                 },
                 .count => switch (t.field) {
                     2 => request.filter = try msg.decodeFilter(try r.bytes()),
                     3 => _ = try r.boolean(),
+                    4 => try query.readConsistency(&r),
                     5 => return error.ShardKey,
-                    6 => request.timeout = try r.varint(),
+                    6 => request.timeout = try query.readTimeout(&r),
                     else => try r.skip(t.wire_type),
                 },
                 .facet => switch (t.field) {
@@ -53,7 +55,8 @@ const Request = struct {
                     3 => request.filter = try msg.decodeFilter(try r.bytes()),
                     4 => request.limit = try r.varint(),
                     5 => _ = try r.boolean(),
-                    6 => request.timeout = try r.varint(),
+                    6 => request.timeout = try query.queryTimeout(&r),
+                    7 => try query.readConsistency(&r),
                     8 => return error.ShardKey,
                     else => try r.skip(t.wire_type),
                 },
@@ -68,6 +71,7 @@ pub fn handle(kind: Kind, ctx: *Context, req: *const server.Request, body: []con
         error.ShardKey => reply.err(req, .unimplemented, "sharding"),
         else => reply.decodeErr(req, e),
     };
+    if (reply.queryExpired(req, params.timeout)) |failure| return failure;
     const held = ctx.engine.acquire(params.name) orelse return reply.notFound(req);
     defer held.release();
     const coll = held.coll;
@@ -120,6 +124,17 @@ pub fn handle(kind: Kind, ctx: *Context, req: *const server.Request, body: []con
         },
     }
     return reply.queryResult(req, out.commit(w.pos), params.timeout);
+}
+
+test "read options validate replica counts and distinguish omitted and invalid deadlines" {
+    for ([_]Kind{ .get, .count, .facet }, [_]u8{ 0x32, 0x22, 0x3a }) |kind, tag| {
+        try std.testing.expectError(error.InvalidArgument, Request.decode(kind, &.{ tag, 2, 16, 0 }));
+        _ = try Request.decode(kind, &.{ tag, 2, 16, 2 });
+    }
+    try std.testing.expect((try Request.decode(.get, &.{ 64, 0 })).timeout == null);
+    try std.testing.expect((try Request.decode(.count, &.{ 48, 0 })).timeout == null);
+    try std.testing.expectError(error.InvalidArgument, Request.decode(.facet, &.{ 48, 0 }));
+    try std.testing.expectEqual(3, (try Request.decode(.facet, &.{ 48, 3 })).timeout.?);
 }
 
 fn overflow(req: *const server.Request) server.Completion {

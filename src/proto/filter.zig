@@ -332,6 +332,15 @@ fn group(r: *Reader, out: *cfilter.Filter, minimum: ?u8, depth: usize) DecodeErr
                     } else {
                         node.test_value = .{ .nested = @intCast(out.must_len) };
                         try addKeyed(out, .must, .{ .key = key, .match = .all_empty });
+                        // Nested conditions range over objects one array level
+                        // down. Both "diet" and "diet[]" mean "diet[]".
+                        const path = &out.must[node.test_value.nested].rest;
+                        if (path.len == 0 or out.steps[out.steps_len - 1] != .wildcard) {
+                            if (out.steps_len == out.steps.len) return unimplemented("a filter with more than 32 JSON path steps over its conditions");
+                            out.steps[out.steps_len] = .wildcard;
+                            out.steps_len += 1;
+                            path.len += 1;
+                        }
                         var child = Reader.init(filter orelse return invalidArgument("missing nested filter"));
                         try group(&child, out, null, depth + 1);
                     }

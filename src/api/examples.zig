@@ -105,9 +105,7 @@ const Plan = struct {
                 const values = try self.alloc.alloc(f32, s.len());
                 _ = try s.read(indices, values);
                 const v: core.sparse.Space.Input = .{ .indices = indices, .values = values };
-                const pairs = try self.alloc.alloc(Pair, s.len());
-                try v.fill(pairs, try v.validate());
-                return .{ .pairs = pairs };
+                return .{ .pairs = try v.toPairs(self.alloc) };
             },
             .none => return error.InvalidArgument,
         }
@@ -317,6 +315,10 @@ pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, filter: ?c
         error.OutOfMemory => reply.refuse(.resource_exhausted, "example allocation failed"),
         else => reply.refuse(.invalid_argument, "invalid example or vector dimension"),
     };
+    // Register the scan before releasing the lock. The first dense
+    // overwrite must drain readers that may still skip row versions.
+    const guard = core.collection.SearchGuard.begin(coll);
+    defer guard.end();
     if (!sparse and column == null) {
         coll.write_lock.unlock();
         locked = false;

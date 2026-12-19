@@ -7,6 +7,7 @@ const std = @import("std");
 const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
 const core = @import("../core/core.zig");
+const dist = @import("../dist/dist.zig");
 const text_mod = @import("../text/text.zig");
 const index = @import("../index/index.zig");
 const wire = proto.wire;
@@ -136,7 +137,7 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
             .string => |str| str.len,
             .integer => 0,
         };
-        if (with_payload) for (hits) |h| {
+        if (with_payload and q.payload_selector == null) for (hits) |h| {
             extra += msg.payloadEncodedBound(coll.payload.get(h.offset));
         };
     }
@@ -549,9 +550,12 @@ fn formulaFailure(e: core.formula.EvalError, detail: []const u8) []const u8 {
 /// Qdrant's order, which moves the last remaining candidate into a picked
 /// one's place. Each point keeps its nearest score.
 fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: msg.Mmr, want: usize) Searched {
-    if (coll.multi != null) return refuse(.unimplemented, "MMR over a multivector");
+    const name = q.using orelse "";
+    const column = if (coll.extraIndex(name)) |i| &coll.extra[i] else null;
+    if (column == null and coll.multi != null) return refuse(.unimplemented, "MMR over a multivector");
     if (q.score_threshold != null) return refuse(.unimplemented, "score_threshold with an MMR query");
-    if (m.nearest == .sparse) return refuse(.unimplemented, "MMR over a sparse vector");
+    const sparse = if (column) |c| c.kind == .sparse else coll.sparse != null and std.mem.eql(u8, name, coll.sparse.?.name);
+    if (m.nearest == .sparse or sparse) return refuse(.unimplemented, "MMR over a sparse vector");
     const diversity: f32 = m.diversity orelse 0.5;
     if (!(diversity >= 0 and diversity <= 1)) return refuse(.invalid_argument, "MMR diversity must be in [0, 1]");
     const lambda = 1.0 - diversity;
@@ -576,6 +580,16 @@ fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: ms
     for (remaining[0..n], 0..) |*r, k| r.* = @intCast(k);
     var n_rem = n;
     const out = ctx.workspace.results;
+    // Rerank in the same vector space used for candidate selection.
+    // Extra rows can be freed on replacement. Take the lock before the
+    // guard, because the first overwrite waits for unversioned readers.
+    if (column != null) coll.write_lock.lock();
+    defer if (column != null) coll.write_lock.unlock();
+    const guard = core.collection.SearchGuard.begin(coll);
+    defer guard.end();
+    if (column) |col| {
+        for (cands) |c| if (!col.has(c.id)) return refuse(.aborted, "vector removed during MMR");
+    }
     var picked: usize = 0;
     while (picked < want and n_rem > 0) {
         var best_pos: usize = 0;
@@ -593,7 +607,12 @@ fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: ms
         out[picked] = cands[chosen];
         picked += 1;
         for (remaining[0..n_rem]) |c| {
-            const sim = core.collection.scoreStored(coll, cands[c].id, cands[chosen].id);
+            const a = cands[c].id;
+            const b = cands[chosen].id;
+            const sim = if (column) |col|
+                dist.similarity(col.kind.dense.metric.kernel(), col.rows[a].dense, col.rows[b].dense)
+            else
+                core.collection.scoreStored(coll, a, b);
             if (picked == 1 or sim > max_sim[c].score) max_sim[c].score = sim;
         }
     }
@@ -680,8 +699,8 @@ test "a score reported as computed is thresholded larger better on any metric" {
 }
 
 /// The score a client sees.
-fn queryMetric(coll: *const core.Collection, q: msg.QueryPoints) @import("../dist/dist.zig").Metric {
-    const name = q.using orelse return coll.config.metric;
+fn queryMetric(coll: *const core.Collection, q: msg.QueryPoints) dist.Metric {
+    const name = q.using orelse "";
     if (coll.extraIndex(name)) |i| return switch (coll.extra[i].kind) {
         .sparse => .dot,
         .dense => |d| d.metric,

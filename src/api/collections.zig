@@ -218,24 +218,27 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     // payload. Keep only the entries, even if other fields separate them.
     var metadata: std.ArrayList(u8) = .empty;
     defer metadata.deinit(ctx.engine.alloc);
+    var entry_count: usize = 0;
     if (cc.has_metadata) {
         var entries = core.payload.WireEntries.init(body, msg.CreateCollection.metadata_field);
-        var entry_count: usize = 0;
         while (entries.next() catch |e| return decodeErr(req, e)) |entry| {
             msg.validateEntry(entry) catch |e| return decodeErr(req, e);
             core.payload.frameInto(&metadata, ctx.engine.alloc, entry) catch
                 return err(req, .resource_exhausted, "out of memory storing collection metadata");
             entry_count += 1;
         }
-        // Get adds a one-byte tag per map entry. Its enclosing message
-        // reserves three varint bytes. Bound the fixed fields separately.
-        const names_len = cc.dense_name.len + if (cc.sparse_name) |sn| sn.len else 0;
-        const budget = @min(out.available().len, (1 << 21) - 1);
-        if (metadata.items.len + entry_count + names_len + 1024 > budget)
-            return err(req, .resource_exhausted, "collection metadata exceeds the response budget");
     }
+    // Budget all names and metadata for Collections/Get. Each extra map
+    // entry needs at most 32 bytes beyond its name for framing and params.
+    var names_len = cc.dense_name.len + if (cc.sparse_name) |sn| sn.len else 0;
+    for (cc.extra[0..cc.extra_len]) |spec| {
+        if (spec.kind == .dense and spec.kind.dense.dim > ctx.engine.max_dim) return err(req, .invalid_argument, "vector size exceeds --max-dim");
+        names_len += spec.name.len + 32;
+    }
+    const budget = @min(out.available().len, (1 << 21) - 1);
+    if (metadata.items.len + entry_count + names_len + 1024 > budget)
+        return err(req, .resource_exhausted, "collection config exceeds the response budget");
 
-    for (cc.extra[0..cc.extra_len]) |spec| if (spec.kind == .dense and spec.kind.dense.dim > ctx.engine.max_dim) return err(req, .invalid_argument, "vector size exceeds --max-dim");
     const cfg = core.Config{
         .extra = cc.extra[0..cc.extra_len],
         .dim = @intCast(p.size),
@@ -254,9 +257,11 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| @intCast(e) else 100,
         .hnsw_payload_m = if (p.hnsw_payload_m) |m| @intCast(m) else null,
         .metadata = metadata.items,
+        .rescoring = cc.rescoring,
         .strict_enabled = cc.strict_enabled,
         .max_query_limit = cc.max_query_limit,
         .dense_name = cc.dense_name,
+        .dense_map = cc.dense_map,
         .sparse_name = cc.sparse_name,
         .sparse_modifier = if (cc.sparse_idf) .idf else .none,
         .multivector = multivector,
@@ -468,7 +473,7 @@ pub fn getCollectionInfo(ctx: *Context, req: *const server.Request, body: []cons
 fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Writer.Error!void {
     const cfg = try w.beginNested(7, 3);
     {
-        const params = try w.beginNested(1, 2);
+        const params = try w.beginNested(1, 3);
         // §2's declared gaps, reported as what they are: one shard, one
         // replica.
         try w.writeVarintField(3, 1);
@@ -477,22 +482,22 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
             // VectorParamsMap params_map = 2; } }`: a named dense space
             // comes back under its name, as Qdrant answers it, not as the
             // unnamed default a client would then query without a `using`.
-            const vc = try w.beginNested(5, 2);
+            const vc = try w.beginNested(5, 3);
             if (!coll.config.has_dense) {
                 const empty = try w.beginNested(2, 1);
                 try w.endNested(empty);
-            } else if (coll.config.dense_name.len == 0) {
+            } else if (!coll.config.dense_map and coll.config.dense_name.len == 0) {
                 try writeVectorParams(w, coll, 1);
             } else {
-                const pm = try w.beginNested(2, 2);
-                const entry = try w.beginNested(1, 2); // map<string, VectorParams> map = 1
+                const pm = try w.beginNested(2, 3);
+                const entry = try w.beginNested(1, 3); // map<string, VectorParams> map = 1
                 try w.writeStringField(1, coll.config.dense_name);
                 try writeVectorParams(w, coll, 2);
                 try w.endNested(entry);
                 for (coll.extra) |column| if (column.kind == .dense) {
-                    const item = try w.beginNested(1, 2);
+                    const item = try w.beginNested(1, 3);
                     try w.writeStringField(1, column.name);
-                    const params_msg = try w.beginNested(2, 2);
+                    const params_msg = try w.beginNested(2, 3);
                     try w.writeVarintField(1, column.kind.dense.dim);
                     try w.writeVarintField(2, @intCast(column.kind.dense.metric.toProto()));
                     try w.endNested(params_msg);
@@ -508,15 +513,15 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
         // SparseVectorParams> map = 1`, `SparseVectorParams { optional
         // SparseIndexConfig index = 1; optional Modifier modifier = 2; }`.
         if (coll.sparse) |*sp| {
-            const svc = try w.beginNested(10, 2);
-            const entry = try w.beginNested(1, 2);
+            const svc = try w.beginNested(10, 3);
+            const entry = try w.beginNested(1, 3);
             try w.writeStringField(1, sp.name);
-            const spp = try w.beginNested(2, 2);
+            const spp = try w.beginNested(2, 3);
             if (sp.modifier == .idf) try w.writeVarintField(2, 1); // Modifier::Idf
             try w.endNested(spp);
             try w.endNested(entry);
             for (coll.extra) |column| if (column.kind == .sparse) {
-                const item = try w.beginNested(1, 2);
+                const item = try w.beginNested(1, 3);
                 try w.writeStringField(1, column.name);
                 try w.endNested(try w.beginNested(2, 1));
                 try w.endNested(item);
@@ -595,6 +600,7 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
         try w.endNested(strict);
     }
     try msg.writePayloadEntries(w, 7, coll.config.metadata);
+    try w.writeVarintField(8, @backingInt(coll.config.rescoring));
     try w.endNested(cfg);
 }
 
