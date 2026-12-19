@@ -52,8 +52,10 @@
     {%- endif %}
     <div class="meta">
       {%- for r in runs %}
-      <span class="pill {{ 'ok' if r.gate_pass else 'bad' }}">
-        {{ r.label }}: {{ r.n_ok }}/{{ r.n_measured }} ok
+      {%- set failures = r.n_measured - r.n_ok %}
+      <span class="pill {{ 'bad' if failures else 'ok' if r.n_measured else 'neutral' }}">
+        {{ r.label }}: {% if r.n_measured %}{{ r.n_ok }}/{{ r.n_measured }} ok{% else %}no rows attempted{% endif %}
+        {%- if failures %} · {{ failures }} failed{% endif %}
         {%- if r.n_declined %} · {{ r.n_declined }} declined{% endif %}</span>
       {%- endfor %}
       {%- if n_dirty %}

@@ -89,7 +89,7 @@ def landing_ratio_cell(ratio: str) -> str:
     # As printed: "1.00x" is neither, and was filed as a loss.
     shown = round(x, 2)
     cls = "win" if shown > 1 else "lose" if shown < 1 else "even"
-    width = min(x / LANDING_BAR_MAX, 1.0) * 100
+    width = min(shown / LANDING_BAR_MAX, 1.0) * 100
     said = f"strawmANN serves {ratio} Qdrant's queries per second"
     return (f'<td><div class="ratio {cls}" title="{html.escape(said)}">'
             f'<span class="track" aria-hidden="true"><i style="width:{width:.1f}%"></i></span>'

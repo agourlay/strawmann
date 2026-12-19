@@ -138,7 +138,7 @@ pub fn searchQuantized(
     // once published, is only ever retired (never freed) while a guard is
     // held, so it cannot dangle. Re-reading `coll.quant` later could observe a
     // replacement mid-query and score stage 1 against two different codebooks.
-    const store = switch (collection.choosePath(coll, .approximate, qp.use)) {
+    const snapshot = switch (collection.choosePath(coll, .approximate, qp.use)) {
         // `.approximate`: this path never chooses the exact scan.
         .exact => unreachable,
         .quantized => coll.quant.load(.seq_cst),
@@ -154,7 +154,8 @@ pub fn searchQuantized(
         collection.searchFiltered(coll, query, ef, .approximate, hnsw_scratch, req.filter, out);
         return;
     };
-    const g = collection.publishedGraph(coll).?;
+    const store = &snapshot.store;
+    const g = snapshot.graph;
     // Points written since the last build are in neither the graph nor the
     // codes, so they are scanned in fp32 at the end exactly as `search` does.
     //
@@ -876,7 +877,7 @@ test "rebuilds racing overwrites and searches never touch a freed store, and end
     try testing.expect(sh.searches > 0);
 
     // End state: codes are the codes of what is stored, for every indexed row.
-    const store = c.quant.load(.acquire).?;
+    const store = &c.quant.load(.acquire).?.store;
     var widen: [dim]f32 = undefined;
     var want: [dim]u8 = undefined;
     const covered = c.graph_count.load(.acquire);

@@ -142,7 +142,7 @@ fn runGatheredExact(
         n += 1;
     }
     if (n < 2) return null; // one query is not a gather
-    _ = batches_gathered.fetchAdd(1, .monotonic);
+    if (@import("builtin").is_test) _ = batches_gathered.fetchAdd(1, .monotonic);
 
     ctx.workspace.ensureGather(ctx.engine.alloc, coll) catch {
         held.release();
@@ -316,7 +316,7 @@ fn runBatchJob(ctx: *Context, req: *const server.Request, job: *BatchJob, held: 
     // The handle outlives this call; the finisher releases it. Kept in the
     // job so the sub-requests need nothing but the job pointer.
     job.held = held;
-    _ = batches_fanned_out.fetchAdd(1, .monotonic);
+    if (@import("builtin").is_test) _ = batches_fanned_out.fetchAdd(1, .monotonic);
     var i: u32 = 1;
     while (i < job.n) : (i += 1) {
         var sub = req.*;
@@ -330,7 +330,7 @@ fn runBatchJob(ctx: *Context, req: *const server.Request, job: *BatchJob, held: 
     mine.job = @ptrCast(job);
     mine.sub = 0;
     runBatchSub(ctx, &mine);
-    return .{ .conn = req.conn, .stream_idx = req.stream_idx, .stream_id = req.stream_id, .status = .ok, .detached = true };
+    return .{ .conn = req.conn, .stream_idx = req.stream_idx, .stream_id = req.stream_id, .result = .detached };
 }
 
 /// One query of a fanned-out batch, on whichever worker dequeued it.

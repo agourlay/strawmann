@@ -138,16 +138,10 @@ def session(engine: engines.Engine, upload: workloads.Workload, uri: str,
     returns (None for 0). Neither `engine.stop` nor `after` is called when the
     engine never started; `after` runs once it has been stopped.
     """
-    if engine.start() is None:
-        return 1
-    try:
-        if not upload_ok(upload, uri, upload_dir):
+    with engines.running_engine(engine, after_stop=after) as version:
+        if version is None or not upload_ok(upload, uri, upload_dir):
             return 1
         return body() or 0
-    finally:
-        engine.stop()
-        if after:
-            after()
 
 
 def run_row(w: workloads.Workload, uri: str, results: Path, warmup: bool = True,

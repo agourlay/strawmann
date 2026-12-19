@@ -163,6 +163,17 @@ class _Recorder:
 class ArmStorageTests(unittest.TestCase):
     """An arm frees its engine's storage when it ends."""
 
+    def test_ab_sessions_release_storage_on_upload_failure_only_after_start(self):
+        import ab_common
+        for version in (None, "1.0"):
+            calls = []
+            engine = _Recorder("qd", calls)
+            engine.start = lambda version=version: version
+            with mock.patch.object(ab_common, "upload_ok", return_value=False) as upload:
+                self.assertEqual(ab_common.session(engine, None, "uri", Path("."), self.fail), 1)
+            self.assertEqual(upload.called, bool(version))
+            self.assertEqual(calls, ["stop qd", "wipe qd"] if version else [])
+
     def test_each_arm_frees_its_storage_after_its_engine_stops(self):
         import fullrun
         calls = []
@@ -223,6 +234,19 @@ class ArmStorageTests(unittest.TestCase):
             self.assertEqual(fullrun.run_recall("http://x", "lbl", "0-3"), 0)
         self.assertEqual(out.getvalue().count("!! recall sweep"), 1)
         self.assertIn("90,000 major faults", out.getvalue())
+
+    def test_differ_refusal_only_cleans_up_the_engine_that_started(self):
+        import fullrun
+        sm, qd = mock.Mock(), mock.Mock()
+        sm.start.return_value = "pid 12"
+        qd.start.return_value = None
+        with fullrun_patch(strawmann_engine=lambda *_: sm, qdrant_engine=lambda *_: qd), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fullrun.check_conformance(["a", "b"], fullrun.RunConfig(), 2, 1000), 1)
+        sm.stop.assert_called_once()
+        sm.wipe_storage.assert_called_once()
+        qd.stop.assert_not_called()
+        qd.wipe_storage.assert_not_called()
 
     def test_the_differ_frees_both_engines_storage_too(self):
         """sift1m 0929 left its conformance arenas on disk after the differ."""

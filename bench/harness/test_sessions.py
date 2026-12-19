@@ -40,7 +40,7 @@ class FullrunSessionPublishTests(FullrunCase):
     def _run_json(self, label, session):
         d = self.f.RESULTS / label
         d.mkdir(parents=True, exist_ok=True)
-        (d / "run.json").write_text(json.dumps({"session": session}))
+        (d / "run.json").write_text(json.dumps({"session": session, "env_hash": "same-host"}))
 
     def _published(self, refusals):
         calls = []
@@ -50,7 +50,7 @@ class FullrunSessionPublishTests(FullrunCase):
             return 0, ""
 
         with fullrun_patch(sh=fake_sh), \
-                fullrun_patch(publish_refusals=lambda _l: []), \
+                fullrun_patch(publish_refusals=lambda *_: []), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.f.render(self.labels, "sift1m", refusals=refusals)
@@ -66,7 +66,7 @@ class FullrunSessionPublishTests(FullrunCase):
             calls.append(argv)
             return int(any(str(a).endswith("/report.py") for a in argv)), ""
 
-        with fullrun_patch(sh=run), fullrun_patch(publish_refusals=lambda _l: []), \
+        with fullrun_patch(sh=run), fullrun_patch(publish_refusals=lambda *_: []), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.f.render(self.labels, "sift1m"), 1)
         self.assertFalse(any("--write-readme" in a for a in calls))

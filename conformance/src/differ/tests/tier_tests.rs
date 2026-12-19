@@ -698,3 +698,18 @@ fn section_8_1_claims_are_encoded_honestly() {
     assert!(!Claim::ValueWithinEpsilon.achievable(Scope::AnnSearch));
     assert!(Claim::StatisticalEquivalence.achievable(Scope::AnnSearch));
 }
+
+#[test]
+fn malformed_quantized_results_cannot_pass_on_correct_ranks() {
+    let reference = [ret(&[1, 2, 3], &[1., 2., 3.])];
+    let held = crate::metamorphic::quantization_dominance(&[(1.0, 0.9), (2.0, 0.95)]);
+    for scores in [
+        vec![f64::NAN, 2., 3.],
+        vec![1., 2., f64::INFINITY],
+        vec![1., 2.],
+    ] {
+        let q = [ret(&[1, 2, 3], &scores)];
+        assert!(!quantization_fidelity(&q, &reference, &gt3(), "sq8", &held).passed);
+    }
+    assert!(!quantization_fidelity(&[], &reference, &gt3(), "sq8", &held).passed);
+}

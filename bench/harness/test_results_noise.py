@@ -33,6 +33,19 @@ class NoiseTests(unittest.TestCase):
                 {"harness": good_stamp() if stamp == "default" else stamp}))
         return d
 
+    def test_reused_passes_and_mismatched_host_stamps_are_refused_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _reload(root)
+            agg = importlib.reload(importlib.import_module("aggregate"))
+            for rep in ("a", "b"):
+                d = self._rep(root, rep, [_row("W3", 1)])
+                (d / "run.json").write_text(json.dumps({"env_hash": rep}))
+            for reps in (["a", "a"], ["a", "b"]):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(agg.main(["aggregate.py", "lbl", *reps]), 1)
+            self.assertFalse((root / "bench/results/lbl").exists())
+
     def test_a_folded_floor_carries_the_stamp_its_readers_look_for(self):
         """`aggregate.py` writes the one floor measured on *this* binary.
 

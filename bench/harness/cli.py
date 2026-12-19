@@ -545,41 +545,9 @@ def main(argv: list[str]) -> int:
     return run_rows(args, workloads)
 
 
-def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
-    session = args.session
-    if session:
-        CTX.SESSION = session
-    storage = args.storage
-    rps_reference = args.rps_reference
-    memory_vectors = args.memory_vectors
-    n_factor = max(1, args.n_factor)
-    perf_set = args.perf
-    sched_sampler = args.sched_sampler
-
-    uri, label = args.uri, args.label
-    wanted = set(args.rows)
-    unknown_ids = sorted(wanted - {w.id for w in workloads})
-    if unknown_ids:
-        # `W3x` used to select nothing, run nothing and exit 0.
-        print(f"unknown workload id(s): {' '.join(unknown_ids)}; "
-              f"`workloads.py list` prints the table", file=sys.stderr)
-        return 2
-    results = Path(os.environ.get("RESULTS_DIR", CTX.ROOT / "bench/results" / label))
-    if why := foreign_dataset(results, CTX.DATASET):
-        print(f"refusing to write into {results}\n  {why}", file=sys.stderr)
-        return 2
-    results.mkdir(parents=True, exist_ok=True)
-
-    if not CTX.BFB.exists():
-        print(f"bfb not built at {CTX.BFB}", file=sys.stderr)
-        print("  git clone -b dev https://github.com/qdrant/bfb && cd bfb", file=sys.stderr)
-        print(f"  git checkout {BFB_COMMIT}", file=sys.stderr)
-        print("  cargo build --release", file=sys.stderr)
-        return 1
-    if why := check_bfb_pin():
-        print(why, file=sys.stderr)
-        return 1
-
+def record_environment(args: argparse.Namespace, results: Path, wanted: set[str]) -> tuple[bool, dict, dict]:
+    storage, memory_vectors, perf_set = args.storage, args.memory_vectors, args.perf
+    uri, label, session = args.uri, args.label, args.session
     # §7.1's gate. A failing host does not stop the run, it stamps the result
     # directory so no number from it can be quoted by accident.
     env_txt = results / "env.txt"
@@ -728,7 +696,6 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
 
     stamp = run_meta["harness"]
     build = build_identity(run_meta)
-    warmup = args.warmup
     (results / "pin.txt").write_text(
         f"harness        {stamp.get('commit') or 'unknown'}"
         f"{' (dirty)' if stamp.get('dirty') else ''}\n"
@@ -752,6 +719,97 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
         f" (proc = syscalls + block bytes, cgroup = block ops + bytes)\n"
         f"storage path   {(probe.storage_path if probe else None) or 'unknown'}\n")
 
+    return gate_ok, stamp, build
+
+
+def report_row(w: Workload, r: Result) -> None:
+    if r.status == Status.ok:
+        unit = ""
+        if r.qps is not None:
+            unit = f"  {r.qps:.0f} qps"
+            # Only worth showing both where batching makes them differ.
+            # A mixed row's qps is its write window and its rps bfb's whole
+            # search: two spans, not a batch (8,033 qps "3,805 req/s").
+            if r.rps is not None and abs(r.rps - r.qps) > 0.5 and batch_size_of(w) > 1:
+                unit += f" ({r.rps:.0f} req/s)"
+        wall = f"{r.wall_s:.1f}" if r.wall_s is not None else str(r.seconds)
+        print(f"    ok in {wall}s  load {r.load_start}%->{r.load_end}%{unit}")
+        if r.upload_s is not None or r.delete_s is not None or r.index_wait_s is not None:
+            parts = []
+            if r.upload_s is not None:
+                parts.append(f"upload {r.upload_s:.3f}s")
+            if r.delete_s is not None:
+                parts.append(f"delete {r.delete_s:.3f}s")
+            if r.index_wait_s is not None:
+                parts.append(f"time-to-green {r.index_wait_s:.3f}s")
+            print(f"    phase {', '.join(parts)}  [bfb's own timings]")
+        if r.time_to_green_floored:
+            print(f"    !! at bfb's {WAIT_INDEX_FLOOR_S:.0f}s polling floor: "
+                  f"wait_index sleeps 1s before its first poll and wants three")
+            print("       consecutive Greens, so this is an upper bound on the "
+                  "build, not a measurement of it")
+        if r.io_source:
+            print(f"    disk  {procstat.human_count(r.disk_read_ops)} reads / "
+                  f"{procstat.human_count(r.disk_write_ops)} writes, "
+                  f"{procstat.human_bytes(r.disk_read_bytes)} in / "
+                  f"{procstat.human_bytes(r.disk_write_bytes)} out"
+                  f"  (syscalls {procstat.human_count(r.syscall_reads)}/"
+                  f"{procstat.human_count(r.syscall_writes)}, all fds)")
+            print(f"    store {procstat.human_bytes(r.storage_bytes)} on disk, "
+                  f"peak rss {procstat.human_bytes(r.rss_peak_bytes)}"
+                  f"  [via {r.io_source}]")
+    elif r.status == Status.no_output:
+        print(f"    NO OUTPUT after {r.seconds}s: {r.detail}")
+    elif r.status == Status.not_applicable:
+        print(f"    declined by engine: {r.detail}")
+    else:
+        print(f"    FAILED after {r.seconds}s:")
+        for line in r.detail.splitlines():
+            print(f"      {line}")
+    if r.notes:
+        print(f"    note  {r.notes}")
+    if r.foreign:
+        print(f"    !! FOREIGN LOAD during this row: {r.foreign}")
+        print("       this row is not comparable to one taken on an idle host")
+
+
+def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
+    session = args.session
+    if session:
+        CTX.SESSION = session
+    storage = args.storage
+    rps_reference = args.rps_reference
+    memory_vectors = args.memory_vectors
+    n_factor = max(1, args.n_factor)
+    perf_set = args.perf
+    sched_sampler = args.sched_sampler
+
+    uri, label = args.uri, args.label
+    wanted = set(args.rows)
+    unknown_ids = sorted(wanted - {w.id for w in workloads})
+    if unknown_ids:
+        # `W3x` used to select nothing, run nothing and exit 0.
+        print(f"unknown workload id(s): {' '.join(unknown_ids)}; "
+              f"`workloads.py list` prints the table", file=sys.stderr)
+        return 2
+    results = Path(os.environ.get("RESULTS_DIR", CTX.ROOT / "bench/results" / label))
+    if why := foreign_dataset(results, CTX.DATASET):
+        print(f"refusing to write into {results}\n  {why}", file=sys.stderr)
+        return 2
+    results.mkdir(parents=True, exist_ok=True)
+
+    if not CTX.BFB.exists():
+        print(f"bfb not built at {CTX.BFB}", file=sys.stderr)
+        print("  git clone -b dev https://github.com/qdrant/bfb && cd bfb", file=sys.stderr)
+        print(f"  git checkout {BFB_COMMIT}", file=sys.stderr)
+        print("  cargo build --release", file=sys.stderr)
+        return 1
+    if why := check_bfb_pin():
+        print(why, file=sys.stderr)
+        return 1
+
+    gate_ok, stamp, build = record_environment(args, results, wanted)
+    warmup = args.warmup
     common = bfb_common()
 
     rows = [w for w in workloads if not wanted or w.id in wanted]
@@ -912,54 +970,7 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
         if (w.upload_only and r.status == Status.not_applicable
                 and (made := created_collection_of(w)) is not None):
             declined[made] = (w.id, r.detail)
-        if r.status == Status.ok:
-            unit = ""
-            if r.qps is not None:
-                unit = f"  {r.qps:.0f} qps"
-                # Only worth showing both where batching makes them differ.
-                # A mixed row's qps is its write window and its rps bfb's whole
-                # search: two spans, not a batch (8,033 qps "3,805 req/s").
-                if r.rps is not None and abs(r.rps - r.qps) > 0.5 and batch_size_of(w) > 1:
-                    unit += f" ({r.rps:.0f} req/s)"
-            wall = f"{r.wall_s:.1f}" if r.wall_s is not None else str(r.seconds)
-            print(f"    ok in {wall}s  load {r.load_start}%->{r.load_end}%{unit}")
-            if r.upload_s is not None or r.delete_s is not None or r.index_wait_s is not None:
-                parts = []
-                if r.upload_s is not None:
-                    parts.append(f"upload {r.upload_s:.3f}s")
-                if r.delete_s is not None:
-                    parts.append(f"delete {r.delete_s:.3f}s")
-                if r.index_wait_s is not None:
-                    parts.append(f"time-to-green {r.index_wait_s:.3f}s")
-                print(f"    phase {', '.join(parts)}  [bfb's own timings]")
-            if r.time_to_green_floored:
-                print(f"    !! at bfb's {WAIT_INDEX_FLOOR_S:.0f}s polling floor: "
-                      f"wait_index sleeps 1s before its first poll and wants three")
-                print("       consecutive Greens, so this is an upper bound on the "
-                      "build, not a measurement of it")
-            if r.io_source:
-                print(f"    disk  {procstat.human_count(r.disk_read_ops)} reads / "
-                      f"{procstat.human_count(r.disk_write_ops)} writes, "
-                      f"{procstat.human_bytes(r.disk_read_bytes)} in / "
-                      f"{procstat.human_bytes(r.disk_write_bytes)} out"
-                      f"  (syscalls {procstat.human_count(r.syscall_reads)}/"
-                      f"{procstat.human_count(r.syscall_writes)}, all fds)")
-                print(f"    store {procstat.human_bytes(r.storage_bytes)} on disk, "
-                      f"peak rss {procstat.human_bytes(r.rss_peak_bytes)}"
-                      f"  [via {r.io_source}]")
-        elif r.status == Status.no_output:
-            print(f"    NO OUTPUT after {r.seconds}s: {r.detail}")
-        elif r.status == Status.not_applicable:
-            print(f"    declined by engine: {r.detail}")
-        else:
-            print(f"    FAILED after {r.seconds}s:")
-            for line in r.detail.splitlines():
-                print(f"      {line}")
-        if r.notes:
-            print(f"    note  {r.notes}")
-        if r.foreign:
-            print(f"    !! FOREIGN LOAD during this row: {r.foreign}")
-            print("       this row is not comparable to one taken on an idle host")
+        report_row(w, r)
 
     return finish_run(results, out, label, gate_ok, sink=args.sink, report=args.report)
 

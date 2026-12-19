@@ -158,7 +158,7 @@ pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, nearest: m
                     .parts = ctx.workspace.gather_results,
                 };
                 if (core.collection.exact_gather.search(coll, raw, scratch, &top)) |_| {
-                    _ = exact_queries_gathered.fetchAdd(1, .monotonic);
+                    if (@import("builtin").is_test) _ = exact_queries_gathered.fetchAdd(1, .monotonic);
                     return .{ .ok = top.finish() };
                 }
             }

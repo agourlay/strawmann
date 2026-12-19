@@ -112,8 +112,7 @@ pub const Engine = struct {
         // so the builds wind down together rather than one after another.
         for (self.collections.items) |c| c.drop_requested.store(true, .release);
         for (self.collections.items) |c| {
-            c.deinit();
-            self.alloc.destroy(c);
+            (Handle{ .coll = c }).release();
         }
         self.collections.deinit(self.alloc);
     }
@@ -135,7 +134,13 @@ pub const Engine = struct {
         coll: *core.Collection,
 
         pub fn release(self: Handle) void {
-            _ = self.coll.users.fetchSub(1, .release);
+            // The registry holds one reference until unlink. A delete must
+            // never wait on batch pieces still in the worker queue.
+            if (self.coll.users.fetchSub(1, .acq_rel) == 1) {
+                const alloc = self.coll.alloc;
+                self.coll.deinit();
+                alloc.destroy(self.coll);
+            }
         }
     };
 
@@ -143,8 +148,8 @@ pub const Engine = struct {
     ///
     /// The reference is taken under the registry lock, so it cannot race a
     /// `drop` that has already unlinked the collection: either this finds it
-    /// and the drop waits, or the drop unlinked it first and this returns
-    /// null.
+    /// and the handle keeps it alive, or the drop unlinked it first and
+    /// this returns null.
     pub fn acquire(self: *Engine, name: []const u8) ?Handle {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -189,6 +194,7 @@ pub const Engine = struct {
         // store for a collection whose info then reported `scalar`.
         c.quant_mode = quant.mode;
         c.quant_quantile = quant.quantile;
+        c.users.store(1, .monotonic);
         try self.collections.append(self.alloc, c);
         return .{ .coll = c, .created = true };
     }
@@ -291,61 +297,24 @@ pub const Engine = struct {
     pub fn drop(self: *Engine, name: []const u8) bool {
         // Unlink first, under the lock, so no new request can acquire it.
         self.mutex.lock();
-        var doomed: ?*core.Collection = null;
         for (self.collections.items, 0..) |c, i| {
-            if (std.mem.eql(u8, c.name, name)) {
-                doomed = c;
-                _ = self.collections.orderedRemove(i);
-                break;
+            if (!std.mem.eql(u8, c.name, name)) continue;
+            _ = self.collections.orderedRemove(i);
+            c.drop_requested.store(true, .release);
+            // The pathname belongs to this generation only while the registry
+            // lock is held. Active mappings survive unlink until last release.
+            if (c.config.placement.isMapped()) {
+                if (c.config.dir) |dir| {
+                    var path: [512]u8 = undefined;
+                    if (core.Collection.arenaPath(&path, dir, c.name)) |arena| core.storage.removeFile(arena);
+                }
             }
+            self.mutex.unlock();
+            (Handle{ .coll = c }).release();
+            return true;
         }
         self.mutex.unlock();
-
-        const c = doomed orelse return false;
-        // A build still running on it stops at its next node instead of
-        // finishing a graph nothing will read (`Collection.drop_requested`).
-        // The build holds no `users` reference; what the drop waited on is
-        // `deinit` joining the build thread, 240 s for `bench1` on 0925.
-        c.drop_requested.store(true, .release);
-        // Then wait out the requests that acquired it before the unlink. The
-        // wait is bounded because no new ones can arrive, and it happens
-        // outside the registry lock so an in-flight search does not block
-        // every other collection's lookups while it finishes.
-        //
-        // Spin briefly, then sleep. A search drains in microseconds and the
-        // spin catches that without a syscall — but a *bulk build* is also a
-        // user, and it holds the collection for as long as the build takes:
-        // 250-348 s for 990,000 rows at d=1536. `Thread.yield` in a tight loop
-        // is a spin, not a wait, so dropping a collection whose build was
-        // still running burned a whole core for minutes and took it from the
-        // eight threads doing the build. Measured at 568% CPU on a 200,000-row
-        // collection that had not finished indexing.
-        var spins: usize = 0;
-        while (c.users.load(.acquire) != 0) {
-            if (spins < 1000) {
-                spins += 1;
-                std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
-            } else {
-                // `std.Thread.sleep` moved under the `Io` interface in Zig
-                // 0.16 and there is none here; `server.zig` waits the same way.
-                var ts = std.os.linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
-                _ = std.os.linux.nanosleep(&ts, null);
-            }
-        }
-        // A mapped arena's file goes with the collection. `deinit` unmapped it
-        // and left it on disk, so dbpedia 0927 reported 45.7 GB of storage at
-        // W13 with bench1's, bench6's, bench7's, bench8's and bench12's dead
-        // arenas in it, where Qdrant's figure fell as it dropped the same ones.
-        // The path is taken before `deinit` frees the name it is built from.
-        var pbuf: [512]u8 = undefined;
-        const arena = if (c.config.placement.isMapped() and c.config.dir != null)
-            core.Collection.arenaPath(&pbuf, c.config.dir.?, c.name)
-        else
-            null;
-        c.deinit();
-        self.alloc.destroy(c);
-        if (arena) |path| core.storage.removeFile(path);
-        return true;
+        return false;
     }
 };
 
@@ -389,8 +358,13 @@ test "dropping a mapped collection removes its arena file" {
     z[path.len] = 0;
     const zpath: [*:0]const u8 = @ptrCast(&z);
     try testing.expectEqual(@as(usize, 0), linux.access(zpath, linux.F_OK));
+    const old = e.acquire("dropme").?;
     try testing.expect(e.drop("dropme"));
     try testing.expect(linux.access(zpath, linux.F_OK) != 0);
+    _ = try e.createOrFind("dropme", old.coll.config, .{});
+    old.release();
+    try testing.expectEqual(@as(usize, 0), linux.access(zpath, linux.F_OK));
+    try testing.expect(e.drop("dropme"));
 }
 
 test "creating an existing collection returns the existing one" {
@@ -412,119 +386,37 @@ test "a collection held by a request is not freed under it" {
     _ = try e.createOrFind("held", .{ .dim = 4, .metric = .dot, .capacity = 8 }, .{});
 
     const held = e.acquire("held").?;
-    try testing.expectEqual(@as(usize, 1), held.coll.users.load(.acquire));
-
-    // While it is held, a lookup by name still finds it, but the collection is
-    // pinned: a `drop` would have to wait.
-    try testing.expect(e.find("held") != null);
-
-    // The drop unlinks first, so a second acquire cannot appear mid-flight.
-    // Release, then drop, which is the ordering a real request produces.
-    held.release();
-    try testing.expectEqual(@as(usize, 0), held.coll.users.load(.acquire));
+    defer held.release();
     try testing.expect(e.drop("held"));
-    try testing.expect(e.find("held") == null);
+    try testing.expect(e.acquire("held") == null);
+    try testing.expect(held.coll.drop_requested.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), held.coll.users.load(.acquire));
+    try testing.expectEqualStrings("held", held.coll.name);
 }
 
-test "drop waits for a request that is already inside" {
-    var e = Engine.init(testing.allocator);
-    defer e.deinit();
-    _ = try e.createOrFind("busy", .{ .dim = 4, .metric = .dot, .capacity = 8 }, .{});
-
-    const held = e.acquire("busy").?;
-
-    // A drop on another thread must not return until the holder releases.
-    const T = struct {
-        fn run(engine: *Engine, done: *std.atomic.Value(bool)) void {
-            _ = engine.drop("busy");
-            done.store(true, .release);
+test "drop and shutdown cancel a pending build before joining it" {
+    const Barrier = struct {
+        var cancelled = std.atomic.Value(bool).init(false);
+        fn run(c: *core.Collection) void {
+            for (0..5000) |_| {
+                if (c.drop_requested.load(.acquire)) {
+                    cancelled.store(true, .release);
+                    return;
+                }
+                var ts = std.os.linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
+                _ = std.os.linux.nanosleep(&ts, null);
+            }
         }
     };
-    var done = std.atomic.Value(bool).init(false);
-    const t = try std.Thread.spawn(.{}, T.run, .{ &e, &done });
-
-    // The collection is already unlinked, so no new acquire can find it, and
-    // the dropper is spinning on the reference this test still holds.
-    var spins: usize = 0;
-    while (spins < 1000 and e.find("busy") != null) : (spins += 1) std.Thread.yield() catch {};
-    try testing.expect(!done.load(.acquire));
-
-    held.release();
-    t.join();
-    try testing.expect(done.load(.acquire));
-}
-
-test "a drop stops a build still running on the collection" {
-    // 0925: the read-back before `bench1`'s drop started a 240 s build of a
-    // collection about to be deleted, and the drop waited in `deinit`'s join
-    // for all of it.
-    const dim = 16;
-    const n = 6000;
-    var prng = std.Random.DefaultPrng.init(0xd40b);
-    const rnd = prng.random();
-    var v: [dim]f32 = undefined;
-
-    // What an uninterrupted build of this collection costs, for scale.
-    var e = Engine.init(testing.allocator);
-    defer e.deinit();
-    const full = (try e.createOrFind("full", .{ .dim = dim, .metric = .dot, .capacity = n }, .{})).coll;
-    for (0..n) |i| {
-        for (&v) |*x| x.* = rnd.float(f32);
-        _ = try full.upsert(.{ .num = i }, &v);
+    for ([_]bool{ true, false }) |drop_first| {
+        Barrier.cancelled.store(false, .release);
+        var e = Engine.init(testing.allocator);
+        const c = (try e.createOrFind("busy", .{ .dim = 4, .metric = .dot, .capacity = 8 }, .{})).coll;
+        c.lifecycle.build_thread = try std.Thread.spawn(.{}, Barrier.run, .{c});
+        if (drop_first) try testing.expect(e.drop("busy"));
+        e.deinit();
+        try testing.expect(Barrier.cancelled.load(.acquire));
     }
-    const t_full = core.collection.monotonicNs();
-    try core.collection.buildIndex(full, .parallel, 2);
-    const full_ns = core.collection.monotonicNs() - t_full;
-
-    const c = (try e.createOrFind("doomed", .{ .dim = dim, .metric = .dot, .capacity = n }, .{})).coll;
-    for (0..n) |i| {
-        for (&v) |*x| x.* = rnd.float(f32);
-        _ = try c.upsert(.{ .num = i }, &v);
-    }
-    e.build_threads = 2;
-    e.ensureIndexBuilding(c);
-    try testing.expectEqual(core.collection.IndexState.building, c.index_state.load(.acquire));
-    const t_drop = core.collection.monotonicNs();
-    try testing.expect(e.drop("doomed"));
-    const drop_ns = core.collection.monotonicNs() - t_drop;
-    // Stopped at its next node, not finished: a quarter of a full build is
-    // a generous bound for a check made once per inserted point.
-    try testing.expect(drop_ns * 4 < full_ns);
-}
-
-test "deinit during a build stops it rather than waiting for the graph" {
-    // The graceful stop (SIGTERM) tears the engine down with `deinit`, which
-    // joined a running bulk build without asking it to stop, as `drop` does.
-    const dim = 16;
-    const n = 6000;
-    var prng = std.Random.DefaultPrng.init(0xde17);
-    const rnd = prng.random();
-    var v: [dim]f32 = undefined;
-
-    var ref = Engine.init(testing.allocator);
-    defer ref.deinit();
-    const full = (try ref.createOrFind("full", .{ .dim = dim, .metric = .dot, .capacity = n }, .{})).coll;
-    for (0..n) |i| {
-        for (&v) |*x| x.* = rnd.float(f32);
-        _ = try full.upsert(.{ .num = i }, &v);
-    }
-    const t_full = core.collection.monotonicNs();
-    try core.collection.buildIndex(full, .parallel, 2);
-    const full_ns = core.collection.monotonicNs() - t_full;
-
-    var e = Engine.init(testing.allocator);
-    e.build_threads = 2;
-    const c = (try e.createOrFind("doomed", .{ .dim = dim, .metric = .dot, .capacity = n }, .{})).coll;
-    for (0..n) |i| {
-        for (&v) |*x| x.* = rnd.float(f32);
-        _ = try c.upsert(.{ .num = i }, &v);
-    }
-    e.ensureIndexBuilding(c);
-    try testing.expectEqual(core.collection.IndexState.building, c.index_state.load(.acquire));
-    const t_stop = core.collection.monotonicNs();
-    e.deinit();
-    const stop_ns = core.collection.monotonicNs() - t_stop;
-    try testing.expect(stop_ns * 4 < full_ns);
 }
 
 test "a poll on a built collection with a tail starts the drainer, and --no-drain does not" {

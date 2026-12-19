@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 import results_io
+from phases import placement_mismatch
 from run_common import RESULTS, ROOT, say, sh
 
 import workloads
@@ -45,7 +47,7 @@ def is_defect(reason: str) -> bool:
     return not getattr(reason, "by_design", False)
 
 
-def publish_refusals(label: str) -> list[Refusal]:
+def publish_refusals(label: str, results: Path | None = None) -> list[str]:
     """Why this label's rows may not be spliced into the front page.
 
     Each of these was found by a run that published anyway and reported
@@ -54,7 +56,7 @@ def publish_refusals(label: str) -> list[Refusal]:
     read it at the point where the decision to publish is made.
     """
     out: list[str] = []
-    rows_path = RESULTS / label / "rows.json"
+    rows_path = (results or RESULTS) / label / "rows.json"
     try:
         rows = results_io.rows_of(rows_path) or []
     except (OSError, ValueError) as exc:
@@ -67,6 +69,7 @@ def publish_refusals(label: str) -> list[Refusal]:
     # page and exit 0, which is how ten rows measured against a pinned `rustc`
     # came to be published with nothing but one summary line
     # saying so.
+    meta = results_io.read_json(rows_path.with_name("run.json"))
     dirty = [r["id"] for r in rows if r.get("foreign")]
     if dirty:
         out.append(f"{label} measured {len(dirty)} row(s) under foreign load "
@@ -77,7 +80,8 @@ def publish_refusals(label: str) -> list[Refusal]:
     # invocation, so an arm can be half-gated: the sift1m run stamped
     # 25 of Qdrant's 26 rows FAIL, published anyway, and reported `gate=pass`
     # from an `env.txt` the two-row invocation had overwritten.
-    bad_gate = [r["id"] for r in rows if r.get("gate") and r["gate"] != workloads.Gate.passed]
+    bad_gate = [r["id"] for r in rows
+                if (meta.get("session") or r.get("gate")) and r.get("gate") != workloads.Gate.passed]
     if bad_gate:
         out.append(f"{label} measured {len(bad_gate)} row(s) under a failed §7.1 gate "
                    f"({', '.join(bad_gate[:6])}{', …' if len(bad_gate) > 6 else ''}): "
@@ -89,7 +93,7 @@ def publish_refusals(label: str) -> list[Refusal]:
     # rows. `not_applicable` is a documented boundary, not a failure, so it
     # does not count.
     failed = [r["id"] for r in rows
-              if r.get("status") in (workloads.Status.failed, workloads.Status.no_output)]
+              if r.get("status") not in (workloads.Status.ok, workloads.Status.not_applicable)]
     if failed:
         out.append(f"{label} has {len(failed)} row(s) that did not measure "
                    f"({', '.join(failed[:6])}{', …' if len(failed) > 6 else ''}): "
@@ -102,17 +106,25 @@ def publish_refusals(label: str) -> list[Refusal]:
     # numbers and exited 0. `reps` is stamped by `aggregate.fold`, so its
     # absence is one pass. `by_design`: withholds the README write without
     # failing the run, since it is what was asked for.
-    if rows and not any((r.get("reps") or 1) >= 2 for r in rows):
+    counts = [r.get("reps", 1) for r in rows]
+    if "reps" in meta:
+        counts.append(meta["reps"])
+    if any(type(n) is not int or n < 1 for n in counts):
+        out.append(f"{label} has an invalid repetition count")
+    elif len(set(counts)) > 1:
+        out.append(f"{label} mixes different repetition counts in rows.json")
+    elif counts and counts[0] == 1:
         out.append(Refusal(f"{label} is a single pass: §7.2(5) wants the arms alternated "
                            f"and §7.4 three repetitions, and no per-corpus noise floor is "
                            f"folded below three, so no ratio here is banded (--reps 3)",
                            by_design=True))
 
-    out += unindexed_remainders(label, rows)
+    out += unindexed_remainders(label, rows, results)
     return out
 
 
-def unindexed_remainders(label: str, rows: list | None = None) -> list[str]:
+def unindexed_remainders(label: str, rows: list | None = None,
+                         results: Path | None = None) -> list[str]:
     """Collections the engine left partly outside its index, from the read-back.
 
     A row searching one is measuring a graph search *plus* a scan of whatever did
@@ -130,7 +142,7 @@ def unindexed_remainders(label: str, rows: list | None = None) -> list[str]:
 
     `rows` absent flags everything: a refusal is the fail-safe direction.
     """
-    path = RESULTS / label / "collections.json"
+    path = (results or RESULTS) / label / "collections.json"
     if not path.exists():
         return []
     try:
@@ -142,7 +154,7 @@ def unindexed_remainders(label: str, rows: list | None = None) -> list[str]:
     # global follows `$STRAWMANN_DATASET`, so the check read the sift1m count
     # against dbpedia rows whenever the variable was not set in the calling
     # process, and flagged W11's own append as a remainder.
-    meta = RESULTS / label / "run.json"
+    meta = (results or RESULTS) / label / "run.json"
     uploaded = 0
     if meta.exists():
         try:
@@ -182,7 +194,7 @@ def unindexed_remainders(label: str, rows: list | None = None) -> list[str]:
 
 
 def session_refusals(labels: list[str], skipped: list[str],
-                     session: str) -> list[Refusal]:
+                     session: str, results: Path | None = None) -> list[Refusal]:
     """Why this invocation's two labels are not one measurement.
 
     `--skip qdrant` still rendered and published, pairing today's strawmANN arm
@@ -203,7 +215,7 @@ def session_refusals(labels: list[str], skipped: list[str],
     seen = {}
     for label in labels:
         try:
-            meta = json.loads((RESULTS / label / "run.json").read_text())
+            meta = json.loads(((results or RESULTS) / label / "run.json").read_text())
         except (OSError, json.JSONDecodeError):
             meta = {}
         seen[label] = meta.get("session") if isinstance(meta, dict) else None
@@ -211,6 +223,27 @@ def session_refusals(labels: list[str], skipped: list[str],
     return [Refusal(f"{label}: run.json names session {theirs!r}, not "
                     f"{want!r}; the pair is two runs")
             for label, theirs in seen.items() if not theirs or theirs != want]
+
+
+def pair_refusals(labels: list[str], results: Path | None = None) -> list[str]:
+    """Apply the same row and placement checks to live and saved pairs."""
+    reasons: list[str] = []
+    root = results or RESULTS
+    if len({(root / label).resolve() for label in labels}) != 2:
+        reasons.append("the two engines need distinct result directories")
+    for label in labels:
+        reasons.extend(publish_refusals(label, root))
+    if why := placement_mismatch(labels, root):
+        reasons.append(why)
+    runs = [results_io.read_json(root / label / "run.json") for label in labels]
+    hosts = [run.get("env_hash") for run in runs]
+    if any(run.get("session") for run in runs) and not all(hosts):
+        reasons.append("run.json is missing an environment hash")
+    if any(host != hosts[0] for host in hosts):
+        reasons.append("run.json environment hashes differ between engines")
+    if len(runs) == 2 and runs[0].get("reps", 1) != runs[1].get("reps", 1):
+        reasons.append("run.json repetition counts differ between engines")
+    return reasons
 
 
 class PublicationFailed(Exception):
@@ -271,8 +304,7 @@ def render(labels: list[str], dataset: str, lax: bool = False,
     reasons = list(refusals or [])
     if not sink_ok:
         reasons.append("the §8 sink refused the rows (see above)")
-    for label in labels:
-        reasons += publish_refusals(label)
+    reasons += pair_refusals(labels)
     if lax:
         reasons.append("--lax: the §7.1 gate failed, every row is development-grade")
     if features_only:

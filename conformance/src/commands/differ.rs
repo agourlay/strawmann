@@ -288,7 +288,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // points, and re-optimising the collection under T3's ANN queries would
     // measure a different index than the one that went green.
     if max_tier >= MaxTier::T1 {
-        let r = metamorphic::run::run_metamorphic(
+        let r = super::metamorphic::run_metamorphic(
             &engines, collection, &base, &queries, limit, m, &eps,
         )
         .await?;
@@ -367,10 +367,15 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
                     },
                 )
                 .await?;
-                curve.push((
-                    ov,
-                    relevance::evaluate(&gt, &r, &eps, limit, Some(&rescorer)).recall_at_10,
-                ));
+                let evaluation = relevance::evaluate(&gt, &r, &eps, limit, Some(&rescorer));
+                anyhow::ensure!(
+                    !evaluation.invalid()
+                        && evaluation.recall_at_10.is_finite()
+                        && r.len() == queries.n,
+                    "{label}: invalid T4 rescore at {ov}x: {}",
+                    evaluation.describe()
+                );
+                curve.push((ov, evaluation.recall_at_10));
             }
             let p = metamorphic::quantization_dominance(&curve);
             println!(

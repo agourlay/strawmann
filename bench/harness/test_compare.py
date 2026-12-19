@@ -214,6 +214,8 @@ class CompareTests(ComparisonCase):
         cmp = self.m["compare"]
         self.assertIn('class="ratio even"', cmp.landing_ratio_cell("1.00x"))
         self.assertIn('class="ratio even"', cmp.landing_ratio_cell("0.999x"))
+        self.assertEqual(cmp.landing_ratio_cell(cmp.Ratio.measured(1.004)),
+                         cmp.landing_ratio_cell("1.00x"))
         self.assertIn('class="ratio lose"', cmp.landing_ratio_cell("0.99x"))
         self.assertIn('class="ratio win"', cmp.landing_ratio_cell("1.01x"))
 
@@ -224,6 +226,11 @@ class CompareTests(ComparisonCase):
                                good_stamp(), good_stamp(), sweeps_a=sw, sweeps_b=sw)
         self.assertEqual(rows["W3"].ratio, "2.00x")
         self.assertEqual(rows["W3"].ratio.value, 2.0)
+        rows, _ = self._joined([_row("W3", 4001)], [_row("W3", 2000)],
+                               good_stamp(), good_stamp(), sweeps_a=sw, sweeps_b=sw)
+        self.assertEqual(rows["W3"].ratio, "2.00x")
+        self.assertEqual(rows["W3"].outcome.value, 4001 / 2000)
+        self.assertEqual(cmp.Ratio.of(rows["W3"].ratio).value, 4001 / 2000)
         self.assertIsNone(cmp.Ratio.of("parity").value)
         self.assertEqual(cmp.Ratio.of("1,234.50x").value, 1234.5)
 
@@ -525,6 +532,12 @@ class CompareTests(ComparisonCase):
         self.assertIn("W3", rows, "a no-output row must not vanish from the join")
         self.assertEqual(rows["W3"].sa, "no-output")
         self.assertIn("no output", rows["W3"].note_text)
+
+    def test_open_and_closed_loop_results_are_incomparable_in_either_order(self):
+        a, b = _row("W3", 100, load_mode="closed-loop"), _row("W3", 200, load_mode="open-loop")
+        for left, right in ((a, b), (b, a)):
+            rows, _ = self._joined([left], [right], good_stamp(), good_stamp())
+            self.assertIn("load modes differ", rows["W3"].refusal)
 
     def test_open_loop_saturated_and_queueing(self):
         lat_sat = {"client_p50_us": 1_100_000.0, "server_p50_us": 300.0}

@@ -139,7 +139,7 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
     }
     var w = wire.Writer.init(out.available());
     if (!queryBatchFits(w.buf.len, points, extra))
-        return err(req, .resource_exhausted, "QueryGroups response would exceed the response buffer; lower limit or group_size, or raise the server's response_buffer");
+        return err(req, .resource_exhausted, "QueryGroups response would exceed the response buffer; lower limit or group_size, or omit payloads");
     encodeGroups(coll, q, &run, with_payload, &w) catch
         return err(req, .internal, "response buffer overflow");
     return ok(req, out.commit(w.pos));
@@ -704,14 +704,20 @@ pub fn encodeOne(
     // not an INTERNAL "response buffer overflow" that reads as a bug.
     // Payloads are the one part of a point with no fixed bound, so they are
     // summed here rather than priced into `maxEncodedSize`.
+    var count: usize = 0;
     var payload_bytes: usize = 0;
-    if (q.with_payload) {
-        for (results[start..]) |c| payload_bytes += msg.payloadEncodedBound(coll.payload.get(c.id));
+    if (q.score_threshold == null and !q.with_payload) {
+        count = results.len - start;
+    } else {
+        for (results[start..]) |c| {
+            if (!passesThreshold(coll, q, c.score)) continue;
+            count += 1;
+            if (q.with_payload) payload_bytes += msg.payloadEncodedBound(coll.payload.get(c.id));
+        }
     }
-    // Order values are priced as payloads are, by the query that has them.
-    if (order_values.len > 0) payload_bytes += (results.len - start) * msg.order_value_max;
-    if (!queryBatchFits(w.buf.len - w.pos, results.len - start, payload_bytes)) {
-        return .{ .status = .resource_exhausted, .message = "QueryBatch response would exceed the response buffer; lower limit or batch size, or raise the server's response_buffer" };
+    if (order_values.len > 0) payload_bytes += count * msg.order_value_max;
+    if (!queryBatchFits(w.buf.len - w.pos, count, payload_bytes)) {
+        return .{ .status = .resource_exhausted, .message = if (resp.flat) "Query response too large: lower limit or omit payloads" else "QueryBatch response too large: lower limit or batch size, or omit payloads" };
     }
 
     const overflow = QueryFailure{ .status = .internal, .message = "response buffer overflow" };
@@ -793,4 +799,15 @@ test "queryBatchFits is the worst-case bound: never says yes to what cannot be e
 
 test "searchOne starts on a cache line (findings 69)" {
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&searchOne) % 64);
+}
+
+test "a threshold can remove an entire page before response sizing" {
+    var coll = try core.Collection.init(std.testing.allocator, "empty", .{ .dim = 1, .metric = .dot, .capacity = 1 });
+    defer coll.deinit();
+    var buf: [64]u8 = undefined;
+    var w = wire.Writer.init(&buf);
+    var resp = msg.QueryBatchResponseWriter.init(&w);
+    const hits: [4096]index.Candidate = @splat(.{ .id = 0, .score = 0 });
+    const q: msg.QueryPoints = .{ .limit = 4096, .score_threshold = 1, .with_payload = true };
+    try std.testing.expect(encodeOne(&coll, q, &hits, &.{}, &w, &resp) == null);
 }

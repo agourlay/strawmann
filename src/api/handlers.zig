@@ -60,7 +60,7 @@ pub fn handle(ctx_ptr: *anyopaque, req: *const server.Request, out: *server.Resp
     // detached and writes nothing to `out`.
     if (req.job != null) {
         batch.runBatchSub(ctx, req);
-        return .{ .conn = req.conn, .stream_idx = req.stream_idx, .stream_id = req.stream_id, .status = .ok, .detached = true };
+        return .{ .conn = req.conn, .stream_idx = req.stream_idx, .stream_id = req.stream_id, .result = .detached };
     }
 
     const path = grpc.Path.parse(req.path) orelse
@@ -298,7 +298,7 @@ fn healthCheck(req: *const server.Request, out: *server.ResponseBuf) server.Comp
     // `HealthCheckReply` is the one response with no `time` field, its field 2
     // is `version`. Appending a timing here would corrupt the very string
     // `qdrant-client` parses to decide whether it can talk to us at all.
-    c.wants_time = false;
+    c.result.success.time_field = null;
     return c;
 }
 
@@ -327,6 +327,6 @@ test "a request starts with no decode detail left by an earlier one on the worke
     // What an earlier speculative decode on this worker left behind.
     proto.decode_error.invalid_detail = "a stale detail";
     const c = handle(@ptrCast(&ctx), &req, &out);
-    try testing.expectEqual(grpc.Status.invalid_argument, c.status);
-    try testing.expectEqualStrings("missing or invalid field", c.message);
+    try testing.expectEqual(grpc.Status.invalid_argument, c.result.failure.status);
+    try testing.expectEqualStrings("missing or invalid field", c.result.failure.message);
 }

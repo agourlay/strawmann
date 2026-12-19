@@ -31,19 +31,21 @@ class ImportTests(unittest.TestCase):
         self.assert_acyclic(graph)
 
     def test_rust_domain_modules(self):
-        # Check explicit crate-root dependencies of production modules.
-        # Command runners and tests are separate consumers of those modules.
+        # Group every child under its domain, including the command layer.
         root = ROOT / "conformance/src"
-        modules = {p.stem: p for p in root.glob("*.rs")}
-        modules.update({p.parent.name: p for p in root.glob("*/mod.rs")})
         graph = {}
-        for name, path in modules.items():
-            source = path.read_text().split("#[cfg(test)]", 1)[0]
-            source = re.sub(r"//.*", "", source)
+        for path in root.rglob("*.rs"):
+            relative = path.relative_to(root)
+            if "tests" in relative.parts or path.stem in {"tests", "fixtures"}:
+                continue
+            name = relative.parts[0].removesuffix(".rs")
+            source = re.sub(r"//.*", "", path.read_text())
+            # Inline test modules can occur before production code.
+            source = re.sub(r"(?ms)^#\[cfg\(test\)\]\s*mod \w+\s*\{.*?^\}", "", source)
             deps = set(re.findall(r"crate::(\w+)", source))
-            for group in re.findall(r"use crate::\{([^{}]*)\}", source):
-                deps.update(item.strip().split("::")[0] for item in group.split(","))
-            graph[name] = (modules.keys() & deps) - {name}
+            for group in re.findall(r"use crate::\{(.*?)\};", source, re.DOTALL):
+                deps.update(re.findall(r"(?:^|,)\s*(\w+)", group))
+            graph.setdefault(name, set()).update(deps - {name})
         self.assert_acyclic(graph)
         # The text client is a child module of the transport. Its settings
         # belong to text_inputs, shared with the scoring implementation.

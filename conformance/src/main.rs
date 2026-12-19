@@ -19,6 +19,7 @@
 
 mod build;
 mod collections;
+mod commands;
 mod common;
 mod dataset_tests;
 mod datasets;
@@ -37,23 +38,23 @@ mod text_inputs;
 
 use clap::{Parser, Subcommand};
 use collections::{run_collection_info, run_drop_collections, run_scroll_check};
-use dataset_tests::run::{DatasetTruthCheckRun, run_dataset_truth_check};
-use datasets::run::{
+use commands::calibrate::{CalibrateRun, DumpRun, run_calibrate, run_dump_scores};
+use commands::dataset_tests::{DatasetTruthCheckRun, run_dataset_truth_check};
+use commands::datasets::{
     ConvertNpyRun, ConvertParquetRun, ConvertVecsRun, run_convert_npy, run_convert_parquet,
     run_convert_vecs, run_datasets,
 };
-use differ::calibrate::{CalibrateRun, DumpRun, run_calibrate, run_dump_scores};
-use differ::run::{DifferRun, run_differ};
-use oracle::run::{
+use commands::differ::{DifferRun, run_differ};
+use commands::oracle::{
     FilteredTruthRun, GtDiffRun, OracleRun, run_filtered_truth, run_gt_diff, run_oracle,
 };
-use relevance::run::{RelevanceRun, run_relevance};
-use std::path::PathBuf;
-use text::run::{
+use commands::relevance::{RelevanceRun, run_relevance};
+use commands::text::{
     Bm25TruthRun, StemVocabularyRun, TextDifferRun, TextRelevanceRun, TokenSampleRun,
     UnicodeTablesRun, run_bm25_truth, run_stem_vocabulary, run_text_differ, run_text_relevance,
     run_token_sample, run_unicode_tables,
 };
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(

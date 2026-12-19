@@ -23,6 +23,25 @@ pub fn quantization_fidelity(
     encoding: &str,
     dominance: &crate::metamorphic::PropertyResult,
 ) -> TierResult {
+    let invalid = |reason: &str| TierResult {
+        advisory: false,
+        tier: Tier::T4QuantFidelity,
+        passed: false,
+        detail: format!("{encoding}: {reason}"),
+        distribution: None,
+    };
+    if quantized.len() != fp32.len() || quantized.len() != gt.n_queries {
+        return invalid("query counts differ between quantized, fp32 and truth");
+    }
+    for result in quantized.iter().chain(fp32) {
+        if result.ids.len() != result.scores.len() || result.scores.iter().any(|s| !s.is_finite()) {
+            return invalid("malformed list or non-finite score");
+        }
+        let mut ids = std::collections::HashSet::new();
+        if result.ids.iter().any(|id| !ids.insert(id)) {
+            return invalid("duplicate point id");
+        }
+    }
     let mut deltas = Vec::new();
     let mut mags = Vec::new();
     // Matched by id, not by position: the two lists are two ANN candidate
@@ -31,7 +50,7 @@ pub fn quantization_fidelity(
     // counted and reported beside the distribution instead.
     let mut uncommon = 0usize;
     let mut slots = 0usize;
-    let n = quantized.len().min(fp32.len());
+    let n = quantized.len();
     for qi in 0..n {
         let a = &quantized[qi];
         let b = &fp32[qi];
@@ -49,24 +68,18 @@ pub fn quantization_fidelity(
     }
     let dist = Distribution::from_samples(deltas, &mags);
 
-    // Bounded by the ground truth as well as by the two result sets:
-    // `gt.neighbours` panics past `n_queries`, and a run with more queries than
-    // the cached truth covers is a configuration mistake, not a reason to
-    // abort. `t1::delta_vs_oracle` already takes `.take(gt.n_queries)`; this
-    // did not.
-    let scored = n.min(gt.n_queries);
     // A query with fewer than two ids in common with the oracle carries no
     // rank evidence (at `--limit 1`, none can): excluded from the average
     // and counted. No query with evidence at all is a failure, not a pass.
     let mut tau_sum = 0.0f64;
     let mut tau_n = 0usize;
-    for (qi, q) in quantized.iter().enumerate().take(scored) {
+    for (qi, q) in quantized.iter().enumerate() {
         if let Some(t) = kendall_tau(&q.ids, gt.neighbours(qi)) {
             tau_sum += t;
             tau_n += 1;
         }
     }
-    let tau_excluded = scored - tau_n;
+    let tau_excluded = n - tau_n;
     let tau = if tau_n > 0 {
         tau_sum / tau_n as f64
     } else {
@@ -74,12 +87,12 @@ pub fn quantization_fidelity(
     };
 
     let mut problems: Vec<String> = Vec::new();
-    if scored == 0 {
+    if n == 0 {
         problems.push("no queries scored".into());
     }
     if tau_n == 0 {
         problems.push(format!(
-            "no evidence of rank agreement: none of the {scored} queries has two or more ids in common with the fp64 oracle"
+            "no evidence of rank agreement: none of the {n} queries has two or more ids in common with the fp64 oracle"
         ));
     } else if tau.is_nan() || tau < T4_MIN_KENDALL_TAU {
         // The NaN arm is spelled out rather than left to `!(tau >= floor)`: a

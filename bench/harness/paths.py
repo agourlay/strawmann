@@ -50,9 +50,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import tomllib
 from pathlib import Path
 from typing import NamedTuple
+
+from path_config import CONFIG_KEYS as CONFIG_KEYS
+from path_config import read_config, resolve_root
 
 
 def _env_path(name: str, default: Path) -> Path:
@@ -69,37 +71,6 @@ XDG_CONFIG = _env_path("XDG_CONFIG_HOME", Path.home() / ".config")
 #: a temporary one without touching the user's.
 CONFIG_FILE = _env_path("STRAWMANN_CONFIG", XDG_CONFIG / "strawmann" / "config.toml")
 
-#: The `[paths]` keys, and the module global each one sets.
-CONFIG_KEYS = ("cache", "datasets", "qdrant_storage", "strawmann_storage")
-
-
-def read_config(path: Path) -> dict[str, str]:
-    """The `[paths]` table of `path`, or `{}` when there is no file.
-
-    Malformed input raises rather than falling back. This is the one file that
-    says where 16 GB lives, and a silent fall back to the default root looks
-    exactly like "nothing is fetched" — a confusing way to spend an afternoon.
-    """
-    if not path.exists():
-        return {}
-    try:
-        with path.open("rb") as fh:
-            doc = tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError) as e:
-        raise SystemExit(f"{path}: {e}") from e
-    stray = sorted(set(doc) & set(CONFIG_KEYS))
-    if stray:
-        raise SystemExit(f"{path}: {', '.join(stray)} must be under a [paths] table")
-    table = doc.get("paths", {})
-    if not isinstance(table, dict):
-        raise SystemExit(f"{path}: [paths] must be a table")
-    unknown = sorted(set(table) - set(CONFIG_KEYS))
-    if unknown:
-        raise SystemExit(f"{path}: unknown key(s) under [paths]: {', '.join(unknown)}; "
-                         f"known: {', '.join(CONFIG_KEYS)}")
-    return {k: str(v) for k, v in table.items()}
-
-
 CONFIG = read_config(CONFIG_FILE)
 
 #: Where each root came from, for `scripts/doctor.py`. Keyed as `CONFIG_KEYS`.
@@ -108,14 +79,8 @@ SOURCES: dict[str, str] = {}
 
 def _root(key: str, env: str, default: Path) -> Path:
     """One root, resolved environment first and config file second."""
-    if os.environ.get(env):
-        SOURCES[key] = f"${env}"
-        return Path(os.environ[env]).expanduser()
-    if key in CONFIG:
-        SOURCES[key] = str(CONFIG_FILE)
-        return Path(CONFIG[key]).expanduser()
-    SOURCES[key] = "default"
-    return default
+    path, SOURCES[key] = resolve_root(key, env, default, CONFIG, os.environ, CONFIG_FILE)
+    return path
 
 
 CACHE = _root("cache", "STRAWMANN_CACHE", XDG_CACHE / "strawmann")
@@ -128,6 +93,18 @@ QDRANT_STORAGE = _root("qdrant_storage", "QDRANT_STORAGE", CACHE / "qdrant-stora
 #: counters describe their own files.
 STRAWMANN_STORAGE = _root("strawmann_storage", "STRAWMANN_STORAGE",
                           CACHE / "strawmann-storage")
+
+
+def validate_storage(data: Path, qdrant: Path, strawmann: Path) -> None:
+    """Keep both stores separate from each other and the source data."""
+    roots = [data.resolve(), qdrant.resolve(), strawmann.resolve()]
+    for i, root in enumerate(roots):
+        for other in roots[:i]:
+            if root.is_relative_to(other) or other.is_relative_to(root):
+                raise SystemExit(f"dataset and storage directories overlap: {root} and {other}")
+
+
+validate_storage(DATA, QDRANT_STORAGE, STRAWMANN_STORAGE)
 
 
 #: The cores the engine and the load generator get when a driver is not told:
@@ -159,7 +136,11 @@ def use_data_dir(path: str | Path | None) -> Path:
     global DATA
     if path is None:
         return DATA
-    DATA = Path(path).expanduser()
+    if not str(path).strip():
+        raise SystemExit("--data-dir cannot be empty")
+    candidate = Path(path).expanduser()
+    validate_storage(candidate, QDRANT_STORAGE, STRAWMANN_STORAGE)
+    DATA = candidate
     SOURCES["datasets"] = "--data-dir"
     os.environ["STRAWMANN_DATA"] = str(DATA)
     return DATA

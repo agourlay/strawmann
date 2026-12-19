@@ -583,7 +583,8 @@ class ConfigFileTests(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.cfg = self.dir / "config.toml"
         self.saved = {k: os.environ.get(k)
-                      for k in ("STRAWMANN_CONFIG", "STRAWMANN_DATA", "STRAWMANN_CACHE")}
+                      for k in ("STRAWMANN_CONFIG", "STRAWMANN_DATA", "STRAWMANN_CACHE",
+                                "QDRANT_STORAGE", "STRAWMANN_STORAGE")}
         for k in self.saved:
             os.environ.pop(k, None)
         os.environ["STRAWMANN_CONFIG"] = str(self.cfg)
@@ -643,6 +644,26 @@ class ConfigFileTests(unittest.TestCase):
                 self._reload(body)
             self.assertIn(str(self.cfg), str(e.exception), why)
 
+    def test_invalid_storage_paths_are_refused(self):
+        for value in ('""', '"  "', '42', '"relative"', '"/"'):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                self._reload(f"[paths]\nqdrant_storage = {value}\n")
+
+    def test_storage_roots_cannot_alias_data_or_one_another(self):
+        link = self.dir / "alias"
+        link.symlink_to(self.dir)
+        home = self.dir / "home"
+        home.symlink_to(Path.home())
+        with self.assertRaisesRegex(SystemExit, "unsafe"):
+            self._reload(f'[paths]\nqdrant_storage = "{home}"\n')
+        for overlap in (self.dir / "datasets" / "q", link / "strawmann-storage", self.dir):
+            with self.subTest(root=overlap), self.assertRaisesRegex(SystemExit, "overlap"):
+                self._reload(f'[paths]\ncache = "{self.dir}"\nqdrant_storage = "{overlap}"\n')
+        m = self._reload(f'[paths]\ncache = "{self.dir}"\n')
+        with self.assertRaisesRegex(SystemExit, "overlap"):
+            m.use_data_dir(link / "qdrant-storage")
+        self.assertEqual(m.DATA, self.dir / "datasets")
+
     def test_no_file_is_not_an_error(self):
         m = self._reload()
         self.assertFalse(self.cfg.exists())
@@ -650,13 +671,6 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual(m.source("datasets"), "default")
 
     def test_the_fetcher_resolves_the_same_root_as_the_harness(self):
-        """`datasets.py` is stdlib-only and keeps its own copy of this rule.
-
-        Two copies of one contract is the arrangement that lets the fetcher run
-        on a fresh clone with no `bench/` on the path. It is also the
-        arrangement that drifts, so the copies are checked against each other
-        rather than trusted.
-        """
         spec = importlib.util.spec_from_file_location(
             "strawmann_datasets_cli",
             HERE.parents[1] / "conformance/datasets/datasets.py")

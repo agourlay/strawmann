@@ -293,40 +293,31 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // Free any previous graph only after the new one is ready, so a concurrent
     // search never observes a freed pointer.
     const old = coll.graph;
-    // The codes the graph was built with go out first and whole, at the point
-    // they always did: a build that fails before here publishes neither, and
-    // the overwrite log below replays into this store.
-    if (pending) |st| {
-        pending = null;
-        try publishQuantStore(coll, st);
-    }
+    // Reserve all fallible bookkeeping before making either pointer visible.
+    if (old != null) try coll.retired_graphs.ensureUnusedCapacity(coll.alloc, 1);
+    if (coll.quant.load(.acquire) != null) try coll.retired_quant.ensureUnusedCapacity(coll.alloc, 1);
+    const next = if (pending) |st| blk: {
+        const snapshot = try coll.alloc.create(Collection.QuantizedIndex);
+        snapshot.* = .{ .graph = g, .store = st };
+        break :blk snapshot;
+    } else null;
 
     if (@import("builtin").is_test) {
         if (coll.build_hook) |hook| hook(coll);
     }
 
-    // Publish, under the write lock.
-    //
-    // The lock is what closes the read-to-publish window. An overwrite that
-    // landed after the builder read its row is in the graph and (until here)
-    // in the codes at the row's *old* position, and `noteOverwrite` encoded
-    // it into the store that was current at the time, which
-    // `publishQuantStore` has just retired. Every such row is on `overwrite_log`, so: re-encode it
-    // into the store about to be served, and count it as pending for the
-    // graph about to be served, exactly as an overwrite after publish would
-    // be counted. Nothing can be added to the log while the lock is held, so
-    // the log, the counter and the pointers move together.
+    // Replay into the private store before readers can see it. Writers
+    // racing the build recorded every overwrite under this same lock.
     coll.write_lock.lock();
     var moved: usize = 0;
     {
-        const store = coll.quant.load(.acquire);
         var it = coll.overwrite_log.rows.iterator(.{});
         while (it.next()) |off| {
             // Past `n` is the tail: neither in this graph nor in these codes,
             // and the next build reads it fresh.
             if (off >= n) continue;
             moved += 1;
-            if (store) |st| st.encodeRow(@intCast(off), coll.space.readInto(@intCast(off), widen));
+            if (next) |idx| idx.store.encodeRow(@intCast(off), coll.space.readInto(@intCast(off), widen));
         }
         coll.overwrite_log.close();
     }
@@ -335,6 +326,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // (`publishedGraph`). It sees the old one or the new one, each whole, and
     // the old one is retired below rather than freed while it is held.
     @atomicStore(?*hnsw.Graph, &coll.graph, g, .seq_cst);
+    if (coll.quant.swap(next, .seq_cst)) |previous| coll.retired_quant.appendAssumeCapacity(previous);
     coll.graph_count.store(n, .release);
     // Not zero: the rows overwritten after the builder read them are in the
     // graph at the wrong position, and `needsRebuild` must know. Storing (not
@@ -387,14 +379,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
 
     // Retire, never free *here*: a search may still be traversing it. See
     // `retired_graphs`.
-    if (old) |o| {
-        coll.retired_graphs.append(coll.alloc, o) catch |e| {
-            // Nothing safe to do on OOM here except keep the graph alive. It is
-            // reachable only from this list, so the leak is bounded by the
-            // number of rebuilds and is preferable to a use-after-free.
-            std.log.warn("retire graph: {t}; leaking it", .{e});
-        };
-    }
+    if (old) |o| coll.retired_graphs.appendAssumeCapacity(o);
 
     // Then reclaim, now that the replacement is published. Without this the
     // retired list only ever grew: every rebuild added a graph (and, on a
@@ -528,42 +513,6 @@ fn buildQuantStore(coll: *Collection, mode: quant_mod.Mode, threads: usize) !qua
         .codes_placement = coll.config.codes_placement,
         .dir = coll.config.dir,
     });
-}
-
-/// Publish `store` in place of the served one, taking ownership of it: freed
-/// here if the publish cannot happen.
-fn publishQuantStore(coll: *Collection, store_in: quantized.Store) !void {
-    var store = store_in;
-    errdefer store.deinit(coll.alloc);
-    // `buildIndex` builds a store only for a mode other than `.none`, so
-    // `choosePath` never sends a query down the quantized path to score
-    // against nothing.
-    std.debug.assert(store != .none);
-
-    // Reserve the retire slot *before* publishing, so the publish cannot fail
-    // halfway: swapping in the new store and then failing to record the old
-    // one would leak the old one, 141 MB for SQ8 at the headline capacity,
-    // which is what the previous `catch {}` did. If the reservation fails
-    // the collection keeps the encoding it already had and the `errdefer`
-    // above frees the new, unpublished store, which nobody can be holding.
-    coll.retired_quant.ensureUnusedCapacity(coll.alloc, 1) catch return error.OutOfMemory;
-    const boxed = coll.alloc.create(quantized.Store) catch return error.OutOfMemory;
-    boxed.* = store;
-
-    // One-word publish; `searchQuantized` loads it under `SearchGuard`, so it
-    // sees a whole store or none, and the one it saw stays allocated until no
-    // reader can hold it (`reclaimRetired`). seq_cst on both, per
-    // `SearchGuard.begin`: this store and that load are the two halves of the
-    // same store-buffering pair as the graph pointer's.
-    //
-    // Under the write lock, so that `noteOverwrite`, which runs under the
-    // same lock, never encodes into a store that has just been retired: the
-    // one it loads is the one that is still published when it is done.
-    coll.write_lock.lock();
-    defer coll.write_lock.unlock();
-    if (coll.quant.swap(boxed, .seq_cst)) |old| {
-        coll.retired_quant.appendAssumeCapacity(old);
-    }
 }
 
 /// What this particular build produced, beside how long it took.

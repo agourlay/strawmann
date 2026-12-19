@@ -338,9 +338,15 @@ class ResultsSinkTests(unittest.TestCase):
             created_at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE INDEX IF NOT EXISTS perf_by_workload ON perf(workload, engine, isa_build);"""
         db.executescript(old)
+        db.execute("""INSERT INTO perf
+                      (id, workload, engine, dataset, isa_build, env_hash, conformance_hash, qps, load_mode)
+                      VALUES (42, 'W3', 'strawmann', 'sift1m', 'native', 'host', 'h', 1234, 'closed-loop')""")
         # Sanity: the old table has the index and no UNIQUE.
         self.assertIn("perf_by_workload", {r[1] for r in db.execute("PRAGMA index_list(perf)")})
         res._migrate(db)
+        res._migrate(db)  # Opening it a second time must be idempotent.
+        self.assertEqual(db.execute("SELECT id, qps, refusal FROM perf").fetchall(),
+                         [(42, 1234, "legacy measurement")])
         names = {r[1] for r in db.execute("PRAGMA index_list(perf)")}
         self.assertIn("perf_by_workload", names, names)
         self.assertIn("measured_at", {r[1] for r in db.execute("PRAGMA table_info(perf)")})
@@ -394,6 +400,26 @@ class ResultsSinkTests(unittest.TestCase):
         self.assertIn("2 different builds", err.getvalue())
         self.assertEqual(db.execute("SELECT count(*) FROM perf").fetchone()[0], 0)
 
+    def test_unrelated_or_ineligible_rows_do_not_produce_a_ratio(self):
+        for mismatch in ({"env_hash": "other"}, {"session": "other"}, {"harness_hash": "other"},
+                         {"load_mode": "open-loop"}, {"load_mode": None}, {"gate": "FAIL"}, {"foreign": "busy"},
+                         {"status": "failed"}, {"session": ""}):
+            with self.subTest(mismatch=mismatch), contextlib.closing(self.res.connect(":memory:")) as db:
+                self.res.insert_conformance(db, {**self.CONF, "tier_reached": "T3",
+                                                 "licenses_comparative": True})
+                base = {"workload": "W3", "dataset": "sift1m", "isa_build": "avx512",
+                        "env_hash": "e", "conformance_hash": "c1", "recall_at_10": 0.98,
+                        "status": "ok", "gate": "pass", "session": "a", "harness_hash": "h",
+                        "load_mode": "closed-loop"}
+                self.res.insert_perf(db, {**base, "engine": "strawmann", "qps": 2000,
+                                          "strawmann_commit": "abcdef123456-dirty"})
+                self.res.insert_perf(db, {**base, "engine": "qdrant", "qps": 1000,
+                                          "qdrant_version": "1.19.0", **mismatch})
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.res.compare(db, "W3")
+                self.assertIn("NOT COMPARABLE", out.getvalue())
+                self.assertNotIn("x qdrant", out.getvalue())
+
     def test_compare_picks_the_latest_pair_by_time_not_by_isa_name(self):
         import contextlib
         import io
@@ -401,7 +427,8 @@ class ResultsSinkTests(unittest.TestCase):
         db = res.connect(":memory:")
         self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "tier_reached": "T3", "licenses_comparative": True})
-        base = {"workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
+        base = {"status": "ok", "gate": "pass", "session": "a", "harness_hash": "h",
+                "load_mode": "closed-loop", "workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
                 "strawmann_commit": "abcdef123456-dirty", "recall_at_10": 0.98}
         # The pair is chosen by measurement time, explicitly, not by which row
         # the SELECT's `ORDER BY engine, isa_build, ...` happens to yield last.
@@ -451,7 +478,8 @@ class ResultsSinkTests(unittest.TestCase):
         db = res.connect(":memory:")
         self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "tier_reached": "T3", "licenses_comparative": True})
-        base = {"workload": "W7", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
+        base = {"status": "ok", "gate": "pass", "session": "a", "harness_hash": "h",
+                "load_mode": "closed-loop", "workload": "W7", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
                 "strawmann_commit": "abcdef123456-dirty", "measured_at": "2026-02-01T00:00:00Z"}
         res.insert_perf(db, {**base, "engine": "strawmann", "isa_build": "avx512",
                              "qps": 3000.0, "recall_at_10": 0.0273})
@@ -471,7 +499,8 @@ class ResultsSinkTests(unittest.TestCase):
         db = res.connect(":memory:")
         self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "tier_reached": "T3", "licenses_comparative": True})
-        base = {"workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
+        base = {"status": "ok", "gate": "pass", "session": "a", "harness_hash": "h",
+                "load_mode": "closed-loop", "workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
                 "strawmann_commit": "abcdef123456-dirty", "measured_at": "2026-02-01T00:00:00Z"}
         res.insert_perf(db, {**base, "engine": "strawmann", "isa_build": "avx512",
                              "qps": 3000.0, "recall_at_10": 0.98})
@@ -493,7 +522,8 @@ class ResultsSinkTests(unittest.TestCase):
         db = res.connect(":memory:")
         self.addCleanup(db.close)
         res.insert_conformance(db, {**self.CONF, "tier_reached": "T3", "licenses_comparative": True})
-        base = {"workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
+        base = {"status": "ok", "gate": "pass", "session": "a", "harness_hash": "h",
+                "load_mode": "closed-loop", "workload": "W3", "dataset": "sift1m", "env_hash": "e", "conformance_hash": "c1",
                 "strawmann_commit": "abcdef123456-dirty", "recall_at_10": 0.98,
                 "measured_at": "2026-02-01T00:00:00Z"}
         res.insert_perf(db, {**base, "engine": "strawmann", "isa_build": "avx512", "qps": 3000.0})

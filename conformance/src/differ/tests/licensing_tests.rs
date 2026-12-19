@@ -55,6 +55,7 @@ fn t3_failure_blocks_a_comparative_claim_but_not_a_single_engine_one() {
     let r = row_with(&[
         (Tier::T0Wire, true),
         (Tier::T1ExactValue, true),
+        (Tier::Metamorphic, true),
         (Tier::T2RankTies, true),
         (Tier::T3AnnStatistical, false),
     ]);
@@ -75,6 +76,7 @@ fn an_unknown_build_identity_licenses_nothing() {
     let green = vec![
         (Tier::T0Wire, true),
         (Tier::T1ExactValue, true),
+        (Tier::Metamorphic, true),
         (Tier::T2RankTies, true),
         (Tier::T3AnnStatistical, true),
     ];
@@ -97,6 +99,7 @@ fn t3_pass_licenses_both() {
     let r = row_with(&[
         (Tier::T0Wire, true),
         (Tier::T1ExactValue, true),
+        (Tier::Metamorphic, true),
         (Tier::T2RankTies, true),
         (Tier::T3AnnStatistical, true),
     ]);
@@ -109,4 +112,19 @@ fn a_t1_failure_blocks_everything() {
     let r = row_with(&[(Tier::T0Wire, true), (Tier::T1ExactValue, false)]);
     assert!(!r.licenses_performance_claim());
     assert!(!r.licenses_comparative_claim());
+}
+
+#[test]
+fn comparative_claim_requires_exactly_one_pass_for_each_mandatory_tier() {
+    let mut row = row_with(&[(Tier::T0Wire, true), (Tier::T3AnnStatistical, true)]);
+    assert!(!row.licenses_comparative_claim());
+    row.tiers
+        .extend(row_with(&[(Tier::T1ExactValue, true), (Tier::T2RankTies, true)]).tiers);
+    assert!(!row.licenses_comparative_claim());
+    row.tiers
+        .extend(row_with(&[(Tier::Metamorphic, true)]).tiers);
+    assert!(row.licenses_comparative_claim());
+    row.tiers
+        .extend(row_with(&[(Tier::T2RankTies, false)]).tiers);
+    assert!(!row.licenses_comparative_claim());
 }

@@ -339,7 +339,7 @@ def engine_start_stubbed(proc: type = Dead, wipe: bool = True):
             engines.subprocess, "Popen", lambda argv, *_a, **_k: seen.append(argv) or proc()))
         if wipe:
             stack.enter_context(mock.patch.object(engines, "wipe_strawmann_storage",
-                                                  lambda: None))
+                                                  lambda: True))
         stack.enter_context(mock.patch.object(engines.time, "sleep", lambda _s: None))
         stack.enter_context(mock.patch.object(engines, "maybe_scope", lambda argv, _unit: argv))
         stack.enter_context(mock.patch.object(engines, "stop_scope", lambda _unit: True))

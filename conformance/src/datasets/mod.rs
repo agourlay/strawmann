@@ -23,7 +23,6 @@
 
 pub mod npy_convert;
 pub mod parquet_convert;
-pub mod run;
 
 use anyhow::Context;
 use std::io::Read;

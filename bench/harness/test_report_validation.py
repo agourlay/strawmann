@@ -331,6 +331,23 @@ class ReportValidationTests(ReportCase):
         clean = report.Run("qdrant", [{"id": "W0", "status": S.ok}], "", True, "h")
         self.assertEqual((clean.n_ok, clean.n_measured, clean.n_declined), (1, 1, 0))
 
+    def test_measurement_badge_is_independent_of_host_gate(self):
+        from jinja2 import Template
+        source = (Path(__file__).parent / "templates/report.html.j2").read_text()
+        template = Template(source[source.index('<div class="meta">'):source.index("</header>")])
+        status = self.report.Status
+
+        def badge(*statuses):
+            rows = [{"status": s} for s in statuses]
+            return template.render(runs=[self.report.Run("example", rows, "", True, "h")])
+
+        failed = badge(status.ok, status.failed, status.not_applicable)
+        self.assertIn('class="pill bad"', failed)
+        self.assertIn("1/2 ok · 1 failed · 1 declined", failed)
+        self.assertIn('class="pill ok"', badge(status.ok, status.not_applicable))
+        self.assertIn("no rows attempted · 1 declined", badge(status.not_applicable))
+        self.assertNotIn('class="pill ok"', badge())
+
     def test_an_unnamed_placement_is_reported_not_dropped(self):
         """Qdrant at its dense default reports no `memory` field. The harness
         used to ask it for `cached` so it would say something -- moving it off

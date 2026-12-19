@@ -67,3 +67,35 @@ class RunConfig:
     #: feature, re-running an arm half a day later is not.
     session: str = dataclasses.field(
         default_factory=lambda: f"{int(time.time())}-{os.getpid()}")
+
+
+@dataclasses.dataclass(frozen=True)
+class RunPlan:
+    """All destinations of one invocation, validated before the first side effect."""
+    labels: tuple[str, str]
+    passes: tuple[tuple[str, str], ...]
+    skip: frozenset[str]
+    storage: str | None
+
+    @classmethod
+    def create(cls, results: Path, args) -> RunPlan:
+        if args.reps <= 0:
+            raise ValueError("--reps must be positive")
+        sm, qd = args.strawmann_label, args.qdrant_label
+        passes = (tuple((f"{sm}-rep{i}", f"{qd}-rep{i}") for i in range(1, args.reps + 1))
+                  if args.reps > 1 else ((sm, qd),))
+        root = results.resolve()
+        seen: set[Path] = set()
+        for pair in (((sm, qd), *passes) if args.reps > 1 else passes):
+            for name in pair:
+                path = root / name
+                if (not name or Path(name).name != name or name in (".", "..")
+                        or path.is_symlink() or path.resolve().parent != root):
+                    raise ValueError(f"invalid results label {name!r}, use a single directory name")
+                if path in seen:
+                    raise ValueError(f"conflicting result labels at {path}")
+                seen.add(path)
+        return cls((sm, qd), passes, frozenset(args.skip), args.storage)
+
+    def destinations(self) -> set[str]:
+        return set(self.labels).union(*self.passes)

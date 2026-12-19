@@ -91,7 +91,7 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     // `time` is field 3 here, not the 2 every other response in §12 uses, and
     // the worker appends it after the handler returns.
     var completion = ok(req, out.commit(w.pos));
-    completion.time_field = 3;
+    completion.result.success.time_field = 3;
     return completion;
 }
 
@@ -100,7 +100,7 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
 /// fit is refused by name rather than failing mid-encode.
 fn writeRetrievedPoint(req: *const server.Request, w: *wire.Writer, p: msg.RetrievedPoint) ?server.Completion {
     const need = 64 + @as(usize, if (p.order_value != null) msg.order_value_max else 0) + msg.payloadEncodedBound(p.payload);
-    if (w.buf.len - w.pos < need) return err(req, .resource_exhausted, "Scroll page with payloads would exceed the response buffer; lower limit, or raise the server's response_buffer");
+    if (w.buf.len - w.pos < need) return err(req, .resource_exhausted, "Scroll page with payloads would exceed the response buffer; lower limit or omit payloads");
     const nested = w.beginNested(2, if (p.payload.len > 8000) 3 else 2) catch return err(req, .internal, "response buffer overflow");
     p.encode(w) catch return err(req, .internal, "response buffer overflow");
     w.endNested(nested) catch return err(req, .internal, "response buffer overflow");
@@ -134,6 +134,6 @@ fn scrollOrdered(ctx: *Context, req: *const server.Request, coll: *core.Collecti
         if (writeRetrievedPoint(req, &w, .{ .id = toPointId(coll.id_space.external(row.off), &uuid_buf), .payload = blob, .order_value = row.value })) |refused| return refused;
     }
     var completion = ok(req, out.commit(w.pos));
-    completion.time_field = 3;
+    completion.result.success.time_field = 3;
     return completion;
 }

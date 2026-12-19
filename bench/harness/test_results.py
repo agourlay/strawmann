@@ -786,6 +786,18 @@ class FoldAgreementTests(unittest.TestCase):
     def _row(qps, **kw):
         return {"id": "W11", "status": "ok", "latency": {}, "qps": qps, **kw}
 
+    def test_a_duplicate_in_one_pass_cannot_stand_in_for_a_missing_pass(self):
+        agg = importlib.import_module("aggregate")
+        rows, _, notes = agg.fold([[self._row(100), self._row(110)], []])
+        self.assertFalse(rows)
+        self.assertIn("duplicate", notes[0])
+
+    def test_a_missing_gate_cannot_inherit_another_pass_verdict(self):
+        agg = importlib.import_module("aggregate")
+        rows, _, _ = agg.fold([[self._row(100, gate="pass")], [self._row(110)]])
+        self.assertEqual(rows[0]["gate"], "FAIL")
+        self.assertEqual(rows[0]["gate_failures"], [2])
+
     def test_passes_that_count_different_qps_are_not_folded(self):
         """W11's whole search ("") and its write window are two numbers;
         the fold medianed them under pass 1's basis, past the refusals
@@ -806,6 +818,7 @@ class FoldAgreementTests(unittest.TestCase):
         published under pass 1's `engine_binary`."""
         agg = importlib.import_module("aggregate")
         for key, odd in (("engine_binary", "2222"), ("harness_hash", "h2"),
+                         ("session", "other"), ("load_mode", "open-loop"),
                          ("isa_build", "avx2")):
             base = {"engine_build": "abc", "engine_binary": "1111",
                     "isa_build": "avx512", "harness_hash": "h1"}

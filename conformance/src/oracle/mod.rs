@@ -26,8 +26,6 @@
 //! implementation means a bug in the oracle makes *both* engines look equally
 //! wrong, which is a signature that is easy to recognise.
 
-pub mod run;
-
 mod gtdiff;
 mod metric;
 mod scan;

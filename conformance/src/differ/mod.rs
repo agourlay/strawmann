@@ -26,8 +26,6 @@
 //! > by convention — the results sink rejects a perf row whose conformance hash
 //! > doesn't match a passing run."
 
-pub mod calibrate;
-pub mod run;
 pub use crate::score::{excused_at_cut, ids_agree_up_to_ties};
 
 mod claims;

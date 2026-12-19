@@ -136,6 +136,11 @@ class EngineOwnerTests(FullrunCase):
             self.assertIsNone(engine.start())
         self.assertFalse([a for a in self.calls if a[:2] == ["docker", "rm"]])
 
+    def test_a_failed_stop_only_allows_cleanup_of_an_inactive_scope(self):
+        for state, expected in (("inactive", True), ("active", False), ("", False)):
+            with mock.patch.object(self.e, "sh", side_effect=[(1, ""), (0, state)]):
+                self.assertEqual(self.e.stop_scope(self.e.QDRANT_SCOPE), expected)
+
     def test_a_scope_another_driver_owns_is_not_claimed(self):
         """An A/B started during a night took the night's owner record, and its
         cleanup could then kill the night's engine."""
@@ -172,7 +177,7 @@ class EngineBusyPortTests(FullrunCase):
             with mock.patch.object(e, "stop_scope", lambda _u: True), \
                     mock.patch.object(e, "live_owner", lambda _n: None), \
                     mock.patch.object(e, "sh", lambda *a, **k: self.fail("ran a command")), \
-                    mock.patch.object(engine, "wipe_storage", lambda: self.fail("wiped")), \
+                    mock.patch.object(e, "wipe_strawmann_storage", lambda: self.fail("wiped")), \
                     mock.patch.object(e, "ports_in_use", lambda ports: [f"{ports[0]} pid=1"]), \
                     mock.patch.object(e.subprocess, "Popen", lambda *a, **k: self.fail("ran")), \
                     contextlib.redirect_stderr(io.StringIO()) as err:
@@ -180,6 +185,10 @@ class EngineBusyPortTests(FullrunCase):
                     engine.remove = lambda: None
                 self.assertIsNone(engine.start(), engine.name)
             self.assertIn("refusing rather than measuring", err.getvalue())
+            self.assertTrue(binary.exists())
+            self.assertEqual(list(binary.parent.glob("run-*")), [])
+            if isinstance(engine, e.ManagedQdrant):
+                self.assertIsNone(engine.lease)
 
 
 class IsaSweepStaleRepsTests(unittest.TestCase):
@@ -219,6 +228,7 @@ class QdrantBinaryLogFdTests(FullrunCase):
         binary = Path(self.tmp.name) / "qdrant"
         binary.write_text("")
         engine = f.qdrant_engine("0-3", binary, "equal-work")
+        engine.storage = Path(self.tmp.name)
         with mock.patch.object(e, "stop_scope", lambda _u: True), \
                 mock.patch.object(e, "ports_in_use", lambda _p: []), \
                 mock.patch.object(engine, "wipe_storage", lambda: True), \
@@ -229,6 +239,7 @@ class QdrantBinaryLogFdTests(FullrunCase):
                                   lambda argv, stdout=None, **k: handles.append(stdout)), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(engine.start(), "1.0")
+        engine.lease.close()
         self.assertEqual(len(handles), 1)
         self.assertTrue(handles[0].closed)
 
@@ -496,16 +507,69 @@ class SharedQdrantContainerTests(unittest.TestCase):
             self.assertNotIn('"docker", "run"', src, name)
             self.assertIn("engines.QdrantDocker", src, name)
 
-    def test_a_wipe_that_leaves_files_is_refused(self):
+    def test_wipe_requires_exclusive_ownership_and_the_original_inode(self):
+        import engines
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            keep = root / "keep"
+            keep.touch()
+            first = engines.QdrantDocker("img", "c", root)
+            other = engines.QdrantDocker("img", "d", root)
+            self.assertTrue(first.acquire_storage())
+            self.assertFalse(other.acquire_storage())
+            with mock.patch.object(engines, "live_owner", return_value=None), \
+                    mock.patch.object(engines, "sh") as commands:
+                self.assertIsNone(other.start())
+                commands.assert_not_called()
+            self.assertFalse(other.wipe_storage())
+            first.running = True
+            self.assertFalse(first.wipe_storage())
+            first.running = False
+            path = first.data_dir
+            path.rename(root / "old")
+            path.symlink_to(root)
+            self.assertFalse(first.wipe_storage())
+            self.assertTrue(other.acquire_storage())
+            self.assertTrue(other.wipe_storage())
+            self.assertTrue(keep.exists())
+
+    def test_recreated_directory_is_not_the_leased_directory(self):
+        import engines
+        with tempfile.TemporaryDirectory() as d:
+            engine = engines.QdrantDocker("img", "c", Path(d))
+            self.assertTrue(engine.acquire_storage())
+            path = engine.data_dir
+            path.rmdir()
+            path.mkdir()
+            sentinel = path / "unrelated"
+            sentinel.touch()
+            self.assertFalse(engine.wipe_storage())
+            self.assertTrue(sentinel.exists())
+
+    def test_failed_launch_releases_its_own_directory(self):
         import engines
         with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(engines.provenance, "sh", lambda argv, t: (0, "")):
-            self.assertIsNone(engines.wipe_as_root(Path(d)))
-            (Path(d) / "segments").mkdir()
-            self.assertIn("segments", engines.wipe_as_root(Path(d)))
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.object(engines.provenance, "sh", lambda argv, t: (1, "denied")):
-            self.assertIn("denied", engines.wipe_as_root(Path(d)))
+                mock.patch.object(engines, "live_owner", return_value=None), \
+                mock.patch.object(engines, "refuse_busy_ports", return_value=False), \
+                mock.patch.object(engines, "sh", return_value=(1, "launch failed")):
+            root = Path(d)
+            engine = engines.QdrantDocker("img", "c", root)
+            self.assertIsNone(engine.start())
+            self.assertIsNone(engine.lease)
+            self.assertEqual(list(root.glob("run-*")), [])
+            self.assertTrue(engine.acquire_storage())
+            self.assertTrue(engine.wipe_storage())
+
+    def test_a_wipe_that_leaves_files_is_refused(self):
+        import engines
+        with tempfile.TemporaryDirectory() as d:
+            lease = engines.StorageLease.acquire(Path(d))
+            with contextlib.closing(lease), mock.patch.object(engines.provenance, "sh", return_value=(0, "")) as sh:
+                self.assertIsNone(engines.wipe_as_root(lease))
+                (lease.path / "segments").mkdir()
+                self.assertIn("segments", engines.wipe_as_root(lease))
+                sh.return_value = (1, "denied")
+                self.assertIn("denied", engines.wipe_as_root(lease))
 
 
 class ImportCycleTests(unittest.TestCase):

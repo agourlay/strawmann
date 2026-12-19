@@ -747,11 +747,10 @@ def _self_test() -> int:
     s = Sidecar(1, "nope")
     assert s.start() is False and "unknown event set" in s.note, s.note
 
-    # A target owned by another user cannot be counted, whatever
-    # `perf_event_paranoid` says, and the note has to say that rather than
-    # repeat perf's advice to change a setting that is already correct. pid 1
-    # is root's; this assertion is skipped when the tests run as root.
-    if os.geteuid() != 0:
+    # PID 1 may belong to us in a container. Model both owners explicitly.
+    from unittest.mock import patch
+    with patch.object(os, "geteuid", return_value=1000), patch.object(os, "stat") as stat:
+        stat.return_value.st_uid = 2000
         why = attach_blocked(1)
         assert why and "ptrace" in why and "setcap" in why, why
     assert attach_blocked(os.getpid()) is None, "our own process is attachable"

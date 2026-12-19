@@ -97,11 +97,18 @@ Server sizing: `--io-threads`, `--workers`, `--connections` per I/O thread,
 the rest. The gate and the dataset fetcher are stdlib Python; the analysis
 tooling is a uv project under `bench/`.
 
-The benchmark is one command:
+For a benchmark with Qdrant in Docker, stop any server already using the benchmark ports and run
 
 ```sh
-bench/harness/fullrun.py --server-cpus 4-11 --client-cpus 0-3 --reps 3 --perf
+bench/harness/fullrun.py --server-cpus 4-11 --client-cpus 0-3 --reps 3
 bench/harness/smoke-test.sh          # sift1m, one pass per engine, ~35 min
+```
+
+For hardware counters, point the harness at a native Qdrant executable.
+
+```sh
+bench/harness/fullrun.py --server-cpus 4-11 --client-cpus 0-3 --reps 3 \
+  --qdrant-binary /path/to/qdrant --perf
 ```
 
 `fullrun.py` runs the §7.1 gate, builds ReleaseFast, runs W0-W28 against
@@ -125,7 +132,7 @@ The rows are in [`docs/workloads.md`](docs/workloads.md).
 non-published labels, differ included.
 
 Nothing is written outside the checkout except under one cache root, defined
-in `bench/harness/paths.py`:
+in `bench/harness/path_config.py` and `bench/harness/paths.py`:
 
 ```sh
 $STRAWMANN_CACHE          # default ${XDG_CACHE_HOME:-~/.cache}/strawmann
@@ -139,6 +146,11 @@ Precedence, highest first: `--data-dir`, the env vars,
 `scripts/doctor.py` prints where each root came from. `--data-dir` exports
 `$STRAWMANN_DATA` to every tool it spawns, so datasets can be shared with bfb
 and vector-db-benchmark.
+
+Set cache and storage roots to nonempty absolute paths. Each Qdrant run
+locks its storage root and creates a private `run-*` directory. Cleanup
+removes only that directory after shutdown. Existing stores are preserved.
+An interrupted run may leave its directory behind.
 
 The pieces run on their own:
 
@@ -205,8 +217,8 @@ flowchart TB
     handlers -->|"filter, with_payload"| payload
     payload -->|"bitset from the<br/>cheapest must list"| pred
     payload -->|"no list answers it:<br/>evaluate per node"| pred
-    pred -->|"selected² < ef·m0·n"| brute
-    pred -->|otherwise| hnsw
+    pred -->|"scan selected points"| brute
+    pred -->|"plain or two-hop traversal"| hnsw
     coll --> hnsw
     coll --> brute
     qsearch --> hnsw
@@ -219,8 +231,9 @@ flowchart TB
     qsearch --> simd
 ```
 
-The I/O thread never blocks and never allocates. Workers own their scratch, and
-every buffer on the query path is sized at startup (§6.3).
+The I/O thread uses preallocated buffers. Each worker owns its query scratch.
+Startup sizes the fixed buffers (§6.3). HNSW, gather and fusion scratch can
+allocate on demand and be reused by later requests.
 
 Search reads a graph published with release ordering; ingest holds a write
 lock. Points appended since the last build are not in the graph, so search
@@ -228,10 +241,14 @@ scans that tail exhaustively and merges.
 
 A filter becomes a predicate before the search starts. The cheapest indexed
 `must` condition fills a preallocated bitset, one bit per point; a filter no
-posting list answers is evaluated per node against the stored blobs. With the
-matching count known, the search scores the set directly when
-`selected² < ef·m0·n` and traverses under the predicate otherwise. At
-n=200,000, ef=128, m0=32 the crossover is 28,621 matches.
+posting list answers is evaluated per node against the stored blobs. When the
+matching count is known, the [planner](src/api/plan.zig) considers two-hop
+traversal if `selected · m0 >= n`. It compares a scan cost that depends on
+vector width with a walk cost that depends on `ef · m0`. Below 5% selectivity
+it favors an exact scan if that costs less than three walks. For example,
+at 20,000 matches out of 200,000, ef 128 and m0 32, it scans 128-dimensional
+vectors and walks two hops at 1,536 dimensions. When two-hop traversal is
+ineligible, `selected² < ef · m0 · n` chooses a scan over a plain walk.
 
 Persistence is implemented and not wired. §6.4 makes the on-disk layout the
 in-memory layout, and `persist.save`/`load` do exactly that, but no RPC, flag

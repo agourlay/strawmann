@@ -1,6 +1,7 @@
 //! Collection ownership, mutations, and visibility across readers and writers.
 const std = @import("std");
 const dist = @import("../dist/dist.zig");
+const point_write = @import("point_write.zig");
 const ids = @import("ids.zig");
 const storage = @import("storage.zig");
 const heap = @import("../heap.zig");
@@ -239,6 +240,12 @@ pub const GraphLifecycle = struct {
 
 /// An in-memory collection. §6.4 persistence lives in `persist.zig`.
 pub const Collection = struct {
+    /// One publication for a quantized traversal. The graph and codes have
+    /// the same reader lifetime and are retired together by the builder.
+    pub const QuantizedIndex = struct {
+        graph: *hnsw.Graph,
+        store: quantized.Store,
+    };
     alloc: std.mem.Allocator,
     name: []u8,
     config: Config,
@@ -310,7 +317,7 @@ pub const Collection = struct {
     /// over a `.binary` codes slice, dereferenced as scalar codes. A pointer
     /// swap is one word, and the store behind it is immutable once published
     /// and retired-not-freed on replacement, exactly like `graph`.
-    quant: std.atomic.Value(?*quantized.Store) = .init(null),
+    quant: std.atomic.Value(?*QuantizedIndex) = .init(null),
     /// The mode requested at collection creation, applied after the bulk
     /// build. Kept separate from `quant` so that "configured" and "built" are
     /// distinguishable, a collection that asked for binary but has not been
@@ -345,7 +352,7 @@ pub const Collection = struct {
     /// after the next publish, once `active_searches` reads zero; whatever is
     /// still here at `deinit` is freed there, when no searches can be running.
     retired_graphs: std.ArrayList(*hnsw.Graph) = .empty,
-    retired_quant: std.ArrayList(*quantized.Store) = .empty,
+    retired_quant: std.ArrayList(*QuantizedIndex) = .empty,
     /// Searches currently inside `search` or `searchQuantized`.
     ///
     /// The reclamation rule in one sentence: a search increments this *before*
@@ -361,21 +368,9 @@ pub const Collection = struct {
     /// The searches among `active_searches` that began before
     /// `versions.in_place` was set (`SearchGuard.before_in_place`).
     searches_before_in_place: std.atomic.Value(usize) = .init(0),
-    /// Requests currently holding a pointer to this collection.
-    ///
-    /// One level up from `active_searches`, which protects a *graph* from
-    /// being freed under a traversal. This protects the *collection* from
-    /// being freed under a request: `Delete` runs on a worker thread like
-    /// every other RPC, so a search and a drop can overlap, and the drop used
-    /// to free the arena the search was reading. Held for the whole handler,
-    /// not just the search, because an upsert or a scroll dereferences the
-    /// same pointer.
+    /// One reference per request and one for the engine registry.
     users: std.atomic.Value(usize) = .init(0),
-    /// Set by `Engine.drop` once the collection is unlinked, so a build still
-    /// running on it stops rather than finishing for nothing: the drop waits
-    /// on `users`, and a bulk build is one for as long as it runs. The W1
-    /// read-back started a 240 s build of `bench1` seconds before its drop on
-    /// every 0925 pass, and the drop sat through all of it.
+    /// Cancel outstanding indexing when the registry reference is dropped.
     drop_requested: std.atomic.Value(bool) = .init(false),
     /// What a lock-free reader of a row checks once rows can be overwritten.
     versions: RowVersions = .{},
@@ -677,7 +672,6 @@ pub const Collection = struct {
             .multi => |v| if (self.multi != null and v.len != 0 and v.len % dim == 0) v else return Error.DimensionMismatch,
         };
         if (sparse != null and self.sparse == null) return Error.DimensionMismatch;
-        const vec = flat[0..dim];
         var i: usize = dim;
         while (i < flat.len) : (i += dim) _ = dist.norm.preprocessInPlace(self.config.datatype, self.config.metric, flat[i .. i + dim]);
         _ = payload_mod.framedTotal(payload, map_field) catch return Error.PayloadRejected;
@@ -687,25 +681,22 @@ pub const Collection = struct {
         defer self.write_lock.unlock();
         self.dropScrollOrder();
 
-        var r = self.id_space.reserve(id) catch |e| return switch (e) {
-            error.MapFull => Error.MapFull,
-            error.CapacityExceeded => Error.CapacityExceeded,
+        const point = try self.preparePoint(id, flat, sparse);
+        errdefer if (point.pairs) |prepared| self.sparse.?.alloc.free(prepared);
+        const off = point.mutation.offset();
+        // Last fallible component. Leave old postings and vectors intact on failure.
+        self.payload.set(self.alloc, off, payload, map_field) catch |e| return switch (e) {
+            error.OutOfMemory => Error.OutOfMemory,
+            error.PayloadArenaFull => Error.PayloadArenaFull,
+            else => Error.PayloadRejected,
         };
-        // A point a vacuum left out of the graph comes back at the tail, as
-        // Qdrant writes an upserted point to its appendable segment: in place
-        // it would be live and unreachable. The old offset stays a tombstone.
-        // At full capacity there is no tail, and an update to a known point
-        // must still succeed (`IdSpace.reserve`): it is revived in place,
-        // found by exact search and retrieval, and linked by the next build,
-        // which `noteOverwrite` makes a whole rebuild.
-        var moved = false;
-        if (!r.is_new and self.unlinked.isSet(r.offset)) {
-            if (self.id_space.reserveFresh()) |fresh| {
-                r = .{ .offset = fresh, .is_new = true };
-                moved = true;
-            } else |_| {}
-        }
+        try self.commitPoint(id, point);
+        return off;
+    }
 
+    fn preparePoint(self: *Collection, id: ExternalId, flat: []f32, sparse: ?sparse_mod.Space.Input) Error!point_write.Prepared {
+        const mutation = try point_write.Mutation.reserve(&self.id_space, id, &self.unlinked);
+        const vec = flat[0..self.config.dim];
         // §8.3 normalises cosine at ingest so the search path is a plain dot
         // product, but that rule belongs to the *storage type*, not to the
         // metric alone: a uint8 collection cannot hold normalised components,
@@ -718,54 +709,54 @@ pub const Collection = struct {
             error.LengthMismatch => return Error.DimensionMismatch,
             else => |other| return other,
         } else null;
-        errdefer if (pairs) |prepared| self.sparse.?.alloc.free(prepared);
-        // Last fallible component. Failed preparation leaves every old
-        // vector and its postings intact.
-        self.payload.set(self.alloc, r.offset, payload, map_field) catch |e| {
-            return switch (e) {
-                error.OutOfMemory => Error.OutOfMemory,
-                error.PayloadArenaFull => Error.PayloadArenaFull,
-                else => Error.PayloadRejected,
-            };
-        };
-        switch (preprocessing) {
+        return .{ .vec = vec, .mutation = mutation, .preprocessing = preprocessing, .slot = slot, .pairs = pairs };
+    }
+
+    fn commitPoint(self: *Collection, id: ExternalId, point: point_write.Prepared) Error!void {
+        const off = point.mutation.offset();
+        const vec = point.vec;
+        const slot = point.slot;
+        switch (point.preprocessing) {
             .not_applicable => {},
             .normalised => self.normalized_count += 1,
             .short_circuited => self.short_circuited_count += 1,
         }
-        if (r.is_new) {
-            self.space.write(r.offset, vec);
-            if (slot) |prepared| self.multi.?.commit(r.offset, prepared);
-            (if (moved) self.id_space.publishMoved(id, r.offset) else self.id_space.publish(id, r.offset)) catch |e| return switch (e) {
-                error.MapFull => Error.MapFull,
-                error.CapacityExceeded => Error.CapacityExceeded,
-            };
-            // `-Dlive-insert`: join the published graph now instead of waiting
-            // in the pending tail for a rebuild of the whole corpus. Off by
-            // default until W11 says what the trade is worth (decisions.md).
-            if (build_options.live_insert) liveInsert(self, r.offset);
-        } else {
-            // An in-place overwrite of a row a search may be reading right
-            // now. `beginInPlace` makes that visible to readers and drains the
-            // ones already inside; the version bump either side of the write
-            // is what lets a reader detect that it read across it.
-            beginInPlace(self);
-            const ver = &self.versions.rows[r.offset];
-            const v = ver.load(.monotonic);
-            ver.store(v + 1, .release);
-            RowVersions.fence();
-            if (slot) |prepared| self.multi.?.commit(r.offset, prepared);
-            self.space.write(r.offset, vec);
-            ver.store(v + 2, .release);
-            noteOverwrite(self, r.offset, vec);
+        switch (point.mutation) {
+            .insert, .move => {
+                self.space.write(off, vec);
+                if (slot) |prepared| self.multi.?.commit(off, prepared);
+                (if (point.mutation == .move) self.id_space.publishMoved(id, off) else self.id_space.publish(id, off)) catch |e| return switch (e) {
+                    error.MapFull => Error.MapFull,
+                    error.CapacityExceeded => Error.CapacityExceeded,
+                };
+                // `-Dlive-insert`: join the published graph now instead of waiting
+                // in the pending tail for a rebuild of the whole corpus. Off by
+                // default until W11 says what the trade is worth (decisions.md).
+                if (build_options.live_insert) liveInsert(self, off);
+            },
+            .overwrite => {
+                // An in-place overwrite of a row a search may be reading right
+                // now. `beginInPlace` makes that visible to readers and drains the
+                // ones already inside; the version bump either side of the write
+                // is what lets a reader detect that it read across it.
+                beginInPlace(self);
+                const ver = &self.versions.rows[off];
+                const v = ver.load(.monotonic);
+                ver.store(v + 1, .release);
+                RowVersions.fence();
+                if (slot) |prepared| self.multi.?.commit(off, prepared);
+                self.space.write(off, vec);
+                ver.store(v + 2, .release);
+                noteOverwrite(self, off, vec);
+            },
         }
 
         // An overwrite of a tombstoned point resurrects it, which is what an
         // upsert means.
-        if (self.deleted.isSet(r.offset)) {
-            self.deleted.unset(r.offset);
+        if (self.deleted.isSet(off)) {
+            self.deleted.unset(off);
             // `delete` counted it only if the graph links it.
-            if (r.offset < self.graph_count.load(.acquire) and !self.unlinked.isSet(r.offset) and
+            if (off < self.graph_count.load(.acquire) and !self.unlinked.isSet(off) and
                 self.deleted_since_build.load(.acquire) > 0)
                 _ = self.deleted_since_build.fetchSub(1, .release);
         }
@@ -777,10 +768,9 @@ pub const Collection = struct {
         // A sparse search follows postings without consulting the dense
         // count. Publish the id and its arena row before exposing a posting.
         if (self.sparse) |*sp| {
-            if (pairs) |prepared| sp.commit(r.offset, prepared) else if (!r.is_new) sp.clear(r.offset);
+            if (point.pairs) |prepared| sp.commit(off, prepared) else if (point.mutation == .overwrite) sp.clear(off);
         }
         self.deleted.publish(self.id_space.count());
-        return r.offset;
     }
 
     /// Retire the current scroll order. Called with the write lock held (or
@@ -954,7 +944,7 @@ pub const Collection = struct {
 /// the write already holds. A concurrent stage-1 read of the row being
 /// re-encoded may see a mixed code and mis-score that one candidate for that
 /// one query; it can never see freed memory, since the store is only ever
-/// replaced by `publishQuantStore`, which retires rather than frees.
+/// replaced when `buildIndex` publishes a new snapshot and retires the old one.
 ///
 /// Held under `SearchGuard` for the same reason `search` is: this thread
 /// holds the write lock, not the guard, and `reclaimRetired` frees a retired
@@ -975,8 +965,8 @@ fn noteOverwrite(self: *Collection, offset: u32, vec: []const f32) void {
     const guard = SearchGuard.begin(self);
     defer guard.end();
     if (self.quant.load(.acquire)) |store| {
-        store.encodeRow(offset, vec);
-        // `publishQuantStore` swaps the store under the write lock this
+        store.store.encodeRow(offset, vec);
+        // The builder swaps the store under the write lock this
         // thread holds, so the store just written is still the published one:
         // it was not retired under this write, let alone freed.
         std.debug.assert(self.quant.load(.acquire) == store);
@@ -1151,8 +1141,8 @@ pub fn vacuumDue(coll: *const Collection) bool {
     return dead >= coll.config.deleted_threshold * @as(f64, @floatFromInt(covered));
 }
 
-pub fn destroyStore(alloc: std.mem.Allocator, store: *quantized.Store) void {
-    store.deinit(alloc);
+pub fn destroyStore(alloc: std.mem.Allocator, store: *Collection.QuantizedIndex) void {
+    store.store.deinit(alloc);
     alloc.destroy(store);
 }
 

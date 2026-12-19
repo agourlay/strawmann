@@ -165,7 +165,7 @@ from run_common import (  # noqa: F401  (re-exported for the drivers and tests)
     say,
     sh,
 )
-from run_config import RunConfig
+from run_config import RunConfig, RunPlan
 
 import engines
 import paths
@@ -221,7 +221,7 @@ def install_sigterm_handler() -> None:
     signal.signal(signal.SIGTERM, on_sigterm)
 
 
-def main(argv: list[str]) -> int:
+def argument_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server-cpus", required=True,
@@ -342,7 +342,113 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--storage", default=os.environ.get("STORAGE_DIR"),
                     help="strawmann's storage dir, for the on-disk size column")
     paths.add_data_argument(ap)
-    args = ap.parse_args(argv[1:])
+    return ap
+
+
+def measure_passes(plan: RunPlan, cfg: RunConfig, workers: int, capacity: int) -> int | None:
+    """None aborts the run on startup failure. Row failures still get a report."""
+    count = len(plan.passes)
+    # Alternating the arms (§7.2(5)) *and* makes `aggregate.py` fold each label its own
+    # `noise.json`, which `regression.floor_for` prefers over the global file —
+    # so a repeated run measures this corpus's spread on both engines instead of
+    # borrowing sift1m's, which the report refuses.
+    if count < 2:
+        print("\n!! --reps 1: this run will not satisfy §7.2(5) or §7.4, and its "
+              "report will say so twice.", flush=True)
+        print("   - the arms are measured A-then-B, so anything that drifts on this "
+              "machine between them is confounded with the engine, in the same "
+              "direction for every row.", flush=True)
+        print("   - no per-label noise floor is folded, so ratios fall back to the "
+              "global floor and are refused when it names another corpus.", flush=True)
+        print("   `--reps 3` is what §7.4 asks for; it removes both banners and "
+              "roughly triples the wall clock.", flush=True)
+
+    if "build" not in plan.skip and not build_strawmann():
+        return None
+
+    # A/B/A/B at the granularity this host allows. Interleaving *within* a row
+    # would need both engines up at once, and they are pinned to the same cores
+    # by design, so they would contend for exactly the resource the pinning
+    # isolates. The finest available is therefore the table — which is also
+    # §7.4's "three interleaved repetitions per cell", so one mechanism serves
+    # both. Each pass writes its own label; `aggregate.py` folds them.
+    rc = 0
+    clear_n_pins(list(plan.labels))
+    for rep, (sm_label, qd_label) in enumerate(plan.passes, 1):
+        if count > 1:
+            say(f"pass {rep} of {count}")
+
+        if "strawmann" not in plan.skip:
+            say(f"strawmann: §4's rows -> {sm_label}")
+            log = RESULTS / sm_label / "server.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            sm = strawmann_engine(cfg, STRAWMANN_PORT, log, workers, capacity)
+            if sm.start() is None:
+                return None
+            try:
+                rc |= measure(cfg, f"http://localhost:{STRAWMANN_PORT}", sm_label,
+                              plan.storage)
+            finally:
+                finish_strawmann_arm(sm, sm_label, cfg.dataset)
+
+        # --- Qdrant, this pass ---
+        if "qdrant" not in plan.skip:
+            say(f"qdrant: §4's rows -> {qd_label}")
+            qd = qdrant_engine(cfg.server_cpus, cfg.qdrant_binary, cfg.segment_policy)
+            if qd.start() is None:
+                return None
+            try:
+                rc |= measure(cfg, f"http://localhost:{QDRANT_GRPC}", qd_label,
+                              str(qd.data_dir), qdrant=True)
+            finally:
+                finish_qdrant_arm(qd)
+                keep_qdrant_log(qd_label, qd.log)
+
+    if count > 1:
+        say(f"folding {count} passes per engine (§7.4: median and spread)")
+        for engine, label, reps in zip(("strawmann", "qdrant"), plan.labels,
+                                        zip(*plan.passes, strict=True), strict=True):
+            if engine in plan.skip:
+                continue
+            argv = [sys.executable, str(ROOT / "bench/harness/aggregate.py"), label, *reps]
+            print(f"  {' '.join(argv)}", flush=True)
+            rc |= subprocess.run(argv, cwd=ROOT).returncode
+
+    return rc
+
+
+def check_conformance(labels: list[str], cfg: RunConfig, workers: int, capacity: int) -> int:
+    say("§8 conformance: the row that licenses every number above")
+    log = RESULTS / labels[0] / "server-conformance.log"
+    sm = strawmann_engine(cfg, STRAWMANN_CONF_PORT, log, workers, capacity)
+    qd = qdrant_engine(cfg.server_cpus, cfg.qdrant_binary, cfg.segment_policy)
+    if sm.start() is None:
+        return 1
+    version = None
+    try:
+        version = qd.start()
+        if version is None:
+            return 1
+        # The differ speaks gRPC to both engines, so this is
+        # QDRANT_GRPC and not QDRANT_REST. Pointing it at the REST port
+        # fails with `h2 protocol error` after the collection is
+        # created, which reads as a transport fault rather than a port.
+        return run_conformance(cfg.dataset, f"http://localhost:{STRAWMANN_CONF_PORT}",
+                              f"http://localhost:{QDRANT_GRPC}",
+                              labels, cfg.client_cpus,
+                              build_identity(conformance_qdrant(version,
+                                                                cfg.qdrant_binary)))
+    finally:
+        finish_conformance(sm, qd if version is not None else None)
+
+
+def main(argv: list[str]) -> int:
+    args = argument_parser().parse_args(argv[1:])
+    try:
+        plan = RunPlan.create(RESULTS, args)
+    except (ValueError, OSError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
     # Exported as $STRAWMANN_DATA, so `workloads.py` and `recall.py` — which
     # this spawns — read the same root without being passed the flag again.
     paths.use_data_dir(args.data_dir)
@@ -398,7 +504,7 @@ def main(argv: list[str]) -> int:
         print(f"the load generator is not the pinned one:\n  {why}", file=sys.stderr)
         return 1
 
-    labels = [args.strawmann_label, args.qdrant_label]
+    labels = list(plan.labels)
     # From the parser, not `sys.argv`: `--rps-reference=auto` was invisible to
     # the substring test, so the loud failure the flag promises became the
     # silent fallback below.
@@ -453,7 +559,7 @@ def main(argv: list[str]) -> int:
     # be discovered on the far side of them. `workloads.py` re-checks it as
     # the arms start, which is what makes the rule unbypassable — this is only
     # the early, cheap half.
-    for label in (args.strawmann_label, args.qdrant_label):
+    for label in sorted(plan.destinations()):
         if why := workloads.foreign_dataset(RESULTS / label, dataset):
             print(f"refusing to write into {RESULTS / label}\n  {why}", file=sys.stderr)
             return 1
@@ -500,7 +606,7 @@ def main(argv: list[str]) -> int:
     # and then starts the run, and an operator who learns the cost afterwards
     # has already committed. dbpedia-openai-1m at --reps 3 is nine and a half
     # hours, and nothing said so until it was morning.
-    est = estimated_minutes(dataset, max(1, args.reps), cfg.features_only)
+    est = estimated_minutes(dataset, args.reps, cfg.features_only)
     if est:
         mins, src = est
         done = time.strftime("%H:%M", time.localtime(time.time() + mins * 60))
@@ -511,7 +617,7 @@ def main(argv: list[str]) -> int:
         # between the 05:41 estimate and the 05:56 finish. Counted from what
         # `measure` actually invokes rather than written down, since splitting
         # the stable rows around W1 made it three per arm.
-        settles = 2 * invocations_per_arm(cfg.features_only) * max(1, args.reps)
+        settles = 2 * invocations_per_arm(cfg.features_only) * args.reps
         print(f"estimate    ~{mins / 60:.1f} h of measurement passes for "
               f"{dataset} x{args.reps}{tail}"
               f"\n            passes alone would end about {done}; measured from "
@@ -545,105 +651,11 @@ def main(argv: list[str]) -> int:
           f"\nsegments    {segment_policy} ({workloads.policy_means()})"
           f"\nreps        {args.reps}", flush=True)
 
-    # What a single pass gives up, said before the hours rather than found in
-    # the report after them. One root cause: `--reps N` alternates the arms
-    # A/B/A/B (§7.2(5)) *and* makes `aggregate.py` fold each label its own
-    # `noise.json`, which `regression.floor_for` prefers over the global file —
-    # so a repeated run measures this corpus's spread on both engines instead of
-    # borrowing sift1m's, which the report refuses.
-    if args.reps < 2:
-        print("\n!! --reps 1: this run will not satisfy §7.2(5) or §7.4, and its "
-              "report will say so twice.", flush=True)
-        print("   - the arms are measured A-then-B, so anything that drifts on this "
-              "machine between them is confounded with the engine, in the same "
-              "direction for every row.", flush=True)
-        print("   - no per-label noise floor is folded, so ratios fall back to the "
-              "global floor and are refused when it names another corpus.", flush=True)
-        print("   `--reps 3` is what §7.4 asks for; it removes both banners and "
-              "roughly triples the wall clock.", flush=True)
-
-    rc = 0
-
-    if "build" not in args.skip and not build_strawmann():
+    rc = measure_passes(plan, cfg, workers, capacity)
+    if rc is None:
         return 1
-
-    # A/B/A/B at the granularity this host allows. Interleaving *within* a row
-    # would need both engines up at once, and they are pinned to the same cores
-    # by design, so they would contend for exactly the resource the pinning
-    # isolates. The finest available is therefore the table — which is also
-    # §7.4's "three interleaved repetitions per cell", so one mechanism serves
-    # both. Each pass writes its own label; `aggregate.py` folds them.
-    rep_labels: dict[str, list[str]] = {args.strawmann_label: [], args.qdrant_label: []}
-    clear_n_pins(labels)
-    for rep in range(1, max(1, args.reps) + 1):
-        multi = args.reps > 1
-        sm_label = f"{args.strawmann_label}-rep{rep}" if multi else args.strawmann_label
-        qd_label = f"{args.qdrant_label}-rep{rep}" if multi else args.qdrant_label
-        rep_labels[args.strawmann_label].append(sm_label)
-        rep_labels[args.qdrant_label].append(qd_label)
-        if multi:
-            say(f"pass {rep} of {args.reps}")
-
-        if "strawmann" not in args.skip:
-            say(f"strawmann: §4's rows -> {sm_label}")
-            log = RESULTS / sm_label / "server.log"
-            log.parent.mkdir(parents=True, exist_ok=True)
-            sm = strawmann_engine(cfg, STRAWMANN_PORT, log, workers, capacity)
-            if sm.start() is None:
-                return 1
-            try:
-                rc |= measure(cfg, f"http://localhost:{STRAWMANN_PORT}", sm_label,
-                              args.storage)
-            finally:
-                finish_strawmann_arm(sm, sm_label, cfg.dataset)
-
-        # --- Qdrant, this pass ---
-        if "qdrant" not in args.skip:
-            say(f"qdrant: §4's rows -> {qd_label}")
-            qd = qdrant_engine(cfg.server_cpus, cfg.qdrant_binary, cfg.segment_policy)
-            if qd.start() is None:
-                return 1
-            try:
-                rc |= measure(cfg, f"http://localhost:{QDRANT_GRPC}", qd_label,
-                              str(QDRANT_STORAGE), qdrant=True)
-            finally:
-                finish_qdrant_arm(qd)
-                keep_qdrant_log(qd_label, qd.log)
-
-    if args.reps > 1:
-        say(f"folding {args.reps} passes per engine (§7.4: median and spread)")
-        for label, reps in rep_labels.items():
-            if (label == args.strawmann_label and "strawmann" in args.skip) or \
-               (label == args.qdrant_label and "qdrant" in args.skip):
-                continue
-            argv = [sys.executable, str(ROOT / "bench/harness/aggregate.py"), label, *reps]
-            print(f"  {' '.join(argv)}", flush=True)
-            rc |= subprocess.run(argv, cwd=ROOT).returncode
-
-    # --- conformance, both up ---
     if "conformance" not in args.skip:
-        say("§8 conformance: the row that licenses every number above")
-        log = RESULTS / args.strawmann_label / "server-conformance.log"
-        sm = strawmann_engine(cfg, STRAWMANN_CONF_PORT, log, workers, capacity)
-        if sm.start() is None:
-            return 1
-        qd = qdrant_engine(cfg.server_cpus, cfg.qdrant_binary, cfg.segment_policy)
-        try:
-            version = qd.start()
-            if version is None:
-                rc |= 1
-            else:
-                # The differ speaks gRPC to both engines, so this is
-                # QDRANT_GRPC and not QDRANT_REST. Pointing it at the REST port
-                # fails with `h2 protocol error` after the collection is
-                # created, which reads as a transport fault rather than a port.
-                rc |= run_conformance(cfg.dataset, f"http://localhost:{STRAWMANN_CONF_PORT}",
-                                      f"http://localhost:{QDRANT_GRPC}",
-                                      labels, cfg.client_cpus,
-                                      build_identity(conformance_qdrant(version,
-                                                                        cfg.qdrant_binary)))
-        finally:
-            finish_conformance(sm, qd)
+        rc |= check_conformance(labels, cfg, workers, capacity)
 
     # The invariant, checked against what the engines said rather than what
     # they were asked. A run that drifted off one residency has not produced a
@@ -654,14 +666,17 @@ def main(argv: list[str]) -> int:
         rc |= 1
 
     if "render" not in args.skip:
+        reasons = session_refusals(labels, args.skip, cfg.session)
+        if rc:
+            reasons.append("a measurement, aggregation or conformance phase failed")
         rc |= render(labels, cfg.dataset, lax=verdict.failed,
-                     refusals=session_refusals(labels, args.skip, cfg.session),
+                     refusals=reasons,
                      features_only=cfg.features_only)
 
     say("done")
     print(f"  rows:   {RESULTS / args.strawmann_label / 'rows.json'}")
     print(f"          {RESULTS / args.qdrant_label / 'rows.json'}")
-    prune(keep={*labels, *rep_labels, *(r for reps in rep_labels.values() for r in reps)})
+    prune(keep=plan.destinations())
     if rc != 0:
         print("\n  some phase reported a non-zero status; read the log above before "
               "quoting anything from this run", file=sys.stderr)

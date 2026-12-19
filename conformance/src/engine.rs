@@ -510,6 +510,11 @@ impl Engine {
                     self.label
                 )
             })?);
+            anyhow::ensure!(
+                p.score.is_finite(),
+                "{}: non-finite score for point {n}",
+                self.label
+            );
             scores.push(f64::from(p.score));
         }
         Ok(Returned { ids, scores })

@@ -72,41 +72,16 @@ pub const Completion = struct {
     conn: *Connection,
     stream_idx: usize,
     stream_id: u31,
-    status: grpc.Status,
-    /// Message for a non-ok status. Points into static storage or the
-    /// connection's response arena; never heap.
-    message: []const u8 = "",
-    /// Encoded protobuf response body, in the connection's response arena.
-    body: []const u8 = "",
-    /// Server-side wall time, seconds. §2: bfb reads `time` from the response
-    /// as the server-side timing and feeds it to the "server_timings"
-    /// histogram, "so it must be measured honestly at the RPC boundary".
-    elapsed_s: f64 = 0,
-    /// Whether this response type carries a `double time = 2`.
-    ///
-    /// Every response in §12 does *except* `HealthCheckReply`, whose field 2 is
-    /// `version` (a string). Appending a fixed64 there would produce a message
-    /// that decodes to a corrupt version string, so the timing is opt-out per
-    /// RPC rather than appended blindly.
-    wants_time: bool = true,
-    /// The handler has taken ownership of completing this stream itself,
-    /// later, from whichever worker finishes last (`completeDetached`): the
-    /// worker loop must neither append `time` nor push anything for it. A
-    /// batch fanned out across workers returns this from the worker that
-    /// dispatched it and from every sub-request.
-    detached: bool = false,
-    /// Field number the `time` double occupies in *this* response message.
-    ///
-    /// Two is right for `QueryBatchResponse`, `PointsOperationResponse` and
-    /// `CollectionOperationResponse`, which is every response §12 lists for M1
-    /// So an early version hardcoded it. `ScrollResponse` breaks the pattern:
-    /// `next_page_offset` is 1, `result` is 2 and `time` is **3**. Appending
-    /// field 2 there does not merely mislabel the timing, it injects a fixed64
-    /// into the middle of the repeated `result` list, and a conformant decoder
-    /// reading `result` as a length-delimited field gets a garbage length.
-    ///
-    /// Verified per message against qdrant-client 1.19's generated `qdrant.rs`.
-    time_field: u32 = 2,
+    result: union(enum) {
+        /// The last batch worker will post a separate completion.
+        detached,
+        success: struct {
+            body: []const u8 = "",
+            // Health has no timing, Scroll uses field 3 and other RPCs use 2.
+            time_field: ?u4 = 2,
+        },
+        failure: struct { status: grpc.Status, message: []const u8 },
+    },
 };
 
 /// The handler a server is constructed with. Runs on a worker thread;
@@ -146,9 +121,9 @@ pub const complete_capacity = 1024;
 /// Per-connection state owned by one I/O thread.
 pub const Connection = struct {
     fd: linux.fd_t = -1,
-    active: bool = false,
+    state: enum { free, open, closing } = .free,
 
-    // SAFETY: set when the slot accepts a connection, read only while `active`.
+    // SAFETY: set when the slot accepts a connection, valid until the slot is freed.
     h2c: h2.Connection = undefined,
 
     /// Read buffer, compacted as frames are consumed.
@@ -157,7 +132,7 @@ pub const Connection = struct {
 
     /// Output frames, flushed once per epoll wakeup (§6.1's writev batching).
     out_backing: []u8 = &.{},
-    // SAFETY: set when the slot accepts a connection, read only while `active`.
+    // SAFETY: set when the slot accepts a connection, valid until the slot is freed.
     out: h2.OutBuf = undefined,
     /// Bytes already written from `out`, for partial-write resumption.
     out_sent: usize = 0,
@@ -172,11 +147,6 @@ pub const Connection = struct {
     /// closed while this is non-zero, or a worker would write into freed
     /// buffers.
     inflight: std.atomic.Value(u32) = .{ .raw = 0 },
-    /// Set when a close was requested while requests were still in flight.
-    /// The actual close is deferred to whoever retires the last completion -
-    /// without this the slot and its fd are never reclaimed, because the close
-    /// path returns early and nothing revisits the decision.
-    closing: bool = false,
     /// Input parsing is suspended because `out` is down to its control-frame
     /// headroom. Every inbound frame may have to be answered (SETTINGS ack,
     /// PING ack, WINDOW_UPDATE top-up), and an answer that could not be
@@ -195,7 +165,7 @@ pub const Connection = struct {
 
     /// Owning I/O thread's completion queue, so a worker knows where to send
     /// the result back.
-    // SAFETY: set when the slot accepts a connection, read only while `active`.
+    // SAFETY: set when the slot accepts a connection, valid until the slot is freed.
     owner: *IoThread = undefined,
 };
 
@@ -211,8 +181,6 @@ pub const IoThread = struct {
 
     // SAFETY: set by the server before the thread starts.
     submit: *Queue(Request, submit_capacity) = undefined,
-    // SAFETY: set by the server before the thread starts.
-    running: *std.atomic.Value(bool) = undefined,
 
     /// Counters exported via the §5.7 side channel.
     stats: Stats = .{},
@@ -331,25 +299,10 @@ const StreamScratch = struct {
     resp: PendingResponse = .{},
 };
 
-/// A response in progress on the I/O thread.
-///
-/// A completion is not written in one piece: the DATA is bounded by the
-/// peer's max frame size and by both flow-control windows, and every frame is
-/// bounded by the room left in the connection's write buffer. Whatever cannot
-/// go out now is left here and picked up by `resumePending` after a
-/// WINDOW_UPDATE arrives or the buffer is flushed. Holding it in the stream's
-/// own scratch keeps the completion queue free of head-of-line blocking: one
-/// slow reader parks its own streams and nobody else's.
-const PendingResponse = struct {
-    stage: enum { none, headers, data, trailers } = .none,
-    status: grpc.Status = .ok,
-    /// Static storage or this stream's response arena, both stable until the
-    /// slot is freed.
-    message: []const u8 = "",
-    body: []const u8 = "",
-    /// Progress through `body` as `grpc.writeData` counts it.
-    off: usize = 0,
-};
+const response_writer = @import("response.zig");
+const PendingResponse = response_writer.PendingResponse;
+const queueResponse = response_writer.queueResponse;
+const resumePending = response_writer.resumePending;
 
 pub const Server = struct {
     alloc: std.mem.Allocator,
@@ -415,7 +368,6 @@ pub const Server = struct {
         for (self.io, 0..) |*t, i| {
             t.* = .{ .index = i };
             t.submit = &self.submit;
-            t.running = &self.running;
             t.conns = try alloc.alloc(Connection, config.connections_per_io);
             @memset(t.conns, .{});
             for (t.conns, 0..) |*c, j| {
@@ -521,7 +473,7 @@ pub const Server = struct {
         for (self.io_threads) |t| t.join();
         for (self.io) |*t| {
             for (t.conns) |*c| {
-                if (!c.active) continue;
+                if (c.state == .free) continue;
                 // Tell the peer which streams were seen, so a client with
                 // requests in flight can retry them elsewhere instead of
                 // reporting a bare connection reset. Best effort: the socket
@@ -638,7 +590,7 @@ fn workerMain(server: *Server, index: usize) void {
         // The handler will complete the stream itself, from the worker that
         // finishes its last piece (`completeDetached`); nothing to append or
         // push here, and the response arena is still theirs.
-        if (completion.detached) continue;
+        if (completion.result == .detached) continue;
         completion.conn = conn;
         completion.stream_idx = req.stream_idx;
         completion.stream_id = req.stream_id;
@@ -656,7 +608,7 @@ pub fn completeDetached(req: *const Request, rb: *ResponseBuf, completion_in: Co
     completion.conn = req.conn;
     completion.stream_idx = req.stream_idx;
     completion.stream_id = req.stream_id;
-    completion.detached = false;
+    std.debug.assert(completion.result != .detached);
     finishCompletion(req.conn, rb, completion, req.started_ns);
 }
 
@@ -701,83 +653,30 @@ fn finishCompletion(conn: *Connection, rb: *ResponseBuf, completion_in: Completi
     // arrival on the I/O thread to the end of the handler: queueing plus
     // execution, which is what the client's server-side latency is. The
     // response write is not included, and neither is it in Qdrant's.
-    completion.elapsed_s = elapsedSince(started_ns);
-    {
-        // Append the `time` field to the response.
-        //
-        // §2: "`time` (seconds, f64) is read by bfb as the *server-side*
-        // timing, it feeds the 'server_timings' histogram, so it must be
-        // measured honestly at the RPC boundary." The handler cannot write it
-        // because the elapsed time is not known until the handler has
-        // returned, so it is appended here.
-        //
-        // Appending is legal and uniform: protobuf fields may appear in any
-        // order, and every response in §12 that carries a timing puts it at
-        // field 2 as a `double`, `QueryBatchResponse`, `PointsOperationResponse`
-        // and `CollectionOperationResponse` alike. The handler's body is the
-        // last thing committed to this stream's buffer, so the appended bytes
-        // are contiguous with it.
-        if (completion.status == .ok and completion.wants_time) {
+    switch (completion.result) {
+        .detached => unreachable,
+        .failure => |*failure| failure.message = ownMessage(rb, failure.message),
+        .success => |*success| if (success.time_field) |field| {
             const tail = rb.available();
-            // Single-byte tag only: every `time` field number in §12 is below
-            // 16, so the tag fits one byte. An assert rather than a varint
-            // encoder, because a field number that outgrew it would silently
-            // truncate here.
-            std.debug.assert(completion.time_field < 16);
-            // The arena is sized for the largest response plus this tail
-            // (`Config.response_buffer`); a handler that filled it to the
-            // last byte would otherwise ship a response with `time` silently
-            // missing, and bfb would chart a zero. A runtime check, not an
-            // assert: the shipped binary is ReleaseFast, where an assert is
-            // `unreachable` and the write below would land nine bytes past
-            // the arena. The response becomes a refusal naming the remedy,
-            // the same answer `queryBatchFits` gives before writing a byte.
             if (tail.len < 9) {
-                completion.status = .resource_exhausted;
-                completion.message = "response filled the arena with no room for the time field; raise the server's response_buffer";
-                completion.body = "";
-                completion.wants_time = false;
+                completion.result = .{ .failure = .{
+                    .status = .resource_exhausted,
+                    .message = "response too large for timing field: request fewer results or omit payloads",
+                } };
+            } else {
+                const body = success.body;
+                std.debug.assert(body.len == 0 or @intFromPtr(body.ptr) + body.len == @intFromPtr(tail.ptr));
+                tail[0] = (@as(u8, field) << 3) | 1;
+                std.mem.writeInt(u64, tail[1..9], @bitCast(elapsedSince(started_ns)), .little);
+                const appended = rb.commit(9);
+                success.body = if (body.len == 0) appended else body.ptr[0 .. body.len + 9];
             }
-        }
-        // A refusal's text may live in the worker's thread-local scratch
-        // (a formula's, an order key's, a JSON path's detail), and the I/O
-        // thread writes it later, by which time this worker may be on its
-        // next request and have overwritten it. Into the stream's own arena,
-        // which is held until the completion is drained.
-        if (completion.status != .ok) completion.message = ownMessage(rb, completion.message);
-        if (completion.status == .ok and completion.wants_time) {
-            const tail = rb.available();
-            // The extension below is a pointer bump rather than a copy, so it
-            // is only correct while the handler's body ends exactly where the
-            // arena's free space begins. Every handler commits its body last
-            // today; one that grew a sub-slice out of it, or committed
-            // anything after it, would ship nine bytes of its neighbour
-            // instead of `time`. Asserted here because the wire stays
-            // well-formed either way, so nothing downstream would notice.
-            std.debug.assert(completion.body.len == 0 or
-                @intFromPtr(completion.body.ptr) + completion.body.len == @intFromPtr(tail.ptr));
-            tail[0] = @intCast((completion.time_field << 3) | 1); // wire type 1 (fixed64)
-            std.mem.writeInt(u64, tail[1..9], @bitCast(completion.elapsed_s), .little);
-            const appended = rb.commit(9);
-            // An empty body (`CollectionOperationResponse{result=false}`, a
-            // delete of a missing collection: proto3 omits a false bool) is
-            // the static `""`, not the arena, so it cannot be extended in
-            // place; the response *is* the tail. Skipping `time` for it made
-            // the client decode `time = 0.0`, and Qdrant always sends it.
-            completion.body = if (completion.body.len == 0)
-                appended
-            else
-                completion.body.ptr[0 .. completion.body.len + 9];
-        }
-
-        // Push until accepted: the completion queue is sized to the submit
-        // queue, so a full one means the I/O thread is briefly behind rather
-        // than wedged, and dropping a completion would hang the client.
-        while (!conn.owner.completions.push(completion)) {
-            std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
-        }
-        notify(conn.owner.event_fd);
+        },
     }
+    while (!conn.owner.completions.push(completion)) {
+        std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
+    }
+    notify(conn.owner.event_fd);
 }
 
 /// `message`, in the stream's arena `rb`: as is when it is already there,
@@ -799,12 +698,12 @@ test "a refusal's message is the stream's own, not the worker's scratch it was b
     var arena: [64]u8 = undefined;
     var rb = ResponseBuf{ .buf = &arena };
     var scratch = "Invalid json path: 'a['".*;
-    finishCompletion(&conn, &rb, .{ .conn = &conn, .stream_idx = 0, .stream_id = 1, .status = .invalid_argument, .message = &scratch }, nowNs());
+    finishCompletion(&conn, &rb, .{ .conn = &conn, .stream_idx = 0, .stream_id = 1, .result = .{ .failure = .{ .status = .invalid_argument, .message = &scratch } } }, nowNs());
     // The worker's next request reuses its scratch before the I/O thread
     // writes the trailers.
     @memset(&scratch, 'x');
     const cm = t.completions.tryPop().?;
-    try testing.expectEqualStrings("Invalid json path: 'a['", cm.message);
+    try testing.expectEqualStrings("Invalid json path: 'a['", cm.result.failure.message);
 }
 
 /// The `SETTINGS_MAX_FRAME_SIZE` a connection advertises: what the read
@@ -846,7 +745,7 @@ fn ioMain(server: *Server, index: usize) void {
                     const ci: usize = @intCast(ev.data.u64);
                     if (ci >= t.conns.len) continue;
                     const c = &t.conns[ci];
-                    if (!c.active) continue;
+                    if (c.state != .open) continue;
                     if (ev.events & (linux.EPOLL.HUP | linux.EPOLL.ERR) != 0) {
                         closeConn(t, c, ci);
                         continue;
@@ -860,7 +759,7 @@ fn ioMain(server: *Server, index: usize) void {
         drainCompletions(t);
         const now = nowNs();
         for (t.conns, 0..) |*c, ci| {
-            if (!c.active) continue;
+            if (c.state != .open) continue;
             if (c.out.len > c.out_sent) flushOut(t, c, ci);
             // A reader paused on a full write buffer resumes here, after the
             // flush that made room, rather than from inside `flushOut`: the
@@ -868,16 +767,16 @@ fn ioMain(server: *Server, index: usize) void {
             // other would recurse once per frame of buffered input. The
             // flush comes first so a flush that emptied the buffer this
             // iteration is acted on now, not one epoll timeout later.
-            if (c.active and c.paused and c.out.available() >= h2.OutBuf.control_reserve) {
+            if (c.state == .open and c.paused and c.out.available() >= h2.OutBuf.control_reserve) {
                 c.paused = false;
                 parseInput(server, t, c, ci);
             }
             // A live connection always has some epoll interest: unpaused
             // means IN, and paused implies a partial flush left OUT armed.
-            std.debug.assert(!c.active or c.closing or !c.paused or c.out.len > c.out_sent);
+            std.debug.assert(c.state != .open or !c.paused or c.out.len > c.out_sent);
             // The peer said GOAWAY and everything it was owed is on the wire.
-            if (c.active and !c.closing and c.h2c.goaway_received and drained(c)) closeConn(t, c, ci);
-            if (c.active and idleExpired(c, now, server.config)) {
+            if (c.state == .open and c.h2c.goaway_received and drained(c)) closeConn(t, c, ci);
+            if (c.state == .open and idleExpired(c, now, server.config)) {
                 if (c.h2c.preface_seen) {
                     // Best effort: the connection closes either way.
                     c.h2c.sendGoaway(&c.out, .no_error) catch |ge| std.log.debug("GOAWAY before idle close: {t}", .{ge});
@@ -893,7 +792,7 @@ fn ioMain(server: *Server, index: usize) void {
     // flush keep `stop`'s promise that each queued completion is written.
     drainCompletions(t);
     for (t.conns, 0..) |*c, ci| {
-        if (c.active and c.out.len > c.out_sent) flushOut(t, c, ci);
+        if (c.state == .open and c.out.len > c.out_sent) flushOut(t, c, ci);
     }
 }
 
@@ -901,7 +800,7 @@ fn ioMain(server: *Server, index: usize) void {
 /// dropping anything: before the preface there is nothing to drop; after it,
 /// no stream may be open or half-assembled, and nothing may be owed.
 fn idleExpired(c: *const Connection, now: u64, config: Config) bool {
-    if (c.closing) return false;
+    if (c.state == .closing) return false;
     if (!c.h2c.preface_seen or !c.h2c.settings_seen) {
         const since_accept_ms = (now -| c.accepted_ns) / std.time.ns_per_ms;
         return config.preface_timeout_ms != 0 and since_accept_ms >= config.preface_timeout_ms;
@@ -934,7 +833,7 @@ fn acceptLoop(server: *Server, t: *IoThread) void {
 
         var slot: ?usize = null;
         for (t.conns, 0..) |*c, i| {
-            if (!c.active) {
+            if (c.state == .free) {
                 slot = i;
                 break;
             }
@@ -957,7 +856,7 @@ fn acceptLoop(server: *Server, t: *IoThread) void {
         const c = &t.conns[ci];
         setNoDelay(fd);
         c.fd = fd;
-        c.active = true;
+        c.state = .open;
         c.in_len = 0;
         c.out = h2.OutBuf.init(c.out_backing);
         c.out_sent = 0;
@@ -980,7 +879,7 @@ fn acceptLoop(server: *Server, t: *IoThread) void {
 
         sys.epollAdd(t.epfd, fd, linux.EPOLL.IN, @intCast(ci)) catch {
             sys.close(fd);
-            c.active = false;
+            c.state = .free;
             continue;
         };
         t.stats.accepted += 1;
@@ -989,7 +888,7 @@ fn acceptLoop(server: *Server, t: *IoThread) void {
 
 fn closeConn(t: *IoThread, c: *Connection, ci: usize) void {
     _ = ci;
-    if (!c.active) return;
+    if (c.state != .open) return;
 
     // A worker may still hold pointers into this connection's buffers. Closing
     // underneath it would be a use-after-free, so the socket is dropped from
@@ -1003,7 +902,7 @@ fn closeConn(t: *IoThread, c: *Connection, ci: usize) void {
     // stopped accepting.
     sys.epollDel(t.epfd, c.fd);
     if (c.inflight.load(.acquire) != 0) {
-        c.closing = true;
+        c.state = .closing;
         return;
     }
     finishClose(c);
@@ -1013,8 +912,7 @@ fn closeConn(t: *IoThread, c: *Connection, ci: usize) void {
 fn finishClose(c: *Connection) void {
     if (c.fd >= 0) sys.close(c.fd);
     c.fd = -1;
-    c.active = false;
-    c.closing = false;
+    c.state = .free;
     c.out.reset();
     c.out_sent = 0;
     c.in_len = 0;
@@ -1023,7 +921,8 @@ fn finishClose(c: *Connection) void {
 fn readConn(server: *Server, t: *IoThread, c: *Connection, ci: usize) void {
     // While paused the kernel keeps the bytes; EPOLLIN interest is off, so
     // this is only reached from a wakeup that also carried EPOLLOUT.
-    if (c.paused) return;
+    // A write on the same wakeup can also have closed the connection.
+    if (c.state != .open or c.paused) return;
     while (true) {
         if (c.in_len == c.in.len) break; // buffer full; drain by parsing first
         const got = sys.read(c.fd, c.in[c.in_len..]) catch {
@@ -1077,7 +976,7 @@ fn parseInput(server: *Server, t: *IoThread, c: *Connection, ci: usize) void {
             pos = 0;
             resumePending(c);
             flushOut(t, c, ci);
-            if (!c.active or c.out.len > c.out_sent) return;
+            if (c.state != .open or c.out.len > c.out_sent) return;
             c.paused = false;
             continue;
         }
@@ -1183,72 +1082,6 @@ fn dispatch(server: *Server, t: *IoThread, c: *Connection, stream_idx: usize) vo
     t.stats.requests += 1;
 }
 
-/// Take ownership of a response for stream slot `idx` and write as much of
-/// it as fits now. Whatever remains is picked up by `resumePending`.
-fn queueResponse(c: *Connection, idx: usize, status: grpc.Status, message: []const u8, body: []const u8) void {
-    const pr = &c.scratch[idx].resp;
-    std.debug.assert(pr.stage == .none);
-    pr.* = .{ .stage = .headers, .status = status, .message = message, .body = body };
-    pumpResponse(c, idx);
-}
-
-/// Advance a pending response as far as the write buffer and the send
-/// windows allow, freeing the stream slot once the trailers are out.
-///
-/// Each stage starts only with `OutBuf.reserve` free, and each writes less
-/// than that, so the buffer never drops below the control-frame headroom the
-/// frame reader needs by more than one small frame.
-fn pumpResponse(c: *Connection, idx: usize) void {
-    const pr = &c.scratch[idx].resp;
-    const sid = c.h2c.streams[idx].id;
-    while (true) switch (pr.stage) {
-        .none => return,
-        .headers => {
-            if (c.out.available() < h2.OutBuf.reserve) return;
-            if (pr.status != .ok) {
-                // Trailers-only. Cannot fail: the message is bounded to
-                // `grpc.max_message` encoded bytes and the headroom was just checked.
-                grpc.writeError(&c.out, sid, pr.status, pr.message) catch @panic("trailers-only response exceeds the checked headroom");
-                pr.stage = .none;
-                streamDone(c, idx);
-                return;
-            }
-            grpc.writeResponseHeaders(&c.out, sid) catch @panic("response headers exceed the checked headroom");
-            pr.stage = .data;
-        },
-        .data => {
-            pr.off = grpc.writeData(&c.h2c, &c.out, idx, pr.body, pr.off);
-            if (pr.off < grpc.prefix_len + pr.body.len) return; // parked
-            pr.stage = .trailers;
-        },
-        .trailers => {
-            if (c.out.available() < h2.OutBuf.reserve) return;
-            grpc.writeTrailers(&c.out, sid, .ok, "") catch @panic("trailers exceed the checked headroom");
-            pr.stage = .none;
-            streamDone(c, idx);
-            return;
-        },
-    };
-}
-
-/// A response is fully written: free the slot, and start the idle clock
-/// again. Quiet counted only from the last byte received, so a request that
-/// ran longer than `--idle-timeout` had its connection sent a GOAWAY the
-/// moment its answer was out.
-fn streamDone(c: *Connection, idx: usize) void {
-    c.h2c.closeStream(idx);
-    c.last_active_ns = nowNs();
-}
-
-/// Resume every parked response on the connection. Called after input has
-/// been parsed (a WINDOW_UPDATE may have arrived) and after the write buffer
-/// has been flushed (there is room again).
-fn resumePending(c: *Connection) void {
-    for (c.scratch[0..c.h2c.usable_streams], 0..) |*sc, i| {
-        if (sc.resp.stage != .none) pumpResponse(c, i);
-    }
-}
-
 fn drainCompletions(t: *IoThread) void {
     while (t.completions.tryPop()) |cm| {
         const c = cm.conn;
@@ -1257,11 +1090,11 @@ fn drainCompletions(t: *IoThread) void {
         // A close that was deferred because this request was outstanding can
         // now complete. Nothing else revisits that decision, so if this is
         // skipped the slot is never reclaimed.
-        if (c.closing) {
+        if (c.state == .closing) {
             if (remaining == 0) finishClose(c);
             continue;
         }
-        if (!c.active) continue;
+        if (c.state == .free) continue;
 
         // The slot was held for this completion, so it still names this
         // stream, whether or not the peer reset it in the meantime.
@@ -1273,7 +1106,11 @@ fn drainCompletions(t: *IoThread) void {
             c.h2c.closeStream(cm.stream_idx);
             continue;
         }
-        queueResponse(c, cm.stream_idx, cm.status, cm.message, cm.body);
+        switch (cm.result) {
+            .detached => unreachable,
+            .success => |ok| queueResponse(c, cm.stream_idx, .ok, "", ok.body),
+            .failure => |f| queueResponse(c, cm.stream_idx, f.status, f.message, ""),
+        }
     }
 }
 
@@ -1579,7 +1416,7 @@ const RawClient = struct {
 /// A handler answering `ok` with an *empty* body, the shape of
 /// `CollectionOperationResponse{result=false}` (proto3 omits a false bool).
 fn emptyOkDispatch(_: *anyopaque, _: usize, req: *const Request, _: *ResponseBuf) Completion {
-    return .{ .conn = req.conn, .stream_idx = req.stream_idx, .stream_id = req.stream_id, .status = .ok };
+    return .{ .conn = req.conn, .stream_idx = req.stream_idx, .stream_id = req.stream_id, .result = .{ .success = .{} } };
 }
 
 /// The same after a pause, so a GOAWAY can land while the request is in
@@ -1713,6 +1550,42 @@ fn waitFor(flag: *const std.atomic.Value(bool)) !void {
         _ = linux.nanosleep(&ts, null);
     }
     return error.Timeout;
+}
+
+test "a failed write suppresses a simultaneous read until the final completion frees the slot" {
+    const t = try testing.allocator.create(IoThread);
+    defer testing.allocator.destroy(t);
+    t.* = .{ .index = 0 };
+    const server = try testing.allocator.create(Server);
+    defer testing.allocator.destroy(server);
+
+    // An eventfd with a pending counter is readable but rejects a one-byte write.
+    var input: [16]u8 = undefined;
+    var output: [16]u8 = @splat(0);
+    var c: Connection = .{
+        .fd = try sys.eventfd(1, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC),
+        .state = .open,
+        .in = &input,
+        .out = h2.OutBuf.init(&output),
+        .owner = t,
+    };
+    defer if (c.fd >= 0) sys.close(c.fd);
+    c.inflight.store(1, .monotonic);
+    c.out.len = 1;
+    flushOut(t, &c, 0);
+    try testing.expect(c.state == .closing);
+    readConn(server, t, &c, 0);
+    try testing.expectEqual(0, t.stats.bytes_in);
+
+    try testing.expect(t.completions.push(.{
+        .conn = &c,
+        .stream_idx = 0,
+        .stream_id = 1,
+        .result = .{ .success = .{} },
+    }));
+    drainCompletions(t);
+    try testing.expect(c.state == .free);
+    try testing.expectEqual(-1, c.fd);
 }
 
 test "an I/O thread that stops with a completion queued still writes it" {

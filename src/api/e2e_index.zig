@@ -103,7 +103,7 @@ test "e2e: top-level hnsw_config and quantization_config take effect, and read b
     try uploadRandom(&c, "top", 16, stored, &req_buf, &out);
     _ = try waitGreen(&c, "top", &req_buf, &out);
     try testing.expect(coll.quant.load(.acquire) != null);
-    try testing.expect(coll.quant.load(.acquire).?.* == .scalar);
+    try testing.expect(coll.quant.load(.acquire).?.store == .scalar);
     try testing.expectEqual(@as(usize, 32), coll.graph.?.params.m);
 }
 

@@ -43,7 +43,7 @@ def strawmann_engine(cfg: RunConfig, port: int, log: Path, workers: int,
 
 
 def qdrant_engine(server_cpus: str, binary: Path | None,
-                  segment_policy: str) -> engines.Engine:
+                  segment_policy: str) -> engines.QdrantBinary | engines.QdrantDocker:
     """Qdrant on the same cores strawmANN was given: `binary` natively when
     given (what `--perf` needs), else the pinned image in a container.
 
@@ -134,7 +134,7 @@ def record_graph_quality(label: str, dataset: str) -> None:
           flush=True)
 
 
-def finish_conformance(sm: engines.Engine, qd: engines.Engine) -> None:
+def finish_conformance(sm: engines.Engine, qd: engines.Engine | None) -> None:
     """Stop both engines after the differ and free their storage, as each
     arm's finish does.
 
@@ -142,10 +142,11 @@ def finish_conformance(sm: engines.Engine, qd: engines.Engine) -> None:
     conformance collections still on disk, for the next run's arm-start wipe
     to find.
     """
-    sm.stop()
-    sm.wipe_storage()
-    qd.stop()
-    qd.wipe_storage()
+    try:
+        engines.stop_and_wipe(sm)
+    finally:
+        if qd is not None:
+            finish_qdrant_arm(qd)
 
 
 def finish_strawmann_arm(sm: engines.Engine, label: str, dataset: str) -> None:
@@ -156,16 +157,12 @@ def finish_strawmann_arm(sm: engines.Engine, label: str, dataset: str) -> None:
     the Qdrant arm that follows: on dbpedia-openai-1m 45.7 GB of arenas beside
     Qdrant's 65.5 GiB W11-steady peak is about 110 GB, on a host with 86 GB free.
     """
-    sm.stop()
-    # After the engine exits, so the log is complete.
-    record_graph_quality(label, dataset)
-    sm.wipe_storage()
+    engines.stop_and_wipe(sm, lambda: record_graph_quality(label, dataset))
 
 
 def finish_qdrant_arm(qd: engines.Engine) -> None:
     """Stop Qdrant and free its storage, for the same reason as strawmANN's."""
-    qd.stop()
-    qd.wipe_storage()
+    engines.stop_and_wipe(qd)
 
 
 def keep_qdrant_log(label: str, src: Path | None) -> Path | None:
@@ -269,7 +266,7 @@ def preflight_placement(placement: str, engines: list[str]) -> str | None:
             f"{', '.join(sorted(set.intersection(*(_SERVES[e] for e in engines))))}")
 
 
-def placement_mismatch(labels: list[str]) -> str | None:
+def placement_mismatch(labels: list[str], results: Path | None = None) -> str | None:
     """Why the arms did not end up at the same residency, or None.
 
     The request is not the fact — the same lesson `--segments 1` taught, where
@@ -279,7 +276,7 @@ def placement_mismatch(labels: list[str]) -> str | None:
     """
     seen: dict[str, dict] = {}
     for label in labels:
-        f = RESULTS / label / "collections.json"
+        f = (results or RESULTS) / label / "collections.json"
         if not f.exists():
             continue
         try:

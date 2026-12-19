@@ -387,13 +387,13 @@ def pass_spans(reps: list[str], passes: list[list[dict]]) -> list[dict]:
 
 
 def _identity_split(got: list[dict]) -> str | None:
-    """The build or harness key these passes disagree on, or None.
+    """The measurement identity key these passes disagree on, or None.
 
     `engine_build` is the commit label and may differ when every pass names
     the same non-null `engine_binary`: one build served them all."""
     def differs(key: str) -> bool:
         return len({repr(r.get(key)) for r in got}) > 1
-    for key in (*BUILD_KEYS, "harness_hash"):
+    for key in (*BUILD_KEYS, "harness_hash", "session", "load_mode"):
         if not differs(key):
             continue
         if (key == "engine_build" and not differs("engine_binary")
@@ -407,8 +407,13 @@ def fold(passes: list[list[dict]]) -> tuple[list[dict], dict, list[str]]:
     """`(rows, rsd_by_row, notes)` from one list of rows per pass."""
     by_id: dict[str, list[dict]] = {}
     order: list[str] = []
+    duplicates = set()
     for rows in passes:
+        seen_ids = set()
         for r in rows:
+            if r["id"] in seen_ids:
+                duplicates.add(r["id"])
+            seen_ids.add(r["id"])
             if r["id"] not in by_id:
                 by_id[r["id"]] = []
                 order.append(r["id"])
@@ -418,6 +423,9 @@ def fold(passes: list[list[dict]]) -> tuple[list[dict], dict, list[str]]:
     n = len(passes)
     for wid in order:
         got = by_id[wid]
+        if wid in duplicates:
+            notes.append(f"{wid}: duplicate measurements in one pass, not aggregated")
+            continue
         if len(got) != n:
             notes.append(f"{wid}: measured in {len(got)} of {n} passes, not aggregated")
             continue
@@ -546,12 +554,12 @@ def fold(passes: list[list[dict]]) -> tuple[list[dict], dict, list[str]]:
         # hidden a failure in passes 2 and 3 behind a clean pass 1, which is
         # the dangerous half. `gate_failures` says how many, so a reader is not
         # left reading one bad pass as three.
-        failed = [i + 1 for i, r in enumerate(got)
-                  if r.get("gate") not in (None, Gate.passed, "pass")]
+        gated = any(r.get("session") or r.get("gate") is not None for r in got)
+        failed = [i + 1 for i, r in enumerate(got) if gated and r.get("gate") != Gate.passed]
         if failed:
             merged["gate"] = Gate.failed
             merged["gate_failures"] = failed
-        elif any(r.get("gate") for r in got):
+        elif gated:
             merged["gate"] = Gate.passed
         s = _rsd([r.get("qps") for r in got])
         if s is not None:
@@ -781,11 +789,23 @@ def main(argv: list[str]) -> int:
     except SystemExit as e:
         return int(e.code or 0)
     label, reps = args.label, args.reps
+    root = ROOT / "bench/results"
+    if len({(root / name).resolve() for name in [label, *reps]}) != len(reps) + 1:
+        print("the destination and all repetitions must be distinct", file=sys.stderr)
+        return 1
     passes = [load_rows(r) for r in reps]
     missing = [r for r, rows in zip(reps, passes, strict=True) if not rows]
     if missing:
         print(f"no rows.json for {', '.join(missing)}", file=sys.stderr)
         return 1
+
+    # The folded run inherits pass one's metadata. Only copy fields that
+    # describe all the passes, including those without a per-row stamp.
+    metadata = [results_io.read_json(root / rep / "run.json") for rep in reps]
+    for key in ("env_hash", "session", "dataset", "engine_comm"):
+        if any(m.get(key) != metadata[0].get(key) for m in metadata[1:]):
+            print(f"{key} differs across repetitions", file=sys.stderr)
+            return 1
 
     rows, rsd, notes = fold(passes)
     dest = ROOT / "bench/results" / label

@@ -38,14 +38,20 @@ impl ConformanceRow {
     /// passed while a lower one failed does not count, because the lower tier
     /// is what licensed it.
     pub fn tier_reached(&self) -> Option<Tier> {
-        let mut sorted: Vec<&TierResult> = self.tiers.iter().filter(|t| !t.advisory).collect();
-        sorted.sort_by_key(|t| t.tier);
         let mut reached = None;
-        for t in sorted {
-            if !t.passed {
+        for tier in [
+            Tier::T0Wire,
+            Tier::T1ExactValue,
+            Tier::Metamorphic,
+            Tier::T2RankTies,
+            Tier::T3AnnStatistical,
+            Tier::T4QuantFidelity,
+        ] {
+            let mut evidence = self.tiers.iter().filter(|t| !t.advisory && t.tier == tier);
+            if !evidence.next().is_some_and(|t| t.passed) || evidence.next().is_some() {
                 break;
             }
-            reached = Some(t.tier);
+            reached = Some(tier);
         }
         reached
     }

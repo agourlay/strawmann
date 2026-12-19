@@ -22,8 +22,7 @@ pub fn err(req: *const server.Request, status: Status, message: []const u8) serv
         .conn = req.conn,
         .stream_idx = req.stream_idx,
         .stream_id = req.stream_id,
-        .status = status,
-        .message = message,
+        .result = .{ .failure = .{ .status = status, .message = message } },
     };
 }
 
@@ -38,8 +37,7 @@ pub fn ok(req: *const server.Request, body: []const u8) server.Completion {
         .conn = req.conn,
         .stream_idx = req.stream_idx,
         .stream_id = req.stream_id,
-        .status = .ok,
-        .body = body,
+        .result = .{ .success = .{ .body = body } },
     };
 }
 

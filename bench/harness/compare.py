@@ -40,6 +40,8 @@ import re
 import sys
 from pathlib import Path
 
+import publish
+
 import workloads
 from compare_landing import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
     LANDING_BAR_MAX,
@@ -209,11 +211,28 @@ def use_context_of(a_label: str) -> None:
             (ROOT / "bench/results" / a_label / "run.json").read_text()).get("harness"))
 
 
+def publication_refusals(a_label: str, b_label: str) -> list[str]:
+    labels = [a_label, b_label]
+    root = ROOT / "bench/results"
+    reasons = publish.pair_refusals(labels, root)
+    if {engine_kind(read_json(label, "run.json")) for label in labels} != {"strawmann", "qdrant"}:
+        reasons.append("publication requires one strawmANN run and one Qdrant run")
+    reasons.extend(publish.session_refusals(labels, ["strawmann", "qdrant"], "", root))
+    reasons.extend(stale_reasons(a_label, b_label))
+    verdict = licence(a_label, b_label)
+    if not verdict["comparative"]:
+        reasons.append(verdict["banner"])
+    return reasons
+
+
 def check_pair(a_label: str, b_label: str) -> int:
     """`--check-readme` for one pair: its generated blocks against the docs.
     Lenient loading: a stale or unlicensed set is reported, not fatal."""
     use_context_of(a_label)
     a, b = load(a_label, False), load(b_label, False)
+    if a and b and (reasons := publication_refusals(a_label, b_label)):
+        print(f"!! {a_label} / {b_label} cannot be published. " + " ".join(reasons), file=sys.stderr)
+        return 0
     blocks = blocks_for(a_label, b_label, a, b)
     dataset = dataset_of(a_label) or dataset_of(b_label) or "sift1m"
     return readme_is_current(blocks, bool(a) and bool(b), a_label, b_label, dataset)
@@ -269,10 +288,7 @@ def main(argv: list[str]) -> int:
     a, b = load(a_label, True), load(b_label, True)
 
     if args.write_readme:
-        reasons = stale_reasons(a_label, b_label)
-        verdict = licence(a_label, b_label)
-        if not verdict["comparative"]:
-            reasons.append(verdict["banner"])
+        reasons = publication_refusals(a_label, b_label)
         if reasons:
             print("Cannot publish this comparison. " + " ".join(reasons), file=sys.stderr)
             return 1

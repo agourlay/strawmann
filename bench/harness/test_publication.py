@@ -126,6 +126,26 @@ class PublicationTests(ComparisonCase):
         (d / "rows.json").write_text(json.dumps([_row("W3", 1, gate="pass", reps=2)]))
         self.assertEqual(list(fr.publish_refusals("smoke-sm")), [])
 
+    def test_a_folded_row_cannot_license_a_single_pass_beside_it(self):
+        import publish
+        self.fx.label("mixed", [_row("W3", 1, reps=3), _row("W4", 2)], None)
+        reasons = publish.publish_refusals("mixed", self.fx.root / "bench/results")
+        self.assertTrue(any("different repetition counts" in reason for reason in reasons))
+
+    def test_publication_requires_matching_repetitions_and_stamped_gates(self):
+        import publish
+        root = self.fx.root / "bench/results"
+        for label, reps in (("a", 3), ("b", 2)):
+            d = self.fx.label(label, [_row("W3", 1, reps=reps)], None)
+            (d / "run.json").write_text(json.dumps({"session": "s", "reps": reps}))
+        reasons = " ".join(publish.pair_refusals(["a", "b"], root))
+        self.assertIn("gate", reasons)
+        self.assertIn("environment hash", reasons)
+        self.assertIn("repetition counts differ", reasons)
+        for count in (True, -1, 0, "3", []):
+            self.fx.label("bad", [_row("W3", 1, reps=count)], None)
+            self.assertIn("invalid repetition count", " ".join(publish.publish_refusals("bad", root)))
+
     def test_a_single_pass_is_refused_but_is_not_a_failure(self):
         """The two kinds of refusal, and why the exit code must tell them apart.
 
@@ -229,7 +249,7 @@ class PublicationTests(ComparisonCase):
             d.mkdir(parents=True, exist_ok=True)
             (d / "rows.json").write_text(json.dumps(rows))
         (fr.RESULTS / labels[0] / "conformance.json").write_text(json.dumps(CONF_T3))
-        with fullrun_patch(sh=record, publish_refusals=lambda label: []), \
+        with fullrun_patch(sh=record, publish_refusals=lambda *_: []), \
                 contextlib.redirect_stdout(io.StringIO()):
             fr.render(labels, "sift1m")
         page = next(i for i, c in enumerate(calls) if "report.py" in c)
@@ -418,7 +438,7 @@ class PublicationTests(ComparisonCase):
                 return 1, "bad markers"
             return 0, ""
 
-        with fullrun_patch(sh=run, publish_refusals=lambda _: []), \
+        with fullrun_patch(sh=run, publish_refusals=lambda *_: []), \
                 mock.patch("compare_landing.archive_plan", return_value={archive: b"new"}), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(fr.render(["a", "b"], "sift1m"), 1)
@@ -469,6 +489,26 @@ class PublicationTests(ComparisonCase):
         self.assertEqual(a.read_bytes(), b"original")
         self.assertFalse(b.exists())
         self.assertFalse(c.exists())
+
+    def test_direct_publish_rejects_the_same_pair_as_the_driver(self):
+        import publish
+        from harness_fixtures import good_stamp
+        cmp = self.m["compare"]
+        root = self.fx.root / "bench/results"
+        for label, gate, placement in (("a", "FAIL", "cached"), ("b", "pass", "pinned")):
+            d = self.fx.label(label, [_row("W3", 1, gate=gate)], good_stamp(), CONF_T3,
+                              collections=[{"collection": "bench2", "placement": placement}])
+            path = d / "run.json"
+            meta = json.loads(path.read_text())
+            path.write_text(json.dumps(dict(meta, session=label, env_hash=label, engine_comm="qdrant")))
+        reasons = publish.pair_refusals(["a", "b"], root)
+        with mock.patch.object(cmp, "splice_readme") as splice, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cmp.main(["compare.py", "a", "b", "--write-readme"]), 1)
+            splice.assert_not_called()
+        for why in [*reasons, "failed §7.1 gate", "single pass", "residency",
+                    "environment hashes", "session", "one strawmANN run"]:
+            self.assertIn(why, err.getvalue())
 
     def test_feature_rows_ignore_unrelated_licence_and_offer_no_recovery_command(self):
         from report_summary import licence_of

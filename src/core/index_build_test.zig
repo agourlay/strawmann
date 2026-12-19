@@ -778,7 +778,7 @@ test "an overwrite in the builder's read-to-publish window lands in the publishe
 
         // The published store's codes for the moved rows are the codes of
         // the *new* vector.
-        const store = c.quant.load(.acquire).?;
+        const store = &c.quant.load(.acquire).?.store;
         var want: [dim]u8 = undefined;
         quant_mod.scalar.encode(store.scalar.params, &want, &H.far);
         for (0..moved) |i| try testing.expectEqualSlices(u8, &want, store.scalar.row(@intCast(i)));

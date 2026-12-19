@@ -28,6 +28,18 @@ from harness_fixtures import (
 import workloads
 
 
+class RunPlanTests(FullrunCase):
+    def test_invalid_destinations_and_counts_fail_before_preflight(self):
+        base = ["fullrun.py", "--server-cpus", "1-3", "--client-cpus", "0"]
+        with fullrun_patch(build_strawmann=mock.Mock(side_effect=AssertionError)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for args in (["--reps", "0"], ["--reps", "-1"], ["--qdrant-label", "strawmann"],
+                         ["--reps", "2", "--qdrant-label", "strawmann-rep1"],
+                         ["--qdrant-label", "../escape"], ["--strawmann-label", "."]):
+                with self.subTest(args=args):
+                    self.assertEqual(self.f.main(base + args), 2)
+
+
 class BfbPinTests(unittest.TestCase):
     """§9 pins the toolchain because "a benchmark that silently changes its load
     generator is not a benchmark", and nothing enforced it for the one tool that
@@ -42,7 +54,7 @@ class BfbPinTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
         (repo / "x").write_text(head)
         subprocess.run(["git", "-C", str(repo), "add", "x"], check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-qm", head], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit", "-qm", head], check=True)
         # Touched *after* the commit, because that is what "built from this
         # checkout" means and `stale_bfb_binary` now says so. Created before
         # it, these fixtures would have been stale or not depending on which
@@ -637,7 +649,7 @@ class FullrunRowInvocationTests(FullrunCase):
                 mock.patch.object(f.engines, "maybe_scope", lambda argv, scope: argv), \
                 mock.patch.object(f.engines, "stop_scope", lambda scope: True), \
                 mock.patch.object(f.engines, "ports_in_use", lambda ports: []), \
-                mock.patch.object(f.engines, "wipe_strawmann_storage", lambda: None), \
+                mock.patch.object(f.engines, "wipe_strawmann_storage", lambda: True), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             p = f.strawmann_engine(f.RunConfig(server_cpus="0-3"), 6334, log, 2,
@@ -653,10 +665,21 @@ class FullrunRowInvocationTests(FullrunCase):
         engine = f.strawmann_engine(f.RunConfig(server_cpus="0-3"), 6334,
                                     Path(self.tmp.name) / "log", 2, 1000)
         engine.proc = p
-        with mock.patch.object(f.engines, "stop_scope", lambda scope: None):
+        with mock.patch.object(f.engines, "stop_scope", return_value=True):
             engine.stop()
         p.kill.assert_called_once()
         self.assertEqual(p.wait.call_count, 2)
+
+    def test_failed_scope_shutdown_preserves_the_arenas(self):
+        f = self.f
+        engine = f.strawmann_engine(f.RunConfig(server_cpus="0-3"), 6334,
+                                    Path(self.tmp.name) / "log", 2, 1000)
+        engine.proc = mock.Mock()
+        with mock.patch.object(f.engines, "stop_scope", return_value=False), \
+                mock.patch.object(engine, "wipe_storage") as wipe, \
+                self.assertRaisesRegex(RuntimeError, "confirm shutdown"):
+            f.engines.stop_and_wipe(engine)
+        wipe.assert_not_called()
 
     def test_a_pid_is_not_a_port(self):
         """The conformance strawmANN on 6344 had pid 156334, which a substring

@@ -10,12 +10,12 @@ developer already understands" — so the remaining work is supplying the two
 builds rather than working out how to drive anything.
 
 For each image, alternating between them across repetitions: stop and remove
-any previous container and **wipe the storage directory**, start the image on a
+the previous container and its private store, start the image on a
 fresh volume, wait for it to answer and record the version it reports, run the
 requested rows, stop it. Then `regression.py` renders a per-row verdict against
 the measured noise floor.
 
-The wipe matters because two Qdrant versions may write incompatible segment
+A fresh store matters because two Qdrant versions may write incompatible segment
 formats, and a version inheriting another's storage spends its first minutes
 migrating — measuring that is measuring the migration. Each arm therefore pays
 a full ingest.
@@ -73,24 +73,6 @@ def engine(image: str) -> engines.QdrantDocker:
         env={"QDRANT__STORAGE__OPTIMIZERS__DEFAULT_SEGMENT_NUMBER": "1"}, within_s=120)
 
 
-def stop_container() -> None:
-    engine("").stop()
-
-
-def start(image: str) -> str:
-    """Start the image on a clean volume and return the version it reports.
-
-    The storage is wiped first (`QdrantDocker.wipe_storage`): two Qdrant
-    versions may write incompatible segment formats, and the image's files are
-    root-owned, so the wipe runs inside a container. The version is what the
-    server says it is, not what the tag claims.
-    """
-    version = engine(image).start()
-    if version is None:
-        raise SystemExit(f"could not start {image}; see above")
-    return version
-
-
 def run_rows(label: str, rows: list[str], out_dir: Path,
              extra_env: dict[str, str] | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -123,6 +105,8 @@ def main(argv: list[str]) -> int:
                     help="environment for arm B's rows")
     paths.add_data_argument(ap)
     args = ap.parse_args(argv[1:])
+    if args.reps <= 0:
+        ap.error("--reps must be positive")
     # Exported, so the `workloads.py` this spawns per image reads the same root.
     paths.use_data_dir(args.data_dir)
 
@@ -147,18 +131,18 @@ def main(argv: list[str]) -> int:
     arms = list(zip(labels, [args.image_a, args.image_b], envs, strict=True))
     print(f"{len(arms)} image(s) x {args.reps} rep(s) x {len(rows)} row(s)")
     print(f"rows: {' '.join(rows)}")
-    print(f"storage: {STORAGE} (wiped between arms)\n")
+    print(f"storage: fresh directory per arm under {STORAGE}\n")
 
     versions: dict[str, str] = {}
     by_label = {label: (image, extra) for label, image, extra in arms}
-    try:
-        # Alternate rather than running each image to completion, and rotate
-        # the order each rep: a machine that warms up over an hour would
-        # otherwise charge the drift to whichever image happened to run last.
-        for rep, label in ab_common.plan(list(by_label), args.reps):
-            image, extra = by_label[label]
-            waited = wait_quiet()
-            ver = start(image)
+    schedule = ab_common.plan(list(by_label), args.reps)
+    for i, (rep, label) in enumerate(schedule, 1):
+        image, extra = by_label[label]
+        waited = wait_quiet()
+        keep = args.keep and i == len(schedule)
+        with engines.running_engine(engine(image), keep=keep) as ver:
+            if ver is None:
+                raise SystemExit(f"could not start {image}")
             versions.setdefault(label, ver)
             cfg = ("  " + " ".join(f"{k}={v}" for k, v in extra.items())) if extra else ""
             print(f"  [rep {rep}] {label:<12} {image}  reports {ver} "
@@ -166,9 +150,6 @@ def main(argv: list[str]) -> int:
             out = ROOT / "bench/results" / (label if args.reps == 1
                                             else f"{label}-rep{rep}")
             run_rows(label, rows, out, extra)
-    finally:
-        if not args.keep:
-            stop_container()
 
     print("\nversions reported by the running servers:")
     for label, ver in versions.items():

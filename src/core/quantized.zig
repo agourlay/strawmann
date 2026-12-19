@@ -513,7 +513,6 @@ fn encodeAllProduct(alloc: std.mem.Allocator, cb: *const quant.pq.Codebook, code
 pub const Query = struct {
     kernel: dist.Kernel,
     /// The fp32 query, kept for the rescore stage.
-    fp32: []const f32 = &.{},
     /// The query in the store's encoding, tagged as `Store` is, with the
     /// store's own half alongside so `score` and `prefetch` switch once.
     prepared: Prepared = .none,
@@ -690,7 +689,7 @@ pub fn prepareQuery(
     scratch: *QueryScratch,
     alloc: std.mem.Allocator,
 ) !Query {
-    var q = Query{ .kernel = kernel, .fp32 = query };
+    var q = Query{ .kernel = kernel };
     switch (store.*) {
         .none => {},
         .scalar => |*s| q.prepared = .{ .scalar = .{ .store = s, .sym = quant.scalar.SymmetricQuery.init(

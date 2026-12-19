@@ -27,12 +27,16 @@ eventually put in a chart.
 
 import argparse
 import json
+import math
 import os
 import re
 import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
+
+from identity import stamp_hash
+from row_schema import Gate, LoadMode, Status
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conformance (
@@ -92,9 +96,13 @@ CREATE TABLE IF NOT EXISTS perf (
     -- The measurement's own timestamp (`rows.json` `when`), so a re-ingest of
     -- the same run is the same row and not a second one. `created_at` is when
     -- the sink saw it, which is a different fact.
+    session           TEXT NOT NULL DEFAULT '',
+    harness_hash      TEXT NOT NULL DEFAULT '',
+    refusal           TEXT NOT NULL DEFAULT 'legacy measurement',
     measured_at       TEXT NOT NULL DEFAULT '',
     created_at        TEXT DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE (workload, engine, isa_build, env_hash, conformance_hash, measured_at)
+    UNIQUE (workload, engine, isa_build, env_hash, conformance_hash, measured_at,
+            load_mode, session, harness_hash)
 );
 
 CREATE INDEX IF NOT EXISTS perf_by_workload ON perf(workload, engine, isa_build);
@@ -102,7 +110,7 @@ CREATE INDEX IF NOT EXISTS perf_by_workload ON perf(workload, engine, isa_build)
 
 
 def _migrate(db):
-    """Older databases predate two columns and the UNIQUE constraint.
+    """Upgrade the conformance licence and the performance comparison identity.
 
     `CREATE TABLE IF NOT EXISTS` leaves an existing table alone, so a sink
     created before this schema would keep taking duplicate rows and would have
@@ -117,26 +125,23 @@ def _migrate(db):
     pcols = {r[1] for r in db.execute("PRAGMA table_info(perf)")}
     if "measured_at" not in pcols:
         db.execute("ALTER TABLE perf ADD COLUMN measured_at TEXT NOT NULL DEFAULT ''")
-    has_unique = any("UNIQUE" in (r[0] or "").upper() for r in db.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='perf'"))
-    if not has_unique:
-        db.execute("ALTER TABLE perf RENAME TO perf_old")
-        db.executescript(SCHEMA)
-        db.execute("""INSERT OR REPLACE INTO perf
-                      (workload, engine, dataset, isa_build, env_hash, conformance_hash,
-                       qps, p50_us, p95_us, p99_us, p999_us, recall_at_1, recall_at_10,
-                       recall_at_100, mrde, ndcg_at_10, effective_freq, pct_of_roofline,
-                       load_mode, notes, measured_at, created_at)
-                      SELECT workload, engine, dataset, isa_build, env_hash, conformance_hash,
-                             qps, p50_us, p95_us, p99_us, p999_us, recall_at_1, recall_at_10,
-                             recall_at_100, mrde, ndcg_at_10, effective_freq, pct_of_roofline,
-                             load_mode, notes, measured_at, created_at
-                      FROM perf_old ORDER BY id""")
-        db.execute("DROP TABLE perf_old")
-        # The index followed the rename onto `perf_old` and was dropped with
-        # it, and `CREATE INDEX IF NOT EXISTS` above had seen it there and
-        # done nothing; the rebuilt table was left without one.
-        db.executescript(SCHEMA)
+    if "refusal" not in pcols:
+        # Keep legacy measurements visible, without pairing rows whose
+        # provenance was never recorded. SQLite needs a table rebuild to
+        # extend a UNIQUE constraint. Keep all DDL and copying atomic.
+        with db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            db.execute("ALTER TABLE perf RENAME TO perf_old")
+            db.execute("DROP INDEX IF EXISTS perf_by_workload")
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            cols = [r[1] for r in db.execute("PRAGMA table_info(perf)")
+                    if r[1] not in {"session", "harness_hash", "refusal"}]
+            names = ", ".join(cols)
+            db.execute(f"INSERT OR REPLACE INTO perf ({names}) SELECT {names} FROM perf_old ORDER BY id")
+            db.execute("DROP TABLE perf_old")
     db.commit()
 
 
@@ -196,6 +201,25 @@ def insert_conformance(db, row):
         ),
     )
     db.commit()
+
+
+def comparison_refusal(row: dict) -> str:
+    """Raw rows are retained even when they cannot support a comparison."""
+    if reason := row.get("refusal"):
+        return reason
+    if row.get("foreign"):
+        return "foreign load"
+    if row.get("status") != Status.ok:
+        return "measurement did not succeed"
+    if row.get("gate") != Gate.passed:
+        return "host gate failed or missing"
+    if not row.get("session") or not row.get("harness_hash") or row.get("env_hash") in ("", "unknown", None):
+        return "incomplete measurement identity"
+    if row.get("load_mode") != LoadMode.closed_loop:
+        return "only closed-loop throughput supports a speed ratio"
+    if row.get("ratio_policy"):
+        return row["ratio_policy"]
+    return ""
 
 
 def insert_perf(db, row):
@@ -288,8 +312,9 @@ def insert_perf(db, row):
            (workload, engine, dataset, isa_build, env_hash, conformance_hash,
             qps, p50_us, p95_us, p99_us, p999_us,
             recall_at_1, recall_at_10, recall_at_100, mrde, ndcg_at_10,
-            effective_freq, pct_of_roofline, load_mode, notes, measured_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            effective_freq, pct_of_roofline, load_mode, notes, measured_at,
+            session, harness_hash, refusal)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             row["workload"], row["engine"], row["dataset"], row["isa_build"],
             row["env_hash"], h,
@@ -298,8 +323,9 @@ def insert_perf(db, row):
             row.get("recall_at_1"), row.get("recall_at_10"), row.get("recall_at_100"),
             row.get("mrde"), row.get("ndcg_at_10"),
             row.get("effective_freq"), row.get("pct_of_roofline"),
-            row.get("load_mode", "closed-loop"), row.get("notes", ""),
+            row.get("load_mode") or LoadMode.unset, row.get("notes", ""),
             row.get("measured_at") or "",
+            row.get("session") or "", row.get("harness_hash") or "", comparison_refusal(row),
         ),
     )
     db.commit()
@@ -316,7 +342,7 @@ def compare(db, workload):
         """SELECT p.engine, p.isa_build, p.qps, p.recall_at_10, p.p50_us, p.p99_us,
                   p.effective_freq, p.pct_of_roofline, p.load_mode,
                   p.id, p.measured_at, p.conformance_hash, c.licenses_comparative,
-                  c.tier_reached
+                  c.tier_reached, p.env_hash, p.session, p.harness_hash, p.refusal
            FROM perf p JOIN conformance c ON c.hash = p.conformance_hash
            WHERE p.workload = ? ORDER BY p.engine, p.isa_build, p.measured_at, p.id""",
         (workload,),
@@ -334,28 +360,31 @@ def compare(db, workload):
         print(f"{eng:<12} {isa:<14} {fmt(qps,0):>10} {fmt(rec,4):>10} "
               f"{fmt(p50):>9} {fmt(p99):>9} {fmt(ef,3):>9} {fmt(roof,1):>10}  {load}")
 
-    # The ratio, only where it is meaningful: the *latest* matched pair, i.e.
-    # the newest strawmann row and the newest qdrant row that share a
-    # conformance hash (one comparison is one differ run), both with recall.
-    # `byeng[eng][0]` used to take the oldest row of each, which after a
-    # re-measure compared a fresh strawmann against a stale qdrant.
+    # Match the entire measurement identity before picking the latest pair.
     latest = {}
-    for eng, _isa, qps, rec, *_rest in rows:
-        rowid, when, chash, comparative, tier = _rest[5:10]
-        if qps is None or rec is None:
+    refusals = set()
+    for (eng, isa, qps, rec, _, _, _, _, mode, rowid, when, chash, comparative,
+         tier, env, session, harness, refusal) in rows:
+        if refusal:
+            refusals.add(refusal)
             continue
-        # Newest by measurement time, then rowid. The rows arrive ordered by
-        # `isa_build` first, so "last seen" was the alphabetically last ISA
-        # build's row rather than the latest measurement.
-        cur = latest.setdefault(chash, {}).get(eng)
+        if qps is None or rec is None or not math.isfinite(qps) or not 0 <= rec <= 1:
+            refusals.add("missing or invalid throughput or recall")
+            continue
+        key = (chash, isa, env, session, harness, mode)
+        by_engine = latest.setdefault(key, {})
+        cur = by_engine.get(eng)
         if cur is None or (when or "", rowid) > (cur[2], cur[3]):
-            latest[chash][eng] = (rec, qps, when or "", rowid, comparative, tier)
+            by_engine[eng] = (rec, qps, when or "", rowid, comparative, tier)
     from compare import RECALL_FLOOR, RECALL_TOL
-    pairs = [(h, d) for h, d in latest.items() if "strawmann" in d and "qdrant" in d]
-    if pairs:
-        # Newest pair by the later of the two measurements, then by rowid.
-        h, d = max(pairs, key=lambda hd: (max(hd[1]["strawmann"][2], hd[1]["qdrant"][2]),
-                                          max(hd[1]["strawmann"][3], hd[1]["qdrant"][3])))
+    pairs = [(key, d) for key, d in latest.items() if "strawmann" in d and "qdrant" in d]
+    if not pairs:
+        reason = ", ".join(sorted(refusals)) or "environment, session, harness, load or build mismatch"
+        print(f"NOT COMPARABLE: {reason}.")
+    else:
+        key, d = max(pairs, key=lambda pair: max(pair[1][engine][2:4]
+                                               for engine in ("strawmann", "qdrant")))
+        h = key[0]
         s_rec, s_qps, _, _, comparative, tier = d["strawmann"]
         q_rec, q_qps, *_ = d["qdrant"]
         print()
@@ -438,10 +467,10 @@ def ingest_run(db, label: str, root: Path) -> int:
               f"{'licenses' if conf.get('licenses_perf') else 'does NOT license'} perf)")
 
     env = (d / "env.txt")
-    env_hash = "unknown"
+    env_hash = meta.get("env_hash") or "unknown"
     if env.exists():
         m = re.search(r"environment hash: ([0-9a-f]+)", env.read_text())
-        if m:
+        if m and env_hash == "unknown":
             env_hash = m.group(1)
 
     sm = meta.get("strawmann") or {}
@@ -478,48 +507,16 @@ def ingest_run(db, label: str, root: Path) -> int:
     # read through `recall.load_recall`, which also checks the fields inside
     # the file; a row whose collection has no sweep gets NULL, and the sink's
     # qps-without-recall rule then applies to it.
-    import recall as recall_mod
-    sweeps: dict = {}
+    import compare_row
+    compare._RECALL_CACHE.clear()
 
     def recall_for(r: dict) -> dict | None:
-        # `compare.recall_key_of`, the report's key: a row without a
-        # `collection` falls back to §4's table, and a row the table marks
-        # unjoinable stays so. Read here from the row alone, the sink joined
-        # some rows the report did not, and refused others it joined.
-        coll, ef, joinable = compare.recall_key_of(r, r.get("id", ""))
-        # An exhaustive search returns the true neighbours, so its recall@10 is
-        # 1.0 by construction — and the construction is checked, not assumed:
-        # this row is only ingested at all if its conformance run passed T1,
-        # exact-search value equality against the fp64 oracle. Without this an
-        # exact row can never carry a recall (the sweep joins on `ef`, which it
-        # has none of) and §7.4's qps-without-recall rule refuses it forever.
+        # Exact rows have no ef. Conformance checked them against the oracle.
         if r.get("exact"):
             return {"recall_at_1": 1.0, "recall_at_10": 1.0}
-        # W15 searches a text index and has no `ef`: its recall is the
-        # text-relevance run of the row's own k1/b/filter variant.
-        if str(r.get("id", "")).startswith("W15"):
-            return recall_mod.load_text_recall(label, dataset, r["id"])
-        if not coll or ef is None or not joinable:
-            return None
-        # W7 searches at oversampling 4; a sweep recorded at 1 is a different
-        # search, so the join key carries the row's quantization params — and
-        # the selectivity grade, for the same reason: `bench12` has one sweep
-        # per condition and a row filtered to 1% is not described by the 10%
-        # one. Without the grade a W12 row asked for an *unfiltered* sweep of
-        # `bench12`, got nothing because none is written, and was refused for
-        # having no recall — the whole feature defeated at the last join.
-        #
-        # This is the second of two independent lookups; `compare.recall_at` is
-        # the other, and it keys on the grade too. They stay separate because
-        # one feeds the §8 sink and one the report, but a row must not be
-        # joined differently by them.
-        key = (coll, r.get("quantization_oversampling"), r.get("quantization_rescore"),
-               recall_mod.grade_of(r["id"]), r.get("acorn"))
-        if key not in sweeps:
-            sweeps[key] = recall_mod.load_recall(label, dataset, coll, key[1], key[2],
-                                                 key[3], key[4])
-        return sweeps[key].get(int(ef))
+        return compare_row.recall_point(label, dataset, r, r.get("id", ""))
 
+    expected_stamp = stamp_hash(meta["harness"]) if meta.get("harness") else None
     accepted = rejected = 0
     #: Every refused row, not the first: the sink refused 2 + 3
     #: rows and named one per label, so the other three had to be found by
@@ -532,6 +529,12 @@ def ingest_run(db, label: str, root: Path) -> int:
         rec = recall_for(r)
         row = {
             "workload": r["id"], "engine": engine, "dataset": dataset,
+            "session": r.get("session"), "harness_hash": r.get("harness_hash"),
+            "foreign": r.get("foreign"), "gate": r.get("gate"), "status": r.get("status"),
+            "ratio_policy": r.get("ratio_policy"),
+            "refusal": ("row does not match run metadata"
+                        if r.get("session") != meta.get("session") or r.get("harness_hash") != expected_stamp
+                        else ""),
             # The row's own build stamp where it has one; the label-level
             # value only for rows measured before rows were stamped.
             "isa_build": r.get("isa_build") or isa, "env_hash": env_hash,
@@ -547,7 +550,7 @@ def ingest_run(db, label: str, root: Path) -> int:
             # W15 on a BEIR corpus (`recall.load_text_recall`). A column since
             # §8.9's schema, empty until now.
             "ndcg_at_10": (rec or {}).get("ndcg_at_10"),
-            "load_mode": r.get("load_mode") or "closed-loop",
+            "load_mode": r.get("load_mode") or LoadMode.unset,
             "notes": "; ".join(x for x in (r.get("foreign", ""), r.get("notes", "")) if x),
             "measured_at": r.get("when", ""),
             "version": sm.get("commit") or qd.get("version"),
@@ -643,6 +646,7 @@ def _check_sink(db):
         "workload": "W3", "engine": "strawmann", "dataset": "sift1m",
         "isa_build": "native", "env_hash": "e0", "conformance_hash": "abc123",
         "strawmann_commit": "deadbeef",
+        "session": "run", "harness_hash": "h", "gate": "pass", "status": "ok",
         "qps": 4095.0, "p50_us": 95.0, "p99_us": 154.0,
         "recall_at_10": 0.9817, "load_mode": "closed-loop",
     }

@@ -919,7 +919,7 @@ test "e2e: a TurboQuant collection serves its nearest neighbours, and with Manha
         try uploadRandom(&c, name, dim, stored, &req_buf, &out);
         _ = try waitGreen(&c, name, &req_buf, &out);
         const coll = h.engine.find(name).?;
-        try testing.expect(coll.quant.load(.acquire).?.* == .turbo);
+        try testing.expect(coll.quant.load(.acquire).?.store == .turbo);
         // Rescored top-1 of a stored vector is itself, at every width.
         var hits: usize = 0;
         for (0..20) |i| {

@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from enum import StrEnum
 
 import recall as recall_mod
 import regression
@@ -75,11 +76,20 @@ def fmt_ratio(v: float) -> str:
 
 class Ratio(str):
     """`Row.ratio`: the cell's text (`1.23x`, `parity`, `saturated`, `-`)
-    with its number, parsed once here. Three readers re-parsed the string."""
+    with the original number retained for calculations."""
     value: float | None
 
     @classmethod
+    def measured(cls, value: float) -> Ratio:
+        r = super().__new__(cls, fmt_ratio(value))
+        r.value = value
+        return r
+
+    @classmethod
     def of(cls, text: str) -> Ratio:
+        """Read a preformatted cell, including legacy report input."""
+        if isinstance(text, cls):
+            return text
         r = super().__new__(cls, text)
         try:
             r.value = float(text[:-1].replace(",", "")) if text.endswith("x") else None
@@ -95,12 +105,22 @@ class Refused:
 
 @dataclass(frozen=True)
 class Measured:
-    ratio: Ratio
+    value: float
+
+
+class ComparisonStatus(StrEnum):
+    parity = "parity"
+    saturated = "saturated"
+    short = "short of offer"
+    offered = "offered"
 
 
 @dataclass(frozen=True)
 class Unavailable:
     """Missing or incomparable ratio. Individual measurements may still be useful."""
+
+
+Outcome = Measured | Refused | Unavailable | ComparisonStatus
 
 
 class Row:
@@ -129,14 +149,7 @@ class Row:
         self.qa, self.qb = ra.get("qps"), rb.get("qps")
         self.sa = f"{self.qa:,.0f}" if self.qa is not None else ra["status"]
         self.sb = f"{self.qb:,.0f}" if self.qb is not None else rb["status"]
-        cell = self._ratio()
-        self.outcome: Measured | Refused | Unavailable
-        if isinstance(cell, Refused):
-            self.outcome = cell
-        elif cell == "-":
-            self.outcome = Unavailable()
-        else:
-            self.outcome = Measured(Ratio.of(cell))
+        self.outcome = self._ratio()
 
     @property
     def refusal(self) -> str:
@@ -144,9 +157,15 @@ class Row:
 
     @property
     def ratio(self) -> Ratio:
-        return self.outcome.ratio if isinstance(self.outcome, Measured) else Ratio.of("-")
+        match self.outcome:
+            case Measured(value):
+                return Ratio.measured(value)
+            case ComparisonStatus() as status:
+                return Ratio.of(status.value)
+            case Refused() | Unavailable():
+                return Ratio.of("-")
 
-    def _ratio(self) -> str | Refused:
+    def _ratio(self) -> Outcome:
         """The ratio cell, after every refusal on the row and on the ratio.
 
         Each step below either adds the notes a reader needs or answers for
@@ -162,7 +181,7 @@ class Row:
         # A zero on either side is no ratio (and `band_side` would take
         # log(0) of it), not an infinitely large or small one.
         if self.qa is None or self.qb is None or self.qa <= 0 or self.qb <= 0:
-            return "-"
+            return Unavailable()
         if (refused := self._policy_gate()) is not None:
             return refused
         if self.recall_required and (refused := self._recall_gate()) is not None:
@@ -215,6 +234,9 @@ class Row:
         # contamination note beside it was a soft one.
         if dirty:
             return Refused(f"contaminated: {', '.join(dirty)}")
+        if (self.qa is not None and self.qb is not None
+                and (self.ra.get("load_mode") or "") != (self.rb.get("load_mode") or "")):
+            return Refused("load modes differ between engines")
         # A filtered-search row whose engine had no payload index measured a
         # full scan. Asked here, with the other gates on the *row*: it is not
         # about the ratio, and W12 has no ratio to lose — its cells are the
@@ -248,7 +270,7 @@ class Row:
         if self._outlying(ra, rb):
             self.notes.append(note(NoteKind.outlying, arms=self._outlying(ra, rb)))
 
-    def _open_loop_ratio(self) -> str:
+    def _open_loop_ratio(self) -> ComparisonStatus:
         """An open-loop row's cell: the offer, a shortfall, or saturation."""
         ra, rb = self.ra, self.rb
         # The number is the offered rate; a ratio would read as a speed
@@ -276,8 +298,8 @@ class Row:
             self.notes.append(note(NoteKind.offer_not_served, short=short))
         if sat:
             self.notes.append(note(NoteKind.saturated, arms=sat))
-            return "saturated"
-        return "short of offer" if short else "offered"
+            return ComparisonStatus.saturated
+        return ComparisonStatus.short if short else ComparisonStatus.offered
 
     def _overlap_note(self) -> str:
         """W11's note when the writer covered too little of a search, or ""."""
@@ -346,14 +368,14 @@ class Row:
             return Refused(low_note)
         return None
 
-    def _recall_gate(self) -> str | Refused | None:
+    def _recall_gate(self) -> Unavailable | Refused | None:
         """A missing, useless or unequal recall that refuses the ratio, or
         None (with T3's note added when it applies)."""
         if self.rec_a is None or self.rec_b is None:
             which = [lbl for lbl, v in ((self.a_label, self.rec_a), (self.b_label, self.rec_b))
                      if v is None]
             self.notes.append(note(NoteKind.recall_missing, arms=which))
-            return "-"
+            return Unavailable()
         # The floor is asked first, and it used to be asked second.
         #
         # W7 on sift1m returns 0.0485 against 0.0267: both useless, and
@@ -373,12 +395,12 @@ class Row:
         if abs(self.rec_a - self.rec_b) > RECALL_TOL:
             self.notes.append(note(NoteKind.recall_unequal, a=self.rec_a, b=self.rec_b,
                                    rescore=self._rescore_cause()))
-            return "-"
+            return Unavailable()
         if t3 := self._t3_note():
             self.notes.append(t3)
         return None
 
-    def _band_ratio(self) -> str | Refused:
+    def _band_ratio(self) -> Measured | ComparisonStatus | Refused:
         """The ratio, or parity inside the noise band, unless the passes
         drifted or one sits apart from the other two."""
         ra, rb = self.ra, self.rb
@@ -419,8 +441,8 @@ class Row:
             self.notes.append(decomp)
         if band is not None and band_side(self.qa / self.qb, band) == 0:
             self.notes.append(note(NoteKind.parity, band=band, wid=self.id))
-            return "parity"
-        return fmt_ratio(self.qa / self.qb)
+            return ComparisonStatus.parity
+        return Measured(self.qa / self.qb)
 
     #: How far apart the two engines' core occupancy must be before the ratio
     #: stops being a statement about per-query efficiency. A fifth: below that
@@ -804,20 +826,24 @@ def recall_sweep(label: str, dataset: str, collection: str,
     return _RECALL_CACHE[key]
 
 
-def recall_at(label: str, dataset: str, row: dict, wid: str) -> float | None:
+def recall_point(label: str, dataset: str, row: dict, wid: str) -> dict | None:
     # W15 has no `ef`: its recall is the text-relevance run of the row's own
     # k1/b/filter variant (`recall.load_text_recall`, the sink's join too).
     if wid.startswith("W15"):
-        return (recall_mod.load_text_recall(label, dataset, wid) or {}).get("recall_at_10")
+        return recall_mod.load_text_recall(label, dataset, wid)
     coll, ef, joinable = recall_key_of(row, wid)
     if not coll or ef is None or not joinable:
         return None
     # The grade comes off the row id: a filtered row is joined only to the
     # sweep of its own condition (W12 point 3), and an unfiltered row only to
     # an unfiltered sweep.
-    pt = recall_sweep(label, dataset, coll, *quant_key_of(row),
-                      grade=recall_mod.grade_of(wid), acorn=row.get("acorn")).get(int(ef))
-    return None if pt is None else pt.get("recall_at_10")
+    return recall_sweep(label, dataset, coll, *quant_key_of(row),
+                        grade=recall_mod.grade_of(wid), acorn=row.get("acorn")).get(int(ef))
+
+
+def recall_at(label: str, dataset: str, row: dict, wid: str) -> float | None:
+    point = recall_point(label, dataset, row, wid)
+    return None if point is None else point.get("recall_at_10")
 
 
 #: Rows §4's table no longer carries, and what they were. A result set is an

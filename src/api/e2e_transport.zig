@@ -28,8 +28,7 @@ fn slowDispatch(_: *anyopaque, _: usize, req: *const server.Request, out: *serve
         .conn = req.conn,
         .stream_idx = req.stream_idx,
         .stream_id = req.stream_id,
-        .status = .ok,
-        .body = out.commit(w.pos),
+        .result = .{ .success = .{ .body = out.commit(w.pos) } },
     };
 }
 
@@ -167,11 +166,7 @@ fn bigDispatch(_: *anyopaque, _: usize, req: *const server.Request, out: *server
         .conn = req.conn,
         .stream_idx = req.stream_idx,
         .stream_id = req.stream_id,
-        .status = .ok,
-        .body = out.commit(big_body_len),
-        // The body is not a protobuf message; keep the worker from
-        // appending a `time` field to it.
-        .wants_time = false,
+        .result = .{ .success = .{ .body = out.commit(big_body_len), .time_field = null } },
     };
 }
 
@@ -288,8 +283,7 @@ fn echoDispatch(_: *anyopaque, _: usize, req: *const server.Request, out: *serve
         .conn = req.conn,
         .stream_idx = req.stream_idx,
         .stream_id = req.stream_id,
-        .status = .ok,
-        .body = out.commit(w.pos),
+        .result = .{ .success = .{ .body = out.commit(w.pos) } },
     };
 }
 

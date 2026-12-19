@@ -873,7 +873,7 @@ test "an overwrite re-encodes the quantized row in place" {
         }
         c.quant_mode = mode;
         try buildIndex(&c, .serial, 1);
-        const store = c.quant.load(.acquire).?;
+        const store = &c.quant.load(.acquire).?.store;
 
         // Move point 3 to a corner and query there: it must come back first
         // through the quantized path, which it cannot unless its codes moved
@@ -902,19 +902,23 @@ test "the quantized store is published as one pointer and retired, never freed, 
     c.quant_mode = .scalar;
     try buildIndex(&c, .serial, 1);
     const first = c.quant.load(.acquire).?;
-    try testing.expect(first.* == .scalar);
+    try testing.expect(first.store == .scalar);
 
     // A reader that loaded `first` and is still scoring against it.
     const guard = SearchGuard.begin(&c);
+    try tu.upsertRandom(&c, rnd, 8, 200, 220);
     c.quant_mode = .{ .binary = .one };
     try buildIndex(&c, .serial, 1);
+    try testing.expectEqual(@as(usize, 200), first.graph.count);
+    try testing.expectEqual(c.graph.?, c.quant.load(.acquire).?.graph);
+    try testing.expect(first.graph != c.graph.?);
     const second = c.quant.load(.acquire).?;
     try testing.expect(second != first);
-    try testing.expect(second.* == .binary);
+    try testing.expect(second.store == .binary);
     // The reader's store is intact and reachable, on the retired list.
     try testing.expectEqual(@as(usize, 1), c.retired_quant.items.len);
     try testing.expectEqual(first, c.retired_quant.items[0]);
-    try testing.expect(first.* == .scalar);
+    try testing.expect(first.store == .scalar);
     try testing.expectEqual(@as(usize, 0), reclaimRetired(&c));
     guard.end();
     // The store and the graph retired with it.

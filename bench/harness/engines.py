@@ -16,17 +16,20 @@ driver from stopping another live driver's engines by their shared names.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import fcntl
 import os
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 import paths
 import provenance
@@ -57,18 +60,56 @@ def strawmann_pin_args(server_cpus: str, workers: int,
               if workloads.Placement.pinned != placement else [])]
 
 
+@dataclasses.dataclass
+class StorageLease:
+    """A fresh per-run store. Only this process may dispose of this inode."""
+    path: Path
+    lock: BinaryIO
+    directory_fd: int
+
+    @classmethod
+    def acquire(cls, parent: Path) -> StorageLease:
+        if not parent.is_absolute() or ":" in str(parent):
+            raise ValueError(f"invalid Qdrant storage root: {parent}")
+        root = parent.resolve()
+        if root in (Path("/"), Path.home(), Path.cwd(), paths.DATA.resolve(),
+                    paths.STRAWMANN_STORAGE.resolve()):
+            raise ValueError(f"unsafe Qdrant storage root: {root}")
+        paths.validate_storage(paths.DATA, root, paths.STRAWMANN_STORAGE)
+        root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(root / ".strawmann.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        lock = os.fdopen(fd, "r+b")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = Path(tempfile.mkdtemp(prefix="run-", dir=root))
+            # Pin the inode until cleanup. A removed directory's number can
+            # otherwise be reused immediately by a replacement at this path.
+            return cls(path, lock, os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW))
+        except BaseException:
+            lock.close()
+            raise
+
+    def close(self) -> None:
+        if self.directory_fd >= 0:
+            os.close(self.directory_fd)
+            self.directory_fd = -1
+        self.lock.close()
+
+    def checked(self) -> Path:
+        if (self.lock.closed or self.path.resolve() != self.path
+                or not os.path.samestat(self.path.lstat(), os.fstat(self.directory_fd))):
+            raise ValueError(f"lost ownership of {self.path}")
+        return self.path
+
+
 #: The image runs as root, so everything it writes is root-owned on the host;
 #: deleting the *contents* from inside a container keeps the bind-mount path.
 _WIPE = "rm -rf /s/..?* /s/.[!.]* /s/* 2>/dev/null; true"
 
 
-def wipe_as_root(storage: Path, timeout: int = 300) -> str | None:
-    """Empty `storage` from inside a container. None, or why it could not.
-
-    A user-level delete of what the image wrote fails partway through with
-    EACCES, leaving a half-wiped directory the next arm would inherit.
-    """
-    storage.mkdir(parents=True, exist_ok=True)
+def wipe_as_root(lease: StorageLease, timeout: int = 300) -> str | None:
+    """Remove root-owned contents from the leased directory only."""
+    storage = lease.checked()
     code, out = provenance.sh(["docker", "run", "--rm", "-v", f"{storage}:/s", "alpine:3",
                                "sh", "-c", _WIPE], timeout)
     if code != 0:
@@ -191,8 +232,14 @@ def stop_scope(unit: str) -> bool:
         print(f"  not stopping {unit}: it belongs to a running driver, pid {owner}",
               file=sys.stderr, flush=True)
         return False
-    if shutil.which("systemctl"):
-        sh(["systemctl", "--user", "stop", f"{unit}.scope"], 60)
+    if shutil.which("systemctl") and os.environ.get("XDG_RUNTIME_DIR"):
+        code, _ = sh(["systemctl", "--user", "stop", f"{unit}.scope"], 60)
+        if code:
+            # Missing scopes are normal on first launch. A failed stop of
+            # an active unit must never license deletion of its files.
+            code, state = sh(["systemctl", "--user", "show", "--property=ActiveState",
+                              "--value", f"{unit}.scope"], 30)
+            return code == 0 and state.strip() in {"inactive", "failed"}
     return True
 
 
@@ -310,15 +357,37 @@ class Engine(Protocol):
     def wipe_storage(self) -> bool: ...
 
 
+def stop_and_wipe(engine: Engine, after_stop: Callable[[], None] | None = None) -> None:
+    engine.stop()
+    try:
+        if after_stop:
+            after_stop()
+    finally:
+        if not engine.wipe_storage():
+            raise RuntimeError(f"{engine.name} storage cleanup failed")
+
+
+@contextlib.contextmanager
+def running_engine(engine: Engine, *, keep: bool = False,
+                   after_stop: Callable[[], None] | None = None) -> Iterator[str | None]:
+    """Own only a successful start. Release it even when an upload or measurement fails."""
+    version = engine.start()
+    try:
+        yield version
+    finally:
+        if version is not None and not keep:
+            stop_and_wipe(engine, after_stop)
+
+
 # -------------------------------------------------------------------------
 # strawmANN
 # -------------------------------------------------------------------------
 
-def wipe_strawmann_storage() -> None:
+def wipe_strawmann_storage() -> bool:
     """Empty strawmANN's arena directory, for the reason Qdrant's is emptied.
 
-    Qdrant's storage is wiped at the start of its arm; strawmANN's never was, and
-    nothing noticed until the column turned from `unknown` into a number. It was
+    Each Qdrant arm gets a fresh store. Reusing strawmANN arenas made
+    the size column misleading. It was
     then wrong in the section that matters: 7.50 GB against Qdrant's 1.41 GB, of
     which 3.07 GB was conformance arenas written hours earlier by another run on
     another corpus.
@@ -330,15 +399,19 @@ def wipe_strawmann_storage() -> None:
     # Made here, because every start that maps into it wipes it first, and
     # nothing else makes it: the engine refuses an absent `--data-dir`.
     d.mkdir(parents=True, exist_ok=True)
+    ok = True
     freed = 0
     for f in d.glob("*.vectors.bin"):
         try:
-            freed += f.stat().st_size
+            size = f.lstat().st_size
             f.unlink()
+            freed += size
         except OSError as exc:
+            ok = False
             print(f"  could not remove {f.name}: {exc}", flush=True)
     if freed:
         print(f"  wiped {freed / 1e9:.2f} GB of previous arenas from {d}", flush=True)
+    return ok
 
 
 #: The banner line the engine prints once its socket is bound (main.zig).
@@ -419,9 +492,7 @@ class StrawmannNative:
     def wipe_storage(self) -> bool:
         """Free the arenas, where this engine maps any: `wipe` is false for
         one that holds its vectors in anonymous RAM (`pinned`)."""
-        if self.wipe:
-            wipe_strawmann_storage()
-        return True
+        return not self.wipe or wipe_strawmann_storage()
 
     def start(self) -> str | None:
         # In a scope of its own, as the Qdrant side already is: a process started
@@ -436,7 +507,8 @@ class StrawmannNative:
             return None
         if refuse_busy_ports(self.name, self.ports):
             return None
-        self.wipe_storage()
+        if not self.wipe_storage():
+            return None
         if "--data-dir" in self.argv:
             # The engine does not make it, and a fresh cache root has none.
             Path(self.argv[self.argv.index("--data-dir") + 1]).mkdir(parents=True,
@@ -472,9 +544,10 @@ class StrawmannNative:
         p, self.proc = self.proc, None
         # The scope first: with one, `p` is `systemd-run` and terminating it is not
         # reliably the same as stopping the engine it placed in a cgroup.
-        if self.scope:
-            stop_scope(self.scope)
+        stopped = not self.scope or stop_scope(self.scope)
         _terminate(p, 30)
+        if not stopped:
+            raise RuntimeError(f"could not confirm shutdown of {self.scope}")
 
 
 # -------------------------------------------------------------------------
@@ -514,41 +587,67 @@ def await_qdrant(rest: int, what: str, within_s: float = 180) -> str | None:
     return None
 
 
-def wipe_qdrant_storage(storage: Path, native: bool) -> bool:
-    """Empty Qdrant's storage directory, True when it is empty after.
+class ManagedQdrant:
+    """Hold the lock until a confirmed stop and disposal of our own directory."""
+    storage: Path
+    lease: StorageLease | None = None
+    running = False
 
-    A native Qdrant writes as this user, so a plain delete works without
-    needing Docker. But the directory is shared with the container path and
-    anything a previous containerised run left is root-owned, so the plain
-    delete is the fast path and not the only one: the first native SIFT run
-    died on `Permission denied: .../qdrant-storage/aliases`.
-    """
-    storage.mkdir(parents=True, exist_ok=True)
-    plain_ok = True
-    if native:
-        for entry in storage.iterdir():
-            try:
-                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
-            except OSError:
-                plain_ok = False
-                break
-    if not native or not plain_ok:
-        if not shutil.which("docker"):
-            print(f"{storage} holds files this user cannot delete and "
-                  f"docker is not available to do it as root; wipe it by hand",
-                  file=sys.stderr)
+    def start(self) -> str | None:
+        previous = self.lease
+        version = None
+        try:
+            version = self._start()
+            return version
+        finally:
+            # Dispose only a lease acquired by this call, after a confirmed stop.
+            if version is None and self.lease is not None and self.lease is not previous:
+                if self.running:
+                    self.stop()
+                if not self.running:
+                    self.wipe_storage()
+
+    def acquire_storage(self) -> bool:
+        try:
+            if self.lease is None:
+                self.lease = StorageLease.acquire(self.storage)
+            else:
+                self.lease.checked()
+        except (ValueError, OSError) as exc:
+            print(f"refusing Qdrant storage {self.storage}: {exc}", file=sys.stderr)
             return False
-        why = wipe_as_root(storage)
-    else:
-        why = leftover(storage)
-    if why:
-        print(why, file=sys.stderr)
-        return False
-    return True
+        return True
+
+    @property
+    def data_dir(self) -> Path:
+        assert self.lease is not None
+        return self.lease.checked()
+
+    def wipe_storage(self) -> bool:
+        if self.running or self.lease is None:
+            return False
+        lease, self.lease = self.lease, None
+        try:
+            # First try an unprivileged removal. Only the image's root-owned
+            # contents may require a helper container.
+            try:
+                shutil.rmtree(lease.checked())
+            except PermissionError:
+                if not shutil.which("docker"):
+                    raise
+                if why := wipe_as_root(lease):
+                    raise OSError(why) from None
+                lease.checked().rmdir()
+        except (OSError, ValueError) as exc:
+            print(f"could not clean {lease.path}: {exc}", file=sys.stderr)
+            return False
+        finally:
+            lease.close()
+        return True
 
 
 @dataclasses.dataclass
-class QdrantBinary:
+class QdrantBinary(ManagedQdrant):
     """A Qdrant *binary* on `server_cpus`, instead of the container.
 
     Same configuration expressed natively: `taskset` for `--cpuset-cpus`,
@@ -588,14 +687,17 @@ class QdrantBinary:
     def ports(self) -> tuple[int, ...]:
         return (self.grpc, self.rest)
 
-    def wipe_storage(self) -> bool:
-        return wipe_qdrant_storage(self.storage, native=True)
-
-    def start(self) -> str | None:
+    def _start(self) -> str | None:
         if not self.binary.exists():
             print(f"no qdrant binary at {self.binary}", file=sys.stderr)
             return None
         self.stop()
+        if self.running:
+            return None
+        if self.wipe and self.lease is not None and not self.wipe_storage():
+            return None
+        if not self.acquire_storage():
+            return None
         # A leftover from an interrupted run, which `stop` cannot reach because
         # its Popen handle died with the process that held it. The container
         # path has `docker rm -f <name>` for exactly this; the native path needs
@@ -608,9 +710,6 @@ class QdrantBinary:
             return None
         if refuse_busy_ports(self.name, self.ports):
             return None
-        if self.wipe and not self.wipe_storage():
-            return None
-
         env = {
             **os.environ,
             # Qdrant's `settings.rs` defaults RUN_MODE to `development` and layers
@@ -620,8 +719,8 @@ class QdrantBinary:
             # Unset, every native pair to 2026-09-25 measured that profile, and its
             # 4-thread search cap was Qdrant's 4.46 busy cores on W4 (findings 5).
             "RUN_MODE": "production",
-            "QDRANT__STORAGE__STORAGE_PATH": str(self.storage),
             **self.env,
+            "QDRANT__STORAGE__STORAGE_PATH": str(self.data_dir),
             "QDRANT__SERVICE__HTTP_PORT": str(self.rest),
             "QDRANT__SERVICE__GRPC_PORT": str(self.grpc),
             "QDRANT__TELEMETRY_DISABLED": "true",
@@ -639,6 +738,7 @@ class QdrantBinary:
         with self.log.open("wb") as fh:
             self.proc = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT,
                                          cwd=str(qdrant_cwd()), env=env)
+        self.running = True
         return self._ready(f"binary {self.binary}")
 
     def _ready(self, what: str) -> str | None:
@@ -656,12 +756,13 @@ class QdrantBinary:
         # The scope first, where there is one: `p` is then `systemd-run`, and
         # terminating it is not reliably the same as stopping the engine it
         # placed in a cgroup. `systemctl stop` is.
-        stop_scope(self.scope)
+        stopped = stop_scope(self.scope)
         _terminate(p, 60)
+        self.running = not stopped
 
 
 @dataclasses.dataclass
-class QdrantDocker:
+class QdrantDocker(ManagedQdrant):
     """The Qdrant image in a container named `container`, on host networking.
 
     `--cpuset-cpus` (when `server_cpus` is given) is why `fullrun` does not
@@ -683,42 +784,44 @@ class QdrantDocker:
     within_s: float = 180
     name: str = "qdrant"
     log: Path | None = None
-    started: bool = dataclasses.field(default=False, init=False)
 
     @property
     def ports(self) -> tuple[int, ...]:
         return (self.grpc, self.rest)
-
-    def wipe_storage(self) -> bool:
-        return wipe_qdrant_storage(self.storage, native=False)
 
     def container_env(self) -> dict[str, str]:
         """`env`, plus the ports when they are not the image's own defaults."""
         ports = {} if (self.rest, self.grpc) == (6333, 6334) else {
             "QDRANT__SERVICE__HTTP_PORT": str(self.rest),
             "QDRANT__SERVICE__GRPC_PORT": str(self.grpc)}
-        return {**ports, **self.env}
+        return {**self.env, **ports, "QDRANT__STORAGE__STORAGE_PATH": "/qdrant/storage"}
 
-    def start(self) -> str | None:
-        self.remove()
+    def _start(self) -> str | None:
         if (owner := live_owner(self.container)) is not None:
             print(f"{self.container} belongs to a running driver, pid {owner}; "
                   f"refusing to wipe its storage or start beside it", file=sys.stderr)
             return None
+        if not self.acquire_storage():
+            return None
+        # Hold the storage lock before removing a leftover, including on
+        # hosts without a runtime directory for the owner record.
+        self.remove()
         # Host networking: a leftover holding the ports would answer the
         # readiness poll as if this container had started.
         if refuse_busy_ports(self.name, self.ports):
             return None
-        if not self.wipe_storage():
-            return None
-        argv = qdrant_container_argv(self.container, self.image, self.storage,
+        argv = qdrant_container_argv(self.container, self.image, self.data_dir,
                                      self.container_env(), cpuset=self.server_cpus)
+        # A client timeout can leave the container running. Require a
+        # confirmed removal before disposing of the mount in that case.
+        self.running = True
         code, out = sh(argv, 300)
         if code != 0:
+            if code != 127:
+                self.running = False
             print(f"could not start {self.image}:\n{out}", file=sys.stderr)
             return None
         claim(self.container)
-        self.started = True
         # What the server says it is, not what the tag claims: a tag is mutable and
         # the reported version is what actually ran.
         if (v := await_qdrant(self.rest, self.image, self.within_s)) is not None:
@@ -728,14 +831,15 @@ class QdrantDocker:
         self.stop()
         return None
 
-    def remove(self) -> None:
+    def remove(self) -> bool:
         """`docker rm -f` the container by name, unless another live driver owns it."""
         if (owner := live_owner(self.container)) is not None:
             print(f"  not removing {self.container}: it belongs to a running driver, "
                   f"pid {owner}", file=sys.stderr, flush=True)
-            return
-        sh(["docker", "rm", "-f", self.container], 120)
+            return False
+        code, _ = sh(["docker", "rm", "-f", self.container], 120)
+        return code == 0
 
     def stop(self) -> None:
-        self.started = False
-        self.remove()
+        if self.running and self.remove():
+            self.running = False

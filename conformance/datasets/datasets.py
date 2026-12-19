@@ -98,7 +98,6 @@ import subprocess
 import sys
 import tarfile
 import textwrap
-import tomllib
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,10 +106,9 @@ HERE = Path(__file__).resolve().parent
 DESCRIPTOR = HERE / "datasets.json"
 
 
-#: The keys of `[paths]`. A copy of `bench/harness/paths.py`'s `CONFIG_KEYS`:
-#: this script stays importable from a fresh clone with the standard library
-#: alone, and `test_paths` holds the two tuples equal.
-CONFIG_KEYS = ("cache", "datasets", "qdrant_storage", "strawmann_storage")
+sys.path.insert(0, str(HERE.parents[1] / "bench/harness"))
+from path_config import CONFIG_KEYS as CONFIG_KEYS  # noqa: E402
+from path_config import read_config, resolve_root  # noqa: E402
 
 
 def config_file(env: dict[str, str] | None = None) -> Path:
@@ -121,47 +119,14 @@ def config_file(env: dict[str, str] | None = None) -> Path:
                  / "strawmann" / "config.toml")).expanduser()
 
 
-def read_config(path: Path) -> dict[str, str]:
-    """The `[paths]` table of `path`, or `{}` when there is no file.
-
-    Malformed input raises rather than falling back to the default root, which
-    would look exactly like "nothing is fetched" while 16 GB sat elsewhere.
-    The accepted keys are `paths.py`'s, so a typo is refused by both.
-    """
-    if not path.exists():
-        return {}
-    try:
-        with path.open("rb") as fh:
-            doc = tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError) as e:
-        raise SystemExit(f"{path}: {e}") from e
-    keys = CONFIG_KEYS
-    stray = sorted(set(doc) & set(keys))
-    if stray:
-        raise SystemExit(f"{path}: {', '.join(stray)} must be under a [paths] table")
-    table = doc.get("paths", {})
-    if not isinstance(table, dict):
-        raise SystemExit(f"{path}: [paths] must be a table")
-    unknown = sorted(set(table) - set(keys))
-    if unknown:
-        raise SystemExit(f"{path}: unknown key(s) under [paths]: {', '.join(unknown)}; "
-                         f"known: {', '.join(keys)}")
-    return {k: str(v) for k, v in table.items()}
-
-
 def default_root(env: dict[str, str] | None = None,
                  config: dict[str, str] | None = None) -> Path:
     """The dataset root asked for, environment first and config file second."""
     env = os.environ if env is None else env
     config = read_config(config_file(env)) if config is None else config
-    if env.get("STRAWMANN_DATA"):
-        return Path(env["STRAWMANN_DATA"]).expanduser()
-    if config.get("datasets"):
-        return Path(config["datasets"]).expanduser()
-    cache = (Path(env["STRAWMANN_CACHE"]) if env.get("STRAWMANN_CACHE")
-             else Path(config["cache"]) if config.get("cache")
-             else Path(env.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "strawmann")
-    return (cache / "datasets").expanduser()
+    default = Path(env.get("XDG_CACHE_HOME") or (Path.home() / ".cache")).expanduser() / "strawmann"
+    cache, _ = resolve_root("cache", "STRAWMANN_CACHE", default, config, env, config_file(env))
+    return resolve_root("datasets", "STRAWMANN_DATA", cache / "datasets", config, env, config_file(env))[0]
 
 
 DATA_ROOT = default_root()

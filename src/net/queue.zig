@@ -68,9 +68,11 @@ pub fn Queue(comptime T: type, comptime capacity: usize) type {
                     self.mutex.unlock();
                     return item;
                 }
+                // Empty and closed must be one observation. A push followed
+                // by close between two observations would strand the item.
+                const done = self.closed.load(.acquire);
                 self.mutex.unlock();
-
-                if (self.closed.load(.acquire)) return null;
+                if (done) return null;
                 Futex.wait(&self.seq, observed);
             }
         }
@@ -101,4 +103,13 @@ pub fn Queue(comptime T: type, comptime capacity: usize) type {
             return self.closed.load(.acquire);
         }
     };
+}
+
+test "close drains accepted work and refuses later pushes" {
+    var q: Queue(u32, 2) = .{};
+    try std.testing.expect(q.push(42));
+    q.close();
+    try std.testing.expect(!q.push(43));
+    try std.testing.expectEqual(@as(?u32, 42), q.pop());
+    try std.testing.expect(q.pop() == null);
 }
