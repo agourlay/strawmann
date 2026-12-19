@@ -643,7 +643,7 @@ fn writeSeeds(bufs: *[9][512]u8) ![9][]const u8 {
         const entry = try w.beginNested(3, 2);
         try w.writeStringField(1, "k");
         const v = try w.beginNested(2, 2);
-        try w.writeStringField(3, "a");
+        try w.writeStringField(@import("../core/value.zig").value_string, "a");
         try w.endNested(v);
         try w.endNested(entry);
         try writeSeedIds(&w, 5);
