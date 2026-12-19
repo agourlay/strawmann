@@ -44,6 +44,7 @@ test {
     _ = @import("api/e2e_storage.zig");
     _ = @import("api/e2e_index.zig");
     _ = @import("api/e2e_payload.zig");
+    _ = @import("api/e2e_points.zig");
     _ = @import("api/e2e_transport.zig");
     _ = @import("api/e2e_search.zig");
     _ = @import("api/e2e_text.zig");

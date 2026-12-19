@@ -1,5 +1,6 @@
 //! A point's reserved destination and prepared components. The caller
 //! holds the collection writer lock from reservation through publication.
+const columns = @import("columns.zig");
 const std = @import("std");
 const Store = @import("store.zig").Store;
 const ids = @import("ids.zig");
@@ -21,6 +22,9 @@ pub const Mutation = union(enum) {
 pub const Prepared = struct {
     id: ids.ExternalId,
     mutation: Mutation,
+    has_dense: bool,
+    patch: ?columns.Mask = null,
+    extra: []columns.Row = &.{},
     payload: Store.Reserved,
     vec: []const f32,
     preprocessing: norm.Preprocessed,

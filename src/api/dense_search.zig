@@ -43,13 +43,23 @@ pub fn prepareDense(coll: *const core.Collection, dense: msg.DenseVector, raw: [
     return preprocess(coll, raw);
 }
 
-fn preprocess(coll: *const core.Collection, raw: []f32) ?QueryFailure {
+pub fn preprocess(coll: *const core.Collection, raw: []f32) ?QueryFailure {
     if (!allFinite(raw)) return .{ .status = .invalid_argument, .message = "query vector contains a NaN or infinite component" };
     const dim = coll.config.dim;
     var i: usize = 0;
     while (i < raw.len) : (i += dim) _ = dist.norm.preprocessInPlace(coll.config.datatype, coll.config.metric, raw[i .. i + dim]);
     return null;
 }
+
+const DenseOnly = struct {
+    coll: *const core.Collection,
+    inner: ?index.hnsw.Index.Filter,
+
+    fn admits(ptr: *const anyopaque, off: u32) bool {
+        const gate: *const DenseOnly = @ptrCast(@alignCast(ptr));
+        return gate.coll.hasDense(off) and (if (gate.inner) |f| f.admits(off) else true);
+    }
+};
 
 const Plan = union(enum) {
     selected: u32,
@@ -59,12 +69,10 @@ const Plan = union(enum) {
 };
 
 pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, nearest: msg.VectorInput, filter_opt: ?core.payload.Filter, want: usize) align(64) Searched {
+    if (!coll.config.has_dense) return refuse(.invalid_argument, "collection has no dense vector");
     // The dense space by its name, or unnamed; Qdrant's message otherwise.
-    if (q.using) |name| {
-        if (name.len > 0 and !std.mem.eql(u8, name, coll.config.dense_name)) {
-            return refuse(.invalid_argument, "Wrong input: Not existing vector name");
-        }
-    }
+    if (!std.mem.eql(u8, q.using orelse "", coll.config.dense_name))
+        return refuse(.invalid_argument, "Wrong input: Not existing vector name");
     const raw: []f32 = switch (nearest) {
         .dense => |dense| blk: {
             const raw = ctx.workspace.query[0..coll.config.dim];
@@ -81,16 +89,7 @@ pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, nearest: m
             break :blk buf[0..n];
         },
         .sparse => unreachable,
-        .id => |pid| {
-            const id = points_mod.toExternalId(pid) orelse return refuse(.invalid_argument, "malformed point id");
-            const off = coll.id_space.lookup(id);
-            if (off == null or coll.deleted.isSet(off.?)) return .{ .refused = .{
-                .status = .not_found,
-                .message = "referenced point not found",
-                .per_query = .{ .point_not_found = id },
-            } };
-            return refuse(.unimplemented, "query by existing point id (phase 2)");
-        },
+        .id => unreachable, // resolved by examples.run
         .none => return refuse(.invalid_argument, "query.nearest.dense is required"),
     };
 
@@ -149,6 +148,12 @@ pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, nearest: m
     // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     var pred: ?index.hnsw.Index.Filter = null;
+    if (coll.optional_dense.load(.acquire)) {
+        const prepared = requestPredicate(ctx, coll, &filter_opt, &pred_state);
+        const gate = DenseOnly{ .coll = coll, .inner = if (prepared) |f| f.filter else null };
+        core.collection.searchFiltered(coll, raw, ef, .exact, ctx.workspace.hnsw, .{ .ctx = &gate, .pred = DenseOnly.admits }, &top);
+        return .{ .ok = top.finish() };
+    }
     switch (resolve(ctx, coll, q, ef, exact, &filter_opt, &pred_state, &pred)) {
         .selected => |bound| core.collection.searchSelected(coll, raw, ctx.workspace.filter_bits, bound, &top),
         .approximate => core.collection.searchFiltered(coll, raw, ef, .approximate, ctx.workspace.hnsw, pred, &top),

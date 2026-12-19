@@ -900,7 +900,7 @@ test "e2e: filter constructs outside the keyword/integer match are refused by na
     // A geo field index.
     const geo = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "rf", "loc", 3), &out);
     try testing.expectEqual(grpc.Status.unimplemented, geo.status);
-    try testing.expect(std.mem.indexOf(u8, geo.message, "keyword, integer, float, datetime and text") != null);
+    try testing.expect(std.mem.indexOf(u8, geo.message, "keyword, integer, float, datetime, text, boolean and UUID") != null);
 
     // `field_type` as Qdrant's `convert_field_type` reads it: absent is not
     // keyword, an unknown value is refused, and params must match the type.
@@ -929,18 +929,7 @@ test "e2e: filter constructs outside the keyword/integer match are refused by na
         }
     }
 
-    // `UpsertPoints.update_mode = 8` (`update_only`): used to be skipped and
-    // answered with an unconditional upsert, which inserts the points the
-    // client asked not to insert.
-    var wu = wire.Writer.init(&req_buf);
-    try wu.writeStringField(1, "rf");
-    try wu.writeVarintFieldAlways(8, 1);
-    const um = try c.call("/qdrant.Points/Upsert", wu.written(), &out);
-    try testing.expectEqual(grpc.Status.unimplemented, um.status);
-    try testing.expectEqualStrings("UpsertPoints.update_mode", um.message);
-
-    // `ScrollPoints.with_vectors { include = 2 }`: the same refusal
-    // `QueryPoints` gives, not a bare `true` that returned every vector.
+    // Unknown names fail even on an empty page.
     var ws = wire.Writer.init(&req_buf);
     try ws.writeStringField(1, "rf");
     {
@@ -951,8 +940,8 @@ test "e2e: filter constructs outside the keyword/integer match are refused by na
         try ws.endNested(wv);
     }
     const sv = try c.call("/qdrant.Points/Scroll", ws.written(), &out);
-    try testing.expectEqual(grpc.Status.unimplemented, sv.status);
-    try testing.expectEqualStrings("named vector output selectors", sv.message);
+    try testing.expectEqual(grpc.Status.invalid_argument, sv.status);
+    try testing.expectEqualStrings("unknown vector name in with_vectors", sv.message);
 }
 
 test "e2e: Delete of a missing collection is result=false, Create over an existing one is ALREADY_EXISTS" {

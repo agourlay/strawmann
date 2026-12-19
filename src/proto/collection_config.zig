@@ -211,9 +211,12 @@ pub const CreateCollection = struct {
     max_query_limit: ?u32 = null,
     has_metadata: bool = false,
 
-    /// The one dense space's parameters, as sent; `vectorParams` merges the
+    /// The primary dense space's parameters, as sent; `vectorParams` merges the
     /// collection-level config under them.
     params: ?VectorParams = null,
+    // SAFETY: only entries before extra_len are read.
+    extra: [32]@import("../core/columns.zig").Spec = undefined,
+    extra_len: usize = 0,
     /// One dense space may be named (`params_map` with one entry), and one
     /// sparse space may sit beside it (`core/sparse.zig`). Both borrow the
     /// request frame; `Collection.init` copies them.
@@ -249,9 +252,14 @@ pub const CreateCollection = struct {
         }
     }
 
+    fn appendSpace(self: *CreateCollection, spec: @import("../core/columns.zig").Spec) DecodeError!void {
+        if (self.extra_len == self.extra.len) return unimplemented("more than 32 additional vector spaces");
+        self.extra[self.extra_len] = spec;
+        self.extra_len += 1;
+    }
+
     pub fn decode(r: *Reader) DecodeError!CreateCollection {
         var out: CreateCollection = .{};
-        var saw_named_vectors = false;
         while (!r.atEnd()) {
             const t = try r.tag();
             switch (t.field) {
@@ -300,9 +308,6 @@ pub const CreateCollection = struct {
                             },
                             2 => {
                                 // `VectorParamsMap { map<string, VectorParams> map = 1; }`.
-                                // One named dense space is the single space under
-                                // a name (bfb's prefetch stages need one); two or
-                                // more are refused, as is a second space of any kind.
                                 var pm = try sub.nested();
                                 while (!pm.atEnd()) {
                                     const et = try pm.tag();
@@ -310,18 +315,30 @@ pub const CreateCollection = struct {
                                         try pm.skip(et.wire_type);
                                         continue;
                                     }
-                                    if (out.params != null) saw_named_vectors = true;
                                     var entry = try pm.nested();
+                                    var key: []const u8 = "";
+                                    var params: ?VectorParams = null;
                                     while (!entry.atEnd()) {
                                         const ft = try entry.tag();
                                         switch (ft.field) {
-                                            1 => out.dense_name = try entry.bytes(),
+                                            1 => key = try entry.bytes(),
                                             2 => {
                                                 var vp = try entry.nested();
-                                                out.params = try VectorParams.decode(&vp);
+                                                params = try VectorParams.decode(&vp);
                                             },
                                             else => try entry.skip(ft.wire_type),
                                         }
+                                    }
+                                    const vp = params orelse return invalidArgument("missing vector parameters");
+                                    if (out.params == null) {
+                                        out.dense_name = key;
+                                        out.params = vp;
+                                    } else {
+                                        if (vp.size == 0) return invalidArgument("vector size must be non-zero");
+                                        if (vp.datatype < 0 or vp.datatype > 1 or vp.multivector_comparator != null or vp.quantization_raw != null or vp.memory != 0 or vp.on_disk == true or vp.hnsw_m != null or vp.hnsw_on_disk != null or vp.hnsw_memory != 0 or vp.hnsw_ef_construct != null or vp.hnsw_full_scan_threshold != null or vp.hnsw_payload_m != null)
+                                            return unimplemented("additional dense spaces require plain in-memory float32 vectors");
+                                        const metric = @import("../dist/dist.zig").Metric.fromProto(vp.distance) orelse return invalidArgument("invalid distance");
+                                        try out.appendSpace(.{ .name = key, .kind = .{ .dense = .{ .dim = @intCast(vp.size), .metric = metric } } });
                                     }
                                 }
                             },
@@ -370,8 +387,8 @@ pub const CreateCollection = struct {
                 14 => out.quantization_raw = try r.bytes(),
                 // `optional SparseVectorConfig sparse_vectors_config = 16`
                 // (VERIFIED, collections.proto at Qdrant dev 4f4580b8c), whose only
-                // field is `map<string, SparseVectorParams> map = 1`. One sparse
-                // space (`core/sparse.zig`); a second is refused by name.
+                // field is `map<string, SparseVectorParams> map = 1`. The first
+                // uses the inverted index. Additional spaces use exact scans.
                 16 => {
                     var sub = try r.nested();
                     while (!sub.atEnd()) {
@@ -380,12 +397,16 @@ pub const CreateCollection = struct {
                             try sub.skip(st.wire_type);
                             continue;
                         }
-                        if (out.sparse_name != null) return unimplemented("more than one sparse vector space");
                         var entry = try sub.nested();
                         const sp = try SparseVectorEntry.decode(&entry);
                         if (sp.name.len == 0) return invalidArgument("a sparse vector needs a name");
                         if (sp.placement_requested) return unimplemented("sparse index on_disk / memory: the inverted index is always in RAM");
                         if (sp.datatype > 1) return unimplemented("a sparse index datatype other than float32");
+                        if (out.sparse_name != null) {
+                            if (sp.modifier != 0) return unimplemented("additional sparse spaces with modifiers");
+                            try out.appendSpace(.{ .name = sp.name, .kind = .sparse });
+                            continue;
+                        }
                         out.sparse_idf = switch (sp.modifier) {
                             0 => false,
                             1 => true,
@@ -397,7 +418,10 @@ pub const CreateCollection = struct {
                 else => try r.skip(t.wire_type),
             }
         }
-        if (saw_named_vectors) return unimplemented("more than one dense vector space");
+        for (out.extra[0..out.extra_len], 0..) |spec, i| {
+            if (std.mem.eql(u8, spec.name, out.dense_name) or std.mem.eql(u8, spec.name, out.sparse_name orelse "")) return invalidArgument("duplicate vector name");
+            for (out.extra[0..i]) |earlier| if (std.mem.eql(u8, spec.name, earlier.name)) return invalidArgument("duplicate vector name");
+        }
         if (out.sparse_name) |sn| if (std.mem.eql(u8, sn, out.dense_name)) return invalidArgument("a sparse and a dense vector share a name");
         return out;
     }

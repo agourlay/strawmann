@@ -179,7 +179,7 @@ flowchart TB
 
     subgraph api["api/ - N worker threads"]
         dispatch["Rpc enum<br/><i>exhaustive switch, not a string cascade</i>"]
-        handlers["points.zig, search.zig, batch.zig, scroll.zig<br/>upsert, queryBatch, scroll<br/>createFieldIndex, setPayload"]
+        handlers["points.zig, search.zig, batch.zig, scroll.zig, read.zig<br/>upsert, queryBatch, scroll, get, count, facet<br/>createFieldIndex, setPayload"]
         pred["preparePredicate<br/><i>one bit per point, preallocated (§6.3)</i>"]
     end
 
@@ -391,7 +391,11 @@ strawmann --data-dir /var/lib/... --default-placement cached   # match qdrant's 
 §1's non-goals return `UNIMPLEMENTED` naming the construct. This is what is
 present and unsafe.
 
-- **Search takes no write lock.** Appends are reserve, write, publish, so a
+- **Dense vector search uses lock-free row reads.** Returning vectors and
+  resolving example IDs take the writer lock. Scoring additional named
+  spaces and sparse examples holds it during the scan. See
+  [point and query behavior](docs/spec.md#write-and-query-guarantees).
+  Appends reserve, write and publish a row, so a
   reader never admits a half-written row. An in-place overwrite bumps a row
   version and drains the searches inside; builder threads are not drained, so
   the first overwrite in a collection's life can tear a row under a builder.

@@ -89,6 +89,19 @@ pub fn preparePredicate(ctx: *Context, coll: *core.Collection, request_filter: *
     } else request_filter;
     const bound = coll.id_space.count();
     std.debug.assert(ctx.workspace.filter_bits.len * 64 >= coll.config.capacity);
+    if (f.node_count != 0) {
+        const bits = ctx.workspace.filter_bits[0 .. (bound + 63) / 64];
+        @memset(bits, 0);
+        var selected: usize = 0;
+        for (0..bound) |i| {
+            if (matchesPoint(coll, f, @intCast(i))) {
+                bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                selected += 1;
+            }
+        }
+        state.bits = .{ .bits = bits, .bound = bound };
+        return .{ .filter = .{ .pred = core.payload.BitsCtx.pred, .ctx = &state.bits }, .selected = selected, .bound = bound };
+    }
     if (coll.payload.select(f, ctx.workspace.filter_bits, bound)) |sel| {
         state.bits = .{ .bits = ctx.workspace.filter_bits, .bound = bound };
         return .{
@@ -103,4 +116,14 @@ pub fn preparePredicate(ctx: *Context, coll: *core.Collection, request_filter: *
         .selected = null,
         .bound = bound,
     };
+}
+
+pub fn matchesPoint(coll: *const core.Collection, f: *const core.payload.Filter, off: u32) bool {
+    return f.matchesPoint(coll.payload.get(off), .{
+        .id = coll.id_space.external(off),
+        .columns = coll.extra,
+        .offset = off,
+        .dense = if (coll.hasDense(off)) coll.config.dense_name else null,
+        .sparse = if (coll.hasSparse(off)) coll.config.sparse_name else null,
+    });
 }

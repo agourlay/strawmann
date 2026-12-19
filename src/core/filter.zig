@@ -1,6 +1,8 @@
 //! Filters and their conditions, and how a payload blob matches them (split
 //! out of `payload.zig`, which re-exports these names).
 
+const ids = @import("ids.zig");
+const wire = @import("../wire.zig");
 const std = @import("std");
 const text = @import("../text/text.zig");
 const path_mod = @import("path.zig");
@@ -30,6 +32,7 @@ const visitPath = path_mod.visitPath;
 /// RepeatedIntegers integers = 6; ... } }` (VERIFIED, points.proto). `text`,
 /// `phrase`, `prefix` and the `except_*` forms are refused by name at decode.
 pub const Match = union(enum) {
+    substring: []const u8,
     keyword: []const u8,
     integer: i64,
     boolean: bool,
@@ -225,6 +228,79 @@ pub const max_conditions = 16;
 /// Semantics are Qdrant's: every `must` holds, no `must_not` holds, and when
 /// `should` is non-empty at least one of them holds.
 pub const Filter = struct {
+    /// Preorder for compound filters. end points just past a node's subtree.
+    /// Simple field-only filters keep the posting-list fast path.
+    pub const Node = struct {
+        clause: Clause,
+        end: u8,
+        test_value: union(enum) { group, minimum: u64, field: u8, nested: u8, ids: []const u8, vector: []const u8 },
+    };
+    pub const Point = struct {
+        id: ids.ExternalId,
+        dense: ?[]const u8,
+        columns: []const @import("columns.zig").Column = &.{},
+        offset: u32 = 0,
+        sparse: ?[]const u8,
+    };
+
+    fn hasExtra(point: Point, name: []const u8) bool {
+        for (point.columns) |*c| if (std.mem.eql(u8, name, c.name)) return c.has(point.offset);
+        return false;
+    }
+
+    pub fn matchesPoint(self: *const Filter, blob: []const u8, point: Point) bool {
+        if (self.node_count == 0) return self.matchesBlob(blob);
+        return self.group(0, self.node_count, .{ .bytes = blob }, point, null);
+    }
+
+    fn group(self: *const Filter, start: u8, end: u8, object: Object, point: Point, minimum: ?u64) bool {
+        var i = start;
+        var should: u64 = 0;
+        var has_should = false;
+        while (i < end) {
+            const node = self.nodes[i];
+            i += 1;
+            const matched = switch (node.test_value) {
+                .group => self.group(i, node.end, object, point, null),
+                .minimum => |min| self.group(i, node.end, object, point, min),
+                .ids => |raw| containsId(raw, point.id) catch false,
+                .vector => |name| hasExtra(point, name) or (point.dense != null and std.mem.eql(u8, name, point.dense.?)) or (point.sparse != null and std.mem.eql(u8, name, point.sparse.?)),
+                .field => |slot| conditionOn(object, self.must[slot], self.restOf(self.must[slot])),
+                .nested => |slot| blk: {
+                    const c = self.must[slot];
+                    var visitor: Nested = .{ .filter = self, .start = i, .end = node.end, .point = point };
+                    break :blk object.visit(c.key, self.restOf(c), &visitor);
+                },
+            };
+            switch (node.clause) {
+                .must => if (!matched) return false,
+                .must_not => if (matched) return false,
+                .should => {
+                    has_should = true;
+                    should += @intFromBool(matched);
+                },
+            }
+            i = node.end;
+        }
+        return should >= (minimum orelse @as(u64, @intFromBool(has_should)));
+    }
+
+    const Nested = struct {
+        filter: *const Filter,
+        start: u8,
+        end: u8,
+        point: Point,
+        pub fn visit(self: *Nested, raw: []const u8) bool {
+            var it = Scalars.init(raw) catch return false;
+            while (it.next() catch return false) |item| {
+                if (item == .@"struct" and self.filter.group(self.start, self.end, .{ .bytes = item.@"struct", .nested = true }, self.point, null)) return true;
+            }
+            return false;
+        }
+    };
+    // SAFETY: only the first node_count nodes are traversed.
+    nodes: [64]Node = undefined,
+    node_count: u8 = 0,
     // SAFETY: only the first `must_len` entries are read.
     must: [max_conditions]Condition = undefined,
     must_len: usize = 0,
@@ -282,7 +358,7 @@ pub const Filter = struct {
     }
 
     pub fn isEmpty(self: *const Filter) bool {
-        return self.must_len == 0 and self.must_not_len == 0 and self.should_len == 0;
+        return self.node_count == 0 and self.must_len == 0 and self.must_not_len == 0 and self.should_len == 0;
     }
 
     pub fn musts(self: *const Filter) []const Condition {
@@ -315,19 +391,30 @@ pub const Filter = struct {
 /// which for a value match is nothing: that is what makes `must_not` on an
 /// absent key true and `must` on one false, as in Qdrant.
 fn conditionMatches(blob: []const u8, c: Condition, rest: []const PathStep) bool {
+    return conditionOn(.{ .bytes = blob }, c, rest);
+}
+
+const Object = struct {
+    bytes: []const u8,
+    nested: bool = false,
+    fn visit(self: Object, key: []const u8, rest: []const PathStep, visitor: anytype) bool {
+        return if (self.nested) path_mod.visitStruct(self.bytes, key, rest, visitor) else visitPath(self.bytes, key, rest, visitor);
+    }
+};
+fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
     if (c.match == .all_empty) {
         // Every value empty: no value is not.
         var v = ConditionVisitor{ .match = .{ .is_empty = false } };
-        return !visitPath(blob, c.key, rest, &v);
+        return !object.visit(c.key, rest, &v);
     }
     if (c.match == .text and c.match.text.indexed) {
         // SAFETY: its one field is `init`ed on the next line.
         var v: IndexedTextVisitor = undefined;
         v.m.init(c.match.text);
-        return visitPath(blob, c.key, rest, &v);
+        return object.visit(c.key, rest, &v);
     }
     var v = ConditionVisitor{ .match = c.match, .or_match = c.or_match };
-    if (visitPath(blob, c.key, rest, &v)) return true;
+    if (object.visit(c.key, rest, &v)) return true;
     return !v.present and missingMatches(c.match);
 }
 
@@ -478,6 +565,7 @@ fn valueMatchesAt(value: []const u8, m: Match) bool {
     while (it.next() catch return false) |d| {
         switch (d) {
             .string => |s| switch (m) {
+                .substring => |part| if (std.mem.indexOf(u8, s, part) != null) return true,
                 .keyword => |k| if (std.mem.eql(u8, s, k)) return true,
                 .keywords => |list| if (repeatedStringsContain(list, s)) return true,
                 // `Range<DateTimePayloadType>::check_match`: a string
@@ -516,5 +604,31 @@ fn repeatedStringsContain(list: []const u8, s: []const u8) bool {
 fn repeatedIntegersContain(list: []const u8, v: i64) bool {
     var it = RepeatedIntegers.init(list);
     while (it.next() catch return false) |x| if (x == v) return true;
+    return false;
+}
+
+// Validate once with a null target at decode time. This keeps ID lists borrowed.
+pub fn containsId(raw: []const u8, target: ?ids.ExternalId) !bool {
+    var r = wire.Reader.init(raw);
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        if (t.field != 1) {
+            try r.skip(t.wire_type);
+            continue;
+        }
+        if (t.wire_type != .length_delimited) return error.InvalidArgument;
+        var sub = try r.nested();
+        var id: ?ids.ExternalId = null;
+        while (!sub.atEnd()) {
+            const k = try sub.tag();
+            switch (k.field) {
+                1 => id = .{ .num = try sub.varint() },
+                2 => id = ids.parseUuidLenient(try sub.bytes()) orelse return error.InvalidArgument,
+                else => try sub.skip(k.wire_type),
+            }
+        }
+        const parsed = id orelse return error.InvalidArgument;
+        if (target) |want| if (parsed.eql(want)) return true;
+    }
     return false;
 }

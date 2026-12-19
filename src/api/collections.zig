@@ -71,7 +71,9 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     const cc = msg.CreateCollection.decode(&r) catch |e| return decodeErr(req, e);
     const name = cc.name;
     if (collectionNameError(name)) |m| return err(req, .invalid_argument, m);
-    const p = cc.vectorParams() orelse return err(req, .invalid_argument, "vectors_config.params is required");
+    // A vectorless collection needs only the internal offset and payload
+    // stores. Its placeholder row is never exposed or searched.
+    const p = cc.vectorParams() orelse msg.VectorParams{ .size = 1, .distance = 3, .hnsw_m = 0 };
     if (p.size == 0) return err(req, .invalid_argument, "vector size must be non-zero");
     if (p.size > ctx.engine.max_dim) {
         return err(req, .invalid_argument, "vector size exceeds this server's --max-dim");
@@ -233,8 +235,11 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
             return err(req, .resource_exhausted, "collection metadata exceeds the response budget");
     }
 
+    for (cc.extra[0..cc.extra_len]) |spec| if (spec.kind == .dense and spec.kind.dense.dim > ctx.engine.max_dim) return err(req, .invalid_argument, "vector size exceeds --max-dim");
     const cfg = core.Config{
+        .extra = cc.extra[0..cc.extra_len],
         .dim = @intCast(p.size),
+        .has_dense = cc.params != null,
         .metric = metric,
         .datatype = datatype,
         .capacity = ctx.engine.default_capacity,
@@ -473,7 +478,10 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
             // comes back under its name, as Qdrant answers it, not as the
             // unnamed default a client would then query without a `using`.
             const vc = try w.beginNested(5, 2);
-            if (coll.config.dense_name.len == 0) {
+            if (!coll.config.has_dense) {
+                const empty = try w.beginNested(2, 1);
+                try w.endNested(empty);
+            } else if (coll.config.dense_name.len == 0) {
                 try writeVectorParams(w, coll, 1);
             } else {
                 const pm = try w.beginNested(2, 2);
@@ -481,6 +489,15 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
                 try w.writeStringField(1, coll.config.dense_name);
                 try writeVectorParams(w, coll, 2);
                 try w.endNested(entry);
+                for (coll.extra) |column| if (column.kind == .dense) {
+                    const item = try w.beginNested(1, 2);
+                    try w.writeStringField(1, column.name);
+                    const params_msg = try w.beginNested(2, 2);
+                    try w.writeVarintField(1, column.kind.dense.dim);
+                    try w.writeVarintField(2, @intCast(column.kind.dense.metric.toProto()));
+                    try w.endNested(params_msg);
+                    try w.endNested(item);
+                };
                 try w.endNested(pm);
             }
             try w.endNested(vc);
@@ -498,6 +515,12 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
             if (sp.modifier == .idf) try w.writeVarintField(2, 1); // Modifier::Idf
             try w.endNested(spp);
             try w.endNested(entry);
+            for (coll.extra) |column| if (column.kind == .sparse) {
+                const item = try w.beginNested(1, 2);
+                try w.writeStringField(1, column.name);
+                try w.endNested(try w.beginNested(2, 1));
+                try w.endNested(item);
+            };
             try w.endNested(svc);
         }
         try w.endNested(params);

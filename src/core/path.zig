@@ -117,17 +117,22 @@ pub fn visitPath(blob: []const u8, first: []const u8, rest: []const PathStep, vi
     return false;
 }
 
+pub fn visitStruct(body: []const u8, first: []const u8, rest: []const PathStep, visitor: anytype) bool {
+    var it = Elems.init(body);
+    while (it.next() catch return false) |entry| {
+        const kv = splitEntry(entry) orelse continue;
+        if (std.mem.eql(u8, kv.key, first) and visitSteps(kv.value, rest, visitor)) return true;
+    }
+    return false;
+}
+
 fn visitSteps(value: []const u8, rest: []const PathStep, visitor: anytype) bool {
     if (rest.len == 0) return visitor.visit(value);
     const d = decode(value) catch return false;
     switch (rest[0]) {
         .key => |key| {
             if (d != .@"struct") return false;
-            var it = Elems.init(d.@"struct");
-            while (it.next() catch return false) |entry| {
-                const kv = splitEntry(entry) orelse continue;
-                if (std.mem.eql(u8, kv.key, key) and visitSteps(kv.value, rest[1..], visitor)) return true;
-            }
+            return visitStruct(d.@"struct", key, rest[1..], visitor);
         },
         .index, .wildcard => {
             if (d != .list) return false;

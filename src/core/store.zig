@@ -10,7 +10,6 @@ const filter_mod = @import("filter.zig");
 const path_mod = @import("path.zig");
 const value_mod = @import("value.zig");
 
-const BlobIterator = value_mod.BlobIterator;
 const Condition = filter_mod.Condition;
 const Field = field_index_mod.Field;
 const Filter = filter_mod.Filter;
@@ -28,7 +27,6 @@ const RepeatedIntegers = value_mod.RepeatedIntegers;
 const RepeatedStrings = value_mod.RepeatedStrings;
 const TextMatch = filter_mod.TextMatch;
 const WireEntries = value_mod.WireEntries;
-const frameInto = value_mod.frameInto;
 const framedTotal = value_mod.framedTotal;
 const len_bits = value_mod.len_bits;
 const len_mask = value_mod.len_mask;
@@ -38,7 +36,6 @@ const max_text_query_tokens = filter_mod.max_text_query_tokens;
 const microsRange = field_index_mod.microsRange;
 const parsePath = path_mod.parsePath;
 const settle = field_index_mod.settle;
-const splitEntry = value_mod.splitEntry;
 const writeVarint = value_mod.writeVarint;
 
 /// 16 MiB chunks: two of them hold a million bfb keyword payloads.
@@ -257,26 +254,35 @@ pub const Store = struct {
     /// `SetPayload`: merge the entries in `entries` over the existing payload,
     /// replacing values under the same key and keeping the rest.
     pub fn merge(self: *Store, alloc: std.mem.Allocator, offset: u32, entries: []const u8, map_field: u32) !void {
+        try self.mergeBatch(alloc, &.{offset}, .{ .entries = entries, .field = map_field });
+    }
+
+    /// Prepare all new blobs before publishing any replacements. The caller
+    /// serializes writers from selection through publication.
+    pub fn mergeBatch(self: *Store, alloc: std.mem.Allocator, offsets: []const u32, patch: @import("payload_merge.zig").Patch) !void {
+        _ = try framedTotal(patch.entries, patch.field);
+        var one: [1]Reserved = undefined;
+        const staged = if (offsets.len == 1) &one else try alloc.alloc(Reserved, offsets.len);
+        defer if (offsets.len != 1) alloc.free(staged);
+        const mark = self.checkpoint();
+        errdefer self.rewind(alloc, mark);
+        for (offsets, staged) |off, *dest| dest.* = try self.stageMerge(alloc, off, patch);
+        const indexed = self.fields.items.len != 0;
+        if (indexed) self.index_lock.lock();
+        defer if (indexed) self.index_lock.unlock();
+        if (indexed) for (offsets, staged) |off, item| try self.prepareIndexes(alloc, off, item.bytes);
+        for (offsets, staged) |off, item| self.commitReplacement(off, item);
+    }
+
+    fn stageMerge(self: *Store, alloc: std.mem.Allocator, offset: u32, patch: @import("payload_merge.zig").Patch) !Reserved {
         var framed: std.ArrayList(u8) = .empty;
         defer framed.deinit(alloc);
-        // Existing entries whose key is not being set.
-        var old = BlobIterator.init(self.get(offset));
-        while (old.next()) |entry| {
-            const kv = splitEntry(entry) orelse continue;
-            var replaced = false;
-            var it = WireEntries.init(entries, map_field);
-            while (try it.next()) |e| {
-                const nkv = splitEntry(e) orelse continue;
-                if (std.mem.eql(u8, nkv.key, kv.key)) {
-                    replaced = true;
-                    break;
-                }
-            }
-            if (!replaced) try frameInto(&framed, alloc, entry);
-        }
-        var it = WireEntries.init(entries, map_field);
-        while (try it.next()) |e| try frameInto(&framed, alloc, e);
-        try self.setFramed(alloc, offset, framed.items);
+        try patch.apply(alloc, self.get(offset), &framed);
+        if (framed.items.len > max_blob) return error.PayloadTooLarge;
+        if (framed.items.len == 0) return .{};
+        const dst = try self.reserve(alloc, framed.items.len);
+        @memcpy(dst.bytes, framed.items);
+        return dst;
     }
 
     /// Replace `offset`'s payload with an already framed blob.
@@ -489,7 +495,7 @@ pub const Store = struct {
             .integer => .integer,
             .float => .float,
             .datetime => .datetime,
-            .keyword, .text => null,
+            .keyword, .uuid, .boolean, .text => null,
         };
     }
 
@@ -505,7 +511,7 @@ pub const Store = struct {
             .integer => |*ii| visitor.entries(.integer, .{ .float = .{ .sorted = ii.sorted.sorted.items, .tail = ii.sorted.tail.items } }),
             .float => |*fi| visitor.entries(.float, .{ .float = .{ .sorted = fi.sorted.items, .tail = fi.tail.items } }),
             .datetime => |*di| visitor.entries(.datetime, .{ .micros = .{ .sorted = di.sorted.sorted.items, .tail = di.sorted.tail.items } }),
-            .keyword, .text => return false,
+            .keyword, .uuid, .boolean, .text => return false,
         }
         return true;
     }
@@ -524,7 +530,7 @@ pub const Store = struct {
                 .integer => |*ii| settle(&ii.sorted, alloc),
                 .float => |*fi| settle(fi, alloc),
                 .datetime => |*di| settle(&di.sorted, alloc),
-                .keyword, .text => {},
+                .keyword, .uuid, .boolean, .text => {},
             }
             return;
         }
@@ -539,6 +545,8 @@ pub const Store = struct {
             return;
         }
         const index: Field.Index = switch (kind) {
+            .boolean => .{ .boolean = .{ .{}, .{} } },
+            .uuid => .{ .uuid = .empty },
             .keyword => .{ .keyword = .empty },
             .integer => .{ .integer = .{} },
             .float => .{ .float = .{} },
@@ -584,7 +592,7 @@ pub const Store = struct {
             if (f.steps.len != 0) continue;
             switch (f.index) {
                 .keyword, .integer, .float => try order.append(alloc, f),
-                .text, .datetime => {},
+                .boolean, .uuid, .text, .datetime => {},
             }
         }
         std.mem.sort(*const Field, order.items, {}, struct {
@@ -632,7 +640,7 @@ pub const Store = struct {
                     start += run;
                 }
             },
-            .text, .datetime => unreachable,
+            .boolean, .uuid, .text, .datetime => unreachable,
         };
     }
 
@@ -785,7 +793,7 @@ pub const Store = struct {
             },
             // No index holds what these ask: the blobs decide, as for an
             // unindexed field.
-            .boolean, .values_count, .is_empty, .is_null, .all_empty => return null,
+            .substring, .boolean, .values_count, .is_empty, .is_null, .all_empty => return null,
         }
     }
 
@@ -943,7 +951,7 @@ pub const Store = struct {
                 // A float or datetime field's entries are not postings;
                 // `select` reads them before this runs.
                 // A text field's entries are not postings either.
-                .boolean, .range, .datetime, .values_count, .is_empty, .is_null, .all_empty, .text => return null,
+                .substring, .boolean, .range, .datetime, .values_count, .is_empty, .is_null, .all_empty, .text => return null,
                 .keywords => {
                     while (self.strings.next() catch return null) |s| {
                         if (self.f.index.keyword.getPtr(s)) |p| return p;

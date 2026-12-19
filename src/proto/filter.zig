@@ -20,16 +20,12 @@ const invalidArgument = errs.invalidArgument;
 /// min_should = 4; }` (VERIFIED, points.proto) into the shape the payload
 /// store evaluates. Borrows the bytes.
 ///
-/// Every construct this engine does not evaluate is refused *by name*
-/// rather than ignored: a filter condition the engine skipped would return
-/// points the client asked not to see, which is the silent degradation §1
-/// forbids. Nested `Filter`s in a
-/// `Condition` are flattened one level when they carry only `must`, since
-/// `must(must(a), must(b))` is `must(a, b)`.
+/// Keep flat filters on the posting-list path. Compound filters preserve
+/// group boundaries so a nested predicate sees a single array element.
 pub fn decodeFilter(bytes: []const u8) DecodeError!cfilter.Filter {
     var out = cfilter.Filter{};
     var r = Reader.init(bytes);
-    try decodeFilterInto(&r, &out, null);
+    if (try compound(bytes)) try group(&r, &out, null, 0) else try decodeFilterInto(&r, &out, null);
     return out;
 }
 
@@ -252,6 +248,106 @@ fn decodeVariable(name: []const u8, f: *formula.Formula) DecodeError!u16 {
     return f.add(.{ .op = .payload, .a = @intCast(f.vars.must_len - 1) }) catch formulaFull();
 }
 
+fn compound(bytes: []const u8) DecodeError!bool {
+    var r = Reader.init(bytes);
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        switch (t.field) {
+            1, 2, 3 => {
+                var cond = try r.nested();
+                while (!cond.atEnd()) {
+                    const kind = try cond.tag();
+                    switch (kind.field) {
+                        3, 4, 6, 7 => return true,
+                        else => try cond.skip(kind.wire_type),
+                    }
+                }
+            },
+            4 => return true,
+            else => try r.skip(t.wire_type),
+        }
+    }
+    return false;
+}
+
+fn group(r: *Reader, out: *cfilter.Filter, minimum: ?u8, depth: usize) DecodeError!void {
+    if (depth > 12) return invalidArgument("filter nesting too deep");
+    while (!r.atEnd()) {
+        const t = try r.tag();
+        if (minimum) |parent| {
+            if (t.field == 2) {
+                out.nodes[parent].test_value.minimum = try r.varint();
+                continue;
+            }
+            if (t.field != 1) {
+                try r.skip(t.wire_type);
+                continue;
+            }
+        }
+        const clause: cfilter.Filter.Clause = switch (t.field) {
+            1 => .should,
+            2, 4 => .must,
+            3 => .must_not,
+            else => {
+                try r.skip(t.wire_type);
+                continue;
+            },
+        };
+        if (out.node_count == out.nodes.len) return unimplemented("more than 64 filter nodes");
+        const idx = out.node_count;
+        const node = &out.nodes[idx];
+        out.node_count += 1;
+        node.* = .{ .clause = clause, .end = out.node_count, .test_value = .group };
+        var cond = try r.nested();
+        if (t.field == 4) {
+            node.test_value = .{ .minimum = 0 };
+            try group(&cond, out, idx, depth + 1);
+        } else {
+            if (cond.atEnd()) return invalidArgument("empty condition");
+            const k = try cond.tag();
+            switch (k.field) {
+                3 => {
+                    const raw = try cond.bytes();
+                    _ = cfilter.containsId(raw, null) catch return invalidArgument("invalid has_id selector");
+                    node.test_value = .{ .ids = raw };
+                },
+                4 => {
+                    var child = try cond.nested();
+                    try group(&child, out, null, depth + 1);
+                },
+                6, 7 => {
+                    var inner = try cond.nested();
+                    var key: []const u8 = "";
+                    var filter: ?[]const u8 = null;
+                    while (!inner.atEnd()) {
+                        const field = try inner.tag();
+                        switch (field.field) {
+                            1 => key = try inner.bytes(),
+                            2 => filter = try inner.bytes(),
+                            else => try inner.skip(field.wire_type),
+                        }
+                    }
+                    if (k.field == 7) {
+                        node.test_value = .{ .vector = key };
+                    } else {
+                        node.test_value = .{ .nested = @intCast(out.must_len) };
+                        try addKeyed(out, .must, .{ .key = key, .match = .all_empty });
+                        var child = Reader.init(filter orelse return invalidArgument("missing nested filter"));
+                        try group(&child, out, null, depth + 1);
+                    }
+                },
+                1, 2, 5 => {
+                    node.test_value = .{ .field = @intCast(out.must_len) };
+                    try fieldCondition(&cond, k.field, out, .must);
+                },
+                else => return unimplemented("unsupported filter condition"),
+            }
+            if (!cond.atEnd()) return invalidArgument("multiple variants in condition");
+        }
+        node.end = out.node_count;
+    }
+}
+
 fn decodeFilterInto(r: *Reader, out: *cfilter.Filter, forced: ?cfilter.Filter.Clause) DecodeError!void {
     while (!r.atEnd()) {
         const t = try r.tag();
@@ -280,22 +376,7 @@ fn decodeCondition(r: *Reader, out: *cfilter.Filter, clause: cfilter.Filter.Clau
     while (!r.atEnd()) {
         const t = try r.tag();
         switch (t.field) {
-            1 => {
-                var fc = try r.nested();
-                try addKeyed(out, clause, try decodeFieldCondition(&fc));
-            },
-            // `IsEmptyCondition { string key = 1; }` and `IsNullCondition`,
-            // the same shape, which Qdrant checks with `check_is_empty` (every
-            // value the path reaches empty) and `check_is_null` (any of them
-            // null), lib/segment/src/common/utils.rs:20. The second is the
-            // `FieldCondition` form set to `true`; the first is that only
-            // where the path reaches one value, so it has its own `Match`.
-            2, 5 => {
-                var kc = try r.nested();
-                const key = try decodeConditionKey(&kc);
-                const m: cfilter.Match = if (t.field == 2) .all_empty else .{ .is_null = true };
-                try addKeyed(out, clause, .{ .key = key, .match = m });
-            },
+            1, 2, 5 => try fieldCondition(r, t.field, out, clause),
             3 => return unimplemented("has_id conditions"),
             4 => {
                 if (clause != .must) return unimplemented("a nested Filter under should/must_not");
@@ -516,6 +597,7 @@ fn decodeMatch(r: *Reader) DecodeError!cfilter.Match {
             6 => .{ .integers = try r.bytes() },
             7, 8 => return unimplemented("except_* matches"),
             11 => return unimplemented("prefix match"),
+            12 => .{ .substring = try r.bytes() },
             else => {
                 try r.skip(t.wire_type);
                 continue;
@@ -533,4 +615,26 @@ test "a text match is counted to its token limit without allocating" {
     _ = try decodeTextMatch(buf[0 .. 64 * 5], .all);
     try std.testing.expectError(DecodeError.Unimplemented, decodeTextMatch(&buf, .all));
     try std.testing.expectError(DecodeError.InvalidArgument, decodeTextMatch("\xff", .all));
+}
+
+fn fieldCondition(r: *Reader, field: u32, out: *cfilter.Filter, clause: cfilter.Filter.Clause) DecodeError!void {
+    switch (field) {
+        1 => {
+            var fc = try r.nested();
+            try addKeyed(out, clause, try decodeFieldCondition(&fc));
+        },
+        // `IsEmptyCondition { string key = 1; }` and `IsNullCondition`,
+        // the same shape, which Qdrant checks with `check_is_empty` (every
+        // value the path reaches empty) and `check_is_null` (any of them
+        // null), lib/segment/src/common/utils.rs:20. The second is the
+        // `FieldCondition` form set to `true`; the first is that only
+        // where the path reaches one value, so it has its own `Match`.
+        2, 5 => {
+            var kc = try r.nested();
+            const key = try decodeConditionKey(&kc);
+            const m: cfilter.Match = if (field == 2) .all_empty else .{ .is_null = true };
+            try addKeyed(out, clause, .{ .key = key, .match = m });
+        },
+        else => unreachable,
+    }
 }

@@ -27,7 +27,7 @@ const payload = @import("payload.zig");
 pub const Modifier = enum(u8) { none = 0, idf = 1 };
 
 /// One dimension of a sparse vector.
-pub const Pair = struct { dim: u32, value: f32 };
+pub const Pair = @import("columns.zig").SparsePair;
 
 const PostingList = @import("../reserved_list.zig").ReservedList(Posting);
 const Dimension = struct {
@@ -79,7 +79,7 @@ pub const Space = struct {
     pub const Input = struct {
         indices: []const u32,
         values: []const f32,
-        fn validate(input: Input) Error!bool {
+        pub fn validate(input: Input) Error!bool {
             const indices = input.indices;
             const values = input.values;
             if (indices.len != values.len) return error.LengthMismatch;
@@ -92,7 +92,7 @@ pub const Space = struct {
             }
             return sorted;
         }
-        fn fill(input: Input, pairs: []Pair, sorted: bool) Error!void {
+        pub fn fill(input: Input, pairs: []Pair, sorted: bool) Error!void {
             const indices = input.indices;
             const values = input.values;
             for (pairs, indices, values) |*p, d, v| p.* = .{ .dim = d, .value = v };

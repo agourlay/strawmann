@@ -232,9 +232,7 @@ pub const VectorInput = union(enum) {
     sparse: SparseVector,
     /// A multivector query, scored by MaxSim.
     multi: MultiDenseVector,
-    /// Query-by-existing-point-id. bfb's `--uuid-query` path pre-fetches IDs
-    /// via Scroll and then queries by vector, so this is not on the critical
-    /// path, but recognising it lets us reject it by name.
+    /// Resolve a live point in the query vector space.
     id: PointId,
 
     pub fn decode(r: *Reader) DecodeError!VectorInput {
@@ -392,7 +390,37 @@ pub const Fusion = struct {
     }
 };
 
+pub const Examples = struct {
+    kind: enum { average, best, sum, discover, context },
+    raw: []const u8,
+
+    fn decode(field: u32, raw: []const u8) DecodeError!Examples {
+        var result: Examples = .{ .raw = raw, .kind = switch (field) {
+            2 => .average,
+            3 => .discover,
+            4 => .context,
+            else => unreachable,
+        } };
+        if (field == 2) {
+            var r = Reader.init(raw);
+            while (!r.atEnd()) {
+                const t = try r.tag();
+                if (t.field == 3) {
+                    result.kind = switch (try r.varint()) {
+                        0 => .average,
+                        1 => .best,
+                        2 => .sum,
+                        else => return invalidArgument("unknown recommendation strategy"),
+                    };
+                } else try r.skip(t.wire_type);
+            }
+        }
+        return result;
+    }
+};
+
 pub const Query = union(enum) {
+    examples: Examples,
     nearest: VectorInput,
     text: TextQuery,
     fusion: Fusion,
@@ -415,9 +443,7 @@ pub const Query = union(enum) {
                     var sub = try r.nested();
                     out = .{ .nearest = try VectorInput.decode(&sub) };
                 },
-                2 => return unimplemented("recommend queries"),
-                3 => return unimplemented("discover queries"),
-                4 => return unimplemented("context queries"),
+                2, 3, 4 => out = .{ .examples = try Examples.decode(t.field, try r.bytes()) },
                 5 => {
                     var sub = try r.nested();
                     out = .{ .order_by = try OrderBy.decode(&sub) };
@@ -496,7 +522,8 @@ pub const QueryPoints = struct {
     limit: u64 = 10,
     offset: u64 = 0,
     with_payload: bool = false,
-    with_vectors: bool = false,
+    payload_selector: ?PayloadSelector = null,
+    with_vectors: VectorSelector = .none,
     score_threshold: ?f32 = null,
     /// Each `PrefetchQuery`'s bytes, borrowed; `prefetchStage` decodes one.
     prefetch: [max_prefetch][]const u8 = @splat(&.{}),
@@ -534,7 +561,7 @@ pub const QueryPoints = struct {
                 },
                 f_offset => out.offset = try r.varint(),
                 f_with_vectors => out.with_vectors = try decodeWithVectorsSelector(r),
-                f_with_payload => out.with_payload = try decodeWithPayloadSelector(r),
+                f_with_payload => out.with_payload = try decodeWithPayloadSelector(r, &out.payload_selector),
                 12 => try readConsistency(r),
                 // Refused as `Scroll` refuses it: a query scoped to a shard
                 // answered from all data is the silent degradation §1 forbids.
@@ -619,32 +646,42 @@ pub const QueryPoints = struct {
 
 /// `WithPayloadSelector { oneof { bool enable = 1; PayloadIncludeSelector include = 2;
 ///                                PayloadExcludeSelector exclude = 3; } }`
-pub fn decodeWithPayloadSelector(r: *Reader) DecodeError!bool {
+pub const PayloadSelector = @import("../core/projection.zig").Selector;
+pub fn decodeWithPayloadSelector(r: *Reader, selector: *?PayloadSelector) DecodeError!bool {
     var sub = try r.nested();
     var enable = false;
     while (!sub.atEnd()) {
         const t = try sub.tag();
         switch (t.field) {
-            1 => enable = try sub.boolean(),
-            2, 3 => return unimplemented("payload include/exclude selectors"),
+            1 => {
+                enable = try sub.boolean();
+                selector.* = null;
+            },
+            2, 3 => {
+                enable = true;
+                selector.* = .{ .include = t.field == 2, .paths = try sub.bytes() };
+                selector.*.?.validate() catch return invalidArgument("invalid payload selector");
+            },
             else => try sub.skip(t.wire_type),
         }
     }
     return enable;
 }
 
-pub fn decodeWithVectorsSelector(r: *Reader) DecodeError!bool {
+pub const VectorSelector = union(enum) { none, all, include: []const u8 };
+
+pub fn decodeWithVectorsSelector(r: *Reader) DecodeError!VectorSelector {
     var sub = try r.nested();
-    var enable = false;
+    var selector: VectorSelector = .none;
     while (!sub.atEnd()) {
         const t = try sub.tag();
         switch (t.field) {
-            1 => enable = try sub.boolean(),
-            2 => return unimplemented("named vector output selectors"),
+            1 => selector = if (try sub.boolean()) .all else .none,
+            2 => selector = .{ .include = try sub.bytes() },
             else => try sub.skip(t.wire_type),
         }
     }
-    return enable;
+    return selector;
 }
 
 /// `QueryPointGroups { string collection_name = 1; repeated PrefetchQuery
@@ -670,7 +707,7 @@ pub const QueryPointGroups = struct {
             if (try q.decodeSearchField(r, t.field, 2)) continue;
             switch (t.field) {
                 1 => q.collection_name = try r.bytes(),
-                8 => q.with_payload = try decodeWithPayloadSelector(r),
+                8 => q.with_payload = try decodeWithPayloadSelector(r, &q.payload_selector),
                 9 => q.with_vectors = try decodeWithVectorsSelector(r),
                 10 => return unimplemented("lookup_from"),
                 11 => q.limit = try r.varint(),

@@ -322,7 +322,7 @@ fn refuseUnpersisted(coll: *const Collection) !void {
     if (coll.graph) |g| if (g.payload_links.len > 0) return error.PayloadLinksNotPersisted;
     const c = coll.config;
     const d: collection.Config = .{ .dim = c.dim, .metric = c.metric, .capacity = c.capacity };
-    if (c.dense_name.len > 0 or c.metadata.len > 0 or
+    if (!c.has_dense or coll.optional_dense.load(.acquire) or c.dense_name.len > 0 or c.metadata.len > 0 or
         c.strict_enabled != null or c.max_query_limit != null or
         c.hnsw_payload_m != d.hnsw_payload_m or
         c.hnsw_full_scan_threshold_kb != d.hnsw_full_scan_threshold_kb or
@@ -497,6 +497,8 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
         for (coll.id_space.table.ids[0..n], 0..) |*id, i| {
             id.* = try decodeId(buf[i * id_record_size ..][0..id_record_size]);
         }
+        @memset(coll.presence[0..n], 1);
+        @memset(coll.point_versions[0..n], 0);
         coll.id_space.table.len = n;
         coll.id_space.next.store(n, .release);
 

@@ -310,9 +310,9 @@ test "e2e: §1 non-goals return UNIMPLEMENTED naming the construct" {
     // paths and a generic string sends the reader back to the client's source
     // to work out which call failed.
     {
-        const resp = try c.call("/qdrant.Points/Get", &.{}, &out);
+        const resp = try c.call("/qdrant.Collections/List", &.{}, &out);
         try testing.expectEqual(grpc.Status.unimplemented, resp.status);
-        try testing.expect(std.mem.indexOf(u8, resp.message, "qdrant.Points/Get") != null);
+        try testing.expect(std.mem.indexOf(u8, resp.message, "qdrant.Collections/List") != null);
         // Deferred, not refused. Sending a client to "§1 non-goals" for a
         // scheduled RPC is a wrong answer that reads like a right one.
         try testing.expect(std.mem.indexOf(u8, resp.message, "§2") != null);
@@ -370,9 +370,7 @@ test "e2e: §1 non-goals return UNIMPLEMENTED naming the construct" {
         try testing.expect(std.mem.indexOf(u8, resp.message, "scoring text index") != null);
     }
 
-    // One sparse space is served (`core/sparse.zig`); a second is refused at
-    // create rather than at the first upsert that names it. An empty
-    // `sparse_vectors_config` declares nothing and is accepted.
+    // Multiple sparse spaces and empty maps are valid.
     for ([_]usize{ 2, 0 }) |declared| {
         var w = wire.Writer.init(&req_buf);
         try w.writeStringField(1, if (declared > 0) "sparse" else "sparse_empty");
@@ -391,12 +389,7 @@ test "e2e: §1 non-goals return UNIMPLEMENTED naming the construct" {
         try w.endNested(svc);
 
         const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
-        if (declared > 1) {
-            try testing.expectEqual(grpc.Status.unimplemented, resp.status);
-            try testing.expect(std.mem.indexOf(u8, resp.message, "more than one sparse vector space") != null);
-        } else {
-            try testing.expectEqual(grpc.Status.ok, resp.status);
-        }
+        try testing.expectEqual(grpc.Status.ok, resp.status);
     }
 
     // Filtering is phase 3 and must not be silently ignored, ignoring it would
@@ -1102,8 +1095,7 @@ test "e2e: Scroll refuses what it cannot answer rather than answering emptily" {
     try w.writeBoolField(1, true);
     try w.endNested(wv);
     const resp = try c.call("/qdrant.Points/Scroll", w.written(), &out);
-    try testing.expectEqual(grpc.Status.unimplemented, resp.status);
-    try testing.expectEqualStrings("vector retrieval in results (phase 2)", resp.message);
+    try testing.expectEqual(grpc.Status.ok, resp.status);
 
     // A limit above the server's page size: refused, as QueryBatch refuses
     // one, not clamped into a short page with a cursor.

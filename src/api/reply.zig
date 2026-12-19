@@ -16,7 +16,7 @@ pub const Status = @import("../net/grpc.zig").Status;
 pub const QueryFailure = struct {
     status: Status,
     message: []const u8,
-    per_query: ?union(enum) { point_not_found: core.ExternalId, bad_request } = null,
+    per_query: ?union(enum) { point_not_found: core.ExternalId, not_found, bad_request } = null,
 };
 
 pub fn err(req: *const server.Request, status: Status, message: []const u8) server.Completion {

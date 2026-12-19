@@ -31,6 +31,7 @@ const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
 const collections = @import("collections.zig");
 const points = @import("points.zig");
+const read = @import("read.zig");
 const scroll = @import("scroll.zig");
 const search = @import("search.zig");
 const batch = @import("batch.zig");
@@ -81,18 +82,22 @@ pub fn handle(ctx_ptr: *anyopaque, req: *const server.Request, out: *server.Resp
         .collections_delete => collections.deleteCollection(ctx, req, body, out),
         .collections_exists => collections.collectionExists(ctx, req, body, out),
         .collections_get => collections.getCollectionInfo(ctx, req, body, out),
-        .points_upsert => points.upsert(ctx, req, body, out),
+        .points_upsert => points.upsert(ctx, req, body, out, false),
+        .points_update_vectors => points.upsert(ctx, req, body, out, true),
         .points_query_batch => batch.queryBatch(ctx, req, body, out),
         .points_query => search.querySingle(ctx, req, body, out),
         .points_query_groups => search.queryGroups(ctx, req, body, out),
+        .points_get => read.handle(.get, ctx, req, body, out),
+        .points_count => read.handle(.count, ctx, req, body, out),
+        .points_facet => read.handle(.facet, ctx, req, body, out),
         .points_scroll => scroll.scroll(ctx, req, body, out),
         .points_set_payload => points.setPayload(ctx, req, body, out),
-        .points_delete => points.deletePoints(ctx, req, body, out),
+        .points_delete => points.deletePoints(ctx, req, body, out, false),
+        .points_delete_vectors => points.deletePoints(ctx, req, body, out, true),
         .points_create_field_index => points.createFieldIndex(ctx, req, body, out),
 
         .collections_list,
         .collections_update,
-        .points_get,
         .points_search,
         .points_search_batch,
         .unknown,
@@ -118,16 +123,21 @@ pub const Rpc = enum {
     collections_exists,
     collections_get,
     points_upsert,
+    points_delete_vectors,
+    points_update_vectors,
     points_query_batch,
     /// `QueryPointGroups`: one query's points grouped by a payload key.
     points_query_groups,
     points_scroll,
+    points_get,
+    points_count,
+    points_facet,
     /// §2 phase 2, `--set-payload`.
     points_set_payload,
     /// §2 phase 3, "any payload flag without `--skip-field-indices`": the RPC
     /// whose refusal made W12 a row this engine declined.
     points_create_field_index,
-    /// By a list of ids; a filter selector is refused by name.
+    /// Select points by ID list or filter.
     points_delete,
 
     // Listed in §2 against a bfb flag, scheduled for a later phase. These are
@@ -135,7 +145,6 @@ pub const Rpc = enum {
     // has to convey.
     collections_list,
     collections_update,
-    points_get,
 
     // §2: "bfb searches via `QueryBatch`, not `Search`". These two are the
     // legacy spellings of the same thing, not §1 non-goals; a client that
@@ -164,10 +173,14 @@ pub const Rpc = enum {
             .collections_get => .{ .service = "qdrant.Collections", .method = "Get" },
             .collections_list => .{ .service = "qdrant.Collections", .method = "List" },
             .collections_update => .{ .service = "qdrant.Collections", .method = "Update" },
+            .points_update_vectors => .{ .service = "qdrant.Points", .method = "UpdateVectors" },
+            .points_delete_vectors => .{ .service = "qdrant.Points", .method = "DeleteVectors" },
             .points_upsert => .{ .service = "qdrant.Points", .method = "Upsert" },
             .points_query_batch => .{ .service = "qdrant.Points", .method = "QueryBatch" },
             .points_scroll => .{ .service = "qdrant.Points", .method = "Scroll" },
             .points_delete => .{ .service = "qdrant.Points", .method = "Delete" },
+            .points_count => .{ .service = "qdrant.Points", .method = "Count" },
+            .points_facet => .{ .service = "qdrant.Points", .method = "Facet" },
             .points_get => .{ .service = "qdrant.Points", .method = "Get" },
             .points_set_payload => .{ .service = "qdrant.Points", .method = "SetPayload" },
             .points_create_field_index => .{ .service = "qdrant.Points", .method = "CreateFieldIndex" },
@@ -215,9 +228,14 @@ pub const Rpc = enum {
             .collections_exists,
             .collections_get,
             .points_upsert,
+            .points_delete_vectors,
+            .points_update_vectors,
             .points_query_batch,
             .points_query,
             .points_query_groups,
+            .points_get,
+            .points_count,
+            .points_facet,
             .points_scroll,
             .points_set_payload,
             .points_delete,
@@ -226,7 +244,6 @@ pub const Rpc = enum {
 
             .collections_list,
             .collections_update,
-            .points_get,
             => .deferred,
 
             .points_search,
@@ -247,7 +264,7 @@ pub const Rpc = enum {
 ///
 /// It also has to point at the right part of the spec. §2's compatibility table
 /// lists RPCs bfb reaches that are deferred to a later phase
-/// (`Collections/List`, `Collections/Update`, `Points/Get`; the `deferred`
+/// (`Collections/List`, `Collections/Update`; the `deferred`
 /// members of `Rpc`), and those are *scheduled*, not refused. §1's non-goals
 /// are refused outright. Sending a client chasing "§1 non-goals" for a
 /// later-phase RPC is a wrong answer that reads like a right one, and W13

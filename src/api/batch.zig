@@ -106,6 +106,10 @@ fn writeQueryError(resp: *msg.QueryBatchResponseWriter, failure: QueryFailure) w
     const w = resp.w;
     const detail = try w.beginNested(2, 2);
     switch (failure.per_query.?) {
+        .not_found => {
+            try w.writeVarintField(1, 2);
+            try w.writeStringField(2, failure.message);
+        },
         .bad_request => {
             try w.writeVarintField(1, 3);
             try w.writeStringField(2, failure.message);
@@ -151,6 +155,7 @@ fn runGatheredExact(
     // Only where a scan is what every query would do anyway. `fullScanPreferred`
     // is the other route into the exact path and is a property of the
     // collection, so it applies to the whole batch or to none of it.
+    if (!coll.config.has_dense or coll.config.dense_name.len != 0 or coll.optional_dense.load(.acquire)) return null;
     const scan_all = fullScanPreferred(coll);
 
     var n: usize = 0;
@@ -161,7 +166,7 @@ fn runGatheredExact(
         // Anything with a filter, a refused option or a page past the bound
         // goes the ordinary way rather than being half-handled here.
         if (q.filter() catch return null) |_| return null;
-        if (q.params.indexed_only or q.with_vectors) return null;
+        if (q.params.indexed_only or q.with_vectors != .none) return null;
         if (q.using) |name| if (name.len > 0) return null;
         if (q.prefetch_len > 0) return null;
         if (coll.exceedsQueryLimit(q.limit)) return null;
@@ -173,7 +178,7 @@ fn runGatheredExact(
                 .dense => |d| d,
                 .none, .id, .sparse, .multi => return null,
             },
-            .text, .fusion, .mmr, .formula, .sample, .order_by => return null,
+            .examples, .text, .fusion, .mmr, .formula, .sample, .order_by => return null,
         };
         if (dense.dim() != coll.config.dim) return null;
         n += 1;

@@ -1,6 +1,7 @@
 //! `qdrant.Points/Scroll`, and the order_by paths a scroll and a query share.
 //! Split out of `handlers.zig`.
 
+const output = @import("output.zig");
 const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
 const core = @import("../core/core.zig");
@@ -45,10 +46,8 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     const coll = held.coll;
     if (coll.exceedsQueryLimit(sp.limit)) return err(req, .invalid_argument, "limit exceeds strict_mode_config.max_query_limit");
 
-    // Everything we do not store is refused rather than ignored. Returning a
-    // page with the vectors field simply absent would read as "these points
-    // have no vectors", which is a different and wrong answer.
-    if (sp.with_vectors) return err(req, .unimplemented, "vector retrieval in results (phase 2)");
+    // Validate the projection even on an empty page.
+    const vectors = output.resolve(coll, sp.with_vectors) orelse return err(req, .invalid_argument, "unknown vector name in with_vectors");
     if (sp.has_shard_key) return err(req, .unimplemented, "sharding (§1 non-goal)");
     if (sp.order_by) |ob| return scrollOrdered(ctx, req, coll, sp, ob, out);
 
@@ -86,8 +85,8 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
         w.endNested(nested) catch return err(req, .internal, "response buffer overflow");
     }
     for (page.ids) |id| {
-        const blob: []const u8 = if (sp.with_payload) coll.payload.get(coll.id_space.lookup(id).?) else &.{};
-        if (writeRetrievedPoint(req, &w, .{ .id = toPointId(id, &uuid_buf), .payload = blob })) |refused| return refused;
+        const off = coll.liveOffset(id) orelse continue;
+        output.retrieved(&w, 2, coll, off, sp.with_payload, sp.payload_selector, vectors, null) catch return err(req, .resource_exhausted, "scroll response exceeds the buffer");
     }
     // `time` is field 3 here, not the 2 every other response in §12 uses, and
     // the worker appends it after the handler returns.
@@ -95,18 +94,6 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     var completion = ok(req, out.commit(w.pos));
     completion.result.success.time_field = 3;
     return completion;
-}
-
-/// One scroll page row, `ScrollResponse.result = 2`, or why it was not
-/// written. Payloads are unbounded where ids are not: a page that would not
-/// fit is refused by name rather than failing mid-encode.
-fn writeRetrievedPoint(req: *const server.Request, w: *wire.Writer, p: msg.RetrievedPoint) ?server.Completion {
-    const need = 64 + @as(usize, if (p.order_value != null) msg.order_value_max else 0) + msg.payloadEncodedBound(p.payload);
-    if (w.buf.len - w.pos < need) return err(req, .resource_exhausted, "Scroll page with payloads would exceed the response buffer; lower limit or omit payloads");
-    const nested = w.beginNested(2, if (p.payload.len > 8000) 3 else 2) catch return err(req, .internal, "response buffer overflow");
-    p.encode(w) catch return err(req, .internal, "response buffer overflow");
-    w.endNested(nested) catch return err(req, .internal, "response buffer overflow");
-    return null;
 }
 
 /// A scroll page by `order_by`: the rows `orderedRows` answers, each with
@@ -130,10 +117,9 @@ fn scrollOrdered(ctx: *Context, req: *const server.Request, coll: *core.Collecti
         .refused => |f| return err(req, f.status, f.message),
     };
     var w = wire.Writer.init(out.available());
-    var uuid_buf: [36]u8 = undefined;
+    const vectors = output.resolve(coll, sp.with_vectors).?;
     for (rows) |row| {
-        const blob: []const u8 = if (sp.with_payload) coll.payload.get(row.off) else &.{};
-        if (writeRetrievedPoint(req, &w, .{ .id = toPointId(coll.id_space.external(row.off), &uuid_buf), .payload = blob, .order_value = row.value })) |refused| return refused;
+        output.retrieved(&w, 2, coll, row.off, sp.with_payload, sp.payload_selector, vectors, row.value) catch return err(req, .resource_exhausted, "scroll response exceeds the buffer");
     }
     if (reply_mod.queryExpired(req, sp.timeout)) |failure| return failure;
     var completion = ok(req, out.commit(w.pos));

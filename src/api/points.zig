@@ -2,6 +2,10 @@
 //! (with the text index options), and the point id conversions every RPC
 //! shares. Split out of `handlers.zig`.
 
+const predicate = @import("predicate.zig");
+const columns = @import("../core/columns.zig");
+const selector = @import("vector_selector.zig");
+const vector_input = @import("vector_input.zig");
 const std = @import("std");
 const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
@@ -27,7 +31,7 @@ const testing = std.testing;
 
 /// One batch owns the collection writer lock until it commits or aborts.
 /// New dense rows go straight into the unpublished tail (§6.2).
-pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
+pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, vectors_only: bool) server.Completion {
     var r = wire.Reader.init(body);
     const up = msg.UpsertPoints.decode(&r) catch |e| return decodeErr(req, e);
 
@@ -41,81 +45,27 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
         return err(req, .resource_exhausted, "out of memory preparing upsert");
     defer if (up.point_count > 1) ctx.engine.alloc.free(points);
 
-    {
+    const op = operation: {
         var batch = coll.beginWrite(points);
         defer batch.end();
+        var condition = if (up.update_filter) |raw| msg.decodeFilter(raw) catch |e| return decodeErr(req, e) else null;
+        if (condition) |*f| if (f.hasText()) coll.payload.bindText(f);
         var it = up.pointIterator();
+        it.vectors_only = vectors_only;
         while (it.next() catch |e| return decodeErr(req, e)) |pt| {
-            // The dense vector, unnamed or under the dense space's name, and the
-            // sparse one under the sparse space's (`core/sparse.zig`).
-            var primary: ?msg.Vector = null;
-            var sparse_opt: ?msg.SparseVector = null;
-            switch (pt.vectors) {
-                .single => |v| switch (v) {
-                    .dense, .multi => primary = v,
-                    .sparse => return err(req, .invalid_argument, "a sparse vector must be sent under its name"),
-                },
-                .named => |bytes| {
-                    var nit = msg.NamedVectorIterator.init(bytes);
-                    while (nit.next() catch |e| return decodeErr(req, e)) |e| {
-                        if (coll.sparse) |*sp| if (std.mem.eql(u8, e.name, sp.name)) {
-                            if (e.vector != .sparse) return err(req, .invalid_argument, "a dense vector under the sparse vector's name");
-                            sparse_opt = e.vector.sparse;
-                            continue;
-                        };
-                        if (!std.mem.eql(u8, e.name, coll.config.dense_name)) {
-                            return err(req, .invalid_argument, "Wrong input: Not existing vector name");
-                        }
-                        switch (e.vector) {
-                            .dense, .multi => primary = e.vector,
-                            .sparse => return err(req, .invalid_argument, "a sparse vector under the dense vector's name"),
-                        }
-                    }
-                },
-                .none => return err(req, .invalid_argument, "point has no vector"),
-            }
-            // Every point needs an arena row. A multivector's first row
-            // already lives in mutable scratch, just like a decoded dense row.
-            const input = primary orelse return err(req, .unimplemented, "a point without the collection's dense vector");
-            const vector: core.Collection.Vector = switch (input) {
-                .multi => |mv| blk: {
-                    if (coll.multi == null) return err(req, .invalid_argument, "Wrong input: a multivector sent to a vector that is not one");
-                    const buf = ctx.workspace.ensureMulti(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
-                    const n = mv.copyInto(buf, coll.config.dim) catch |e| return decodeErr(req, e);
-                    break :blk .{ .multi = buf[0..n] };
-                },
-                .dense => |dense| blk: {
-                    if (dense.dim() != coll.config.dim) return err(req, .invalid_argument, "vector dimension does not match collection");
-                    const scratch = ctx.workspace.query[0..coll.config.dim];
-                    _ = dense.copyInto(scratch) catch return err(req, .invalid_argument, "vector too large");
-                    break :blk .{ .dense = scratch };
-                },
-                .sparse => unreachable,
-            };
-            const components = switch (vector) {
-                inline else => |v| v,
-            };
-            if (!allFinite(components)) return err(req, .invalid_argument, "vector contains a NaN or infinite component");
-            var sparse_n: usize = 0;
-            if (sparse_opt) |sv| {
-                ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
-                sparse_n = sv.read(ctx.workspace.sparse_indices, ctx.workspace.sparse_values) catch |e| return decodeErr(req, e);
-            }
             const external = toExternalId(pt.id) orelse
                 return err(req, .invalid_argument, "malformed point id");
 
-            // The payload goes in with the vector (§3: a blob per point), as the
-            // wire bytes of its map entries; an upsert without one clears what
-            // the point had, which is what Qdrant's does.
-            const payload_bytes = pt.payload_raw orelse &.{};
-            const sparse: ?core.sparse.Space.Input = if (sparse_opt != null) .{
-                .indices = ctx.workspace.sparse_indices[0..sparse_n],
-                .values = ctx.workspace.sparse_values[0..sparse_n],
-            } else null;
-            _ = batch.stage(external, vector, sparse, payload_bytes, msg.PointStruct.payload_field) catch |e| return writeFailure(req, e);
+            const skip = if (!vectors_only and condition == null and up.mode == .upsert) false else if (coll.liveOffset(external)) |off|
+                up.mode == .insert_only or (if (condition) |*f| !predicate.matchesPoint(coll, f, off) else false)
+            else if (vectors_only) return err(req, .not_found, "point not found") else up.mode == .update_only;
+            var input: vector_input.Input = .{};
+            if (input.parse(req, coll, pt)) |failure| return failure;
+            if (input.stage(ctx, req, &batch, pt, external, vectors_only, skip)) |failure| return failure;
         }
-        batch.commit() catch |e| return writeFailure(req, e);
-    }
+        batch.commit() catch |e| return vector_input.writeFailure(req, e);
+        break :operation coll.operation_id;
+    };
 
     core.collection.invalidateIndex(coll);
     if (coll.index_state.load(.acquire) == .ready) ctx.engine.ensureTailDraining(coll);
@@ -125,29 +75,14 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     // the arena synchronously here, so they are already visible; the flag
     // changes only which status we report.
     const status: msg.UpdateStatus = if (up.wait) .completed else .acknowledged;
-    return writeOperationResponse(req, out, coll, status);
-}
-
-fn writeFailure(req: *const server.Request, e: core.collection.Error) server.Completion {
-    return switch (e) {
-        error.MultivectorTooLarge => err(req, .invalid_argument, "too many sub-vectors for one point"),
-        error.MultivectorStoreFull => err(req, .resource_exhausted, "multivector storage is full"),
-        error.DuplicateIndex => err(req, .invalid_argument, "sparse vector has a duplicate index"),
-        error.NonFinite => err(req, .invalid_argument, "sparse vector contains a NaN or infinite value"),
-        error.OutOfMemory => err(req, .resource_exhausted, "out of memory writing point"),
-        core.collection.Error.CapacityExceeded => err(req, .resource_exhausted, "collection at preallocated capacity (§3)"),
-        core.collection.Error.DimensionMismatch => err(req, .invalid_argument, "vector dimension does not match collection"),
-        error.PayloadArenaFull => err(req, .resource_exhausted, "payload storage is full"),
-        core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
-        else => err(req, .internal, "upsert failed"),
-    };
+    return writeOperationResponse(req, out, op, status);
 }
 
 /// `PointsOperationResponse`, with the collection's next operation id.
-fn writeOperationResponse(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, status: msg.UpdateStatus) server.Completion {
+fn writeOperationResponse(req: *const server.Request, out: *server.ResponseBuf, op: u64, status: msg.UpdateStatus) server.Completion {
     var w = wire.Writer.init(out.available());
     const resp = msg.PointsOperationResponse{
-        .operation_id = coll.nextOperationId(),
+        .operation_id = op,
         .status = status,
     };
     resp.encode(&w) catch return err(req, .internal, "response buffer overflow");
@@ -164,8 +99,8 @@ fn writeOperationResponse(req: *const server.Request, out: *server.ResponseBuf, 
 /// answer — which is why W12 carried `--skip-field-indices` for as long as
 /// this returned UNIMPLEMENTED, and why Qdrant's W12 was a full scan.
 ///
-/// Keyword, integer, float, datetime and text indexes; the rest (`geo`,
-/// `bool`, `uuid`) are refused by name. The field name is a JSON path, as
+/// Keyword, integer, float, datetime, boolean, UUID and text indexes.
+/// The field name is a JSON path, as
 /// Qdrant parses it (`json_path_from_proto`, update_common.rs:723), so a
 /// nested path such as `a[].b` indexes the values a condition on it reads.
 pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
@@ -195,7 +130,7 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
     if (cf.params_variant) |v| if (v != variants[@intCast(field_type)])
         return err(req, .invalid_argument, "field_type and field_index_params do not match");
     const kind = core.payload.Kind.fromFieldType(field_type) orelse
-        return err(req, .unimplemented, "field index types other than keyword, integer, float, datetime and text");
+        return err(req, .unimplemented, "field index types other than keyword, integer, float, datetime, text, boolean and UUID");
     const built = if (kind == .text) blk: {
         const opts = switch (textIndexOptions(cf.text_params)) {
             .ok => |o| o,
@@ -212,7 +147,7 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
     // Built synchronously, so it is complete whether or not `wait` was
     // asked; the status reports `wait` as upsert's does, which is what
     // Qdrant answers (Acknowledged without it).
-    return writeOperationResponse(req, out, coll, if (cf.wait) .completed else .acknowledged);
+    return writeOperationResponse(req, out, coll.nextOperationId(), if (cf.wait) .completed else .acknowledged);
 }
 
 /// `textIndexOptions`'s answer: the options to build, or the refusal.
@@ -261,8 +196,46 @@ fn textIndexOptions(params: ?msg.TextIndexParams) TextIndexParse {
     } };
 }
 
-/// Validate the entire selector before applying its first id. The second
-/// pass reads the same immutable bytes without allocating an id array.
+const Patch = @import("../core/payload_merge.zig").Patch;
+const Mutation = union(enum) { delete, merge: Patch, remove_vectors: columns.Mask };
+
+fn applyPatch(req: *const server.Request, coll: *core.Collection, offsets: []const u32, patch: Patch) ?server.Completion {
+    coll.payload.mergeBatch(coll.alloc, offsets, patch) catch |e| return switch (e) {
+        error.PayloadTooLarge, error.InvalidPayload => err(req, .invalid_argument, "payload rejected: malformed or over 16 MiB"),
+        else => err(req, .resource_exhausted, "payload update failed"),
+    };
+    return null;
+}
+
+fn mutateFiltered(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, raw: []const u8, mutation: Mutation, wait: bool) server.Completion {
+    var filter = msg.decodeFilter(raw) catch |e| return decodeErr(req, e);
+    var removed = false;
+    defer if (removed) core.collection.invalidateIndex(coll);
+    const op = operation: {
+        coll.write_lock.lock();
+        defer coll.write_lock.unlock();
+        if (filter.hasText()) coll.payload.bindText(&filter);
+        var offsets: std.ArrayList(u32) = .empty;
+        defer offsets.deinit(coll.alloc);
+        for (0..coll.id_space.count()) |i| {
+            const off: u32 = @intCast(i);
+            if (coll.deleted.isSet(off) or !predicate.matchesPoint(coll, &filter, off)) continue;
+            switch (mutation) {
+                .delete => removed = coll.deleteLocked(coll.id_space.external(off)) or removed,
+                .remove_vectors => |mask| coll.removeVectorsLocked(off, mask),
+                .merge => offsets.append(coll.alloc, off) catch return err(req, .resource_exhausted, "selector allocation failed"),
+            }
+        }
+        if (mutation == .merge) {
+            if (applyPatch(req, coll, offsets.items, mutation.merge)) |failure| return failure;
+        }
+        coll.operation_id += 1;
+        for (offsets.items) |off| coll.markChanged(off);
+        break :operation coll.operation_id;
+    };
+    return writeOperationResponse(req, out, op, if (wait) .completed else .acknowledged);
+}
+
 fn validateIds(req: *const server.Request, ids: msg.SetPayloadPoints.IdIterator) ?server.Completion {
     var it = ids;
     while (it.next() catch |e| return decodeErr(req, e)) |pid| {
@@ -274,18 +247,37 @@ fn validateIds(req: *const server.Request, ids: msg.SetPayloadPoints.IdIterator)
 /// `/qdrant.Points/Delete` by a list of ids. A deleted point leaves search at
 /// once, and a text index's BM25 statistics with it (`Collection.delete`).
 /// An id the collection does not hold is not an error, as in Qdrant.
-pub fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
+pub fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, vectors_only: bool) server.Completion {
     var r = wire.Reader.init(body);
-    const dp = msg.DeletePoints.decode(&r) catch |e| return decodeErr(req, e);
+    const dp = msg.DeletePoints.decodeWrite(&r, vectors_only) catch |e| return decodeErr(req, e);
     const held = ctx.engine.acquire(dp.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
 
-    if (dp.filter_raw != null) return err(req, .unimplemented, "Delete selected by filter (only by id list)");
+    const mutation: Mutation = if (vectors_only) blk: {
+        const names = dp.vectors_raw orelse return err(req, .invalid_argument, "missing vector names");
+        const selected = selector.resolve(coll, .{ .include = names }) orelse return err(req, .invalid_argument, "unknown vector name");
+        if (selected.mask.empty()) return err(req, .invalid_argument, "empty vector names");
+        break :blk .{ .remove_vectors = selected.mask };
+    } else .delete;
+    if (dp.filter_raw) |raw| {
+        if (dp.ids_raw != null) return err(req, .invalid_argument, "conflicting points selectors");
+        return mutateFiltered(req, out, coll, raw, mutation, dp.wait);
+    }
     if (dp.ids_raw == null) return err(req, .invalid_argument, "points selector is required");
 
     var it = dp.idIterator();
     if (validateIds(req, it)) |failure| return failure;
+    if (mutation == .remove_vectors) {
+        coll.write_lock.lock();
+        defer coll.write_lock.unlock();
+        while (it.next() catch |e| return decodeErr(req, e)) |pid| {
+            const off = coll.liveOffset(toExternalId(pid).?) orelse continue;
+            coll.removeVectorsLocked(off, mutation.remove_vectors);
+        }
+        coll.operation_id += 1;
+        return writeOperationResponse(req, out, coll.operation_id, if (dp.wait) .completed else .acknowledged);
+    }
     // As an upsert does: a delete that makes a vacuum due must take the
     // collection out of `.ready`, or the poll that would start the rebuild
     // (`ensureIndexBuilding`) never does (`core.collection.vacuumDue`).
@@ -295,7 +287,7 @@ pub fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8,
         const external = toExternalId(pid).?;
         if (coll.delete(external)) deleted += 1;
     }
-    return writeOperationResponse(req, out, coll, if (dp.wait) .completed else .acknowledged);
+    return writeOperationResponse(req, out, coll.nextOperationId(), if (dp.wait) .completed else .acknowledged);
 }
 
 /// §2 phase 2: `/qdrant.Points/SetPayload`, `--set-payload`. Merges the
@@ -308,7 +300,17 @@ pub fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, o
     defer held.release();
     const coll = held.coll;
 
-    if (sp.filter_raw != null) return err(req, .unimplemented, "SetPayload selected by filter (only by id list)");
+    var path: [core.payload.max_path_steps + 1]core.payload.PathStep = undefined;
+    var patch: Patch = .{ .entries = sp.payload_raw orelse &.{}, .field = msg.SetPayloadPoints.payload_field };
+    if (sp.key) |key| {
+        const parsed = core.payload.parsePath(key, path[1..]) catch return err(req, .invalid_argument, "invalid payload key");
+        path[0] = .{ .key = parsed.first };
+        patch.steps = path[0 .. parsed.steps + 1];
+    }
+    if (sp.filter_raw) |raw| {
+        if (sp.ids_raw != null) return err(req, .invalid_argument, "conflicting points selectors");
+        return mutateFiltered(req, out, coll, raw, .{ .merge = patch }, sp.wait);
+    }
     if (sp.ids_raw == null) return err(req, .invalid_argument, "points_selector is required");
 
     // Qdrant's `set_payload` (lib/shard/src/update/payload.rs at e58b886f3)
@@ -317,22 +319,28 @@ pub fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, o
     // ids was missing: the chunk's existing points keep the new payload, and
     // later chunks are not applied. Same here.
     const chunk = 32;
-    var missing = false;
-    var i: usize = 0;
     var it = sp.idIterator();
     if (validateIds(req, it)) |failure| return failure;
+    coll.write_lock.lock();
+    defer coll.write_lock.unlock();
+    var offsets: std.ArrayList(u32) = .empty;
+    defer offsets.deinit(coll.alloc);
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(coll.alloc);
+    var missing = false;
+    var i: usize = 0;
     while (it.next() catch |e| return decodeErr(req, e)) |pid| : (i += 1) {
-        const external = toExternalId(pid).?;
-        const found = coll.setPayload(external, sp.payload_raw orelse &.{}, msg.SetPayloadPoints.payload_field) catch |e| return switch (e) {
-            error.PayloadArenaFull => err(req, .resource_exhausted, "payload storage is full"),
-            core.collection.Error.PayloadRejected => err(req, .invalid_argument, "payload rejected: malformed map entries, or over 16 MiB for one point"),
-            else => err(req, .internal, "set payload failed"),
-        };
-        if (!found) missing = true;
-        if (missing and i % chunk == chunk - 1) return err(req, .not_found, "point not found");
+        if (coll.liveOffset(toExternalId(pid).?)) |off| {
+            const entry = seen.getOrPut(coll.alloc, off) catch return err(req, .resource_exhausted, "selection allocation failed");
+            if (!entry.found_existing) offsets.append(coll.alloc, off) catch return err(req, .resource_exhausted, "selection allocation failed");
+        } else missing = true;
+        if (missing and i % chunk == chunk - 1) break;
     }
+    if (applyPatch(req, coll, offsets.items, patch)) |failure| return failure;
+    coll.operation_id += 1;
+    for (offsets.items) |off| coll.markChanged(off);
     if (missing) return err(req, .not_found, "point not found");
-    return writeOperationResponse(req, out, coll, if (sp.wait) .completed else .acknowledged);
+    return writeOperationResponse(req, out, coll.operation_id, if (sp.wait) .completed else .acknowledged);
 }
 
 /// `ExternalId` -> wire `PointId`.
@@ -353,35 +361,8 @@ pub fn toPointId(id: core.ExternalId, scratch: *[36]u8) msg.PointId {
 pub fn toExternalId(id: msg.PointId) ?core.ExternalId {
     return switch (id) {
         .num => |v| core.ExternalId{ .num = v },
-        .uuid => |s| parseUuidLenient(s),
+        .uuid => |s| core.ids.parseUuidLenient(s),
     };
-}
-
-/// Every textual UUID form Qdrant's `PointId` accepts (it goes through Rust's
-/// `Uuid::parse_str`): the canonical hyphenated form, the 32-hex "simple"
-/// form, and either of those wrapped as `urn:uuid:...` or `{...}`. Only the
-/// canonical form is stored or answered; the rest are rewritten to it here so
-/// `ids.parseUuid` stays the single strict parser.
-fn parseUuidLenient(text: []const u8) ?core.ExternalId {
-    var s = text;
-    if (std.ascii.startsWithIgnoreCase(s, "urn:uuid:")) {
-        s = s["urn:uuid:".len..];
-    } else if (s.len >= 2 and s[0] == '{' and s[s.len - 1] == '}') {
-        s = s[1 .. s.len - 1];
-    }
-    if (s.len == 36) return core.ids.ExternalId.parseUuid(s);
-    if (s.len != 32) return null;
-    var canon: [36]u8 = undefined;
-    var i: usize = 0;
-    for (s, 0..) |ch, k| {
-        if (k == 8 or k == 12 or k == 16 or k == 20) {
-            canon[i] = '-';
-            i += 1;
-        }
-        canon[i] = ch;
-        i += 1;
-    }
-    return core.ids.ExternalId.parseUuid(&canon);
 }
 
 test "point ids: every UUID spelling Qdrant accepts maps to the same id" {
@@ -414,15 +395,7 @@ test "point ids: every UUID spelling Qdrant accepts maps to the same id" {
     for (bad) |b| try std.testing.expect(toExternalId(.{ .uuid = b }) == null);
 }
 
-/// True when every component is a number the kernels and heaps can order.
-///
-/// One pass, but a cheap one: the same cache lines are about to be read again
-/// by the preprocessing or the copy into the arena, so it is a bounds check
-/// rather than a second sweep of memory.
-pub fn allFinite(v: []const f32) bool {
-    for (v) |x| if (!std.math.isFinite(x)) return false;
-    return true;
-}
+pub const allFinite = vector_input.allFinite;
 
 test "allFinite refuses NaN and both infinities, accepts zero and the extremes" {
     try std.testing.expect(allFinite(&.{}));

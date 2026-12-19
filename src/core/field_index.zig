@@ -112,7 +112,9 @@ pub const Kind = enum(u8) {
     text = 5,
     /// A sorted `(microseconds, offset)` array (`DatetimeIndex`), answering
     /// `datetime_range`.
+    boolean = 6,
     datetime = 7,
+    uuid = 8,
 
     pub fn fromFieldType(v: u64) ?Kind {
         return switch (v) {
@@ -120,7 +122,9 @@ pub const Kind = enum(u8) {
             1 => .integer,
             2 => .float,
             4 => .text,
+            5 => .boolean,
             6 => .datetime,
+            7 => .uuid,
             else => null,
         };
     }
@@ -143,6 +147,8 @@ pub const ScalarKind = enum(u8) {
     integer = @backingInt(Kind.integer),
     float = @backingInt(Kind.float),
     datetime = @backingInt(Kind.datetime),
+    boolean = @backingInt(Kind.boolean),
+    uuid = @backingInt(Kind.uuid),
 
     pub fn kind(self: ScalarKind) Kind {
         return @fromBackingInt(@intCast(@backingInt(self)));
@@ -361,7 +367,9 @@ pub const Field = struct {
         /// The BM25 index. Unlike the postings it is exact: a rewrite
         /// replaces the point's document and a delete removes it.
         text: *text.TextIndex,
+        boolean: [2]Postings,
         datetime: DatetimeIndex,
+        uuid: std.AutoHashMapUnmanaged(u128, Postings),
     };
 
     /// An integer field's postings, and its range index.
@@ -404,6 +412,12 @@ pub const Field = struct {
 
     pub fn deinit(self: *Field, alloc: std.mem.Allocator) void {
         switch (self.index) {
+            .boolean => |*postings| for (postings) |*list| list.deinit(alloc),
+            .uuid => |*map| {
+                var it = map.valueIterator();
+                while (it.next()) |list| list.deinit(alloc);
+                map.deinit(alloc);
+            },
             .keyword => |*m| {
                 var ki = m.iterator();
                 while (ki.next()) |e| {
@@ -442,6 +456,10 @@ pub const Field = struct {
     fn add(self: *Field, alloc: std.mem.Allocator, offset: u32, value: []const u8) IndexError!void {
         var it = try Scalars.init(value);
         while (try it.next()) |d| switch (d) {
+            .boolean => |b| if (self.index == .boolean) {
+                try self.index.boolean[@intFromBool(b)].append(alloc, offset, self.capacity);
+                self.pending_points += 1;
+            },
             .string => |s| try self.addString(alloc, offset, s),
             .integer => |v| try self.addNumber(alloc, offset, v),
             .double => |v| try self.addDouble(alloc, offset, v),
@@ -503,6 +521,13 @@ pub const Field = struct {
     /// what `DateTimePayloadType::from_str` takes, value_indexer.rs:75).
     fn addString(self: *Field, alloc: std.mem.Allocator, offset: u32, s: []const u8) IndexError!void {
         switch (self.index) {
+            .uuid => |*map| {
+                const id = @import("ids.zig").parseUuidLenient(s) orelse return;
+                const e = try map.getOrPut(alloc, id.uuid);
+                if (!e.found_existing) e.value_ptr.* = .{};
+                try e.value_ptr.append(alloc, offset, self.capacity);
+                self.pending_points += 1;
+            },
             .keyword => try self.addKeyword(alloc, offset, s),
             .datetime => |*di| {
                 const at = parseDatetime(s) orelse return;

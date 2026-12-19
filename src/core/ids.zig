@@ -493,3 +493,30 @@ test "put inserts a new id and rebinds a known one" {
     try testing.expectEqual(@as(?u32, 11), map.get(.{ .num = 7 }));
     try testing.expectEqual(@as(usize, 1), map.count);
 }
+
+/// Every textual UUID form Qdrant's `PointId` accepts (it goes through Rust's
+/// `Uuid::parse_str`): the canonical hyphenated form, the 32-hex "simple"
+/// form, and either of those wrapped as `urn:uuid:...` or `{...}`. Only the
+/// canonical form is stored or answered; the rest are rewritten to it here so
+/// `ids.parseUuid` stays the single strict parser.
+pub fn parseUuidLenient(input: []const u8) ?ExternalId {
+    var s = input;
+    if (std.ascii.startsWithIgnoreCase(s, "urn:uuid:")) {
+        s = s["urn:uuid:".len..];
+    } else if (s.len >= 2 and s[0] == '{' and s[s.len - 1] == '}') {
+        s = s[1 .. s.len - 1];
+    }
+    if (s.len == 36) return ExternalId.parseUuid(s);
+    if (s.len != 32) return null;
+    var canon: [36]u8 = undefined;
+    var i: usize = 0;
+    for (s, 0..) |ch, k| {
+        if (k == 8 or k == 12 or k == 16 or k == 20) {
+            canon[i] = '-';
+            i += 1;
+        }
+        canon[i] = ch;
+        i += 1;
+    }
+    return ExternalId.parseUuid(&canon);
+}

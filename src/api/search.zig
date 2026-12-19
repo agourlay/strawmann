@@ -1,6 +1,8 @@
 //! Query dispatch, grouping, prefetch stages and response encoding.
 const dense_search = @import("dense_search.zig");
 pub const exact_queries_gathered = &dense_search.exact_queries_gathered;
+const examples = @import("examples.zig");
+const output = @import("output.zig");
 const std = @import("std");
 const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
@@ -142,7 +144,7 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
     if (!queryBatchFits(w.buf.len, points, extra))
         return err(req, .resource_exhausted, "QueryGroups response would exceed the response buffer; lower limit or group_size, or omit payloads");
     encodeGroups(coll, q, &run, with_payload, &w) catch
-        return err(req, .internal, "response buffer overflow");
+        return err(req, .resource_exhausted, "group response exceeds the buffer, lower limit or omit vectors");
     return reply_mod.queryResult(req, out.commit(w.pos), qg.query.timeout);
 }
 
@@ -174,12 +176,10 @@ fn encodeGroups(coll: *core.Collection, q: msg.QueryPoints, run: *const core.gro
             const p: msg.ScoredPoint = .{
                 .id = toPointId(ext, &uuid_buf),
                 .score = reportedScore(coll, q, h.score),
-                .version = 0,
+                .version = coll.pointVersion(h.offset),
                 .payload = if (with_payload) coll.payload.get(h.offset) else &.{},
             };
-            const n = try w.beginNested(2, if (p.payload.len > 8000) 3 else 2);
-            try p.encode(w);
-            try w.endNested(n);
+            try output.scored(w, 2, coll, h.offset, p, q.payload_selector, output.resolve(coll, q.with_vectors).?);
         }
         try w.endNested(group);
     }
@@ -205,12 +205,26 @@ pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want
     // asked not to see. Same rule as `hnsw_config.on_disk`: refused by
     // name rather than silently degraded.
     if (q.params.indexed_only) return refuse(.unimplemented, "params.indexed_only");
-    if (q.with_vectors) return refuse(.unimplemented, "vector retrieval in results (phase 2)");
+    _ = output.resolve(coll, q.with_vectors) orelse return refuse(.invalid_argument, "unknown vector name in with_vectors");
 
     if (q.prefetch_len > 0) return fusedSearchOne(ctx, coll, q, want);
-    const query = q.query orelse return refuse(.invalid_argument, "query is required");
+    const query = q.query orelse {
+        if (q.score_threshold != null) return refuse(.invalid_argument, "a query is needed to use score_threshold");
+        // SAFETY: requestPredicate fills any state its predicate reads.
+        var state: PredicateState = undefined;
+        const prepared = requestPredicate(ctx, coll, &filter_opt, &state);
+        const page = core.scroll.scrollFiltered(coll, null, if (prepared) |p| p.filter else null, ctx.workspace.scroll_ids[0..want]) catch return refuse(.internal, "scroll failed");
+        var n: usize = 0;
+        for (page.ids) |id| {
+            const off = coll.liveOffset(id) orelse continue;
+            ctx.workspace.results[n] = .{ .id = off, .score = 1 };
+            n += 1;
+        }
+        return .{ .ok = ctx.workspace.results[0..n] };
+    };
     const nearest = switch (query) {
-        .nearest => |near| near,
+        .examples => return examples.run(ctx, coll, q, filter_opt, want, null),
+        .nearest => |near| if (near == .id) return examples.run(ctx, coll, q, filter_opt, want, null) else near,
         .text => |tq| return textSearchOne(ctx, coll, q, tq, filter_opt, want),
         .fusion => return refuse(.invalid_argument, "a fusion query needs prefetch stages to fuse"),
         .mmr => |m| return mmrSearchOne(ctx, coll, q, m, want),
@@ -218,6 +232,7 @@ pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want
         .sample => return sampleSearchOne(ctx, coll, filter_opt, want),
         .order_by => |ob| return order_mod.orderSearchOne(ctx, coll, ob, filter_opt, want),
     };
+    if (coll.extraIndex(q.using orelse "") != null) return examples.run(ctx, coll, q, filter_opt, want, null);
     if (nearest == .sparse) return sparseSearchOne(ctx, coll, q, nearest.sparse, filter_opt, want);
     return dense_search.run(ctx, coll, q, nearest, filter_opt, want);
 }
@@ -309,7 +324,14 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
         .formula => |bytes| return formulaSearchOne(ctx, coll, q, bytes, want),
         .sample => return sampleOverStages(ctx, coll, q, want),
         .order_by => |ob| return order_mod.orderOverHits(ctx, coll, ob, distinctStageHits(ctx, coll, q), want),
-        else => return refuse(.unimplemented, "rescoring prefetched candidates with a vector or text query"),
+        .examples, .nearest => {
+            const hits = switch (distinctStageHits(ctx, coll, q)) {
+                .ok => |hits| hits,
+                .refused => |failure| return .{ .refused = failure },
+            };
+            return examples.run(ctx, coll, q, null, want, hits);
+        },
+        else => return refuse(.unimplemented, "rescoring prefetched candidates with a text query"),
     };
     const n = q.prefetch_len;
     const k: u32 = fusion.k orelse default_rrf_k;
@@ -633,8 +655,9 @@ const ScoreKind = enum {
     constant,
 
     fn of(q: msg.QueryPoints) ScoreKind {
-        const query = q.query orelse return .metric;
+        const query = q.query orelse return .constant;
         return switch (query) {
+            .examples => |ex| if (ex.kind == .average) .metric else .as_computed,
             .sample, .order_by => .constant,
             .text, .fusion, .formula => .as_computed,
             .nearest => |n| if (n == .sparse) .as_computed else .metric,
@@ -648,7 +671,7 @@ test "a score reported as computed is thresholded larger better on any metric" {
     const sample: msg.QueryPoints = .{ .query = .sample, .score_threshold = 5 };
     try std.testing.expectEqual(ScoreKind.as_computed, ScoreKind.of(fusion));
     try std.testing.expectEqual(ScoreKind.constant, ScoreKind.of(sample));
-    try std.testing.expectEqual(ScoreKind.metric, ScoreKind.of(.{}));
+    try std.testing.expectEqual(ScoreKind.constant, ScoreKind.of(.{}));
     var coll: core.Collection = undefined;
     coll.config.metric = .euclid;
     try std.testing.expect(passesThreshold(&coll, fusion, 0.9));
@@ -657,9 +680,19 @@ test "a score reported as computed is thresholded larger better on any metric" {
 }
 
 /// The score a client sees.
+fn queryMetric(coll: *const core.Collection, q: msg.QueryPoints) @import("../dist/dist.zig").Metric {
+    const name = q.using orelse return coll.config.metric;
+    if (coll.extraIndex(name)) |i| return switch (coll.extra[i].kind) {
+        .sparse => .dot,
+        .dense => |d| d.metric,
+    };
+    if (coll.sparse) |*s| if (std.mem.eql(u8, name, s.name)) return .dot;
+    return coll.config.metric;
+}
+
 fn reportedScore(coll: *const core.Collection, q: msg.QueryPoints, internal: f32) f32 {
     return switch (ScoreKind.of(q)) {
-        .metric => coll.config.metric.postprocess(internal),
+        .metric => queryMetric(coll, q).postprocess(internal),
         .as_computed, .constant => internal,
     };
 }
@@ -684,7 +717,7 @@ fn passesThreshold(coll: *const core.Collection, q: msg.QueryPoints, internal: f
     const kind = ScoreKind.of(q);
     if (kind == .constant) return true;
     const returned = reportedScore(coll, q, internal);
-    return if (kind == .metric and coll.config.metric.postprocessReversesOrder())
+    return if (kind == .metric and queryMetric(coll, q).postprocessReversesOrder())
         returned < th
     else
         returned > th;
@@ -701,6 +734,7 @@ pub fn encodeOne(
     w: *wire.Writer,
     resp: *msg.QueryBatchResponseWriter,
 ) ?QueryFailure {
+    const vectors = output.resolve(coll, q.with_vectors) orelse return .{ .status = .invalid_argument, .message = "unknown vector name in with_vectors" };
     const offset: usize = @intCast(q.offset);
     const start = @min(offset, results.len);
 
@@ -719,7 +753,7 @@ pub fn encodeOne(
         for (results[start..]) |c| {
             if (!passesThreshold(coll, q, c.score)) continue;
             count += 1;
-            if (q.with_payload) payload_bytes += msg.payloadEncodedBound(coll.payload.get(c.id));
+            if (q.with_payload and q.payload_selector == null) payload_bytes += msg.payloadEncodedBound(coll.payload.get(c.id));
         }
     }
     if (order_values.len > 0) payload_bytes += count * msg.order_value_max;
@@ -737,15 +771,15 @@ pub fn encodeOne(
         // Qdrant applies none to a sample: every point scores 1.
         if (!passesThreshold(coll, q, c.score)) continue;
         const ext = coll.id_space.external(c.id);
-        resp.point(.{
+        const point: msg.ScoredPoint = .{
             .id = toPointId(ext, &uuid_buf),
             .score = reportedScore(coll, q, c.score),
-            .version = 0,
+            .version = coll.pointVersion(c.id),
             .payload = if (q.with_payload) coll.payload.get(c.id) else &.{},
             .order_value = if (order_values.len > 0) order_values[i] else null,
-        }) catch {
-            return overflow;
         };
+        output.scored(w, 1, coll, c.id, point, q.payload_selector, vectors) catch
+            return .{ .status = .resource_exhausted, .message = "query response exceeds the buffer, lower limit or omit vectors" };
     }
     if (batch) |b| resp.endBatch(b) catch return overflow;
     return null;
@@ -815,6 +849,6 @@ test "a threshold can remove an entire page before response sizing" {
     var w = wire.Writer.init(&buf);
     var resp = msg.QueryBatchResponseWriter.init(&w);
     const hits: [4096]index.Candidate = @splat(.{ .id = 0, .score = 0 });
-    const q: msg.QueryPoints = .{ .limit = 4096, .score_threshold = 1, .with_payload = true };
+    const q: msg.QueryPoints = .{ .query = .{ .nearest = .{ .dense = .{ .raw = .{} } } }, .limit = 4096, .score_threshold = 1, .with_payload = true };
     try std.testing.expect(encodeOne(&coll, q, &hits, &.{}, &w, &resp) == null);
 }

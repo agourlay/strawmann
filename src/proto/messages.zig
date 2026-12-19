@@ -150,6 +150,10 @@ pub const PointStruct = struct {
     pub const payload_field: u32 = 3;
 
     pub fn decode(r: *Reader) DecodeError!PointStruct {
+        return decodeWrite(r, false);
+    }
+
+    pub fn decodeWrite(r: *Reader, vectors_only: bool) DecodeError!PointStruct {
         var id: ?PointId = null;
         var vectors: ?Vectors = null;
         var payload_start: ?usize = null;
@@ -169,7 +173,11 @@ pub const PointStruct = struct {
                     if (payload_start == null) payload_start = before;
                     payload_end = r.pos;
                 },
-                4 => {
+                2, 4 => {
+                    if ((t.field == 2) != vectors_only) {
+                        try r.skip(t.wire_type);
+                        continue;
+                    }
                     var sub = try r.nested();
                     vectors = try Vectors.decode(&sub);
                 },
@@ -214,7 +222,8 @@ pub const ScrollPoints = struct {
     /// (`ScrollRequestInternal::default_with_payload`, lib/shard/src/
     /// scroll.rs at dee95af44), where a query's is none.
     with_payload: bool = true,
-    with_vectors: bool = false,
+    payload_selector: ?queries_mod.PayloadSelector = null,
+    with_vectors: queries_mod.VectorSelector = .none,
     order_by: ?OrderBy = null,
     has_shard_key: bool = false,
     timeout: ?u64 = null,
@@ -242,7 +251,7 @@ pub const ScrollPoints = struct {
                 // The same rule as `QueryPoints`: `enable` answers, an
                 // include/exclude selector is refused by name rather than
                 // answered with every field.
-                6 => out.with_payload = try queries_mod.decodeWithPayloadSelector(r),
+                6 => out.with_payload = try queries_mod.decodeWithPayloadSelector(r, &out.payload_selector),
                 7 => out.with_vectors = try queries_mod.decodeWithVectorsSelector(r),
                 9 => {
                     _ = try r.bytes();
@@ -334,6 +343,9 @@ pub fn payloadEncodedBound(blob: []const u8) usize {
 /// Count point envelopes here to size the batch. The handler decodes
 /// each point once and stages new vectors in unpublished arena rows.
 pub const UpsertPoints = struct {
+    pub const Mode = enum { upsert, insert_only, update_only };
+    mode: Mode = .upsert,
+    update_filter: ?[]const u8 = null,
     point_count: usize = 0,
     collection_name: []const u8 = &.{},
     /// §2: "**`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour
@@ -357,15 +369,14 @@ pub const UpsertPoints = struct {
                     out.point_count += 1;
                 },
                 4 => try r.skip(t.wire_type), // WriteOrdering: accepted, ignored
-                // Fields that change what an upsert *does*, refused by name
-                // rather than skipped: `update_mode: update_only` answered
-                // with an unconditional upsert and `Completed` inserted the
-                // points the client asked not to insert (VERIFIED numbers,
-                // points.proto: shard_key_selector = 5, update_filter = 6,
-                // update_mode = 8).
                 5 => return unimplemented("sharding (§1 non-goal)"),
-                6 => return unimplemented("UpsertPoints.update_filter"),
-                8 => return unimplemented("UpsertPoints.update_mode"),
+                6 => out.update_filter = try r.bytes(),
+                8 => out.mode = switch (try r.varint()) {
+                    0 => .upsert,
+                    1 => .insert_only,
+                    2 => .update_only,
+                    else => return DecodeError.InvalidArgument,
+                },
                 else => try r.skip(t.wire_type),
             }
         }
@@ -374,11 +385,12 @@ pub const UpsertPoints = struct {
 
     /// Iterate the `points` field without materialising a list.
     pub const PointIterator = struct {
+        vectors_only: bool = false,
         inner: RepeatedField,
 
         pub fn next(self: *PointIterator) DecodeError!?PointStruct {
             var sub = (try self.inner.nextNested()) orelse return null;
-            return try PointStruct.decode(&sub);
+            return try PointStruct.decodeWrite(&sub, self.vectors_only);
         }
     };
 
@@ -605,6 +617,7 @@ pub const TextIndexParams = struct {
 /// `PointsSelector { PointsIdsList points = 1; Filter filter = 2; }`,
 /// `PointsIdsList { repeated PointId ids = 1; }`.
 pub const SetPayloadPoints = struct {
+    key: ?[]const u8 = null,
     collection_name: []const u8 = &.{},
     wait: bool = false,
     /// As `PointStruct.payload_raw`: the span of the map entries.
@@ -644,8 +657,7 @@ pub const SetPayloadPoints = struct {
                     }
                 },
                 7 => return unimplemented("sharding (§1 non-goal)"),
-                // A JSON path into the payload: this store is opaque blobs.
-                8 => return unimplemented("SetPayload.key (a nested payload path)"),
+                8 => out.key = try r.bytes(),
                 else => try r.skip(t.wire_type),
             }
         }
@@ -682,7 +694,12 @@ pub const DeletePoints = struct {
     ids_raw: ?[]const u8 = null,
     filter_raw: ?[]const u8 = null,
 
+    vectors_raw: ?[]const u8 = null,
     pub fn decode(r: *Reader) DecodeError!DeletePoints {
+        return decodeWrite(r, false);
+    }
+
+    pub fn decodeWrite(r: *Reader, vectors_only: bool) DecodeError!DeletePoints {
         var out: DeletePoints = .{};
         while (!r.atEnd()) {
             const t = try r.tag();
@@ -700,7 +717,12 @@ pub const DeletePoints = struct {
                         }
                     }
                 },
-                5 => return unimplemented("sharding (§1 non-goal)"),
+                4 => if (vectors_only) {
+                    out.vectors_raw = try r.bytes();
+                } else try r.skip(t.wire_type),
+                5, 6 => if ((t.field == 6) == vectors_only) {
+                    return unimplemented("sharding (§1 non-goal)");
+                } else try r.skip(t.wire_type),
                 else => try r.skip(t.wire_type),
             }
         }

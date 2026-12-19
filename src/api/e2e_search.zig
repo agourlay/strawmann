@@ -734,7 +734,6 @@ test "e2e: every deferred RPC answers UNIMPLEMENTED, names itself, and cites §2
     const deferred = [_][]const u8{
         "/qdrant.Collections/List",
         "/qdrant.Collections/Update",
-        "/qdrant.Points/Get",
     };
 
     for (deferred) |path| {

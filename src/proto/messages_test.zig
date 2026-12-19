@@ -278,9 +278,6 @@ test "a formula nested deeper than its node cap is refused before it recurses" {
 
 test "every rejected Query variant names itself" {
     const cases = [_]struct { u32, []const u8 }{
-        .{ 2, "recommend queries" },
-        .{ 3, "discover queries" },
-        .{ 4, "context queries" },
         .{ 11, "relevance feedback queries" },
     };
     var buf: [64]u8 = undefined;
@@ -937,8 +934,7 @@ test "a Filter decodes must/should/must_not by field number, and refuses the res
         try w3.endNested(hi);
         try w3.endNested(cond);
     }
-    try testing.expectError(DecodeError.Unimplemented, decodeFilter(w3.written()));
-    try testing.expectEqualStrings("has_id conditions", errs.unimplemented_detail);
+    try testing.expectError(DecodeError.InvalidArgument, decodeFilter(w3.written()));
 }
 
 test "PointStruct.payload_raw spans every map entry, not the last one" {

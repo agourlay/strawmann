@@ -1,4 +1,5 @@
 //! Collection ownership, mutations, and visibility across readers and writers.
+const columns = @import("columns.zig");
 const std = @import("std");
 const dist = @import("../dist/dist.zig");
 const point_write = @import("point_write.zig");
@@ -62,6 +63,8 @@ pub const IndexState = enum(u8) {
 };
 
 pub const Config = struct {
+    has_dense: bool = true,
+    extra: []const columns.Spec = &.{},
     dim: usize,
     metric: Metric,
     /// What vectors are stored as. §5.4's working-set argument without a
@@ -258,6 +261,12 @@ pub const Collection = struct {
 
     /// §3: "**Deletes**: tombstone bitmap only, no compaction."
     deleted: @import("tombstones.zig"),
+    // The aligned arena keeps one row per point. Presence distinguishes
+    // missing vectors from actual zero vectors (including empty sparse ones).
+    presence: []u8,
+    extra: []columns.Column,
+    point_versions: []u64,
+    optional_dense: std.atomic.Value(bool) = .init(false),
 
     /// §3: "**Payload**: opaque, append-only blob per point", and M7's
     /// keyword index. Written under `write_lock` like the arena; read
@@ -503,6 +512,10 @@ pub const Collection = struct {
         // 4 bytes per point, against 512 for the vector itself at d=128. Not
         // allocated lazily on the first update: that would put an allocation
         // (and a failure path) inside a write that has already been accepted.
+        const presence = try alloc.alloc(u8, config.capacity);
+        errdefer alloc.free(presence);
+        const point_versions = try alloc.alloc(u64, config.capacity);
+        errdefer alloc.free(point_versions);
         const versions = try alloc.alloc(std.atomic.Value(u32), config.capacity);
         errdefer alloc.free(versions);
         for (versions) |*v| v.* = .init(0);
@@ -537,7 +550,8 @@ pub const Collection = struct {
         var stored = config;
         stored.metadata = metadata;
         stored.dense_name = dense_name;
-        stored.sparse_name = null;
+        stored.sparse_name = if (sparse) |s| s.name else null;
+        stored.extra = &.{};
 
         return .{
             .alloc = alloc,
@@ -548,6 +562,9 @@ pub const Collection = struct {
             .space = space,
             .id_space = id_space,
             .deleted = .{ .bits = deleted },
+            .presence = presence,
+            .extra = try columns.Column.initAll(alloc, config.extra, config.capacity),
+            .point_versions = point_versions,
             .payload = payload,
             .versions = .{ .rows = versions },
             .overwrite_log = .{ .rows = overwrite_log },
@@ -588,6 +605,10 @@ pub const Collection = struct {
         self.payload.deinit(self.alloc);
         if (self.sparse) |*sp| sp.deinit();
         if (self.multi) |*m| m.deinit();
+        for (self.extra) |*column| column.deinit(self.alloc);
+        self.alloc.free(self.extra);
+        self.alloc.free(self.presence);
+        self.alloc.free(self.point_versions);
         self.alloc.free(self.config.metadata);
         self.alloc.free(self.config.dense_name);
     }
@@ -647,6 +668,32 @@ pub const Collection = struct {
         return if (needsRebuild(self)) .yellow else .green;
     }
 
+    pub fn pointVersion(self: *const Collection, off: u32) u64 {
+        return @atomicLoad(u64, &self.point_versions[off], .acquire);
+    }
+
+    pub fn markChanged(self: *Collection, off: u32) void {
+        @atomicStore(u64, &self.point_versions[off], self.operation_id, .release);
+    }
+
+    pub fn extraIndex(self: *const Collection, name: []const u8) ?usize {
+        for (self.extra, 0..) |column, i| if (std.mem.eql(u8, name, column.name)) return i;
+        return null;
+    }
+
+    pub fn hasDense(self: *const Collection, off: u32) bool {
+        return @atomicLoad(u8, &self.presence[off], .acquire) & 1 != 0;
+    }
+
+    pub fn hasSparse(self: *const Collection, off: u32) bool {
+        return @atomicLoad(u8, &self.presence[off], .acquire) & 2 != 0;
+    }
+
+    pub fn liveOffset(self: *const Collection, id: ExternalId) ?u32 {
+        const off = self.id_space.lookup(id) orelse return null;
+        return if (off < self.id_space.count() and !self.deleted.isSet(off)) off else null;
+    }
+
     pub fn exceedsQueryLimit(self: *const Collection, limit: u64) bool {
         if (self.config.strict_enabled != true) return false;
         return limit > (self.config.max_query_limit orelse return false);
@@ -674,7 +721,7 @@ pub const Collection = struct {
         return self.put(id, .{ .dense = vec }, null, payload, map_field);
     }
 
-    pub const Vector = union(enum) { dense: []f32, multi: []f32 };
+    pub const Vector = union(enum) { dense: []f32, multi: []f32, absent: []f32 };
 
     /// Replace all components of a point in one writer critical section.
     pub fn put(self: *Collection, id: ExternalId, vector: Vector, sparse: ?sparse_mod.Space.Input, payload: []const u8, map_field: u32) Error!u32 {
@@ -718,7 +765,10 @@ pub const Collection = struct {
             defer c.write_lock.unlock();
             defer self.scratch.deinit();
             if (self.committed) return;
-            for (self.points[0..self.len]) |pt| if (pt.pairs) |pairs| c.sparse.?.cancel(pairs);
+            for (self.points[0..self.len]) |pt| {
+                if (pt.pairs) |pairs| c.sparse.?.cancel(pairs);
+                for (pt.extra) |row| row.free(c.alloc);
+            }
             c.payload.rewind(c.alloc, self.payload_mark);
             if (c.multi) |*m| m.next = self.multi_mark;
         }
@@ -728,7 +778,8 @@ pub const Collection = struct {
             const c = self.coll;
             const dim = c.config.dim;
             const flat = switch (vector) {
-                .dense => |v| if (v.len == dim) v else return Error.DimensionMismatch,
+                .absent => |v| if (v.len == dim) v else return Error.DimensionMismatch,
+                .dense => |v| if (c.config.has_dense and v.len == dim) v else return Error.DimensionMismatch,
                 .multi => |v| if (c.multi != null and v.len != 0 and v.len % dim == 0) v else return Error.DimensionMismatch,
             };
             if (sparse != null and c.sparse == null) return Error.DimensionMismatch;
@@ -738,10 +789,10 @@ pub const Collection = struct {
             const off = mutation.offset();
             const blob = c.payload.stage(c.alloc, payload, map_field) catch |e| return payloadError(e);
             const vec = flat[0..dim];
-            const preprocessing = dist.norm.preprocessInPlace(c.config.datatype, c.config.metric, vec);
+            const preprocessing = if (vector == .absent) dist.norm.Preprocessed.not_applicable else dist.norm.preprocessInPlace(c.config.datatype, c.config.metric, vec);
             var i: usize = dim;
             while (i < flat.len) : (i += dim) _ = dist.norm.preprocessInPlace(c.config.datatype, c.config.metric, flat[i .. i + dim]);
-            const slot = if (c.multi) |*m| m.prepare(flat) catch |e| return multiError(e) else null;
+            const slot: ?u64 = if (c.multi) |*m| (if (vector == .absent) 0 else m.prepare(flat) catch |e| return multiError(e)) else null;
             // New rows are outside the published count. Only an overwrite
             // needs to retain its input across reuse of the decoder scratch.
             var replacement: []const f32 = &.{};
@@ -756,6 +807,7 @@ pub const Collection = struct {
             self.points[self.len] = .{
                 .id = id,
                 .mutation = mutation,
+                .has_dense = vector != .absent,
                 .vec = replacement,
                 .payload = blob,
                 .preprocessing = preprocessing,
@@ -767,7 +819,8 @@ pub const Collection = struct {
         }
 
         pub fn commit(self: *WriteBatch) Error!void {
-            std.debug.assert(!self.committed and self.len == self.points.len);
+            std.debug.assert(!self.committed);
+            self.points = self.points[0..self.len];
             const c = self.coll;
             // Drain pre-overwrite readers before locking the payload index.
             // A reader may itself be waiting to acquire its shared side.
@@ -776,9 +829,11 @@ pub const Collection = struct {
             if (indexed) c.payload.index_lock.lock();
             defer if (indexed) c.payload.index_lock.unlock();
             if (indexed) for (self.points) |pt| {
+                if (pt.patch != null) continue;
                 c.payload.prepareIndexes(c.alloc, pt.mutation.offset(), pt.payload.bytes) catch |e| return payloadError(e);
             };
             c.dropScrollOrder();
+            c.operation_id += 1;
             for (self.points) |pt| c.commitPoint(pt);
             self.committed = true;
         }
@@ -794,7 +849,18 @@ pub const Collection = struct {
 
     fn commitPoint(self: *Collection, point: PreparedPoint) void {
         const off = point.mutation.offset();
-        self.payload.commitReplacement(off, point.payload);
+        const changes = point.patch orelse columns.Mask.all();
+        const has_dense = if (changes.dense) point.has_dense else self.hasDense(off);
+        const has_sparse = if (changes.sparse) point.pairs != null else self.hasSparse(off);
+        if (!has_dense) self.optional_dense.store(true, .release);
+        const mask: u8 = @as(u8, @intFromBool(has_dense)) | (@as(u8, @intFromBool(has_sparse)) << 1);
+        @atomicStore(u8, &self.presence[off], mask, .release);
+        for (self.extra, 0..) |*column, i| {
+            if (changes.extra & columns.Mask.bit(i) == 0) continue;
+            column.replace(self.alloc, off, if (point.extra.len > 0) point.extra[i] else .none);
+        }
+        if (point.patch == null) self.payload.commitReplacement(off, point.payload);
+        self.markChanged(off);
         const vec = point.vec;
         const slot = point.slot;
         switch (point.preprocessing) {
@@ -811,7 +877,7 @@ pub const Collection = struct {
                 // default until W11 says what the trade is worth (decisions.md).
                 if (build_options.live_insert) liveInsert(self, off);
             },
-            .overwrite => {
+            .overwrite => if (changes.dense) {
                 // An in-place overwrite of a row a search may be reading right
                 // now. `beginInPlace` makes that visible to readers and drains the
                 // ones already inside; the version bump either side of the write
@@ -843,9 +909,9 @@ pub const Collection = struct {
 
         // A sparse search follows postings without consulting the dense
         // count. Publish the id and its arena row before exposing a posting.
-        if (self.sparse) |*sp| {
+        if (self.sparse) |*sp| if (changes.sparse) {
             if (point.pairs) |prepared| sp.commit(off, prepared) else if (point.mutation == .overwrite) sp.clear(off);
-        }
+        };
         self.deleted.publish(self.id_space.count());
     }
 
@@ -869,16 +935,6 @@ pub const Collection = struct {
             error.TooMany => Error.MultivectorTooLarge,
             error.StoreFull => Error.MultivectorStoreFull,
         };
-    }
-
-    /// `SetPayload` on one point: merge `payload`'s entries over what it has.
-    pub fn setPayload(self: *Collection, id: ExternalId, payload: []const u8, map_field: u32) Error!bool {
-        self.write_lock.lock();
-        defer self.write_lock.unlock();
-        const off = self.id_space.lookup(id) orelse return false;
-        if (self.deleted.isSet(off)) return false;
-        self.payload.merge(self.alloc, off, payload, map_field) catch |e| return payloadError(e);
-        return true;
     }
 
     /// `CreateFieldIndex`: index `name` as `kind` over every point so far.
@@ -906,6 +962,28 @@ pub const Collection = struct {
     pub fn delete(self: *Collection, id: ExternalId) bool {
         self.write_lock.lock();
         defer self.write_lock.unlock();
+        return self.deleteLocked(id);
+    }
+
+    /// The caller holds write_lock over both selection and mutation.
+    pub fn removeVectorsLocked(self: *Collection, off: u32, mask: columns.Mask) void {
+        var presence = @atomicLoad(u8, &self.presence[off], .acquire);
+        if (mask.dense) {
+            self.optional_dense.store(true, .release);
+            presence &= ~@as(u8, 1);
+        }
+        if (mask.sparse) {
+            if (self.sparse) |*sp| sp.clear(off);
+            presence &= ~@as(u8, 2);
+        }
+        @atomicStore(u8, &self.presence[off], presence, .release);
+        for (self.extra, 0..) |*column, i| if (mask.extra & columns.Mask.bit(i) != 0) {
+            column.replace(self.alloc, off, .none);
+        };
+        @atomicStore(u64, &self.point_versions[off], self.operation_id + 1, .release);
+    }
+
+    pub fn deleteLocked(self: *Collection, id: ExternalId) bool {
         const off = self.id_space.lookup(id) orelse return false;
         self.dropScrollOrder();
         if (self.deleted.isSet(off)) return false;
@@ -916,6 +994,7 @@ pub const Collection = struct {
         // BM25's statistics are exact: a deleted point leaves N and df now,
         // not at a rebuild (decisions.md, the deletions gap).
         self.payload.forgetPoint(off);
+        for (self.extra) |*column| column.replace(self.alloc, off, .none);
         if (self.sparse) |*sp| sp.clear(off);
         return true;
     }
