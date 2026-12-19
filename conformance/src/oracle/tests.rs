@@ -31,6 +31,17 @@ mod oracle_tests {
     }
 
     #[test]
+    fn cosine_preserves_direction_when_the_squared_length_overflows() {
+        for dim in [2, 16, 63] {
+            let mut input = vec![0.0; dim];
+            input[..2].copy_from_slice(&[3e37, -4e37]);
+            let normalized = cosine_preprocess(&input);
+            assert!((normalized[0] - 0.6).abs() < 1e-6);
+            assert!((normalized[1] + 0.8).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn cosine_short_circuit_matches_qdrant() {
         // §8.3 trap 3. A vector already within 1e-6 of unit *squared* length is
         // returned untouched.

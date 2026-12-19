@@ -67,7 +67,7 @@
 //! Every path then takes a real `sqrt`. The SSE and scalar paths **divide**
 //! every component by it (`vector.into_iter().map(|x| x / length)`). The AVX
 //! path **multiplies** by `1.0 / length.sqrt()`: Qdrant PR #8650 (36f6f69fe,
-//! 2026-08-12) changed it, and the pinned `dev` commit (dee95af44, docs/decisions.md)
+//! 2026-08-12) changed it, and the pinned `dev` commit (636e53de6, docs/decisions.md)
 //! contains that change. 1.19.0 divided on all three; `scaleFor` is where a
 //! pin on the other side of #8650 would be told apart.
 //!
@@ -316,6 +316,15 @@ pub fn normalizeInPlace(v: []f32) bool {
 pub fn normalizeInPlaceOn(path: Path, v: []f32) bool {
     const squared_len = squaredLengthOn(path, v);
     if (isLengthZeroOrNormalized(squared_len)) return false;
+    // Qdrant #12099. Finite components can overflow the f32 sum of
+    // squares. Recompute just that case in f64 to preserve direction.
+    if (std.math.isInf(squared_len)) {
+        var sum: f64 = 0;
+        for (v) |x| sum += @as(f64, x) * @as(f64, x);
+        const norm = @sqrt(sum);
+        for (v) |*x| x.* = @floatCast(@as(f64, x.*) / norm);
+        return true;
+    }
 
     // A real square root, and a real division or a real reciprocal, per
     // §8.3: whichever the pinned Qdrant does on this path. `rsqrtps` and its
@@ -354,6 +363,18 @@ pub const Preprocessed = enum { not_applicable, normalised, short_circuited };
 // -------------------------------------------------------------------------
 // Tests
 // -------------------------------------------------------------------------
+
+test "cosine preserves direction when finite components overflow the squared length" {
+    for ([_]Path{ .scalar, .sse, .avx }, [_]usize{ 2, 16, 63 }) |path, dim| {
+        var v: [63]f32 = @splat(0);
+        v[0] = 3e37;
+        v[1] = -4e37;
+        try std.testing.expect(normalizeInPlaceOn(path, v[0..dim]));
+        try std.testing.expectApproxEqAbs(@as(f32, 0.6), v[0], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, -0.8), v[1], 1e-6);
+        try std.testing.expect(!normalizeInPlaceOn(path, v[0..dim]));
+    }
+}
 
 test "f32_epsilon matches Rust's f32::EPSILON" {
     try std.testing.expectEqual(@as(f32, 1.1920929e-7), f32_epsilon);

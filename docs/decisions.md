@@ -3322,3 +3322,26 @@ All three now take `W12_FULL_SCAN_THRESHOLD_KB`, as W12 and W27 do. Their
 rows are STALE against 1214 by design. Qdrant now leads W24-wide-sat
 (strawmANN 0.70x), and its W24 deficit shrinks to 1.4x to 2.0x, which is the
 gap worth a profile.
+
+## Qdrant release pin, 2026-12-19
+
+The native benchmark and wire reference move from `dee95af44` to
+`636e53de6bd4be5cf2b688c1fb0a6fb6dc046e2e`, 170 commits later on `dev`.
+The supplied Cargo release build from `../qdrant/target/release/qdrant`
+reports `1.20.5-dev` and that full commit at startup. The copy at
+`~/.cache/strawmann/qdrant-ab/bin/qdrant-dev-636e53de6` has SHA-256
+`185d325cf1ebaab98f758cf38177a0499435500e3bb764bbd6c15896b5a069a5`.
+The adjacent JSON records the release profile, build time and provenance.
+The previous binary and its sidecar remain available. bfb stays at `1498125`.
+
+The default PiPNN graph building flag is now on (#11820). With automatic
+selection, an eligible main graph with at least 30,000 points and a matrix
+scorer can use PiPNN. The pin also adds a rescoring strategy option
+(#12171) and per-prefetch scores on the query wire. Benchmark comparisons
+need fresh conformance and recall measurements on each corpus. The gRPC
+checks on temporary collections do not qualify any published row.
+
+Cosine preprocessing now retries an overflowing squared length in fp64
+(#12099). For example, the new binary stores `[3e37, 4e37]` as
+`[0.6, 0.8]`. The engine and the Rust oracle now use the same fallback
+and retain the existing SIMD accumulation and scaling for ordinary inputs.

@@ -81,13 +81,20 @@ impl Metric {
 /// each other and with an exact cosine: T1 failed on the oracle's error.
 ///
 /// The scaling follows the path too: from d=32 the pinned Qdrant (dev
-/// dee95af44, after PR #8650) multiplies by `1.0 / length.sqrt()`; the SSE
+/// 636e53de6, after PR #8650) multiplies by `1.0 / length.sqrt()`; the SSE
 /// and scalar paths still divide. `src/dist/norm.zig`'s `scaleFor` is the
 /// engine's copy of this choice.
 pub fn cosine_preprocess(v: &[f32]) -> Vec<f32> {
     let length = squared_length(v);
     if length < f32::EPSILON || (length - 1.0).abs() <= 1.0e-6 {
         return v.to_vec();
+    }
+    // Qdrant #12099 recomputes an overflowing length in f64. The
+    // components are rounded back to the stored f32 representation.
+    if length.is_infinite() {
+        let norm = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        #[allow(clippy::cast_possible_truncation)]
+        return v.iter().map(|&x| (f64::from(x) / norm) as f32).collect();
     }
     if v.len() >= 32 {
         let inv_length = 1.0 / length.sqrt();
