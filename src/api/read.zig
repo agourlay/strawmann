@@ -16,6 +16,7 @@ const output = @import("output.zig");
 const Kind = enum { get, count, facet };
 const Request = struct {
     name: []const u8 = "",
+    count_exact: bool = true,
     timeout: ?u64 = null,
     operation: union(Kind) {
         get: struct {
@@ -55,7 +56,7 @@ const Request = struct {
                 },
                 .count => |*count| switch (t.field) {
                     2 => count.* = try msg.decodeFilter(try r.bytes()),
-                    3 => _ = try r.boolean(),
+                    3 => request.count_exact = try r.boolean(),
                     4 => try query.readConsistency(&r),
                     5 => return error.ShardKey,
                     6 => request.timeout = try query.readTimeout(&r),
@@ -86,6 +87,21 @@ pub fn handle(kind: Kind, ctx: *Context, req: *const server.Request, body: []con
     const held = ctx.engine.acquire(params.name) orelse return reply.notFound(req);
     defer held.release();
     const coll = held.coll;
+    if (coll.config.strict_enabled == true) {
+        const limits = @import("limits.zig");
+        const f = switch (params.operation) {
+            .get => null,
+            .count => |filter| filter,
+            .facet => |fac| fac.filter,
+        };
+        if (params.operation == .get) {
+            if (limits.exceeds(coll.config.limits.max_timeout, params.timeout orelse 0)) return reply.err(req, .invalid_argument, "max_timeout exceeded");
+        } else if (limits.check(coll, params.timeout, &f, false)) |why| return reply.err(req, .invalid_argument, why);
+        if (params.operation == .count and params.count_exact and coll.config.limits.search_allow_exact == false)
+            return reply.err(req, .invalid_argument, "exact count disabled");
+        const cost = if (params.operation == .get) limits.repeatedCount(body, 2) else 1 + limits.conditions(&f);
+        if (!limits.rate(coll, false, cost)) return reply.err(req, .resource_exhausted, "read rate limit exceeded");
+    }
     var w = wire.Writer.init(out.available());
     switch (params.operation) {
         .get => |get| {

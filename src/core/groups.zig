@@ -45,7 +45,7 @@ const Group = struct {
     rank: u32 = no_offset,
 };
 
-pub const Hit = struct { group: u32, offset: u32, score: f32 };
+pub const Hit = struct { group: u32, offset: u32, score: f32, order_value: ?payload.OrderValue = null };
 
 const StrCtx = struct {
     s: *const Scratch,
@@ -319,6 +319,14 @@ pub const Run = struct {
 
     /// One point the round returned, in its order.
     pub fn add(self: *Run, offset: u32, score: f32) !void {
+        return self.addOrdered(offset, score, null);
+    }
+
+    pub fn addOrdered(self: *Run, offset: u32, score: f32, value: ?payload.OrderValue) !void {
+        const begin = self.s.hits.items.len;
+        defer if (value) |v| {
+            for (self.s.hits.items[begin..]) |*h| h.order_value = v;
+        };
         const s = self.s;
         if (!s.isSeen(offset)) {
             try s.seen.append(self.alloc, offset);

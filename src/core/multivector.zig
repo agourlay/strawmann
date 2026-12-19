@@ -30,7 +30,17 @@ const count_bits = 24;
 
 pub const Error = error{ OutOfMemory, Empty, TooMany, Ragged, StoreFull };
 
+pub fn convert(dtype: dist.Datatype, values: []f32) void {
+    if (dtype == .float32) return;
+    for (values) |*v| v.* = switch (dtype) {
+        .float16 => @floatCast(dist.datatype.toF16(v.*)),
+        .uint8 => @floatFromInt(dist.datatype.toU8(v.*)),
+        .float32 => unreachable,
+    };
+}
+
 pub const Store = struct {
+    byte_cosine: bool = false,
     alloc: std.mem.Allocator,
     dim: usize,
     /// Sub-vectors per chunk.
@@ -103,12 +113,12 @@ pub const Store = struct {
     /// MaxSim of the query sub-vectors `query` against `node`'s. A point
     /// without a multivector scores lowest.
     pub fn maxSim(self: *const Store, kernel: dist.Kernel, query: []const f32, node: u32) f32 {
-        return maxSimFlat(kernel, self.dim, query, self.get(node));
+        return score(kernel, self.dim, query, self.get(node), self.byte_cosine);
     }
 
     /// The builder's question: `a`'s sub-vectors as the query against `b`'s.
     pub fn maxSimStored(self: *const Store, kernel: dist.Kernel, a: u32, b: u32) f32 {
-        return maxSimFlat(kernel, self.dim, self.get(a), self.get(b));
+        return score(kernel, self.dim, self.get(a), self.get(b), self.byte_cosine);
     }
 };
 
@@ -116,6 +126,9 @@ pub const Store = struct {
 /// Not inlined, so the dense scorer it sits beside (`Probe.scoreRow`) keeps
 /// the shape it is measured at.
 pub noinline fn maxSimFlat(kernel: dist.Kernel, dim: usize, query: []const f32, doc: []const f32) f32 {
+    return score(kernel, dim, query, doc, false);
+}
+noinline fn score(kernel: dist.Kernel, dim: usize, query: []const f32, doc: []const f32, byte_cosine: bool) f32 {
     if (query.len == 0 or doc.len == 0) return -std.math.floatMax(f32);
     var sum: f32 = 0;
     var i: usize = 0;
@@ -124,7 +137,9 @@ pub noinline fn maxSimFlat(kernel: dist.Kernel, dim: usize, query: []const f32, 
         var best = -std.math.inf(f32);
         var j: usize = 0;
         while (j < doc.len) : (j += dim) {
-            const s = dist.similarity(kernel, q, doc[j .. j + dim]);
+            const d = doc[j .. j + dim];
+            var s = dist.similarity(kernel, q, d);
+            if (byte_cosine and s != 0) s /= @sqrt(dist.similarity(.dot, q, q) * dist.similarity(.dot, d, d));
             if (s > best) best = s;
         }
         sum += best;

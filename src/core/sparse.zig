@@ -29,6 +29,23 @@ pub const Modifier = enum(u8) { none = 0, idf = 1 };
 /// One dimension of a sparse vector.
 pub const Pair = @import("columns.zig").SparsePair;
 
+/// Sorted sparse vectors with no shared dimension are absent from search
+/// results. Keep that case distinct from an overlapping zero score.
+pub fn dot(a: []const Pair, b: []const Pair) ?f32 {
+    var overlap = false;
+    var total: f32 = 0;
+    var j: usize = 0;
+    for (a) |pair| {
+        while (j < b.len and b[j].dim < pair.dim) j += 1;
+        if (j == b.len) break;
+        if (b[j].dim == pair.dim) {
+            overlap = true;
+            total += pair.value * b[j].value;
+        }
+    }
+    return if (overlap) total else null;
+}
+
 const PostingList = @import("../reserved_list.zig").ReservedList(Posting);
 const Dimension = struct {
     rows: PostingList = .{},
@@ -163,6 +180,8 @@ pub const Space = struct {
         self.gens[point] = gen;
         for (pairs) |p| {
             const dimension = self.dimensions.getPtr(p.dim).?;
+            // Qdrant applies the configured datatype only when compressing
+            // immutable segments. Our single segment remains mutable.
             dimension.rows.commit(.{ .point = point, .gen = gen, .value = p.value });
             dimension.df += 1;
         }
@@ -292,6 +311,26 @@ test "a sparse query scores the dot product over shared dimensions, exactly" {
     try testing.expectEqual(@as(f32, 3), got[1].score);
     // The scratch is clean for the next query.
     for (sc.scores) |x| try testing.expectEqual(@as(f32, 0), x);
+}
+
+test "mutable sparse postings and example queries agree on fractional weights and overlap" {
+    var s = try Space.init(testing.allocator, "sp", .none, 3);
+    defer s.deinit();
+    try setForTest(&s, 0, &.{ 1, 2 }, &.{ 1.31, 2.31 });
+    try setForTest(&s, 1, &.{ 1, 2 }, &.{ 1.31, 1.34 });
+    try setForTest(&s, 2, &.{3}, &.{1.0});
+    var sc = try Space.Scratch.init(testing.allocator, 3);
+    defer sc.deinit(testing.allocator);
+    var buf: [3]heap.Candidate = undefined;
+    var out = heap.TopK.init(&buf, 3);
+    try s.search(&.{ 1, 2 }, &.{ 1.31, 2.31 }, null, &sc, &out);
+    const got = out.finish();
+    try testing.expectEqual(2, got.len);
+    const score = dot(s.vectors[0], s.vectors[1]).?;
+    try testing.expectApproxEqAbs(@as(f32, 4.8115), score, 0.00001);
+    try testing.expectApproxEqAbs(score, got[1].score, 0.00001);
+    try testing.expectEqual(null, dot(s.vectors[0], s.vectors[2]));
+    try testing.expectEqual(@as(?f32, 0), dot(s.vectors[0], &.{.{ .dim = 1, .value = 0 }}));
 }
 
 test "a first vector registers the frequency of every dimension" {

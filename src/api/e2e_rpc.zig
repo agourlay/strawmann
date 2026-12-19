@@ -303,25 +303,6 @@ test "e2e: §1 non-goals return UNIMPLEMENTED naming the construct" {
     var req_buf: [4096]u8 = undefined;
     var out: [4096]u8 = undefined;
 
-    // An RPC we do not implement, listed in §2 against a later phase.
-    //
-    // §12 asks for UNIMPLEMENTED "with a message naming the RPC", and the
-    // message has to name *which* one: bfb reaches half a dozen unimplemented
-    // paths and a generic string sends the reader back to the client's source
-    // to work out which call failed.
-    {
-        const resp = try c.call("/qdrant.Collections/List", &.{}, &out);
-        try testing.expectEqual(grpc.Status.unimplemented, resp.status);
-        try testing.expect(std.mem.indexOf(u8, resp.message, "qdrant.Collections/List") != null);
-        // Deferred, not refused. Sending a client to "§1 non-goals" for a
-        // scheduled RPC is a wrong answer that reads like a right one.
-        try testing.expect(std.mem.indexOf(u8, resp.message, "§2") != null);
-        try testing.expect(std.mem.indexOf(u8, resp.message, "§1") == null);
-        // Trailers-only: no DATA frame at all.
-        try testing.expectEqual(@as(usize, 0), resp.data_frames);
-        try testing.expectEqual(@as(usize, 1), resp.headers_frames);
-    }
-
     // An RPC that is genuinely a §1 non-goal, not a deferred phase, must be
     // attributed to §1 instead.
     {

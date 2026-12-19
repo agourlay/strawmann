@@ -91,13 +91,20 @@ pub fn handle(ctx_ptr: *anyopaque, req: *const server.Request, out: *server.Resp
         .points_count => read.handle(.count, ctx, req, body, out),
         .points_facet => read.handle(.facet, ctx, req, body, out),
         .points_scroll => scroll.scroll(ctx, req, body, out),
-        .points_set_payload => points.setPayload(ctx, req, body, out),
+        .points_overwrite_payload => points.setPayload(ctx, req, body, out, .replace),
+        .points_delete_payload => points.setPayload(ctx, req, body, out, .remove),
+        .points_clear_payload => points.setPayload(ctx, req, body, out, .clear),
+        .points_delete_field_index => @import("write_batch.zig").dropIndex(ctx, req, body, out),
+        .points_update_batch => @import("write_batch.zig").run(ctx, req, body, out),
+        .points_set_payload => points.setPayload(ctx, req, body, out, .merge),
         .points_delete => points.deletePoints(ctx, req, body, out, false),
         .points_delete_vectors => points.deletePoints(ctx, req, body, out, true),
         .points_create_field_index => points.createFieldIndex(ctx, req, body, out),
 
-        .collections_list,
-        .collections_update,
+        .collections_list => @import("management.zig").list(ctx, req, out),
+        .collections_update => @import("management.zig").update(ctx, req, body, out),
+        .points_create_vector_name => @import("management.zig").vector(ctx, req, body, out, true),
+        .points_delete_vector_name => @import("management.zig").vector(ctx, req, body, out, false),
         .points_search,
         .points_search_batch,
         .unknown,
@@ -133,6 +140,11 @@ pub const Rpc = enum {
     points_count,
     points_facet,
     /// §2 phase 2, `--set-payload`.
+    points_overwrite_payload,
+    points_delete_payload,
+    points_clear_payload,
+    points_delete_field_index,
+    points_update_batch,
     points_set_payload,
     /// §2 phase 3, "any payload flag without `--skip-field-indices`": the RPC
     /// whose refusal made W12 a row this engine declined.
@@ -140,9 +152,8 @@ pub const Rpc = enum {
     /// Select points by ID list or filter.
     points_delete,
 
-    // Listed in §2 against a bfb flag, scheduled for a later phase. These are
-    // *deferred*, not refused, and the distinction is what the error message
-    // has to convey.
+    points_create_vector_name,
+    points_delete_vector_name,
     collections_list,
     collections_update,
 
@@ -157,7 +168,7 @@ pub const Rpc = enum {
     /// Not on §2's table at all.
     unknown,
 
-    pub const Disposition = enum { implemented, deferred, legacy_alias, unlisted };
+    pub const Disposition = enum { implemented, legacy_alias, unlisted };
 
     /// The wire path each member answers to.
     ///
@@ -182,6 +193,13 @@ pub const Rpc = enum {
             .points_count => .{ .service = "qdrant.Points", .method = "Count" },
             .points_facet => .{ .service = "qdrant.Points", .method = "Facet" },
             .points_get => .{ .service = "qdrant.Points", .method = "Get" },
+            .points_overwrite_payload => .{ .service = "qdrant.Points", .method = "OverwritePayload" },
+            .points_delete_payload => .{ .service = "qdrant.Points", .method = "DeletePayload" },
+            .points_clear_payload => .{ .service = "qdrant.Points", .method = "ClearPayload" },
+            .points_delete_field_index => .{ .service = "qdrant.Points", .method = "DeleteFieldIndex" },
+            .points_create_vector_name => .{ .service = "qdrant.Points", .method = "CreateVectorName" },
+            .points_delete_vector_name => .{ .service = "qdrant.Points", .method = "DeleteVectorName" },
+            .points_update_batch => .{ .service = "qdrant.Points", .method = "UpdateBatch" },
             .points_set_payload => .{ .service = "qdrant.Points", .method = "SetPayload" },
             .points_create_field_index => .{ .service = "qdrant.Points", .method = "CreateFieldIndex" },
             .points_search => .{ .service = "qdrant.Points", .method = "Search" },
@@ -237,14 +255,19 @@ pub const Rpc = enum {
             .points_count,
             .points_facet,
             .points_scroll,
+            .points_overwrite_payload,
+            .points_delete_payload,
+            .points_clear_payload,
+            .points_delete_field_index,
+            .points_update_batch,
+            .points_create_vector_name,
+            .points_delete_vector_name,
+            .collections_list,
+            .collections_update,
             .points_set_payload,
             .points_delete,
             .points_create_field_index,
             => .implemented,
-
-            .collections_list,
-            .collections_update,
-            => .deferred,
 
             .points_search,
             .points_search_batch,
@@ -261,21 +284,12 @@ pub const Rpc = enum {
 /// path rather than a generic string, §2 wants failures legible, and
 /// "unimplemented" with no subject sends the reader back to the client's source
 /// to work out which call it was.
-///
-/// It also has to point at the right part of the spec. §2's compatibility table
-/// lists RPCs bfb reaches that are deferred to a later phase
-/// (`Collections/List`, `Collections/Update`; the `deferred`
-/// members of `Rpc`), and those are *scheduled*, not refused. §1's non-goals
-/// are refused outright. Sending a client chasing "§1 non-goals" for a
-/// later-phase RPC is a wrong answer that reads like a right one, and W13
-/// (scroll) walked straight into it while Scroll was deferred.
 fn unimplementedRpc(
     req: *const server.Request,
     path: grpc.Path,
     out: *server.ResponseBuf,
 ) server.Completion {
     const where = switch (Rpc.parse(path).disposition()) {
-        .deferred => "listed in spec §2 as a later phase",
         .legacy_alias => "a legacy alias of /qdrant.Points/QueryBatch, which bfb uses (spec §2); deferred",
         .unlisted, .implemented => "see spec §1 non-goals",
     };

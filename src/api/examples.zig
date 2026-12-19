@@ -1,6 +1,5 @@
 //! Resolve point references once, then score the live candidates or a prefetch set.
 const Column = @import("../core/columns.zig").Column;
-const dist = @import("../dist/dist.zig");
 const std = @import("std");
 const core = @import("../core/core.zig");
 const index = @import("../index/index.zig");
@@ -23,22 +22,11 @@ const Scorer = union(enum) {
 
     fn score(self: *const Scorer, plan: *const Plan, off: u32) ?f32 {
         switch (self.*) {
-            .row => |v| return dist.similarity(plan.column.?.kind.dense.metric.kernel(), v, plan.column.?.rows[off].dense),
+            .row => |v| return plan.column.?.kind.dense.similarity(v, plan.column.?.rows[off].dense),
             .probe => |*probe| return probe.scoreNode(off),
             .pairs => |pairs| {
                 const stored = if (plan.column) |c| c.rows[off].sparse else plan.coll.sparse.?.vectors[off];
-                var j: usize = 0;
-                var total: f32 = 0;
-                var overlap = false;
-                for (pairs) |pair| {
-                    while (j < stored.len and stored[j].dim < pair.dim) j += 1;
-                    if (j == stored.len) break;
-                    if (stored[j].dim == pair.dim) {
-                        total += stored[j].value * pair.value;
-                        overlap = true;
-                    }
-                }
-                return if (overlap) total else null;
+                return core.sparse.dot(pairs, stored);
             },
         }
     }
@@ -46,10 +34,14 @@ const Scorer = union(enum) {
 
 const Plan = struct {
     coll: *core.Collection,
+    source: *core.Collection,
+    source_name: []const u8,
     alloc: Allocator,
     sparse: bool,
     column: ?*const Column,
     dim: usize,
+    corpus: ?std.bit_set.Dynamic = null,
+    corpus_size: usize = 0,
     kind: Strategy = .nearest,
     excluded: std.AutoHashMapUnmanaged(u32, void) = .empty,
     missing: ?core.ExternalId = null,
@@ -65,26 +57,38 @@ const Plan = struct {
         switch (input) {
             .id => |pid| {
                 const id = points.toExternalId(pid) orelse return error.InvalidArgument;
-                const off = coll.liveOffset(id) orelse {
+                const source = self.source;
+                const off = source.liveOffset(id) orelse {
                     self.missing = id;
                     return error.Missing;
                 };
-                try self.excluded.put(self.alloc, off, {});
-                if (self.column) |c| {
-                    if (!c.has(off)) return error.VectorMissing;
-                    return switch (c.rows[off]) {
-                        .dense => |v| .{ .row = v },
-                        .sparse => |v| .{ .pairs = v },
-                        .none => unreachable,
-                    };
+                if (source == coll) try self.excluded.put(self.alloc, off, {});
+                const space = source.vectorColumn(self.source_name) orelse return error.InvalidArgument;
+                if (space.isSparse(source) != self.sparse) return error.InvalidArgument;
+                switch (space) {
+                    .extra => |i| {
+                        const c = &source.extra[i];
+                        if (!c.has(off)) return error.VectorMissing;
+                        return switch (c.rows[off]) {
+                            .dense => |v| if (v.len == dim) .{ .row = v } else error.InvalidArgument,
+                            .sparse => |v| .{ .pairs = v },
+                            .none => unreachable,
+                        };
+                    },
+                    .sparse => {
+                        if (!source.hasSparse(off)) return error.VectorMissing;
+                        return .{ .pairs = source.sparse.?.vectors[off] };
+                    },
+                    .dense => {
+                        if (!source.hasDense(off)) return error.VectorMissing;
+                        if (source.config.dim != dim) return error.InvalidArgument;
+                        if (source.multi) |*multi| {
+                            if (self.column != null or coll.multi == null) return error.InvalidArgument;
+                            return .{ .multi = multi.get(off) };
+                        }
+                        return .{ .row = source.space.readInto(off, try self.alloc.alloc(f32, dim)) };
+                    },
                 }
-                if (self.sparse) {
-                    if (!coll.hasSparse(off)) return error.VectorMissing;
-                    return .{ .pairs = coll.sparse.?.vectors[off] };
-                }
-                if (!coll.hasDense(off)) return error.VectorMissing;
-                if (coll.multi) |*multi| return .{ .multi = multi.get(off) };
-                return .{ .row = coll.space.readInto(off, try self.alloc.alloc(f32, dim)) };
             },
             .dense => |d| {
                 if (self.sparse or d.dim() != dim) return error.InvalidArgument;
@@ -116,7 +120,7 @@ const Plan = struct {
                 const row = try self.alloc.dupe(f32, v);
                 if (self.column) |c| {
                     if (!points.allFinite(row)) return error.InvalidArgument;
-                    _ = dist.norm.preprocessInPlace(.float32, c.kind.dense.metric, row);
+                    c.kind.dense.prepare(row);
                     return .{ .row = row };
                 }
                 if (dense.preprocess(self.coll, row) != null) return error.InvalidArgument;
@@ -124,13 +128,19 @@ const Plan = struct {
                 return .{ .probe = core.collection.Probe.init(self.coll, row, std.mem.sliceAsBytes(scratch)) };
             },
             .pairs => |pairs| {
-                if (self.column != null) return .{ .pairs = pairs };
+                if (self.column != null) return .{ .pairs = try self.alloc.dupe(Pair, pairs) };
                 const sp = &self.coll.sparse.?;
-                if (sp.modifier == .none) return .{ .pairs = pairs };
+                if (sp.modifier == .none) return .{ .pairs = try self.alloc.dupe(Pair, pairs) };
                 const weighted = try self.alloc.dupe(Pair, pairs);
                 for (weighted) |*p| {
                     const d = sp.dimensions.get(p.dim) orelse continue;
-                    p.value *= core.sparse.Space.idf(sp.holders, d.df);
+                    if (self.corpus) |mask| {
+                        var df: usize = 0;
+                        for (d.rows.list.items) |posting| {
+                            if (sp.gens[posting.point] == posting.gen and mask.isSet(posting.point)) df += 1;
+                        }
+                        p.value *= core.sparse.Space.idf(self.corpus_size, df);
+                    } else p.value *= core.sparse.Space.idf(sp.holders, d.df);
                 }
                 return .{ .pairs = weighted };
             },
@@ -267,22 +277,47 @@ pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, filter: ?c
     const sparse = space.isSparse(coll);
     var arena = std.heap.ArenaAllocator.init(ctx.engine.alloc);
     defer arena.deinit();
-    var plan: Plan = .{ .coll = coll, .alloc = arena.allocator(), .sparse = sparse, .column = column, .dim = if (column != null and !sparse) column.?.kind.dense.dim else coll.config.dim };
+    const held = if (q.lookup) |l| ctx.engine.acquire(l.collection) orelse return reply.refuse(.not_found, "lookup collection not found") else null;
+    defer if (held) |h| h.release();
+    const source = if (held) |h| h.coll else coll;
+    const source_name = if (q.lookup) |l| l.vector orelse "" else name;
+    var plan: Plan = .{ .source = source, .source_name = source_name, .coll = coll, .alloc = arena.allocator(), .sparse = sparse, .column = column, .dim = if (column != null and !sparse) column.?.kind.dense.dim else coll.config.dim };
     // SAFETY: only prepared predicates read their initialized state.
     var state: predicate.PredicateState = undefined;
     const prepared = predicate.requestPredicate(ctx, coll, &filter, &state);
     const pred = if (prepared) |p| p.filter else null;
     // Dense examples are copied before scanning. Sparse postings borrow
     // mutable storage, so keep the writer lock for sparse scoring.
+    // Opposite-direction lookups must acquire the same pair in the same order.
+    if (@intFromPtr(source) < @intFromPtr(coll)) source.write_lock.lock();
     coll.write_lock.lock();
+    if (@intFromPtr(source) > @intFromPtr(coll)) source.write_lock.lock();
+    var source_locked = source != coll;
+    defer if (source_locked) source.write_lock.unlock();
     var locked = true;
     defer if (locked) coll.write_lock.unlock();
+    if (q.params.idf_corpus) |raw| {
+        if (!sparse or column != null or coll.sparse.?.modifier != .idf) return reply.refuse(.invalid_argument, "IDF corpus requires an IDF sparse index");
+        var corpus = msg.decodeFilter(raw) catch return reply.refuse(.invalid_argument, "invalid IDF corpus");
+        if (corpus.needsBinding()) coll.payload.bindIndexes(&corpus);
+        var mask = std.bit_set.Dynamic.initEmpty(plan.alloc, coll.config.capacity) catch return reply.refuse(.resource_exhausted, "IDF corpus allocation failed");
+        for (0..coll.id_space.count()) |i| {
+            const off: u32 = @intCast(i);
+            if (!coll.deleted.isSet(off) and coll.hasSparse(off) and predicate.matchesPoint(coll, &corpus, off)) mask.set(off);
+        }
+        plan.corpus = mask;
+        plan.corpus_size = mask.count();
+    }
     plan.prepare(q.query.?) catch |e| return switch (e) {
         error.Missing => .{ .refused = .{ .status = .not_found, .message = "referenced point not found", .per_query = .{ .point_not_found = plan.missing.? } } },
         error.VectorMissing => .{ .refused = .{ .status = .not_found, .message = std.fmt.bufPrint(&missing_vector, "Vector with name \"{s}\" for point not found", .{name}) catch "vector not found", .per_query = .not_found } },
         error.OutOfMemory => reply.refuse(.resource_exhausted, "example allocation failed"),
         else => reply.refuse(.invalid_argument, "invalid example or vector dimension"),
     };
+    if (source_locked) {
+        source.write_lock.unlock();
+        source_locked = false;
+    }
     // Register the scan before releasing the lock. The first dense
     // overwrite must drain readers that may still skip row versions.
     const guard = core.collection.SearchGuard.begin(coll);

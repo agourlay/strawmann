@@ -48,6 +48,7 @@ pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, 
     const held = ctx.engine.acquire(q.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
+    if (!@import("limits.zig").rate(coll, false, example_inputs.queryCost(coll, q))) return err(req, .resource_exhausted, "read rate limit exceeded");
     ctx.workspace.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
         return err(req, .internal, "workspace allocation failed");
     const want = pageWant(q.limit, q.offset) orelse
@@ -70,18 +71,24 @@ pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, 
 pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     var r = wire.Reader.init(body);
     const qg = msg.QueryPointGroups.decode(&r) catch |e| return decodeErr(req, e);
-    // Every point scores 1 there, so its groups would rank in no order a
-    // client could rely on.
-    if (isOrderQuery(qg.query)) return err(req, .unimplemented, "order_by in a groups query");
+    const lookup = if (qg.lookup) |l| ctx.engine.acquire(l.collection) orelse return notFound(req) else null;
+    defer if (lookup) |h| h.release();
+    if (lookup) |h| _ = output.resolve(h.coll, qg.lookup.?.vectors) orelse return err(req, .invalid_argument, "unknown lookup vector");
     const held = ctx.engine.acquire(qg.query.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
+    if (!@import("limits.zig").rate(coll, false, example_inputs.queryCost(coll, qg.query))) return err(req, .resource_exhausted, "read rate limit exceeded");
     const ws = &ctx.workspace;
     ws.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
         return err(req, .internal, "workspace allocation failed");
 
     // Each round asks for `groups x group_size` points, which this
     // engine's result buffers bound as they bound a page.
+    if (coll.config.strict_enabled == true and coll.config.limits.unindexed_filtering_retrieve == false) {
+        coll.payload.lockFields();
+        defer coll.payload.unlockFields();
+        if (coll.payload.field(qg.group_by) == null) return err(req, .invalid_argument, "group_by requires a payload index");
+    }
     const per_round = qg.query.limit *| qg.group_size;
     if (per_round > Workspace.max_limit)
         return err(req, .invalid_argument, "limit x group_size exceeds this server's maximum of " ++ max_limit_text);
@@ -107,7 +114,7 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
         steps[0..path.steps],
         @intCast(qg.query.limit),
         @intCast(qg.group_size),
-        if (isSampleQuery(q)) .none else .by_score,
+        if (isSampleQuery(q) or isOrderQuery(q)) .none else .by_score,
     );
     ws.group_run = &run;
     defer ws.group_run = null;
@@ -118,9 +125,10 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
             .refused => |f| return err(req, f.status, f.message),
         };
         var returned: usize = 0;
-        for (results) |c| {
+        const ordered = orderValuesOf(ctx, q, results);
+        for (results, 0..) |c, i| {
             if (!passesThreshold(coll, q, c.score)) continue;
-            run.add(c.id, c.score) catch return err(req, .internal, "group allocation failed");
+            run.addOrdered(c.id, c.score, if (ordered.len == 0) null else ordered[i]) catch return err(req, .internal, "group allocation failed");
             returned += 1;
         }
         run.roundDone(returned);
@@ -143,12 +151,12 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
     var w = wire.Writer.init(out.available());
     if (!queryBatchFits(w.buf.len, points, extra))
         return err(req, .resource_exhausted, "QueryGroups response would exceed the response buffer; lower limit or group_size, or omit payloads");
-    encodeGroups(coll, q, &run, with_payload, &w) catch
+    encodeGroups(coll, q, &run, with_payload, &w, qg.lookup, if (lookup) |h| h.coll else null) catch
         return err(req, .resource_exhausted, "group response exceeds the buffer, lower limit or omit vectors");
     return reply_mod.queryResult(req, out.commit(w.pos), qg.query.timeout);
 }
 
-fn encodeGroups(coll: *core.Collection, q: msg.QueryPoints, run: *const core.groups.Run, with_payload: bool, w: *wire.Writer) wire.Writer.Error!void {
+fn encodeGroups(coll: *core.Collection, q: msg.QueryPoints, run: *const core.groups.Run, with_payload: bool, w: *wire.Writer, lookup: ?msg.QueryPointGroups.WithLookup, source: ?*core.Collection) wire.Writer.Error!void {
     const result = try w.beginNested(1, 4);
     const vectors = output.resolve(coll, q.with_vectors).?;
     for (0..run.bestCount()) |i| {
@@ -174,8 +182,18 @@ fn encodeGroups(coll: *core.Collection, q: msg.QueryPoints, run: *const core.gro
         for (run.groupHits(i)) |h| {
             try output.scored(w, 2, coll, h.offset, .{
                 .score = reportedScore(coll, q, h.score),
+                .order_value = h.order_value,
                 .with_payload = with_payload,
             }, q.payload_selector, vectors);
+        }
+        if (lookup) |l| {
+            const external: ?core.ExternalId = switch (key) {
+                .integer => |n| if (n >= 0) .{ .num = @intCast(n) } else null,
+                .string => |s| core.ExternalId.parseUuid(s),
+            };
+            const other = source.?;
+            if (external) |ext| if (other.liveOffset(ext)) |off|
+                try output.retrieved(w, 3, other, off, l.payload, l.selector, output.resolve(other, l.vectors).?, null);
         }
         try w.endNested(group);
     }
@@ -189,6 +207,10 @@ fn encodeGroups(coll: *core.Collection, q: msg.QueryPoints, run: *const core.gro
 ///
 /// Aligned because the graph walk is inlined here: see `dot_f32.Dot.call`.
 pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) align(64) Searched {
+    if (q.lookup) |l| {
+        const other = ctx.engine.acquire(l.collection) orelse return refuse(.not_found, "lookup collection not found");
+        other.release();
+    }
     if (coll.exceedsQueryLimit(q.limit)) return refuse(.invalid_argument, "limit exceeds strict_mode_config.max_query_limit");
     if (q.score_threshold != null and q.query != null and q.query.? == .order_by)
         return refuse(.invalid_argument, "score_threshold cannot be used with order_by");
@@ -200,6 +222,7 @@ pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want
     // engine has no way to do; ignoring it would return points the client
     // asked not to see. Same rule as `hnsw_config.on_disk`: refused by
     // name rather than silently degraded.
+    if (@import("limits.zig").query(coll, q, &filter_opt)) |reason| return refuse(.invalid_argument, reason);
     if (q.params.indexed_only) return refuse(.unimplemented, "params.indexed_only");
     _ = output.resolve(coll, q.with_vectors) orelse return refuse(.invalid_argument, "unknown vector name in with_vectors");
 
@@ -218,6 +241,11 @@ pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want
         }
         return .{ .ok = ctx.workspace.results[0..n] };
     };
+    if (q.params.idf_corpus != null) {
+        const space = coll.vectorColumn(q.using orelse "") orelse return refuse(.invalid_argument, "IDF corpus requires a sparse vector");
+        if (space != .sparse or coll.sparse.?.modifier != .idf) return refuse(.invalid_argument, "IDF corpus requires an IDF sparse index");
+        if (query == .nearest) return examples.run(ctx, coll, q, filter_opt, want, null);
+    }
     const nearest = switch (query) {
         .examples => return examples.run(ctx, coll, q, filter_opt, want, null),
         .nearest => |near| if (near == .id) return examples.run(ctx, coll, q, filter_opt, want, null) else near,
@@ -311,8 +339,7 @@ threadlocal var weights_detail: [96]u8 = undefined;
 /// Each prefetch stage searched as a query of its own (`searchOne`), its
 /// ranking kept with the scores its client would see, then fused as Qdrant's
 /// `fusion_rescore`: RRF by rank, DBSF by normalised score, summed per point.
-/// One level of prefetch; the query's filter applies to every stage, as
-/// Qdrant merges it into them.
+/// Each level pushes its filter into every child before ranking candidates.
 fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) Searched {
     const query = q.query orelse return refuse(.invalid_argument, "a query is needed to merge prefetch stages");
     const fusion = switch (query) {
@@ -327,7 +354,18 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
             };
             return examples.run(ctx, coll, q, null, want, hits);
         },
-        else => return refuse(.unimplemented, "rescoring prefetched candidates with a text query"),
+        .text => |tq| {
+            const hits = switch (distinctStageHits(ctx, coll, q)) {
+                .ok => |h| h,
+                .refused => |r| return .{ .refused = r },
+            };
+            const only = CandidateSet{ .hits = hits };
+            const previous = ctx.workspace.prefetch_filter;
+            ctx.workspace.prefetch_filter = .{ .ctx = &only, .pred = CandidateSet.admits };
+            defer ctx.workspace.prefetch_filter = previous;
+            return textSearchOne(ctx, coll, q, tq, null, want);
+        },
+        .mmr => |m| return mmrSearchOne(ctx, coll, q, m, want),
     };
     const n = q.prefetch_len;
     const k: u32 = fusion.k orelse default_rrf_k;
@@ -386,7 +424,8 @@ const Stages = struct {
 /// A stage borrows the result heap until the next search. Copy it once
 /// with its reported scores and remember the boundary even for empty stages.
 fn collectStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Refusable(Stages) {
-    const buf = ctx.workspace.ensureFusion(ctx.engine.alloc) catch
+    if (q.depth >= msg.QueryPoints.max_depth) return .{ .refused = .{ .status = .invalid_argument, .message = "prefetch nesting exceeds four levels" } };
+    const buf = ctx.workspace.ensureFusion(ctx.engine.alloc, q.depth) catch
         return .{ .refused = .{ .status = .internal, .message = "workspace allocation failed" } };
     // Resolve exclusions across the whole query before any stage takes its top k.
     var excluded: example_inputs.Exclusions = .{ .coll = coll, .alloc = ctx.engine.alloc };
@@ -397,12 +436,14 @@ fn collectStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Refu
     for (queries, 0..) |*stage, i| {
         stage.* = q.prefetchStage(i) catch |e| return .{ .refused = decodeFailure(e, "malformed prefetch stage", "malformed prefetch stage") };
     }
-    excluded.collect(q, queries) catch |e| return .{ .refused = switch (e) {
+    if (q.depth == 0) excluded.collect(q, queries) catch |e| return .{ .refused = switch (e) {
         error.OutOfMemory => .{ .status = .resource_exhausted, .message = "example allocation failed" },
         else => decodeFailure(e, "invalid example", "malformed example"),
     } };
-    ctx.workspace.prefetch_filter = excluded.filter();
-    defer ctx.workspace.prefetch_filter = null;
+    if (q.depth == 0) ctx.workspace.prefetch_filter = excluded.filter();
+    defer if (q.depth == 0) {
+        ctx.workspace.prefetch_filter = null;
+    };
 
     var stages: Stages = .{ .hits = buf };
     var total: usize = 0;
@@ -412,6 +453,7 @@ fn collectStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Refu
             .refused => |r| return .{ .refused = r },
         };
         for (stage) |c| {
+            if (!passesThreshold(coll, query.*, c.score)) continue;
             buf[total] = .{ .id = c.id, .score = reportedScore(coll, query.*, c.score) };
             total += 1;
         }
@@ -424,13 +466,42 @@ fn collectStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Refu
 /// One prefetch stage of `q`, as every query over stages runs it: the root
 /// filter pushed down, the stage's limit bounded by the page.
 fn runStage(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, stage: *msg.QueryPoints) Searched {
-    if (stage.score_threshold != null) return .{ .refused = .{ .status = .unimplemented, .message = "a prefetch stage's score_threshold" } };
-    if (stage.filter_raw != null and q.filter_raw != null) return .{ .refused = .{ .status = .unimplemented, .message = "a filter on both a prefetch stage and its query" } };
-    if (stage.filter_raw == null) stage.filter_raw = q.filter_raw;
+    const original = stage.filter_raw;
+    defer stage.filter_raw = original;
+    var combined: ?[]u8 = null;
+    defer if (combined) |bytes| ctx.engine.alloc.free(bytes);
+    if (q.filter_raw) |outer| {
+        if (stage.filter_raw) |inner| {
+            // Two must/filter clauses preserve each filter's independent should conditions.
+            combined = ctx.engine.alloc.alloc(u8, outer.len + inner.len + 32) catch return refuse(.resource_exhausted, "filter allocation failed");
+            var w = wire.Writer.init(combined.?);
+            for ([_][]const u8{ outer, inner }) |raw| {
+                const clause = w.beginNested(2, 5) catch return refuse(.resource_exhausted, "combined filter too large");
+                w.writeStringField(4, raw) catch return refuse(.resource_exhausted, "combined filter too large");
+                if (raw.len == 0) w.raw("\x22\x00") catch return refuse(.resource_exhausted, "combined filter too large");
+                w.endNested(clause) catch return refuse(.resource_exhausted, "combined filter too large");
+            }
+            stage.filter_raw = w.written();
+        } else stage.filter_raw = outer;
+    }
     const stage_want = std.math.cast(usize, stage.limit *| q.prefetch_limit_scale) orelse Workspace.max_limit + 1;
     if (stage_want > Workspace.max_limit) return .{ .refused = .{ .status = .invalid_argument, .message = "prefetch limit past the page bound" } };
     return searchOne(ctx, coll, stage.*, stage_want);
 }
+
+const CandidateSet = struct {
+    hits: []const index.Candidate,
+    fn admits(ptr: *const anyopaque, id: u32) bool {
+        const self: *const CandidateSet = @ptrCast(@alignCast(ptr));
+        var lo: usize = 0;
+        var hi = self.hits.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.hits[mid].id < id) lo = mid + 1 else hi = mid;
+        }
+        return lo < self.hits.len and self.hits[lo].id == id;
+    }
+};
 
 fn sortById(c: []index.Candidate) void {
     std.mem.sort(index.Candidate, c, {}, struct {
@@ -505,7 +576,10 @@ fn formulaSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, b
         coll.payload.lockFields();
         defer coll.payload.unlockFields();
         for (f.var_names[0..f.vars.must_len], 0..) |name, i| {
-            const field = coll.payload.field(name) orelse continue;
+            const field = coll.payload.field(name) orelse {
+                if (coll.config.strict_enabled == true and coll.config.limits.unindexed_filtering_retrieve == false) return refuse(.invalid_argument, "formula expression requires an indexed field");
+                continue;
+            };
             f.var_sources[i] = core.formula.Source.fromField(field);
         }
     }
@@ -568,10 +642,10 @@ fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: ms
     const name = q.using orelse "";
     const space = coll.vectorColumn(name) orelse return reply_mod.refuse(.invalid_argument, "Wrong input: Not existing vector name");
     const column = if (space == .extra) &coll.extra[space.extra] else null;
-    if (column == null and coll.multi != null) return refuse(.unimplemented, "MMR over a multivector");
+    if (space == .dense and coll.multi != null) return refuse(.unimplemented, "MMR over a multivector");
     if (q.score_threshold != null) return refuse(.unimplemented, "score_threshold with an MMR query");
     const sparse = space.isSparse(coll);
-    if (m.nearest == .sparse or sparse) return refuse(.unimplemented, "MMR over a sparse vector");
+    if (m.nearest != .id and (m.nearest == .sparse) != sparse) return refuse(.invalid_argument, "MMR query vector type mismatch");
     const diversity: f32 = m.diversity orelse 0.5;
     if (!(diversity >= 0 and diversity <= 1)) return refuse(.invalid_argument, "MMR diversity must be in [0, 1]");
     const lambda = 1.0 - diversity;
@@ -599,8 +673,8 @@ fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: ms
     // Rerank in the same vector space used for candidate selection.
     // Extra rows can be freed on replacement. Take the lock before the
     // guard, because the first overwrite waits for unversioned readers.
-    if (column != null) coll.write_lock.lock();
-    defer if (column != null) coll.write_lock.unlock();
+    if (column != null or sparse) coll.write_lock.lock();
+    defer if (column != null or sparse) coll.write_lock.unlock();
     const guard = core.collection.SearchGuard.begin(coll);
     defer guard.end();
     if (column) |col| {
@@ -625,8 +699,13 @@ fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: ms
         for (remaining[0..n_rem]) |c| {
             const a = cands[c].id;
             const b = cands[chosen].id;
-            const sim = if (column) |col|
-                dist.similarity(col.kind.dense.metric.kernel(), col.rows[a].dense, col.rows[b].dense)
+            const sim = if (sparse)
+                core.sparse.dot(
+                    if (column) |col| col.rows[a].sparse else coll.sparse.?.vectors[a],
+                    if (column) |col| col.rows[b].sparse else coll.sparse.?.vectors[b],
+                ) orelse 0
+            else if (column) |col|
+                col.kind.dense.similarity(col.rows[a].dense, col.rows[b].dense)
             else
                 core.collection.scoreStored(coll, a, b);
             if (picked == 1 or sim > max_sim[c].score) max_sim[c].score = sim;

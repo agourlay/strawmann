@@ -6,6 +6,7 @@
 //! in the collection path does.
 
 const std = @import("std");
+const tokenizer = @import("../text/tokenizer.zig");
 const testing = std.testing;
 
 const collection = @import("collection.zig");
@@ -249,9 +250,12 @@ fn writeSnapshot(coll: *const Collection, dir: []const u8) !void {
     // 2 English stemmer, 3 filter-only: no `scoring`, set so a file from
     // before it reads as the scoring index it was, 4 `phrase_matching`). A
     // file from before text fields holds none, so it reads as it always did.
+    // Kind bits 4 and 5 indicate tenant and nested indexes. Text option
+    // bit 5 adds a tokenizer byte, min/max lengths, and length-prefixed
+    // custom stopwords. The three lengths are little-endian u32 values.
     if (coll.payload.fields.items.len > 0) {
         var total: usize = 0;
-        for (coll.payload.fields.items) |f| total += 3 + f.name.len + @intFromBool(f.index == .text);
+        for (coll.payload.fields.items) |f| total += 3 + f.name.len + if (f.index == .text) 14 + f.index.text.opts.custom.len else @as(usize, 0);
         const buf = try coll.alloc.alloc(u8, total);
         defer coll.alloc.free(buf);
         var w: usize = 0;
@@ -264,6 +268,8 @@ fn writeSnapshot(coll: *const Collection, dir: []const u8) !void {
                 },
                 else => @backingInt(f.kind()),
             };
+            if (f.nested) buf[w] |= 0x20;
+            if (f.tenant) buf[w] |= 0x10;
             std.mem.writeInt(u16, buf[w + 1 ..][0..2], @intCast(f.name.len), .little);
             @memcpy(buf[w + 3 ..][0..f.name.len], f.name);
             w += 3 + f.name.len;
@@ -273,8 +279,16 @@ fn writeSnapshot(coll: *const Collection, dir: []const u8) !void {
                     @as(u8, @intFromBool(ti.opts.english_stopwords)) << 1 |
                     @as(u8, @intFromBool(ti.opts.english_stemmer)) << 2 |
                     @as(u8, @intFromBool(!ti.opts.scoring)) << 3 |
-                    @as(u8, @intFromBool(ti.opts.phrase_matching)) << 4;
+                    @as(u8, @intFromBool(ti.opts.phrase_matching)) << 4 | 32;
                 w += 1;
+                buf[w] = @backingInt(ti.opts.kind);
+                w += 1;
+                for ([_]u32{ ti.opts.min_len, ti.opts.max_len, @intCast(ti.opts.custom.len) }) |nbytes| {
+                    std.mem.writeInt(u32, buf[w..][0..4], nbytes, .little);
+                    w += 4;
+                }
+                @memcpy(buf[w..][0..ti.opts.custom.len], ti.opts.custom);
+                w += ti.opts.custom.len;
             }
         }
         try writeSideFile(dir, "payload.schema", .init(.payload_schema, coll.payload.fields.items.len, coll.config.capacity, 0), buf);
@@ -336,7 +350,7 @@ fn refuseUnpersisted(coll: *const Collection) !void {
     const d: collection.Config = .{ .dim = c.dim, .metric = c.metric, .capacity = c.capacity };
     if (!c.has_dense or coll.optional_dense.load(.acquire) or c.dense_name.len > 0 or c.metadata.len > 0 or
         c.dense_map or coll.extra.len != 0 or c.rescoring != .auto or
-        c.strict_enabled != null or c.max_query_limit != null or
+        c.strict_enabled != null or !c.limits.empty() or c.max_query_limit != null or
         c.hnsw_payload_m != d.hnsw_payload_m or
         c.hnsw_full_scan_threshold_kb != d.hnsw_full_scan_threshold_kb or
         c.deleted_threshold != d.deleted_threshold or
@@ -595,13 +609,16 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
             var r: usize = 0;
             for (0..@intCast(sh.count)) |_| {
                 if (r + 3 > bytes) return error.ShortFile;
-                const mode: payload_mod.IntegerMode = switch (buf[r]) {
+                const nested = buf[r] & 0x20 != 0;
+                const tenant = buf[r] & 0x10 != 0;
+                const tag = buf[r] & ~@as(u8, 0x30);
+                const mode: payload_mod.IntegerMode = switch (tag) {
                     lookup_only_tag => .lookup_only,
                     range_only_tag => .range_only,
                     else => .both,
                 };
                 const kind: payload_mod.Kind = if (mode == .both)
-                    std.enums.fromInt(payload_mod.Kind, buf[r]) orelse return error.BadPayloadIndexKind
+                    std.enums.fromInt(payload_mod.Kind, tag) orelse return error.BadPayloadIndexKind
                 else
                     .integer;
                 const name_len = std.mem.readInt(u16, buf[r + 1 ..][0..2], .little);
@@ -613,16 +630,30 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
                     if (r + 1 > bytes) return error.ShortFile;
                     const flags = buf[r];
                     r += 1;
-                    if (flags & ~@as(u8, 0b11111) != 0) return error.BadPayloadIndexKind;
-                    try coll.payload.createTextIndex(alloc, field_name, .{
+                    if (flags & ~@as(u8, 0b111111) != 0) return error.BadPayloadIndexKind;
+                    var opts: tokenizer.Options = .{
                         .lowercase = flags & 1 != 0,
                         .english_stopwords = flags & 2 != 0,
                         .english_stemmer = flags & 4 != 0,
                         .scoring = flags & 8 == 0,
                         .phrase_matching = flags & 16 != 0,
-                    }, n, &coll.deleted.bits);
+                    };
+                    if (flags & 32 != 0) {
+                        if (r + 13 > bytes) return error.ShortFile;
+                        opts.kind = std.enums.fromInt(tokenizer.Kind, buf[r]) orelse return error.BadPayloadIndexKind;
+                        opts.min_len = std.mem.readInt(u32, buf[r + 1 ..][0..4], .little);
+                        opts.max_len = std.mem.readInt(u32, buf[r + 5 ..][0..4], .little);
+                        const size = std.mem.readInt(u32, buf[r + 9 ..][0..4], .little);
+                        r += 13;
+                        if (opts.min_len == 0 or opts.min_len > opts.max_len) return error.BadPayloadIndexKind;
+                        if (r + size > bytes) return error.ShortFile;
+                        if (size != 0) opts.custom = buf[r..][0..size];
+                        r += size;
+                    }
+                    opts.nested = nested;
+                    try coll.payload.createTextIndex(alloc, field_name, opts, n, &coll.deleted.bits);
                 } else {
-                    try coll.payload.createIndexWithMode(alloc, field_name, kind.scalar().?, n, mode, &coll.deleted.bits);
+                    try coll.payload.createScopedIndex(alloc, field_name, kind.scalar().?, n, mode, &coll.deleted.bits, nested, tenant);
                 }
             }
         } else |_| {}

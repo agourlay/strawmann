@@ -158,7 +158,7 @@ pub const Engine = struct {
         return .{ .coll = c };
     }
 
-    fn findLocked(self: *Engine, name: []const u8) ?*core.Collection {
+    pub fn findLocked(self: *Engine, name: []const u8) ?*core.Collection {
         for (self.collections.items) |c| {
             if (std.mem.eql(u8, c.name, name)) return c;
         }

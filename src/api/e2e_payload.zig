@@ -912,7 +912,7 @@ test "e2e: integer index flags control facets and ordered reads" {
     try testing.expectEqual(grpc.Status.ok, keyword.status);
 }
 
-test "e2e: filter constructs outside the keyword/integer match are refused by name" {
+test "e2e: geographic filters reject missing centers and geo indexes are supported" {
     var h = try Harness.start(testing.allocator);
     defer h.stop();
     var c = try Client.connect(h.port);
@@ -948,13 +948,11 @@ test "e2e: filter constructs outside the keyword/integer match are refused by na
     }
     try w.endNested(qp);
     const resp = try c.call("/qdrant.Points/QueryBatch", w.written(), &out);
-    try testing.expectEqual(grpc.Status.unimplemented, resp.status);
-    try testing.expectEqualStrings("geo conditions (§1 non-goal)", resp.message);
+    try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
 
     // A geo field index.
     const geo = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "rf", "loc", 3), &out);
-    try testing.expectEqual(grpc.Status.unimplemented, geo.status);
-    try testing.expect(std.mem.indexOf(u8, geo.message, "keyword, integer, float, datetime, text, boolean and UUID") != null);
+    try testing.expectEqual(grpc.Status.ok, geo.status);
 
     // `field_type` as Qdrant's `convert_field_type` reads it: absent is not
     // keyword, an unknown value is refused, and params must match the type.

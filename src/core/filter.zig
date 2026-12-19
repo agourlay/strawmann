@@ -29,9 +29,13 @@ const visitPath = path_mod.visitPath;
 /// `Match { oneof match_value { string keyword = 1; int64 integer = 2;
 /// bool boolean = 3; string text = 4; RepeatedStrings keywords = 5;
 /// RepeatedIntegers integers = 6; ... } }` (VERIFIED, points.proto). `text`,
-/// `phrase` and `text_any` use the text matcher. Prefix and except are refused.
+/// `phrase` and `text_any` use the text matcher.
 pub const Match = union(enum) {
     substring: []const u8,
+    geo: @import("geo.zig").Region,
+    prefix: []const u8,
+    except_keywords: []const u8,
+    except_integers: []const u8,
     keyword: []const u8,
     integer: i64,
     boolean: bool,
@@ -119,6 +123,7 @@ pub const TextMatcher = struct {
         var scratch: [2048]u8 = undefined;
         var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
         var it = text.tokenizer.TokenIterator.init(bfa.allocator(), tm.opts, tm.query);
+        it.mode = if (tm.kind == .phrase) .phrase else .query;
         defer it.deinit();
         var used: usize = 0;
         var n: usize = 0;
@@ -216,9 +221,12 @@ pub const Condition = struct {
     or_match: ?Match = null,
     integer_mode: ?value_mod.IntegerMode = null,
 
+    indexed: bool = false,
+    tenant: bool = false,
+    per_element: bool = false,
     pub fn needsBinding(self: Condition) bool {
         return switch (self.match) {
-            .text, .integer, .integers, .range => true,
+            .text, .integer, .integers, .range, .is_empty, .all_empty => true,
             else => self.or_match != null and self.or_match.? == .range,
         };
     }
@@ -234,13 +242,35 @@ pub const max_conditions = 16;
 ///
 /// Semantics are Qdrant's: every `must` holds, no `must_not` holds, and when
 /// `should` is non-empty at least one of them holds.
+pub const Slice = struct {
+    total: u32,
+    index: u32,
+
+    pub fn contains(self: Slice, id: ids.ExternalId) bool {
+        // Qdrant's stable external ID encoding is independent of host byte order.
+        var buf: [16]u8 = undefined;
+        const len: usize = switch (id) {
+            .num => |n| blk: {
+                std.mem.writeInt(u64, buf[0..8], n, .little);
+                break :blk 8;
+            },
+            .uuid => |u| blk: {
+                std.mem.writeInt(u128, &buf, u, .big);
+                break :blk 16;
+            },
+        };
+        const sip = std.crypto.auth.siphash.SipHash64(2, 4);
+        return sip.toInt(buf[0..len], &@splat(0)) % self.total == self.index;
+    }
+};
+
 pub const Filter = struct {
     /// Preorder for compound filters. end points just past a node's subtree.
     /// Simple field-only filters keep the posting-list fast path.
     pub const Node = struct {
         clause: Clause,
         end: u8,
-        test_value: union(enum) { group, minimum: u64, field: u8, nested: u8, ids: []const u8, vector: []const u8 },
+        test_value: union(enum) { group, minimum: u64, field: u8, nested: u8, ids: []const u8, slice: Slice, vector: []const u8 },
     };
     pub const Point = struct {
         id: ids.ExternalId,
@@ -272,6 +302,7 @@ pub const Filter = struct {
             const matched = switch (node.test_value) {
                 .group => self.group(i, node.end, object, point, null),
                 .minimum => |min| self.group(i, node.end, object, point, min),
+                .slice => |part| !object.nested and part.contains(point.id),
                 .ids => |raw| !object.nested and (containsId(raw, point.id) catch false),
                 .vector => |name| !object.nested and hasVector(point, name),
                 .field => |slot| conditionOn(object, self.must[slot], self.restOf(self.must[slot])),
@@ -407,6 +438,20 @@ const Object = struct {
     }
 };
 fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
+    if (c.per_element and !object.nested and rest.len >= 2 and rest[0] == .wildcard and rest[1] == .key) {
+        const Element = struct {
+            condition: Condition,
+            steps: []const PathStep,
+            pub fn visit(self: *@This(), raw: []const u8) bool {
+                const d = decode(raw) catch return false;
+                return d == .@"struct" and conditionOn(.{ .bytes = d.@"struct", .nested = true }, self.condition, self.steps);
+            }
+        };
+        var v = Element{ .condition = c, .steps = rest[2..] };
+        v.condition.key = rest[1].key;
+        v.condition.per_element = false;
+        return object.visit(c.key, rest[0..1], &v);
+    }
     if (c.match == .all_empty) {
         // Every value empty: no value is not.
         var v = ConditionVisitor{ .match = .{ .is_empty = false } };
@@ -536,8 +581,19 @@ fn valueMatchesAt(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) boo
     var it = Scalars.init(value) catch return false;
     while (it.next() catch return false) |item| {
         const d: value_mod.Decoded = if (indexed) .{ .integer = value_mod.indexedInteger(item) orelse continue } else item;
+        // Except is existential over non-null elements, including unlike types.
+        switch (m) {
+            .except_keywords => |list| if (d != .null and (d != .string or !repeatedStringsContain(list, d.string))) return true,
+            .except_integers => |list| if (d != .null and (d != .integer or !repeatedIntegersContain(list, d.integer))) return true,
+            else => {},
+        }
         switch (d) {
+            .@"struct" => |raw| if (m == .geo) {
+                const point = @import("geo.zig").Point.fromPayload(raw) orelse continue;
+                if (m.geo.contains(point)) return true;
+            },
             .string => |s| switch (m) {
+                .prefix => |part| if (std.mem.startsWith(u8, s, part)) return true,
                 .substring => |part| if (std.mem.indexOf(u8, s, part) != null) return true,
                 .keyword => |k| if (std.mem.eql(u8, s, k)) return true,
                 .keywords => |list| if (repeatedStringsContain(list, s)) return true,

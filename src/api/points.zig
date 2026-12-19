@@ -2,6 +2,7 @@
 //! (with the text index options), and the point id conversions every RPC
 //! shares. Split out of `handlers.zig`.
 
+const limits = @import("limits.zig");
 const predicate = @import("predicate.zig");
 const columns = @import("../core/columns.zig");
 const selector = @import("vector_selector.zig");
@@ -37,8 +38,11 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
 
     const held = ctx.engine.acquire(up.collection_name) orelse return notFound(req);
     defer held.release();
-    const coll = held.coll;
+    return writePoints(ctx, req, held.coll, out, up, vectors_only, false);
+}
 
+pub fn writePoints(ctx: *Context, req: *const server.Request, coll: *core.Collection, out: *server.ResponseBuf, up: msg.UpsertPoints, vectors_only: bool, preflight: bool) server.Completion {
+    if (coll.config.strict_enabled == true and limits.exceeds(coll.config.limits.upsert_max_batchsize, up.point_count)) return err(req, .invalid_argument, "upsert_max_batchsize exceeded");
     if (up.point_count == 0) return err(req, .invalid_argument, "Empty update request");
     var one: [1]core.Collection.PreparedPoint = undefined;
     const points = if (up.point_count == 1) &one else ctx.engine.alloc.alloc(core.Collection.PreparedPoint, up.point_count) catch
@@ -49,6 +53,11 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
         var batch = coll.beginWrite(points);
         defer batch.end();
         var condition = if (up.update_filter) |raw| msg.decodeFilter(raw) catch |e| return decodeErr(req, e) else null;
+        // An update condition only checks the submitted IDs. Qdrant exempts
+        // these from restrictions on collection-wide filter selectors.
+        if (limits.check(coll, up.options.timeout, &null, true)) |reason| return err(req, .invalid_argument, reason);
+        if (limits.storage(coll, .upsert)) |reason| return err(req, .invalid_argument, reason);
+        if (!preflight and !up.options.batch and !limits.rate(coll, true, up.point_count)) return err(req, .resource_exhausted, "write rate limit exceeded");
         if (condition) |*f| if (f.needsBinding()) coll.payload.bindIndexes(f);
         var it = up.pointIterator();
         it.vectors_only = vectors_only;
@@ -59,9 +68,14 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
             var input: vector_input.Input = .{};
             if (input.parse(req, coll, pt)) |failure| return failure;
             if (vectors_only and input.changed.empty()) return err(req, .invalid_argument, "must specify vectors to update for point");
+            if (preflight) {
+                if (input.stage(ctx, req, &batch, pt, external, .validate_only)) |failure| return failure;
+                continue;
+            }
             const action = writeAction(coll, external, up.mode, if (condition) |*f| f else null, if (vectors_only) input.changed else null) orelse return err(req, .not_found, "point not found");
             if (input.stage(ctx, req, &batch, pt, external, action)) |failure| return failure;
         }
+        if (preflight) return ok(req, "");
         batch.commit() catch |e| return vector_input.writeFailure(req, e);
         break :operation coll.operation_id;
     };
@@ -88,7 +102,7 @@ fn writeAction(coll: *core.Collection, id: core.ExternalId, mode: msg.UpsertPoin
 }
 
 /// Expiration changes the acknowledgement, never rolls back a published operation.
-fn writeOperationResponse(req: *const server.Request, out: *server.ResponseBuf, op: u64, options: msg.WriteOptions) server.Completion {
+pub fn writeOperationResponse(req: *const server.Request, out: *server.ResponseBuf, op: u64, options: msg.WriteOptions) server.Completion {
     const status: msg.UpdateStatus = if (!options.wait) .acknowledged else if (reply_mod.expired(req, options.timeout)) .wait_timeout else .completed;
     var w = wire.Writer.init(out.available());
     const resp = msg.PointsOperationResponse{
@@ -121,7 +135,7 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
     const coll = held.coll;
 
     var steps: [core.payload.max_path_steps]core.payload.PathStep = undefined;
-    _ = core.payload.parsePath(cf.field_name, &steps) catch |e| {
+    const path = core.payload.parsePath(cf.field_name, &steps) catch |e| {
         const f = pathFailure(e, cf.field_name, "a field index path of more than 32 steps");
         return err(req, f.status, f.message);
     };
@@ -141,19 +155,32 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
         return err(req, .invalid_argument, "field_type and field_index_params do not match");
     const kind = core.payload.Kind.fromFieldType(field_type) orelse
         return err(req, .unimplemented, "field index types other than keyword, integer, float, datetime, text, boolean and UUID");
+    if (cf.nested) |array| {
+        const name = if (std.mem.endsWith(u8, array, "[]")) array[0 .. array.len - 2] else array;
+        if (!std.mem.eql(u8, path.first, name) or path.steps < 2 or steps[0] != .wildcard or steps[1] != .key) return err(req, .invalid_argument, "field must be inside the specified array");
+        for (steps[1..path.steps]) |step| if (step != .key) return err(req, .invalid_argument, "nested index supports one array level");
+    }
+    coll.write_lock.lock();
+    defer coll.write_lock.unlock();
+    if (coll.config.strict_enabled == true) {
+        if (coll.config.limits.max_payload_index_count) |max| if (coll.payload.fields.items.len >= max and coll.payload.field(cf.field_name) == null) return err(req, .resource_exhausted, "max_payload_index_count reached");
+    }
     const built = if (kind == .text) blk: {
         const opts = switch (textIndexOptions(cf.text_params)) {
             .ok => |o| o,
             .refused => |f| return err(req, f.status, f.message),
         };
-        break :blk coll.createPayloadTextIndex(cf.field_name, opts);
-    } else coll.createPayloadIndexWithMode(cf.field_name, kind.scalar().?, cf.integer_mode);
+        break :blk coll.payload.createTextIndex(coll.alloc, cf.field_name, opts, coll.id_space.count(), &coll.deleted.bits);
+    } else blk: {
+        break :blk coll.payload.createScopedIndex(coll.alloc, cf.field_name, kind.scalar().?, coll.id_space.count(), cf.integer_mode, &coll.deleted.bits, cf.nested != null, cf.tenant);
+    };
     built catch |e| return switch (e) {
-        core.collection.Error.OutOfMemory => err(req, .resource_exhausted, "out of memory building the payload index"),
+        error.OutOfMemory => err(req, .resource_exhausted, "out of memory building the payload index"),
         else => err(req, .internal, "payload index build failed"),
     };
 
-    return writeOperationResponse(req, out, coll.nextOperationId(), cf.options);
+    coll.operation_id += 1;
+    return writeOperationResponse(req, out, coll.operation_id, cf.options);
 }
 
 /// `textIndexOptions`'s answer: the options to build, or the refusal.
@@ -175,14 +202,13 @@ fn unsupportedText(why: []const u8) TextIndexParse {
 fn textIndexOptions(params: ?msg.TextIndexParams) TextIndexParse {
     const p = params orelse return .{ .ok = .{ .scoring = false } };
     switch (p.tokenizer) {
-        .word => {},
+        .word, .code, .prefix, .whitespace => {},
         .unknown => return .{ .refused = .{ .status = .invalid_argument, .message = "unknown tokenizer type" } },
-        else => return unsupportedText("text index tokenizers other than `word`"),
+        else => return unsupportedText("unsupported tokenizer"),
     }
     if (p.scoring) |s| if (s != .bm25) return unsupportedText("text index scoring other than BM25");
-    if (p.token_len_bounds) return unsupportedText("text index `min_token_len` and `max_token_len`");
+    if (p.max_len == 0 or p.min_len > p.max_len) return .{ .refused = .{ .status = .invalid_argument, .message = "invalid token length bounds" } };
     if (p.ascii_folding orelse false) return unsupportedText("text index `ascii_folding`");
-    if (p.custom_stopwords) return unsupportedText("custom text index stopwords");
     var english_stopwords = false;
     for (p.stopwordLanguages()) |lang| {
         if (!std.mem.eql(u8, lang, "english")) return unsupportedText("text index stopwords other than `english`");
@@ -194,7 +220,17 @@ fn textIndexOptions(params: ?msg.TextIndexParams) TextIndexParse {
         english_stemmer = true;
     }
     return .{ .ok = .{
+        .kind = switch (p.tokenizer) {
+            .prefix => .prefix,
+            .code => .code,
+            .whitespace => .whitespace,
+            else => .word,
+        },
+        .min_len = @max(1, p.min_len),
+        .max_len = p.max_len,
+        .custom = p.custom_stopwords,
         .lowercase = p.lowercase orelse true,
+        .nested = p.nested != null,
         .english_stopwords = english_stopwords,
         .english_stemmer = english_stemmer,
         .scoring = p.scoring != null,
@@ -203,9 +239,17 @@ fn textIndexOptions(params: ?msg.TextIndexParams) TextIndexParse {
 }
 
 const Patch = @import("../core/payload_merge.zig").Patch;
-const Mutation = union(enum) { delete, merge: Patch, remove_vectors: columns.Mask };
+pub const Mutation = union(enum) { delete, merge: Patch, remove_vectors: columns.Mask };
+
+// Caller holds the collection writer lock. Clear and delete must remain
+// available to recover from a collection over its storage budget.
+fn payloadLimit(req: *const server.Request, coll: *core.Collection, patch: Patch) ?server.Completion {
+    if (patch.entries.len != 0) if (limits.storage(coll, .payload)) |reason| return err(req, .invalid_argument, reason);
+    return null;
+}
 
 fn applyPatch(req: *const server.Request, coll: *core.Collection, offsets: []const u32, patch: Patch) ?server.Completion {
+    if (payloadLimit(req, coll, patch)) |failure| return failure;
     coll.payload.mergeBatch(coll.alloc, offsets, patch) catch |e| return switch (e) {
         error.PayloadTooLarge, error.InvalidPayload => err(req, .invalid_argument, "payload rejected: malformed or over 16 MiB"),
         else => err(req, .resource_exhausted, "payload update failed"),
@@ -258,39 +302,72 @@ pub fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8,
     const dp = msg.DeletePoints.decodeWrite(&r, vectors_only) catch |e| return decodeErr(req, e);
     const held = ctx.engine.acquire(dp.collection_name) orelse return notFound(req);
     defer held.release();
-    const coll = held.coll;
+    return applyDelete(req, out, held.coll, dp, vectors_only, false);
+}
 
+pub fn applyDelete(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, dp: msg.DeletePoints, vectors_only: bool, preflight: bool) server.Completion {
     const mutation: Mutation = if (vectors_only) blk: {
         const names = dp.vectors_raw orelse return err(req, .invalid_argument, "missing vector names");
         const selected = selector.resolve(coll, .{ .include = names }) orelse return err(req, .invalid_argument, "unknown vector name");
         if (selected.mask.empty()) return err(req, .invalid_argument, "empty vector names");
         break :blk .{ .remove_vectors = selected.mask };
     } else .delete;
-    return mutateSelected(req, out, coll, dp.selector, mutation, dp.options);
+    return mutateSelected(req, out, coll, dp.selector, mutation, dp.options, preflight);
 }
 
-/// §2 phase 2: `/qdrant.Points/SetPayload`, `--set-payload`. Merges the
-/// given keys over each selected point's payload; other keys survive
-/// (Qdrant's `set_payload`, as opposed to `overwrite_payload`).
-pub fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
+pub const PayloadAction = enum { merge, replace, remove, clear };
+
+pub fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, action: PayloadAction) server.Completion {
     var r = wire.Reader.init(body);
-    const sp = msg.SetPayloadPoints.decode(&r) catch |e| return decodeErr(req, e);
+    const sp = if (action == .clear) blk: {
+        const dp = msg.DeletePoints.decode(&r) catch |e| return decodeErr(req, e);
+        break :blk msg.SetPayloadPoints{ .collection_name = dp.collection_name, .selector = dp.selector, .options = dp.options };
+    } else msg.SetPayloadPoints.decodeWrite(&r, action == .remove) catch |e| return decodeErr(req, e);
     const held = ctx.engine.acquire(sp.collection_name) orelse return notFound(req);
     defer held.release();
-    const coll = held.coll;
+    return applyPayload(req, out, held.coll, sp, action, 3, false);
+}
 
+pub fn applyPayload(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, sp: msg.SetPayloadPoints, action: PayloadAction, field: u32, preflight: bool) server.Completion {
     var path: [core.payload.max_path_steps + 1]core.payload.PathStep = undefined;
-    var patch: Patch = .{ .entries = sp.payload_raw orelse &.{}, .field = msg.SetPayloadPoints.payload_field };
+    const raw = sp.payload_raw orelse &.{};
+    var patch: Patch = switch (action) {
+        .merge => .{ .entries = raw, .field = field },
+        .replace, .clear => .{ .entries = raw, .field = field, .mode = .replace },
+        .remove => .{ .keys = raw, .field = field, .mode = .remove },
+    };
+    if (action == .remove) {
+        var it = msg.RepeatedField.init(raw, field);
+        while (it.nextNested() catch |e| return decodeErr(req, e)) |key| {
+            _ = core.payload.parsePath(key.buf, path[1..]) catch return err(req, .invalid_argument, "invalid payload key");
+        }
+    }
     if (sp.key) |key| {
         const parsed = core.payload.parsePath(key, path[1..]) catch return err(req, .invalid_argument, "invalid payload key");
         path[0] = .{ .key = parsed.first };
         patch.steps = path[0 .. parsed.steps + 1];
     }
-    return mutateSelected(req, out, coll, sp.selector, .{ .merge = patch }, sp.options);
+    return mutateSelected(req, out, coll, sp.selector, .{ .merge = patch }, sp.options, preflight);
 }
 
-fn mutateSelected(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, selection: ?msg.PointsSelector, mutation: Mutation, options: msg.WriteOptions) server.Completion {
+fn mutateSelected(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, selection: ?msg.PointsSelector, mutation: Mutation, options: msg.WriteOptions, preflight: bool) server.Completion {
     const selected = selection orelse return err(req, .invalid_argument, "points selector is required");
+    if (coll.config.strict_enabled == true) {
+        const filter: ?core.payload.Filter = if (selected == .filter) msg.decodeFilter(selected.filter) catch |e| return decodeErr(req, e) else null;
+        if (limits.check(coll, options.timeout, &filter, true)) |reason| return err(req, .invalid_argument, reason);
+        if (!preflight and !options.batch and !limits.rate(coll, true, limits.writeCost(coll, selection))) return err(req, .resource_exhausted, "write rate limit exceeded");
+    }
+    if (preflight) {
+        if (mutation == .merge and coll.config.strict_enabled == true and coll.config.limits.max_collection_payload_size_bytes != null) {
+            coll.write_lock.lock();
+            defer coll.write_lock.unlock();
+            if (payloadLimit(req, coll, mutation.merge)) |failure| return failure;
+        }
+        if (selected == .filter) {
+            _ = msg.decodeFilter(selected.filter) catch |e| return decodeErr(req, e);
+        } else if (validateIds(req, selected.idIterator())) |failure| return failure;
+        return ok(req, "");
+    }
     if (selected == .filter) return mutateFiltered(req, out, coll, selected.filter, mutation, options);
     var it = selected.idIterator();
     if (validateIds(req, it)) |failure| return failure;
@@ -407,7 +484,7 @@ test "textIndexOptions builds the word/BM25 index and names each refusal with it
     const Case = struct { p: ?msg.TextIndexParams, status: Status, why: []const u8 };
     for ([_]Case{
         .{ .p = .{ .tokenizer = .unknown, .scoring = .bm25 }, .status = .invalid_argument, .why = "unknown tokenizer type" },
-        .{ .p = .{ .tokenizer = .whitespace, .scoring = .bm25 }, .status = .unimplemented, .why = "text index tokenizers other than `word`" },
+        .{ .p = .{ .tokenizer = .multilingual, .scoring = .bm25 }, .status = .unimplemented, .why = "unsupported tokenizer" },
         .{ .p = .{ .tokenizer = .word, .scoring = @fromBackingInt(@intCast(1)) }, .status = .unimplemented, .why = "text index scoring other than BM25" },
     }) |c| {
         const f = textIndexOptions(c.p).refused;

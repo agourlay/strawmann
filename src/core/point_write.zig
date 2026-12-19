@@ -100,6 +100,7 @@ pub fn Batch(comptime Collection: type, comptime Error: type) type {
             const preprocessing = if (vector == .absent) norm.Preprocessed.not_applicable else norm.preprocessInPlace(c.config.datatype, c.config.metric, vec);
             var i: usize = dim;
             while (i < flat.len) : (i += dim) _ = norm.preprocessInPlace(c.config.datatype, c.config.metric, flat[i .. i + dim]);
+            if (c.multi != null) @import("multivector.zig").convert(c.config.datatype, flat);
             const slot: ?u64 = if (c.multi) |*m| (if (vector == .absent) 0 else m.prepare(flat) catch |e| return multiError(e)) else null;
             // New rows are outside the published count. Only an overwrite
             // needs to retain its input across reuse of the decoder scratch.

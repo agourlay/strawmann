@@ -124,7 +124,7 @@ test "e2e: BM25 over a text index, Qdrant's text query with its scores and refus
     var rb3: [1 << 12]u8 = undefined;
     var rb4: [1 << 12]u8 = undefined;
     for ([_]Refusal{
-        .{ .status = .unimplemented, .says = "other than `word`", .req = try buildCreateTextIndex(&req_buf, "bm25", "body", .{ .tokenizer = 2 }) },
+        .{ .status = .unimplemented, .says = "unsupported tokenizer", .req = try buildCreateTextIndex(&req_buf, "bm25", "body", .{ .tokenizer = 4 }) },
         .{ .status = .invalid_argument, .says = "unknown tokenizer", .req = try buildCreateTextIndex(&rb3, "bm25", "body", .{ .tokenizer = 0 }) },
         .{ .status = .unimplemented, .says = "stopwords other than", .req = try buildCreateTextIndex(&rb4, "bm25", "body", .{ .stopwords = "german" }) },
     }) |r| {

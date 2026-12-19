@@ -707,52 +707,6 @@ test "e2e: UUID ids round-trip through upsert, query and scroll in canonical for
     }
 }
 
-test "e2e: every deferred RPC answers UNIMPLEMENTED, names itself, and cites §2" {
-    // `Rpc.disposition` groups the routed methods into `implemented`,
-    // `deferred`, `legacy_alias` and `unlisted`, and the comment above the
-    // dispatch says why the enum is closed: adding a member should be a
-    // compile error "rather than a working endpoint that answers UNIMPLEMENTED
-    // forever". Nothing checked the other half of that — that everything in
-    // `deferred` still *does* answer UNIMPLEMENTED, with the message §12 asks
-    // for. `Points/Delete` had a test and the other five did not, so five
-    // shipped refusals were unexercised.
-    //
-    // `CreateFieldIndex` and `SetPayload` were on this list until 2026-09-03,
-    // and the first had a bill attached: bfb panics on the refusal rather
-    // than degrading, which is why every run passed `--skip-field-indices`
-    // and why Qdrant's W12 measured the cost of *this* engine's missing
-    // feature (findings 43). Both answer now (`payload.zig`), so they are
-    // exercised by the payload tests instead.
-    var h = try Harness.start(testing.allocator);
-    defer h.stop();
-
-    var c = try Client.connect(h.port);
-    defer c.close();
-
-    var out: [4096]u8 = undefined;
-
-    const deferred = [_][]const u8{
-        "/qdrant.Collections/List",
-        "/qdrant.Collections/Update",
-    };
-
-    for (deferred) |path| {
-        const resp = try c.call(path, &.{}, &out);
-        try testing.expectEqual(grpc.Status.unimplemented, resp.status);
-        // §12: "with a message naming the RPC" — and naming *which* one, since
-        // a client reaching several of these cannot tell them apart otherwise.
-        try testing.expect(std.mem.indexOf(u8, resp.message, path[1..]) != null);
-        // Deferred to a later phase, not a §1 non-goal. Sending a client to
-        // "non-goals" for a scheduled RPC is a wrong answer that reads like a
-        // right one.
-        try testing.expect(std.mem.indexOf(u8, resp.message, "§2") != null);
-        try testing.expect(std.mem.indexOf(u8, resp.message, "§1") == null);
-        // Trailers-only: a refusal carries no DATA frame.
-        try testing.expectEqual(@as(usize, 0), resp.data_frames);
-        try testing.expectEqual(@as(usize, 1), resp.headers_frames);
-    }
-}
-
 test "e2e: a gathered exact batch answers what the same queries answer one at a time" {
     // `runGatheredExact` reads the arena once and scores every query in the
     // batch against each row, instead of one pass per query. The property it

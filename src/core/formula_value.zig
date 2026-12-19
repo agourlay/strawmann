@@ -18,7 +18,7 @@ pub const Source = enum {
 
     pub fn fromField(field: *const Field) Source {
         return switch (field.index) {
-            .text => .payload,
+            .geo, .text => .payload,
             .integer => |*ii| if (ii.mode == .range_only) .integer_range else .integer_map,
             inline else => |_, kind| @field(Source, @tagName(kind)),
         };

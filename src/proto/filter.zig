@@ -258,7 +258,7 @@ fn compound(bytes: []const u8) DecodeError!bool {
                 while (!cond.atEnd()) {
                     const kind = try cond.tag();
                     switch (kind.field) {
-                        3, 4, 6, 7 => return true,
+                        3, 4, 6, 7, 8 => return true,
                         else => try cond.skip(kind.wire_type),
                     }
                 }
@@ -345,6 +345,20 @@ fn group(r: *Reader, out: *cfilter.Filter, minimum: ?u8, depth: usize) DecodeErr
                         try group(&child, out, null, depth + 1);
                     }
                 },
+                8 => {
+                    var part = try cond.nested();
+                    var slice = cfilter.Slice{ .total = 0, .index = 0 };
+                    while (!part.atEnd()) {
+                        const field = try part.tag();
+                        switch (field.field) {
+                            1 => slice.total = std.math.cast(u32, try part.varint()) orelse return invalidArgument("invalid slice total"),
+                            2 => slice.index = std.math.cast(u32, try part.varint()) orelse return invalidArgument("invalid slice index"),
+                            else => try part.skip(field.wire_type),
+                        }
+                    }
+                    if (slice.index >= slice.total) return invalidArgument("slice index must be less than total");
+                    node.test_value = .{ .slice = slice };
+                },
                 1, 2, 5 => {
                     node.test_value = .{ .field = @intCast(out.must_len) };
                     try fieldCondition(&cond, k.field, out, .must);
@@ -394,7 +408,7 @@ fn decodeCondition(r: *Reader, out: *cfilter.Filter, clause: cfilter.Filter.Clau
             },
             6 => return unimplemented("nested (array element) conditions"),
             7 => return unimplemented("has_vector conditions"),
-            8 => return unimplemented("slice conditions"),
+            8 => unreachable, // handled by group
             else => try r.skip(t.wire_type),
         }
     }
@@ -433,7 +447,7 @@ fn decodeFieldCondition(r: *Reader) DecodeError!cfilter.Condition {
                 var rg = try r.nested();
                 range = try decodeRange(&rg);
             },
-            4, 5, 7 => return unimplemented("geo conditions (§1 non-goal)"),
+            4, 5, 7 => match = .{ .geo = @import("../core/geo.zig").Region.decode(t.field, try r.bytes()) catch return invalidArgument("invalid geographic condition") },
             6 => {
                 var vc = try r.nested();
                 values_count = try decodeValuesCount(&vc);
@@ -595,6 +609,11 @@ fn decodeMatch(r: *Reader) DecodeError!cfilter.Match {
     var out: ?cfilter.Match = null;
     while (!r.atEnd()) {
         const t = try r.tag();
+        switch (t.field) {
+            2, 3 => if (t.wire_type != .varint) return error.InvalidWireType,
+            1, 4...12 => if (t.wire_type != .length_delimited) return error.InvalidWireType,
+            else => {},
+        }
         out = switch (t.field) {
             1 => .{ .keyword = try r.bytes() },
             2 => .{ .integer = @bitCast(try r.varint()) },
@@ -602,10 +621,21 @@ fn decodeMatch(r: *Reader) DecodeError!cfilter.Match {
             4 => .{ .text = try decodeTextMatch(try r.bytes(), .all) },
             9 => .{ .text = try decodeTextMatch(try r.bytes(), .phrase) },
             10 => .{ .text = try decodeTextMatch(try r.bytes(), .any) },
-            5 => .{ .keywords = try r.bytes() },
-            6 => .{ .integers = try r.bytes() },
-            7, 8 => return unimplemented("except_* matches"),
-            11 => return unimplemented("prefix match"),
+            // Validate every member before borrowing the list. In particular,
+            // an error during an except match must never widen a write filter.
+            5, 8 => blk: {
+                const raw = try r.bytes();
+                var list = value_mod.RepeatedStrings.init(raw);
+                while (try list.next()) |s| if (!std.unicode.utf8ValidateSlice(s)) return invalidArgument("invalid UTF-8 in match list");
+                break :blk if (t.field == 5) .{ .keywords = raw } else .{ .except_keywords = raw };
+            },
+            6, 7 => blk: {
+                const raw = try r.bytes();
+                var list = value_mod.RepeatedIntegers.init(raw);
+                while (try list.next()) |_| {}
+                break :blk if (t.field == 6) .{ .integers = raw } else .{ .except_integers = raw };
+            },
+            11 => .{ .prefix = try r.bytes() },
             12 => .{ .substring = try r.bytes() },
             else => {
                 try r.skip(t.wire_type);

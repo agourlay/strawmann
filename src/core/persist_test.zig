@@ -394,14 +394,14 @@ test "a text index keeps exact BM25 statistics through delete and the round-trip
 test "a filter-only text index reloads filter-only, ranking nothing" {
     var c = try makeCollection(4, .dot, 64);
     defer c.deinit();
-    const opts = text.tokenizer.Options{ .lowercase = false, .scoring = false, .phrase_matching = true };
+    const opts = text.tokenizer.Options{ .kind = .code, .min_len = 2, .max_len = 8, .custom = "\x12\x04word", .lowercase = false, .scoring = false, .phrase_matching = true };
     try c.createPayloadTextIndex("body", opts);
     var dir_buf: [128]u8 = undefined;
     const dir = storage.testPath(&dir_buf, "text-filter-index");
     try save(&c, dir);
     var reloaded = try load(testing.allocator, "test", dir, .pinned);
     defer reloaded.deinit();
-    try testing.expectEqual(opts, reloaded.payload.field("body").?.index.text.opts);
+    try testing.expect(opts.eql(reloaded.payload.field("body").?.index.text.opts));
     var scratch = text.index.SearchScratch.init(testing.allocator);
     defer scratch.deinit();
     var storage_a: [4]heap.Candidate = undefined;

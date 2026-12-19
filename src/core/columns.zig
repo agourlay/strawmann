@@ -5,9 +5,27 @@ const dist = @import("../dist/dist.zig");
 pub const SparsePair = struct { dim: u32, value: f32 };
 const Allocator = std.mem.Allocator;
 
+pub const Dense = struct {
+    dim: usize,
+    metric: dist.Metric,
+    datatype: dist.Datatype = .float32,
+
+    pub fn prepare(self: Dense, row: []f32) void {
+        _ = dist.norm.preprocessInPlace(self.datatype, self.metric, row);
+        @import("multivector.zig").convert(self.datatype, row);
+    }
+
+    pub fn similarity(self: Dense, a: []const f32, b: []const f32) f32 {
+        const s = dist.similarity(self.metric.kernel(), a, b);
+        if (self.datatype == .uint8 and self.metric == .cosine and s != 0)
+            return s / @sqrt(dist.similarity(.dot, a, a) * dist.similarity(.dot, b, b));
+        return s;
+    }
+};
+
 pub const Spec = struct {
     name: []const u8,
-    kind: union(enum) { dense: struct { dim: usize, metric: dist.Metric }, sparse },
+    kind: union(enum) { dense: Dense, sparse },
 };
 
 pub const Mask = struct {

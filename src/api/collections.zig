@@ -136,7 +136,7 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         return err(req, .failed_precondition, "cached or cold quantized codes (quantization_config memory) need a file to map; start the server with --data-dir <path>");
     }
 
-    if (validateIndex(req, p, metric, datatype, qspec, placement)) |failure| return failure;
+    if (validateIndex(req, p, qspec, placement)) |failure| return failure;
     // Metadata uses the same map<string, Value> encoding as a point's
     // payload. Keep only the entries, even if other fields separate them.
     var metadata: std.ArrayList(u8) = .empty;
@@ -181,10 +181,12 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         .hnsw_payload_m = if (p.hnsw_payload_m) |m| @intCast(m) else null,
         .metadata = metadata.items,
         .rescoring = cc.rescoring,
+        .limits = cc.limits,
         .strict_enabled = cc.strict_enabled,
         .max_query_limit = cc.max_query_limit,
         .dense_name = cc.dense_name,
         .dense_map = cc.dense_map,
+        .sparse_datatype = cc.sparse_datatype,
         .sparse_name = cc.sparse_name,
         .sparse_modifier = if (cc.sparse_idf) .idf else .none,
         .multivector = p.multivector_comparator != null,
@@ -246,19 +248,10 @@ fn resolvePlacement(ctx: *Context, req: *const server.Request, name: []const u8,
     return null;
 }
 
-fn validateIndex(req: *const server.Request, p: msg.VectorParams, metric: dist.Metric, datatype: dist.Datatype, qspec: msg.QuantSpec, placement: storage.Placement) ?server.Completion {
-    // Qdrant's `multivector_config`, comparator MaxSim (0, its only value),
-    // on what `core/multivector.zig` implements: fp32 sub-vectors, in RAM,
-    // under cosine or dot. `Cached` is accepted: the arena row is mapped as
-    // asked and the sub-vectors are anonymous memory, resident from the
-    // write as a prefaulted mapping is, so a warm collection reads the same.
-    // `Cold` is refused: nothing here faults a sub-vector in from a file. Qdrant's MaxSim on Euclid and Manhattan skips the
-    // metric's postprocessing (`score_max_similarity`), a score this engine
-    // does not reproduce, so those are refused rather than approximated.
+pub fn validateIndex(req: *const server.Request, p: msg.VectorParams, qspec: msg.QuantSpec, placement: storage.Placement) ?server.Completion {
+    // MaxSim stores datatype-rounded sub-vectors in a resident arena.
     if (p.multivector_comparator) |c| {
         if (c != 0) return err(req, .invalid_argument, "unknown multivector comparator; expected MaxSim");
-        if (metric == .euclid or metric == .manhattan) return err(req, .unimplemented, "multivectors with Euclid or Manhattan distance");
-        if (datatype != .float32) return err(req, .unimplemented, "multivectors stored as float16 or uint8");
         if (qspec.mode != .none) return err(req, .unimplemented, "quantization of multivectors");
         if (placement == .cold) return err(req, .unimplemented, "multivector placement cold: the sub-vectors are always in RAM");
     }
@@ -308,7 +301,7 @@ fn publishCollection(ctx: *Context, req: *const server.Request, out: *server.Res
 }
 
 /// `CollectionOperationResponse { bool result = 1; double time = 2; }`
-fn writeBoolResult(req: *const server.Request, out: *server.ResponseBuf, value: bool) server.Completion {
+pub fn writeBoolResult(req: *const server.Request, out: *server.ResponseBuf, value: bool) server.Completion {
     var w = wire.Writer.init(out.available());
     w.writeBoolField(1, value) catch return err(req, .internal, "response buffer overflow");
     return ok(req, out.commit(w.pos));
@@ -316,7 +309,7 @@ fn writeBoolResult(req: *const server.Request, out: *server.ResponseBuf, value: 
 
 /// Field 1, the collection name, of a request that carries nothing else
 /// read: empty when absent, the last one when repeated.
-fn readNameOnly(r: *wire.Reader) wire.Error![]const u8 {
+pub fn readNameOnly(r: *wire.Reader) wire.Error![]const u8 {
     var name: []const u8 = &.{};
     while (!r.atEnd()) {
         const t = try r.tag();
@@ -394,22 +387,78 @@ test "a failed build reports red and the optimizer error on the wire" {
     try std.testing.expect(opt.atEnd());
 }
 
+const TextOptions = @import("../text/tokenizer.zig").Options;
+
+fn writeTextOptions(w: *wire.Writer, opts: TextOptions) wire.Writer.Error!void {
+    const kind: msg.TextIndexParams.TokenizerType = switch (opts.kind) {
+        inline else => |k| @field(msg.TextIndexParams.TokenizerType, @tagName(k)),
+    };
+    try w.writeVarintField(1, @backingInt(kind));
+    try w.writeVarintFieldAlways(2, @intFromBool(opts.lowercase));
+    try w.writeVarintField(3, opts.min_len);
+    if (opts.max_len != std.math.maxInt(u32)) try w.writeVarintField(4, opts.max_len);
+    // Custom words retain the complete validated StopwordsSet, including
+    // any language fields, in collection-owned storage.
+    if (opts.custom.len > 0) try w.writeStringField(6, opts.custom) else if (opts.english_stopwords) {
+        const sw = try w.beginNested(6, 1);
+        try w.writeStringField(1, "english");
+        try w.endNested(sw);
+    }
+    try w.writeBoolField(7, opts.phrase_matching);
+    if (opts.english_stemmer) {
+        const st = try w.beginNested(8, 1);
+        const sb = try w.beginNested(1, 1);
+        try w.writeStringField(1, "english");
+        try w.endNested(sb);
+        try w.endNested(st);
+    }
+    if (opts.scoring) try w.endNested(try w.beginNested(12, 1));
+}
+
+test "text schema reports the effective tokenizer, constraints, stopwords and scoring" {
+    const opts = TextOptions{ .kind = .prefix, .min_len = 2, .max_len = 5, .lowercase = false, .english_stopwords = true, .custom = "\x0a\x07english\x12\x03end", .phrase_matching = true, .english_stemmer = true };
+    var bytes: [128]u8 = undefined;
+    var w = wire.Writer.init(&bytes);
+    try writeTextOptions(&w, opts);
+    var r = wire.Reader.init(w.written());
+    const got = try msg.TextIndexParams.decode(&r);
+    try std.testing.expectEqual(.prefix, got.tokenizer);
+    try std.testing.expectEqual(false, got.lowercase.?);
+    try std.testing.expectEqual(2, got.min_len);
+    try std.testing.expectEqual(5, got.max_len);
+    try std.testing.expectEqualStrings(opts.custom, got.custom_stopwords);
+    try std.testing.expectEqual(1, got.stopword_language_count);
+    try std.testing.expectEqualStrings("english", got.snowball_language.?);
+    try std.testing.expectEqual(true, got.phrase_matching.?);
+    try std.testing.expectEqual(.bm25, got.scoring.?);
+}
+
 /// The `payload_schema` entries of a `CollectionInfo` (field 8), one per
 /// field index.
 fn writePayloadSchema(w: *wire.Writer, coll: *core.Collection) wire.Writer.Error!void {
     coll.payload.lockFields();
     defer coll.payload.unlockFields();
     for (coll.payload.fields.items) |f| {
-        const entry = try w.beginNested(8, 2);
+        const entry = try w.beginNested(8, 3);
         try w.writeStringField(1, f.name);
-        const info = try w.beginNested(2, 2);
+        const info = try w.beginNested(2, 3);
         try w.writeVarintField(1, f.kind().schemaType());
-        if (f.index == .integer and f.index.integer.mode != .both) {
-            const params = try w.beginNested(2, 1);
-            const integer = try w.beginNested(2, 1);
-            try w.writeVarintFieldAlways(1, @intFromBool(f.index.integer.mode != .range_only));
-            try w.writeVarintFieldAlways(2, @intFromBool(f.index.integer.mode != .lookup_only));
-            try w.endNested(integer);
+        if (f.nested or f.tenant or f.index == .text or (f.index == .integer and f.index.integer.mode != .both)) {
+            const variant = msg.CreateFieldIndexCollection.params_variant_of_type[f.kind().schemaType() - 1];
+            const params = try w.beginNested(2, 3);
+            const inner = try w.beginNested(variant, 3);
+            switch (f.index) {
+                .integer => |ix| {
+                    try w.writeVarintFieldAlways(1, @intFromBool(ix.mode != .range_only));
+                    try w.writeVarintFieldAlways(2, @intFromBool(ix.mode != .lookup_only));
+                },
+                .text => |ti| try writeTextOptions(w, ti.opts),
+                else => if (f.tenant) try w.writeBoolField(1, true),
+            }
+            if (f.nested) if (std.mem.indexOf(u8, f.name, "[]")) |pos| {
+                try w.writeStringField(msg.CreateFieldIndexCollection.nested_field[variant], f.name[0 .. pos + 2]);
+            };
+            try w.endNested(inner);
             try w.endNested(params);
         }
         try w.writeVarintFieldAlways(3, f.points); // `optional uint64 points`
@@ -482,6 +531,11 @@ pub fn getCollectionInfo(ctx: *Context, req: *const server.Request, body: []cons
     // None, not 0. §2 calls these counts a requirement because bfb's poll
     // loop reads them.
     w.writeVarintFieldAlways(9, coll.count()) catch return err(req, .internal, "response buffer overflow");
+    if (coll.created_at > 0) {
+        const timestamp = w.beginNested(13, 1) catch return err(req, .resource_exhausted, "response overflow");
+        w.writeVarintField(1, coll.created_at) catch return err(req, .resource_exhausted, "response overflow");
+        w.endNested(timestamp) catch return err(req, .resource_exhausted, "response overflow");
+    }
     w.writeVarintFieldAlways(10, coll.graph_count.load(.acquire)) catch return err(req, .internal, "response buffer overflow");
 
     w.endNested(outer) catch return err(req, .internal, "response buffer overflow");
@@ -513,23 +567,23 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
             // comes back under its name, as Qdrant answers it, not as the
             // unnamed default a client would then query without a `using`.
             const vc = try w.beginNested(5, 3);
-            if (!coll.config.has_dense) {
-                const empty = try w.beginNested(2, 1);
-                try w.endNested(empty);
-            } else if (!coll.config.dense_map and coll.config.dense_name.len == 0) {
+            if (coll.config.has_dense and !coll.config.dense_map and coll.config.dense_name.len == 0) {
                 try writeVectorParams(w, coll, 1);
             } else {
                 const pm = try w.beginNested(2, 3);
-                const entry = try w.beginNested(1, 3); // map<string, VectorParams> map = 1
-                try w.writeStringField(1, coll.config.dense_name);
-                try writeVectorParams(w, coll, 2);
-                try w.endNested(entry);
+                if (coll.config.has_dense) {
+                    const entry = try w.beginNested(1, 3); // map<string, VectorParams> map = 1
+                    try w.writeStringField(1, coll.config.dense_name);
+                    try writeVectorParams(w, coll, 2);
+                    try w.endNested(entry);
+                }
                 for (coll.extra) |column| if (column.kind == .dense) {
                     const item = try w.beginNested(1, 3);
                     try w.writeStringField(1, column.name);
                     const params_msg = try w.beginNested(2, 3);
                     try w.writeVarintField(1, column.kind.dense.dim);
                     try w.writeVarintField(2, @intCast(column.kind.dense.metric.toProto()));
+                    try w.writeVarintField(6, @intCast(column.kind.dense.datatype.toProto()));
                     try w.endNested(params_msg);
                     try w.endNested(item);
                 };
@@ -542,14 +596,24 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
         // `SparseVectorConfig sparse_vectors_config = 10`: `map<string,
         // SparseVectorParams> map = 1`, `SparseVectorParams { optional
         // SparseIndexConfig index = 1; optional Modifier modifier = 2; }`.
-        if (coll.sparse) |*sp| {
+        const has_sparse = for (coll.extra) |col| {
+            if (col.kind == .sparse) break true;
+        } else coll.sparse != null;
+        if (has_sparse) {
             const svc = try w.beginNested(10, 3);
-            const entry = try w.beginNested(1, 3);
-            try w.writeStringField(1, sp.name);
-            const spp = try w.beginNested(2, 3);
-            if (sp.modifier == .idf) try w.writeVarintField(2, 1); // Modifier::Idf
-            try w.endNested(spp);
-            try w.endNested(entry);
+            if (coll.sparse) |*sp| {
+                const entry = try w.beginNested(1, 3);
+                try w.writeStringField(1, sp.name);
+                const spp = try w.beginNested(2, 3);
+                if (coll.config.sparse_datatype != .float32) {
+                    const ix = try w.beginNested(1, 1);
+                    try w.writeVarintField(3, @intCast(coll.config.sparse_datatype.toProto()));
+                    try w.endNested(ix);
+                }
+                if (sp.modifier == .idf) try w.writeVarintField(2, 1); // Modifier::Idf
+                try w.endNested(spp);
+                try w.endNested(entry);
+            }
             for (coll.extra) |column| if (column.kind == .sparse) {
                 const item = try w.beginNested(1, 3);
                 try w.writeStringField(1, column.name);
@@ -623,8 +687,9 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
             try w.endNested(qc);
         },
     }
-    if (coll.config.strict_enabled != null or coll.config.max_query_limit != null) {
-        const strict = try w.beginNested(6, 1);
+    if (coll.config.strict_enabled != null or coll.config.max_query_limit != null or !coll.config.limits.empty()) {
+        const strict = try w.beginNested(6, 3);
+        try coll.config.limits.write(w);
         if (coll.config.strict_enabled) |enabled| try w.writeVarintFieldAlways(1, @intFromBool(enabled));
         if (coll.config.max_query_limit) |limit| try w.writeVarintFieldAlways(2, limit);
         try w.endNested(strict);

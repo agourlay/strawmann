@@ -129,6 +129,9 @@ pub const Store = struct {
     /// Points whose slot is non-zero.
     with_payload: usize = 0,
     fields: std.ArrayList(Field) = .empty,
+    // Bound filters outlive the index lock. Keep interned stopword sets
+    // valid until the last collection reader releases its handle.
+    stopwords: std.StringHashMapUnmanaged(void) = .empty,
     index_lock: RwLock = .{},
     /// Whether every posting still names a point whose published blob holds
     /// that value. True until a payload is rewritten (overwrite, merge, clear)
@@ -165,6 +168,9 @@ pub const Store = struct {
         alloc.free(self.published);
         for (self.fields.items) |*f| f.deinit(alloc);
         self.fields.deinit(alloc);
+        var it = self.stopwords.keyIterator();
+        while (it.next()) |key| alloc.free(key.*);
+        self.stopwords.deinit(alloc);
     }
 
     /// The framed blob of `offset`, empty when it has none. Lock-free.
@@ -197,13 +203,26 @@ pub const Store = struct {
             .{ &filter.should, filter.should_len },
         }) |arr| {
             for (arr[0][0..arr[1]]) |*c| {
-                if (c.needsBinding()) self.bindField(c, c.key, filter.restOf(c.*));
+                self.bindField(c, c.key, filter.restOf(c.*));
             }
         }
     }
 
     fn bindField(self: *const Store, c: *Condition, first: []const u8, rest: []const PathStep) void {
         const f = self.fieldAt(first, rest) orelse return;
+        c.per_element = f.nested;
+        c.tenant = f.tenant;
+        c.indexed = switch (c.match) {
+            .keyword, .keywords, .prefix, .except_keywords => f.index == .keyword or f.index == .uuid,
+            .integer, .integers, .except_integers => f.index == .integer and f.index.integer.mode != .range_only,
+            .range => f.index == .float or (f.index == .integer and f.index.integer.mode != .lookup_only),
+            .text => |tm| f.index == .text and (tm.kind != .phrase or f.index.text.opts.phrase_matching),
+            .boolean => f.index == .boolean,
+            .geo => f.index == .geo,
+            .datetime => f.index == .datetime,
+            .substring => false,
+            else => true,
+        };
         if (f.index == .integer) c.integer_mode = f.index.integer.mode;
         if (f.index == .text and c.match == .text) {
             c.match.text.opts = f.index.text.opts;
@@ -220,10 +239,9 @@ pub const Store = struct {
             defer i = node.end;
             switch (node.test_value) {
                 .group, .minimum => self.bindGroup(filter, i + 1, node.end, steps, depth),
-                .ids, .vector => {},
+                .ids, .vector, .slice => {},
                 .nested, .field => |slot| {
                     const c = &filter.must[slot];
-                    if (node.test_value == .field and !c.needsBinding()) continue;
                     const rest = filter.restOf(c.*);
                     const len = depth + 1 + rest.len;
                     if (len > steps.len) continue; // too deep to have an index
@@ -415,15 +433,25 @@ pub const Store = struct {
         deleted: *const std.bit_set.Dynamic,
     ) !void {
         if (try self.fieldPath(name)) |f| {
-            if (f.index == .text and std.meta.eql(f.index.text.opts, opts)) return;
+            if (f.index == .text and f.index.text.opts.eql(opts)) return;
+        }
+        var owned = opts;
+        if (opts.custom.len > 0) {
+            if (self.stopwords.getKey(opts.custom)) |key| owned.custom = key else {
+                const copy = try alloc.dupe(u8, opts.custom);
+                errdefer alloc.free(copy);
+                try self.stopwords.put(alloc, copy, {});
+                owned.custom = copy;
+            }
         }
         const ti = try alloc.create(text.TextIndex);
-        ti.* = text.TextIndex.init(alloc, opts);
+        ti.* = text.TextIndex.init(alloc, owned);
         var f = Field.init(alloc, name, .{ .text = ti }, self.slots.len) catch |e| {
             ti.deinit();
             alloc.destroy(ti);
             return e;
         };
+        f.nested = opts.nested;
         errdefer f.deinit(alloc);
         try self.backfillAndPublish(alloc, &f, count, deleted);
     }
@@ -476,15 +504,28 @@ pub const Store = struct {
         return self.fieldPath(name) catch null;
     }
 
-    /// The field indexing the path `name`, however it is spelled: `"a"` and
-    /// `a` are one path.
+    /// The caller holds the writer lock. Drain readers before freeing postings.
+    pub fn dropField(self: *Store, alloc: std.mem.Allocator, name: []const u8) PathError!void {
+        var buf: [max_path_steps]PathStep = undefined;
+        const p = try parsePath(name, &buf);
+        self.index_lock.lock();
+        defer self.index_lock.unlock();
+        for (self.fields.items, 0..) |*f, i| {
+            if (f.hasPath(p.first, buf[0..p.steps])) {
+                var old = self.fields.orderedRemove(i);
+                old.deinit(alloc);
+                return;
+            }
+        }
+    }
+
     fn fieldPath(self: *const Store, name: []const u8) PathError!?*const Field {
         var buf: [max_path_steps]PathStep = undefined;
         const p = try parsePath(name, &buf);
         return self.fieldAt(p.first, buf[0..p.steps]);
     }
 
-    fn fieldAt(self: *const Store, first: []const u8, rest: []const PathStep) ?*const Field {
+    pub fn fieldAt(self: *const Store, first: []const u8, rest: []const PathStep) ?*const Field {
         for (self.fields.items) |*f| if (f.hasPath(first, rest)) return f;
         return null;
     }
@@ -534,7 +575,7 @@ pub const Store = struct {
             .integer => |*ii| if (ii.mode == .lookup_only) null else .integer,
             .float => .float,
             .datetime => .datetime,
-            .keyword, .uuid, .boolean, .text => null,
+            .geo, .keyword, .uuid, .boolean, .text => null,
         };
     }
 
@@ -550,7 +591,7 @@ pub const Store = struct {
             .integer => |*ii| if (ii.mode == .lookup_only) return false else visitor.entries(.integer, .{ .float = .{ .sorted = ii.sorted.sorted.items, .tail = ii.sorted.tail.items } }),
             .float => |*fi| visitor.entries(.float, .{ .float = .{ .sorted = fi.sorted.items, .tail = fi.tail.items } }),
             .datetime => |*di| visitor.entries(.datetime, .{ .micros = .{ .sorted = di.sorted.sorted.items, .tail = di.sorted.tail.items } }),
-            .keyword, .uuid, .boolean, .text => return false,
+            .geo, .keyword, .uuid, .boolean, .text => return false,
         }
         return true;
     }
@@ -569,7 +610,7 @@ pub const Store = struct {
                 .integer => |*ii| settle(&ii.sorted, alloc),
                 .float => |*fi| settle(fi, alloc),
                 .datetime => |*di| settle(&di.sorted, alloc),
-                .keyword, .uuid, .boolean, .text => {},
+                .geo, .keyword, .uuid, .boolean, .text => {},
             }
             return;
         }
@@ -583,11 +624,16 @@ pub const Store = struct {
     }
 
     pub fn createIndexWithMode(self: *Store, alloc: std.mem.Allocator, name: []const u8, kind: ScalarKind, count: usize, mode: value_mod.IntegerMode, deleted: ?*const std.bit_set.Dynamic) !void {
+        return self.createScopedIndex(alloc, name, kind, count, mode, deleted, false, false);
+    }
+
+    pub fn createScopedIndex(self: *Store, alloc: std.mem.Allocator, name: []const u8, kind: ScalarKind, count: usize, mode: value_mod.IntegerMode, deleted: ?*const std.bit_set.Dynamic, nested: bool, tenant: bool) !void {
         if (try self.fieldPath(name)) |f| {
-            if (f.kind() == kind.kind() and (f.index != .integer or f.index.integer.mode == mode)) return;
+            if (f.tenant == tenant and f.nested == nested and f.kind() == kind.kind() and (f.index != .integer or f.index.integer.mode == mode)) return;
         }
         const index: Field.Index = switch (kind) {
             .boolean => .{ .boolean = .{ .{}, .{} } },
+            .geo => .{ .geo = .empty },
             .uuid => .{ .uuid = .empty },
             .keyword => .{ .keyword = .empty },
             .integer => .{ .integer = .{ .mode = mode } },
@@ -595,6 +641,8 @@ pub const Store = struct {
             .datetime => .{ .datetime = .{ .sorted = .{} } },
         };
         var f = try Field.init(alloc, name, index, self.slots.len);
+        f.nested = nested;
+        f.tenant = tenant;
         errdefer f.deinit(alloc);
         try self.backfillAndPublish(alloc, &f, count, deleted);
     }
@@ -634,7 +682,7 @@ pub const Store = struct {
             if (f.steps.len != 0) continue;
             switch (f.index) {
                 .keyword, .integer, .float => try order.append(alloc, f),
-                .boolean, .uuid, .text, .datetime => {},
+                .geo, .boolean, .uuid, .text, .datetime => {},
             }
         }
         std.mem.sort(*const Field, order.items, {}, struct {
@@ -682,7 +730,7 @@ pub const Store = struct {
                     start += run;
                 }
             },
-            .boolean, .uuid, .text, .datetime => unreachable,
+            .geo, .boolean, .uuid, .text, .datetime => unreachable,
         };
     }
 
@@ -753,6 +801,7 @@ pub const Store = struct {
             var scratch: [2048]u8 = undefined;
             var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
             var it = text.tokenizer.TokenIterator.init(bfa.allocator(), ti.opts, tm.query);
+            it.mode = if (tm.kind == .phrase) .phrase else .query;
             defer it.deinit();
             var unseen = false;
             while (it.next() catch return) |t| {
@@ -830,7 +879,8 @@ pub const Store = struct {
             },
             // No index holds what these ask: the blobs decide, as for an
             // unindexed field.
-            .substring, .boolean, .values_count, .is_empty, .is_null, .all_empty => return null,
+            .geo => return if (f.index == .geo) f.index.geo.items.len else null,
+            .prefix, .except_keywords, .except_integers, .substring, .boolean, .values_count, .is_empty, .is_null, .all_empty => return null,
         }
     }
 
@@ -866,6 +916,9 @@ pub const Store = struct {
         std.debug.assert(words <= bits.len);
         @memset(bits[0..words], 0);
         switch (pick.f.index) {
+            .geo => |gi| for (gi.items) |entry| {
+                if (pick.c.match.geo.contains(entry.point)) self.admit(filter, bits, bound, trusted, entry.off);
+            },
             .float => |*fi| self.admitRange(fi, pick.c.match.range, filter, bits, bound, trusted),
             .integer => |*ii| if (pick.c.match == .range) self.admitRange(&ii.sorted, pick.c.match.range, filter, bits, bound, trusted),
             .datetime => |*di| {
@@ -884,7 +937,7 @@ pub const Store = struct {
                 // SAFETY: `init` writes every field.
                 var tl: TextLists = undefined;
                 tl.init(ti, tm);
-                const decide = trusted and tm.kind != .phrase;
+                const decide = trusted and !pick.f.nested and tm.kind != .phrase;
                 // A trusted `all` with scratch for a second set is each
                 // term's holders ANDed, masked to the published points.
                 // Walking the rarest list and asking `hasAll` of each entry
@@ -988,7 +1041,7 @@ pub const Store = struct {
                 // A float or datetime field's entries are not postings;
                 // `select` reads them before this runs.
                 // A text field's entries are not postings either.
-                .substring, .boolean, .range, .datetime, .values_count, .is_empty, .is_null, .all_empty, .text => return null,
+                .geo, .prefix, .except_keywords, .except_integers, .substring, .boolean, .range, .datetime, .values_count, .is_empty, .is_null, .all_empty, .text => return null,
                 .keywords => {
                     while (self.strings.next() catch return null) |s| {
                         if (self.f.index.keyword.getPtr(s)) |p| return p;

@@ -78,6 +78,7 @@ pub const Config = struct {
     /// Create-time collection options, also returned by Collections/Get.
     metadata: []const u8 = &.{},
     rescoring: quant_mod.RescoringStrategy = .auto,
+    limits: @import("strict.zig").Limits = .{},
     strict_enabled: ?bool = null,
     max_query_limit: ?u32 = null,
     /// The dense space's name: empty for the unnamed default, or the one
@@ -88,6 +89,7 @@ pub const Config = struct {
     /// modifier. Borrowed until `init` copies it into the space.
     sparse_name: ?[]const u8 = null,
     sparse_modifier: sparse_mod.Modifier = .none,
+    sparse_datatype: dist.Datatype = .float32,
     /// Qdrant's `multivector_config` (comparator MaxSim): the dense space
     /// holds sets of `dim`-float sub-vectors (`core/multivector.zig`), scored
     /// by MaxSim. The arena row holds a point's first sub-vector.
@@ -255,6 +257,9 @@ pub const Collection = struct {
     alloc: std.mem.Allocator,
     name: []u8,
     config: Config,
+    created_at: u64 = 0,
+    reads: @import("strict.zig").Rate = .{},
+    writes: @import("strict.zig").Rate = .{},
 
     space: VectorSpace,
     id_space: ids.IdSpace,
@@ -544,10 +549,16 @@ pub const Collection = struct {
             try multi_mod.Store.init(alloc, config.dim, config.capacity)
         else
             null;
+        if (multi) |*m| m.byte_cosine = config.datatype == .uint8 and config.metric == .cosine;
         errdefer if (multi) |*m| m.deinit();
         const metadata = try alloc.dupe(u8, config.metadata);
         errdefer alloc.free(metadata);
         var stored = config;
+        // SAFETY: the timestamp is read only after clock_gettime succeeds.
+        var now: std.os.linux.timespec = undefined;
+        const clock_ok = std.os.linux.clock_gettime(.REALTIME, &now) == 0;
+        stored.limits = try config.limits.own(alloc);
+        errdefer stored.limits.deinit(alloc);
         stored.metadata = metadata;
         stored.dense_name = dense_name;
         stored.sparse_name = if (sparse) |s| s.name else null;
@@ -556,6 +567,7 @@ pub const Collection = struct {
         return .{
             .alloc = alloc,
             .name = owned,
+            .created_at = if (clock_ok) @intCast(now.sec) else 0,
             .config = stored,
             .sparse = sparse,
             .multi = multi,
@@ -576,6 +588,14 @@ pub const Collection = struct {
         // Join before freeing anything the build touches. Callers must have
         // stopped accepting requests first, so no new build can start here.
         self.lifecycle.join();
+        self.resetIndex();
+        self.scroll_state.deinit(self.alloc);
+        self.freeData();
+    }
+
+    /// Requires exclusive access and a joined builder. The next index request
+    /// will build from the live rows using the updated settings.
+    pub fn resetIndex(self: *Collection) void {
         // Before the graph it points at, though it owns none of it: the
         // builder holds six of its own allocations and nothing else frees them.
         if (self.live_builder) |*b| {
@@ -594,7 +614,16 @@ pub const Collection = struct {
         for (self.retired_quant.items) |q| destroyStore(self.alloc, q);
         self.retired_quant.deinit(self.alloc);
         if (self.quant.load(.acquire)) |q| destroyStore(self.alloc, q);
-        self.scroll_state.deinit(self.alloc);
+        self.retired_graphs = .empty;
+        self.retired_quant = .empty;
+        self.graph = null;
+        self.quant.store(null, .release);
+        self.graph_count.store(0, .release);
+        self.index_state.store(.absent, .release);
+        self.lifecycle.failure.store(0, .release);
+    }
+
+    fn freeData(self: *Collection) void {
         self.alloc.free(self.name);
         self.space.deinit(self.alloc);
         self.alloc.free(self.versions.rows);
@@ -610,6 +639,7 @@ pub const Collection = struct {
         self.alloc.free(self.presence);
         self.alloc.free(self.point_versions);
         self.alloc.free(self.config.metadata);
+        self.config.limits.deinit(self.alloc);
         self.alloc.free(self.config.dense_name);
     }
 

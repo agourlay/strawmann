@@ -74,6 +74,7 @@ pub const Input = struct {
                 if (coll.multi == null) return err(req, .invalid_argument, "Wrong input: a multivector sent to a vector that is not one");
                 const buf = ctx.workspace.ensureMulti(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
                 const n = mv.copyInto(buf, coll.config.dim) catch |e| return decodeErr(req, e);
+                if (coll.config.strict_enabled == true and coll.config.limits.tooMany(coll.config.dense_name, n / coll.config.dim, false)) return err(req, .invalid_argument, "max_vectors exceeded");
                 break :blk .{ .multi = buf[0..n] };
             },
             .dense => |dense| blk: {
@@ -95,6 +96,7 @@ pub const Input = struct {
         var sparse_n: usize = 0;
         if (sparse_opt) |sv| {
             ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return err(req, .internal, "workspace allocation failed");
+            if (coll.config.strict_enabled == true and coll.config.limits.tooMany(coll.sparse.?.name, sv.len(), true)) return err(req, .invalid_argument, "sparse max_length exceeded");
             sparse_n = sv.read(ctx.workspace.sparse_indices, ctx.workspace.sparse_values) catch |e| return decodeErr(req, e);
         }
         // The payload goes in with the vector (§3: a blob per point), as the
@@ -130,6 +132,7 @@ pub const Input = struct {
         if (self.changed.extra == 0) return null;
         for (coll.extra, 0..) |*column, i| {
             if (self.changed.extra & columns.Mask.bit(i) == 0) continue;
+            if (coll.config.strict_enabled == true and self.extra[i] == .sparse and coll.config.limits.tooMany(column.name, self.extra[i].sparse.len(), true)) return err(req, .invalid_argument, "sparse max_length exceeded");
             const row = prepareExtra(ctx, column, self.extra[i]) catch |e| return switch (e) {
                 error.OutOfMemory => err(req, .resource_exhausted, "out of memory staging vectors"),
                 else => err(req, .invalid_argument, "invalid named vector"),
@@ -148,7 +151,7 @@ fn prepareExtra(ctx: *Context, column: *const columns.Column, input: msg.Vector)
             errdefer alloc.free(row);
             _ = try input.dense.copyInto(row);
             if (!allFinite(row)) return error.InvalidArgument;
-            _ = @import("../dist/dist.zig").norm.preprocessInPlace(.float32, d.metric, row);
+            d.prepare(row);
             return .{ .dense = row };
         },
         .sparse => {

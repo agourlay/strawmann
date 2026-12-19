@@ -169,7 +169,8 @@ pub const PointStruct = struct {
                 },
                 payload_field => {
                     if (t.wire_type != .length_delimited) return error.InvalidWireType;
-                    try validateEntry(try r.bytes());
+                    const item = try r.bytes();
+                    try validateEntry(item);
                     if (payload_start == null) payload_start = before;
                     payload_end = r.pos;
                 },
@@ -331,6 +332,7 @@ pub fn payloadEncodedBound(blob: []const u8) usize {
 }
 
 pub const WriteOptions = struct {
+    batch: bool = false,
     wait: bool = false,
     timeout: ?u64 = null,
 };
@@ -352,6 +354,7 @@ pub const UpsertPoints = struct {
     /// it as 'visible to subsequent reads', not as 'fsynced'."
     options: WriteOptions = .{},
     body: []const u8 = &.{},
+    points_field: u32 = 3,
 
     pub fn decode(r: *Reader) DecodeError!UpsertPoints {
         var out: UpsertPoints = .{};
@@ -396,7 +399,7 @@ pub const UpsertPoints = struct {
     };
 
     pub fn pointIterator(self: UpsertPoints) PointIterator {
-        return .{ .inner = RepeatedField.init(self.body, 3) };
+        return .{ .inner = RepeatedField.init(self.body, self.points_field) };
     }
 };
 
@@ -421,6 +424,8 @@ pub const CreateFieldIndexCollection = struct {
     integer_mode: value_mod.IntegerMode = .both,
     /// `PayloadIndexParams.text_index_params` (field 1 of its oneof), when sent.
     text_params: ?TextIndexParams = null,
+    tenant: bool = false,
+    nested: ?[]const u8 = null,
 
     pub fn decode(r: *Reader) DecodeError!CreateFieldIndexCollection {
         var out: CreateFieldIndexCollection = .{};
@@ -437,7 +442,7 @@ pub const CreateFieldIndexCollection = struct {
                 // at Qdrant 850859ec9). The text index's parameters decide what
                 // it computes. Integer indexes must enable at least one
                 // capability. Storage and tuning options are ignored. Every
-                // variant's `nested` changes what is indexed, and is refused.
+                // variant's `nested` specifies the element scope.
                 5 => {
                     var sub = try r.nested();
                     while (!sub.atEnd()) {
@@ -446,11 +451,13 @@ pub const CreateFieldIndexCollection = struct {
                             1 => {
                                 var tp = try sub.nested();
                                 out.text_params = try TextIndexParams.decode(&tp);
+                                out.tenant = false;
+                                out.nested = out.text_params.?.nested;
                                 out.params_variant = 1;
                             },
                             2...8 => {
                                 var vp = try sub.nested();
-                                out.integer_mode = try validateIndexParams(&vp, pt.field);
+                                out.integer_mode = try validateIndexParams(&vp, pt.field, &out.nested, &out.tenant);
                                 out.text_params = null;
                                 out.params_variant = pt.field;
                             },
@@ -477,21 +484,36 @@ pub const CreateFieldIndexCollection = struct {
     /// (Keyword 0 .. Uuid 7), as Qdrant's `convert_field_type` pairs them.
     pub const params_variant_of_type = [_]u32{ 3, 2, 4, 5, 1, 6, 7, 8 };
 
-    /// An array-element (`nested`) index is not built here; refuse it by
-    /// name rather than build a flat index over the same path.
-    fn validateIndexParams(r: *Reader, variant: u32) DecodeError!value_mod.IntegerMode {
+    fn validateIndexParams(r: *Reader, variant: u32, nested: *?[]const u8, tenant: *bool) DecodeError!value_mod.IntegerMode {
         // IntegerIndexParams.lookup and .range both default to true.
+        var special = false;
+        nested.* = null;
         var lookup = true;
         var range = true;
         while (!r.atEnd()) {
             const t = try r.tag();
-            if (t.field == nested_field[variant]) return unimplemented("nested (array element) payload indexes");
+            if (t.field == nested_field[variant]) {
+                nested.* = try r.bytes();
+                continue;
+            }
+            const flag: u32 = switch (variant) {
+                2 => 3,
+                3, 8 => 1,
+                4, 7 => 2,
+                else => 0,
+            };
+            if (t.field == flag) {
+                special = try r.boolean();
+                continue;
+            }
             if (variant == 2) switch (t.field) {
                 1 => lookup = try r.boolean(),
                 2 => range = try r.boolean(),
                 else => try r.skip(t.wire_type),
             } else try r.skip(t.wire_type);
         }
+        tenant.* = special and (variant == 3 or variant == 8);
+        if (special and nested.* != null) return invalidArgument("nested indexes cannot be tenant or principal indexes");
         if (!lookup and !range) return invalidArgument("the 'lookup' and 'range' capabilities can't be both disabled");
         return if (!lookup) .range_only else if (!range) .lookup_only else .both;
     }
@@ -508,15 +530,17 @@ pub const CreateFieldIndexCollection = struct {
 /// sent is recorded, so the handler can refuse what is outside decisions.md's
 /// scope by name rather than build a different index.
 pub const TextIndexParams = struct {
+    nested: ?[]const u8 = null,
     tokenizer: TokenizerType = .unknown,
     lowercase: ?bool = null,
-    token_len_bounds: bool = false,
+    min_len: u32 = 1,
+    max_len: u32 = std.math.maxInt(u32),
     /// `StopwordsSet.languages` (field 1), each a language name.
     // SAFETY: only the first `stopword_language_count` entries are read.
     stopword_languages: [4][]const u8 = undefined,
     stopword_language_count: usize = 0,
     /// `StopwordsSet.custom` (field 2) was non-empty.
-    custom_stopwords: bool = false,
+    custom_stopwords: []const u8 = "",
     /// `StemmingAlgorithm { oneof { SnowballParams snowball = 1; DisabledStemmer disabled = 2; } }`.
     snowball_language: ?[]const u8 = null,
     ascii_folding: ?bool = null,
@@ -552,10 +576,8 @@ pub const TextIndexParams = struct {
             switch (t.field) {
                 1 => out.tokenizer = @fromBackingInt(@intCast(try r.varint())),
                 2 => out.lowercase = try r.boolean(),
-                3, 4 => {
-                    _ = try r.varint();
-                    out.token_len_bounds = true;
-                },
+                3 => out.min_len = try r.varint32(),
+                4 => out.max_len = try r.varint32(),
                 6 => {
                     var sub = try r.nested();
                     while (!sub.atEnd()) {
@@ -570,8 +592,8 @@ pub const TextIndexParams = struct {
                                 out.stopword_language_count += 1;
                             },
                             2 => {
-                                _ = try sub.bytes();
-                                out.custom_stopwords = true;
+                                if (!std.unicode.utf8ValidateSlice(try sub.bytes())) return invalidArgument("invalid UTF-8 in custom stopwords");
+                                out.custom_stopwords = sub.buf;
                             },
                             else => try sub.skip(st.wire_type),
                         }
@@ -605,7 +627,7 @@ pub const TextIndexParams = struct {
                     }
                     out.scoring = @fromBackingInt(@intCast(kind));
                 },
-                13 => return unimplemented("nested (array element) payload indexes"),
+                13 => out.nested = try r.bytes(),
                 7 => out.phrase_matching = try r.boolean(),
                 // `on_disk`, `enable_hnsw`, `memory`: placement, which
                 // changes neither a score nor a match.
@@ -624,7 +646,7 @@ pub const PointsSelector = union(enum) {
     ids: []const u8,
     filter: []const u8,
 
-    fn decode(r: *Reader, previous: ?PointsSelector) DecodeError!PointsSelector {
+    pub fn decode(r: *Reader, previous: ?PointsSelector) DecodeError!PointsSelector {
         var sub = try r.nested();
         var result = previous;
         while (!sub.atEnd()) {
@@ -671,6 +693,10 @@ pub const SetPayloadPoints = struct {
     pub const payload_field: u32 = 3;
 
     pub fn decode(r: *Reader) DecodeError!SetPayloadPoints {
+        return decodeWrite(r, false);
+    }
+
+    pub fn decodeWrite(r: *Reader, remove: bool) DecodeError!SetPayloadPoints {
         var out: SetPayloadPoints = .{};
         var payload_start: ?usize = null;
         var payload_end: usize = 0;
@@ -682,13 +708,18 @@ pub const SetPayloadPoints = struct {
                 2 => out.options.wait = try r.boolean(),
                 payload_field => {
                     if (t.wire_type != .length_delimited) return error.InvalidWireType;
-                    try validateEntry(try r.bytes());
+                    const item = try r.bytes();
+                    if (!remove) try validateEntry(item);
                     if (payload_start == null) payload_start = before;
                     payload_end = r.pos;
                 },
                 5 => out.selector = try PointsSelector.decode(r, out.selector),
                 7 => return unimplemented("sharding (§1 non-goal)"),
-                8 => out.key = try r.bytes(),
+                8 => if (remove) {
+                    out.options.timeout = try queries_mod.readTimeout(r);
+                } else {
+                    out.key = try r.bytes();
+                },
                 9 => out.options.timeout = try queries_mod.readTimeout(r),
                 else => try r.skip(t.wire_type),
             }

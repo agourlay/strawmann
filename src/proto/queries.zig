@@ -142,6 +142,7 @@ fn withPrefetchScores(r: *Reader) DecodeError!bool {
 ///                 QuantizationSearchParams quantization = 3;
 ///                 bool indexed_only = 4; }`
 pub const SearchParams = struct {
+    idf_corpus: ?[]const u8 = null,
     hnsw_ef: ?u64 = null,
     exact: bool = false,
     indexed_only: bool = false,
@@ -180,8 +181,7 @@ pub const SearchParams = struct {
                     var idf = try r.nested();
                     while (!idf.atEnd()) {
                         const field = try idf.tag();
-                        if (field.field == 1) return unimplemented("params.idf.corpus");
-                        try idf.skip(field.wire_type);
+                        if (field.field == 1) out.idf_corpus = try idf.bytes() else try idf.skip(field.wire_type);
                     }
                 },
                 7 => return unimplemented("params.max_sparse_dims"),
@@ -513,6 +513,29 @@ pub const Query = union(enum) {
 /// (VERIFIED, points.proto; the constants below are the source of truth and
 /// this comment used to disagree with them.)
 pub const QueryPoints = struct {
+    pub const max_depth = 4;
+
+    pub const Lookup = struct {
+        collection: []const u8 = "",
+        vector: ?[]const u8 = null,
+        fn decode(r: *Reader) DecodeError!Lookup {
+            var sub = try r.nested();
+            var out: Lookup = .{};
+            while (!sub.atEnd()) {
+                const t = try sub.tag();
+                switch (t.field) {
+                    1 => out.collection = try sub.bytes(),
+                    2 => out.vector = try sub.bytes(),
+                    3 => return unimplemented("sharding"),
+                    else => try sub.skip(t.wire_type),
+                }
+            }
+            if (out.collection.len == 0) return invalidArgument("lookup_from requires a collection");
+            return out;
+        }
+    };
+    depth: usize = 0,
+    lookup: ?Lookup = null,
     timeout: ?u64 = null,
     collection_name: []const u8 = &.{},
     query: ?Query = null,
@@ -570,7 +593,7 @@ pub const QueryPoints = struct {
                 // Refused as `Scroll` refuses it: a query scoped to a shard
                 // answered from all data is the silent degradation §1 forbids.
                 f_shard_key_selector => return unimplemented("sharding (§1 non-goal)"),
-                14 => return unimplemented("lookup_from"),
+                14 => out.lookup = try Lookup.decode(r),
                 15 => out.timeout = try queryTimeout(r),
                 16 => if (try withPrefetchScores(r)) return unimplemented("with_prefetch_scores"),
                 else => try r.skip(t.wire_type),
@@ -620,17 +643,17 @@ pub const QueryPoints = struct {
     /// PrefetchQuery prefetch = 1; Query query = 2; string using = 3; Filter
     /// filter = 4; SearchParams params = 5; float score_threshold = 6; uint64
     /// limit = 7; LookupLocation lookup_from = 8; }` (VERIFIED, points.proto
-    /// at Qdrant dev 4f4580b8c). One level only: a nested prefetch is refused.
+    /// at Qdrant dev 4f4580b8c).
     pub fn prefetchStage(self: QueryPoints, i: usize) DecodeError!QueryPoints {
         var r = Reader.init(self.prefetch[i]);
-        var out: QueryPoints = .{ .collection_name = self.collection_name };
+        if (self.depth >= max_depth) return invalidArgument("prefetch nesting exceeds four levels");
+        var out: QueryPoints = .{ .collection_name = self.collection_name, .depth = self.depth + 1, .prefetch_limit_scale = self.prefetch_limit_scale };
         while (!r.atEnd()) {
             const t = try r.tag();
-            if (t.field == 1) return unimplemented("nested prefetch stages");
             if (try out.decodeSearchField(&r, t.field, 1)) continue;
             switch (t.field) {
                 7 => out.limit = try r.varint(),
-                8 => return unimplemented("prefetch lookup_from"),
+                8 => out.lookup = try Lookup.decode(&r),
                 else => try r.skip(t.wire_type),
             }
         }
@@ -699,6 +722,28 @@ pub fn decodeWithVectorsSelector(r: *Reader) DecodeError!VectorSelector {
 /// first seven fields are `QueryPoints`'s and land in `query`; its `limit`
 /// is the number of groups.
 pub const QueryPointGroups = struct {
+    pub const WithLookup = struct {
+        collection: []const u8 = "",
+        payload: bool = true,
+        selector: ?PayloadSelector = null,
+        vectors: VectorSelector = .none,
+
+        fn decode(r: *Reader) DecodeError!WithLookup {
+            var sub = try r.nested();
+            var l: WithLookup = .{};
+            while (!sub.atEnd()) {
+                const t = try sub.tag();
+                switch (t.field) {
+                    1 => l.collection = try sub.bytes(),
+                    2 => l.payload = try decodeWithPayloadSelector(&sub, &l.selector),
+                    3 => l.vectors = try decodeWithVectorsSelector(&sub),
+                    else => try sub.skip(t.wire_type),
+                }
+            }
+            return l;
+        }
+    };
+    lookup: ?WithLookup = null,
     query: QueryPoints = .{},
     group_by: []const u8 = &.{},
     group_size: u64 = 10,
@@ -713,12 +758,12 @@ pub const QueryPointGroups = struct {
                 1 => q.collection_name = try r.bytes(),
                 8 => q.with_payload = try decodeWithPayloadSelector(r, &q.payload_selector),
                 9 => q.with_vectors = try decodeWithVectorsSelector(r),
-                10 => return unimplemented("lookup_from"),
+                10 => q.lookup = try QueryPoints.Lookup.decode(r),
                 11 => q.limit = try r.varint(),
                 12 => out.group_size = try r.varint(),
                 13 => out.group_by = try r.bytes(),
                 14 => try readConsistency(r),
-                15 => return unimplemented("with_lookup"),
+                15 => out.lookup = try WithLookup.decode(r),
                 16 => q.timeout = try queryTimeout(r),
                 17 => return unimplemented("sharding (§1 non-goal)"),
                 else => try r.skip(t.wire_type),

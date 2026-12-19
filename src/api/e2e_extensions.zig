@@ -1,0 +1,265 @@
+//! Schema and mutation tests through the public gRPC dispatcher.
+const std = @import("std");
+const testing = std.testing;
+const wire = @import("../wire.zig");
+const client = @import("e2e_client.zig");
+const helpers = @import("e2e.zig");
+const Status = @import("../net/grpc.zig").Status;
+
+fn call(c: *client.Client, path: []const u8, body: []const u8, status: Status) !void {
+    var out: [8192]u8 = undefined;
+    const resp = try c.call(path, body, &out);
+    try testing.expectEqual(status, resp.status);
+}
+
+test "e2e: collection patches merge strict limits and metadata, rejected patches change nothing" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    const update = "/qdrant.Collections/Update";
+    const coll = h.engine.find("x").?;
+    const held = h.engine.acquire("x").?;
+    {
+        defer held.release();
+        try call(&c, update, "\x0a\x01x", .aborted);
+    }
+    // StrictModeConfig(enabled=true, max_query_limit=1, max_timeout=3) and old=1.
+    try call(&c, update, "\x0a\x01x\x4a\x06\x08\x01\x10\x01\x18\x03\x52\x09\x0a\x03old\x12\x02\x18\x01", .ok);
+    // Only update the timeout. A null metadata value removes the old key.
+    try call(&c, update, "\x0a\x01x\x4a\x02\x18\x05\x52\x09\x0a\x03old\x12\x02\x08\x00\x52\x09\x0a\x03new\x12\x02\x18\x02", .ok);
+    try testing.expectEqual(5, coll.config.limits.max_timeout.?);
+    try testing.expectEqualStrings("\x09\x0a\x03new\x12\x02\x18\x02", coll.config.metadata);
+    try call(&c, update, "\x0a\x01x\x2a\x02\x08\x02\x4a\x02\x08\x00", .invalid_argument);
+    const query = try helpers.buildQuery(&buf, "x", &.{ 1, 2 }, .{ .limit = 2 });
+    try call(&c, "/qdrant.Points/QueryBatch", query, .invalid_argument);
+    try call(&c, update, "\x0a\x01x\x2a\x02\x08\x18\x4a\x02\x08\x00", .ok);
+    try testing.expectEqual(24, coll.config.hnsw_m);
+    try call(&c, update, "\x0a\x01x\x2a\x04\x08\x0c\x18\x00", .invalid_argument);
+    try testing.expectEqual(24, coll.config.hnsw_m);
+    try call(&c, "/qdrant.Points/QueryBatch", query, .ok);
+    const resp = try c.call("/qdrant.Collections/List", "", &buf);
+    try testing.expectEqual(Status.ok, resp.status);
+    var r = wire.Reader.init(resp.body);
+    try testing.expectEqual(1, (try r.tag()).field);
+    try testing.expectEqualStrings("\x0a\x01x", try r.bytes());
+}
+
+test "e2e: removing the primary vector and reusing its name preserves the other column" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    var w = wire.Writer.init(&buf);
+    try w.writeStringField(1, "x");
+    const vc = try w.beginNested(10, 2);
+    const map = try w.beginNested(2, 2);
+    for ([_][]const u8{ "a", "b" }) |name| {
+        const entry = try w.beginNested(1, 2);
+        try w.writeStringField(1, name);
+        try w.writeStringField(2, "\x08\x02\x10\x03");
+        try w.endNested(entry);
+    }
+    try w.endNested(map);
+    try w.endNested(vc);
+    try call(&c, "/qdrant.Collections/Create", w.written(), .ok);
+    w = wire.Writer.init(&buf);
+    try w.writeStringField(1, "x");
+    const point = try w.beginNested(3, 2);
+    try w.writeStringField(1, "\x08\x01");
+    const vectors = try w.beginNested(4, 2);
+    const named = try w.beginNested(2, 2);
+    for ([_][]const u8{ "a", "b" }) |name| {
+        const item = try w.beginNested(1, 2);
+        try w.writeStringField(1, name);
+        const row = try w.beginNested(2, 2);
+        try w.writePackedFloats(1, &.{ 1, 2 });
+        try w.endNested(row);
+        try w.endNested(item);
+    }
+    try w.endNested(named);
+    try w.endNested(vectors);
+    try w.endNested(point);
+    try call(&c, "/qdrant.Points/Upsert", w.written(), .ok);
+    const coll = h.engine.find("x").?;
+    const off = coll.liveOffset(.{ .num = 1 }).?;
+    try testing.expect(coll.hasDense(off));
+    const a = "\x0a\x01x\x10\x01\x1a\x01a";
+    try call(&c, "/qdrant.Points/DeleteVectorName", a, .ok);
+    try testing.expect(!coll.hasDense(off));
+    try testing.expect(coll.vectorColumn("a") == null);
+    try call(&c, "/qdrant.Points/CreateVectorName", a ++ "\x22\x04\x08\x03\x10\x03", .ok);
+    const new = &coll.extra[coll.vectorColumn("a").?.extra];
+    try testing.expectEqual(3, new.kind.dense.dim);
+    try testing.expect(!new.has(off));
+    try testing.expectEqualSlices(f32, &.{ 1, 2 }, coll.extra[coll.vectorColumn("b").?.extra].rows[off].dense);
+    try call(&c, "/qdrant.Points/DeleteVectorName", "\x0a\x01x\x1a\x01b", .ok);
+    try testing.expectEqual(0, coll.vectorColumn("a").?.extra);
+    try call(&c, "/qdrant.Collections/Get", "\x0a\x01x", .ok);
+}
+
+test "e2e: batch preflight rejects an invalid trailing vector before clearing payload" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    try call(&c, "/qdrant.Points/Upsert", try helpers.buildUpsertWithPayload(&buf, "x", &.{1}, &.{&.{ 1, 2 }}, &.{"blue"}, &.{7}), .ok);
+    const coll = h.engine.find("x").?;
+    const off = coll.liveOffset(.{ .num = 1 }).?;
+    const before = coll.operation_id;
+    // ClearPayload for id 1, then UpdateVectors with a 1D vector.
+    const clear = "\x0a\x01x\x10\x01\x1a\x0a\x52\x08\x0a\x06\x0a\x04\x0a\x02\x08\x01";
+    const bad = "\x1a\x12\x3a\x10\x0a\x0e\x0a\x02\x08\x01\x12\x08\x0a\x06\x0a\x04\x00\x00\x00\x3f";
+    const path = "/qdrant.Points/UpdateBatch";
+    try call(&c, path, clear ++ bad, .invalid_argument);
+    try testing.expectEqual(before, coll.operation_id);
+    try testing.expect(coll.payload.get(off).len > 0);
+    try call(&c, path, clear, .ok);
+    try testing.expectEqual(0, coll.payload.get(off).len);
+}
+
+fn nearest(w: *wire.Writer, field: u32, values: []const f32) !void {
+    const query = try w.beginNested(field, 2);
+    const input = try w.beginNested(1, 2);
+    const dense = try w.beginNested(2, 2);
+    try w.writePackedFloats(1, values);
+    try w.endNested(dense);
+    try w.endNested(input);
+    try w.endNested(query);
+}
+
+test "e2e: nested prefetch looks up a foreign ID before taking the leaf limit" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    for ([_][]const u8{ "x", "y" }) |name| try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, name, 2, 3), .ok);
+    try call(&c, "/qdrant.Points/Upsert", try client.buildUpsert(&buf, "x", true, &.{ 1, 2 }, &.{ &.{ 1, 2 }, &.{ 8, 0 } }), .ok);
+    try call(&c, "/qdrant.Points/Upsert", try client.buildUpsert(&buf, "y", true, &.{1}, &.{&.{ 0, 1 }}), .ok);
+    // The leaf must keep x:1. Both subsequent stages would choose x:2
+    // if they ignored the candidate set returned by their child.
+    var w = wire.Writer.init(&buf);
+    try w.writeStringField(1, "x");
+    const stage = try w.beginNested(2, 2);
+    const leaf = try w.beginNested(1, 2);
+    try w.writeStringField(2, "\x0a\x04\x0a\x02\x08\x01");
+    try w.writeVarintField(7, 1);
+    try w.writeStringField(8, "\x0a\x01y");
+    try w.endNested(leaf);
+    try nearest(&w, 2, &.{ 1, 0 });
+    try w.endNested(stage);
+    try nearest(&w, 3, &.{ 2, 0 });
+    var out: [4096]u8 = undefined;
+    const resp = try c.call("/qdrant.Points/Query", w.written(), &out);
+    try testing.expectEqual(Status.ok, resp.status);
+    var hits = client.Points{ .r = wire.Reader.init(resp.body) };
+    const hit = (try hits.nextHit()).?;
+    try testing.expectEqual(1, hit.id);
+    try testing.expectEqual(2, hit.score);
+    try testing.expect(try hits.nextHit() == null);
+}
+
+test "e2e: strict budgets charge point counts and reject unindexed filtering after index deletion" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    // Enable strict mode, require indexes on reads and allow one point per minute.
+    try call(&c, "/qdrant.Collections/Update", "\x0a\x01x\x4a\x06\x08\x01\x20\x00\x60\x01", .ok);
+    try call(&c, "/qdrant.Points/Upsert", try client.buildUpsert(&buf, "x", true, &.{ 1, 2 }, &.{ &.{ 1, 0 }, &.{ 0, 1 } }), .resource_exhausted);
+    try call(&c, "/qdrant.Points/Upsert", try helpers.buildUpsertWithPayload(&buf, "x", &.{1}, &.{&.{ 1, 0 }}, &.{"blue"}, &.{1}), .ok);
+    try call(&c, "/qdrant.Points/CreateFieldIndex", try helpers.buildCreateFieldIndex(&buf, "x", "a", 0), .ok);
+    const count = "\x0a\x01x\x12\x0f\x12\x0d\x0a\x0b\x0a\x01a\x12\x06\x0a\x04blue";
+    try call(&c, "/qdrant.Points/Count", count, .ok);
+    // Count defaults to exact. An explicit false is allowed in strict mode.
+    try call(&c, "/qdrant.Collections/Update", "\x0a\x01x\x4a\x02\x38\x00", .ok);
+    try call(&c, "/qdrant.Points/Count", count, .invalid_argument);
+    try call(&c, "/qdrant.Points/Count", count ++ "\x18\x00", .ok);
+    try call(&c, "/qdrant.Points/DeleteFieldIndex", "\x0a\x01x\x1a\x01a", .ok);
+    try call(&c, "/qdrant.Points/Count", count ++ "\x18\x00", .invalid_argument);
+    try testing.expect(h.engine.find("x").?.payload.get(0).len > 0);
+}
+
+test "e2e: strict unindexed writes allow point conditions but reject collection selectors" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    try call(&c, "/qdrant.Collections/Update", "\x0a\x01x\x4a\x04\x08\x01\x28\x00", .ok);
+    const initial = try helpers.buildUpsertWithPayload(&buf, "x", &.{1}, &.{&.{ 1, 0 }}, &.{"blue"}, &.{1});
+    try call(&c, "/qdrant.Points/Upsert", initial, .ok);
+    const condition = "\x12\x0d\x0a\x0b\x0a\x01a\x12\x06\x0a\x04blue";
+    try call(&c, "/qdrant.Points/Delete", "\x0a\x01x\x1a\x11\x12\x0f" ++ condition, .invalid_argument);
+    const update = try client.buildUpsert(&buf, "x", true, &.{1}, &.{&.{ 0, 1 }});
+    var tail = wire.Writer.init(buf[update.len..]);
+    try tail.writeStringField(6, condition);
+    try call(&c, "/qdrant.Points/Upsert", buf[0 .. update.len + tail.pos], .ok);
+    try testing.expectEqual(0, h.engine.find("x").?.payload.get(0).len);
+}
+
+test "e2e: malformed except lists cannot broaden a filtered delete" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    try call(&c, "/qdrant.Points/Upsert", try helpers.buildUpsertWithPayload(&buf, "x", &.{1}, &.{&.{ 1, 2 }}, &.{"blue"}, &.{1}), .ok);
+    const coll = h.engine.find("x").?;
+    const before = coll.operation_id;
+    // Both have a valid outer envelope. The first list truncates a string,
+    // the second ends in the middle of a packed integer.
+    for ([_][]const u8{ "\x42\x03\x0a\x04x", "\x3a\x03\x0a\x01\x80" }) |bad| {
+        var w = wire.Writer.init(&buf);
+        try w.writeStringField(1, "x");
+        const selector = try w.beginNested(3, 2);
+        const filter = try w.beginNested(2, 2);
+        const must = try w.beginNested(2, 2);
+        const field = try w.beginNested(1, 2);
+        try w.writeStringField(1, "a");
+        try w.writeStringField(2, bad);
+        try w.endNested(field);
+        try w.endNested(must);
+        try w.endNested(filter);
+        try w.endNested(selector);
+        try call(&c, "/qdrant.Points/Delete", w.written(), .invalid_argument);
+        try testing.expectEqual(before, coll.operation_id);
+        try testing.expectEqual(1, coll.count());
+    }
+}
+
+test "e2e: strict payload storage limits apply before batch execution and still allow clear" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    try call(&c, "/qdrant.Points/Upsert", try helpers.buildUpsertWithPayload(&buf, "x", &.{1}, &.{&.{ 1, 2 }}, &.{"blue"}, &.{1}), .ok);
+    const coll = h.engine.find("x").?;
+    try call(&c, "/qdrant.Collections/Update", "\x0a\x01x\x4a\x04\x08\x01\x68\x01", .ok);
+    const before = coll.operation_id;
+    const header = "\x0a\x01x\x10\x01";
+    const ids = "\x0a\x04\x0a\x02\x08\x01";
+    const entry = "\x07\x0a\x01a\x12\x02\x18\x02";
+    const set = header ++ "\x1a" ++ entry ++ "\x2a\x06" ++ ids;
+    try call(&c, "/qdrant.Points/SetPayload", set, .invalid_argument);
+    try call(&c, "/qdrant.Points/OverwritePayload", set, .invalid_argument);
+    const clear = "\x1a\x0a\x52\x08\x0a\x06" ++ ids;
+    const overwrite = "\x1a\x13\x22\x11\x0a" ++ entry ++ "\x12\x06" ++ ids;
+    try call(&c, "/qdrant.Points/UpdateBatch", header ++ clear ++ overwrite, .invalid_argument);
+    try testing.expectEqual(before, coll.operation_id);
+    try testing.expect(coll.payload.get(0).len > 0);
+    try call(&c, "/qdrant.Points/ClearPayload", header ++ "\x1a\x06" ++ ids, .ok);
+    try testing.expectEqual(0, coll.payload.get(0).len);
+}

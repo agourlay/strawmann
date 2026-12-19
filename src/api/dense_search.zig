@@ -48,6 +48,7 @@ pub fn preprocess(coll: *const core.Collection, raw: []f32) ?QueryFailure {
     const dim = coll.config.dim;
     var i: usize = 0;
     while (i < raw.len) : (i += dim) _ = dist.norm.preprocessInPlace(coll.config.datatype, coll.config.metric, raw[i .. i + dim]);
+    if (coll.multi != null) core.multivector.convert(coll.config.datatype, raw);
     return null;
 }
 

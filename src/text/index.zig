@@ -285,6 +285,8 @@ pub const TextIndex = struct {
         scratch.terms.clearRetainingCapacity();
         {
             var it = tokenizer.TokenIterator.init(scratch.gpa, self.opts, query);
+            it.mode = .ranking;
+            defer it.joined.deinit(scratch.gpa);
             it.lowered = scratch.lowered;
             it.stemmed = scratch.stemmed;
             defer {

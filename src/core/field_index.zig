@@ -107,6 +107,7 @@ pub const Kind = enum(u8) {
     integer = 2,
     /// A sorted `(value, offset)` array (`FloatIndex`), answering `range`.
     float = 3,
+    geo = 4,
     /// A text index scored with BM25 (`FieldTypeText = 4`, `Text = 5`), the
     /// only text index this engine builds (decisions.md, 2026-10-07).
     text = 5,
@@ -121,6 +122,7 @@ pub const Kind = enum(u8) {
             0 => .keyword,
             1 => .integer,
             2 => .float,
+            3 => .geo,
             4 => .text,
             5 => .boolean,
             6 => .datetime,
@@ -146,6 +148,7 @@ pub const ScalarKind = enum(u8) {
     keyword = @backingInt(Kind.keyword),
     integer = @backingInt(Kind.integer),
     float = @backingInt(Kind.float),
+    geo = @backingInt(Kind.geo),
     datetime = @backingInt(Kind.datetime),
     boolean = @backingInt(Kind.boolean),
     uuid = @backingInt(Kind.uuid),
@@ -350,6 +353,8 @@ pub const Field = struct {
     first: []const u8,
     steps: []PathStep,
     index: Index,
+    nested: bool = false,
+    tenant: bool = false,
     /// Distinct live offsets, independent of stale and multi-value postings.
     points: usize = 0,
     members: std.bit_set.Dynamic,
@@ -365,6 +370,7 @@ pub const Field = struct {
         keyword: std.StringHashMapUnmanaged(Postings),
         integer: IntegerIndex,
         float: FloatIndex,
+        geo: std.ArrayList(struct { off: u32, point: @import("geo.zig").Point }),
         /// The BM25 index. Unlike the postings it is exact: a rewrite
         /// replaces the point's document and a delete removes it.
         text: *text.TextIndex,
@@ -433,6 +439,7 @@ pub const Field = struct {
                 ii.sorted.deinit(alloc);
             },
             .float => |*fi| fi.deinit(alloc),
+            .geo => |*gi| gi.deinit(alloc),
             .datetime => |*di| di.sorted.deinit(alloc),
             .text => |ti| {
                 ti.deinit();
@@ -458,6 +465,11 @@ pub const Field = struct {
     fn add(self: *Field, alloc: std.mem.Allocator, offset: u32, value: []const u8) IndexError!void {
         var it = try Scalars.init(value);
         while (try it.next()) |d| switch (d) {
+            .@"struct" => |raw| if (self.index == .geo) {
+                const point = @import("geo.zig").Point.fromPayload(raw) orelse continue;
+                try self.index.geo.append(alloc, .{ .off = offset, .point = point });
+                self.matched = true;
+            },
             .boolean => |b| if (self.index == .boolean) {
                 try self.index.boolean[@intFromBool(b)].append(alloc, offset, self.capacity);
                 self.matched = true;

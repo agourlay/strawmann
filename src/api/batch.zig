@@ -49,6 +49,27 @@ pub fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, o
     if (reply_mod.queryExpired(req, qb.timeout)) |failure| return failure;
     const held = ctx.engine.acquire(qb.collection_name) orelse return notFound(req);
     const coll = held.coll;
+    if (coll.config.strict_enabled == true) {
+        const limits = @import("limits.zig");
+        var it = qb.queryIterator();
+        var count: usize = 0;
+        var cost: usize = 0;
+        while (it.next() catch |e| {
+            held.release();
+            return decodeErr(req, e);
+        }) |q| {
+            count += 1;
+            cost += @import("example_inputs.zig").queryCost(coll, q);
+        }
+        if (limits.exceeds(coll.config.limits.search_max_batchsize, count) or limits.exceeds(coll.config.limits.max_timeout, qb.timeout orelse 0)) {
+            held.release();
+            return err(req, .invalid_argument, "strict batch limit exceeded");
+        }
+        if (!limits.rate(coll, false, cost)) {
+            held.release();
+            return err(req, .resource_exhausted, "read rate limit exceeded");
+        }
+    }
 
     // Sized to the collection's preallocated capacity (§3), so it is allocated
     // once per worker and never on the query path thereafter.
@@ -155,7 +176,7 @@ fn runGatheredExact(
     // Only where a scan is what every query would do anyway. `fullScanPreferred`
     // is the other route into the exact path and is a property of the
     // collection, so it applies to the whole batch or to none of it.
-    if (!coll.config.has_dense or coll.config.dense_name.len != 0 or coll.optional_dense.load(.acquire)) return null;
+    if (coll.config.strict_enabled == true or !coll.config.has_dense or coll.config.dense_name.len != 0 or coll.optional_dense.load(.acquire)) return null;
     const scan_all = fullScanPreferred(coll);
 
     var n: usize = 0;
@@ -166,9 +187,9 @@ fn runGatheredExact(
         // Anything with a filter, a refused option or a page past the bound
         // goes the ordinary way rather than being half-handled here.
         if (q.filter() catch return null) |_| return null;
-        if (q.params.indexed_only or q.with_vectors != .none) return null;
+        if (q.params.indexed_only or q.params.idf_corpus != null or q.with_vectors != .none) return null;
         if (q.using) |name| if (name.len > 0) return null;
-        if (q.prefetch_len > 0) return null;
+        if (q.prefetch_len > 0 or q.lookup != null) return null;
         if (coll.exceedsQueryLimit(q.limit)) return null;
         const want = pageWant(q.limit, q.offset) orelse return null;
         if (want == 0 or want > Workspace.max_limit) return null;

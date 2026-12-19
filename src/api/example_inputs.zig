@@ -70,8 +70,18 @@ pub const Exclusions = struct {
     }
 
     pub fn collect(self: *Exclusions, root: msg.QueryPoints, stages: []const msg.QueryPoints) !void {
-        if (root.query) |q| try visit(q, self);
-        for (stages) |stage| if (stage.query) |q| try visit(q, self);
+        try self.collectQuery(root);
+        for (stages) |stage| try self.collectTree(stage);
+    }
+
+    fn collectQuery(self: *Exclusions, q: msg.QueryPoints) !void {
+        if (q.lookup) |l| if (!std.mem.eql(u8, l.collection, self.coll.name)) return;
+        if (q.query) |query| try visit(query, self);
+    }
+
+    fn collectTree(self: *Exclusions, q: msg.QueryPoints) !void {
+        try self.collectQuery(q);
+        for (0..q.prefetch_len) |i| try self.collectTree(try q.prefetchStage(i));
     }
 
     fn accept(self: *Exclusions, _: Role, raw: msg.VectorInput) !void {
@@ -91,3 +101,41 @@ pub const Exclusions = struct {
         return !self.offsets.contains(off);
     }
 };
+
+/// Resolve multivector lengths under the writer lock. Account for fetching
+/// examples by ID and the exclusion filter as well as the actual search.
+const Cost = struct {
+    coll: *core.Collection,
+    name: []const u8,
+    vectors: usize = 0,
+    ids: usize = 0,
+    pub fn accept(self: *Cost, _: Role, input: msg.VectorInput) !void {
+        self.vectors += switch (input) {
+            .multi => |mv| @import("limits.zig").repeatedCount(mv.raw, 1),
+            .id => |pid| blk: {
+                self.ids += 1;
+                const c = self.coll;
+                if (c.multi == null or !std.mem.eql(u8, self.name, c.config.dense_name)) break :blk 1;
+                const id = points.toExternalId(pid) orelse return error.InvalidArgument;
+                c.write_lock.lock();
+                defer c.write_lock.unlock();
+                const off = c.liveOffset(id) orelse break :blk 1;
+                break :blk c.multi.?.get(off).len / c.config.dim;
+            },
+            else => 1,
+        };
+    }
+};
+pub fn queryCost(coll: *core.Collection, q: msg.QueryPoints) usize {
+    if (coll.config.strict_enabled != true or coll.config.limits.read_rate_limit == null) return 1;
+    const filter = q.filter() catch return 1;
+    const count = @import("limits.zig").conditions(&filter);
+    if (q.prefetch_len > 0) {
+        var total: usize = 0;
+        for (0..q.prefetch_len) |i| total += count + queryCost(coll, q.prefetchStage(i) catch return 1);
+        return total;
+    }
+    var cost = Cost{ .coll = coll, .name = q.using orelse "" };
+    if (q.query) |query| visit(query, &cost) catch return 1;
+    return @max(1, cost.vectors) + cost.ids + @as(usize, @intFromBool(cost.ids != 0)) + count;
+}

@@ -929,8 +929,8 @@ test "e2e: multivectors scored by MaxSim, a dense query as a set of one, with Qd
         try testing.expectEqual(grpc.Status.invalid_argument, q.status);
     }
     for ([_]u64{ 2, 4 }) |distance| { // euclid, manhattan
-        const resp = try c.call("/qdrant.Collections/Create", try buildCreateMulti(&req_buf, "mv_far", 2, distance), &out);
-        try testing.expectEqual(grpc.Status.unimplemented, resp.status);
+        const resp = try c.call("/qdrant.Collections/Create", try buildCreateMulti(&req_buf, if (distance == 2) "mv_euclid" else "mv_manhattan", 2, distance), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
     }
 }
 

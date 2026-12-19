@@ -469,7 +469,10 @@ pub const RepeatedStrings = struct {
     pub fn next(self: *RepeatedStrings) wire.Error!?[]const u8 {
         while (!self.r.atEnd()) {
             const t = try self.r.tag();
-            if (t.field == 1 and t.wire_type == .length_delimited) return try self.r.bytes();
+            if (t.field == 1) {
+                if (t.wire_type != .length_delimited) return error.InvalidWireType;
+                return try self.r.bytes();
+            }
             try self.r.skip(t.wire_type);
         }
         return null;
@@ -507,7 +510,7 @@ pub const RepeatedIntegers = struct {
             switch (t.wire_type) {
                 .varint => return @as(i64, @bitCast(try self.r.varint())),
                 .length_delimited => self.packed_r = try self.r.nested(),
-                else => try self.r.skip(t.wire_type),
+                else => return error.InvalidWireType,
             }
         }
     }

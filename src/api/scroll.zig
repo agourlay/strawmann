@@ -44,6 +44,12 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     const held = ctx.engine.acquire(sp.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
+    if (coll.config.strict_enabled == true) {
+        const f = sp.filter() catch |e| return decodeErr(req, e);
+        const limits = @import("limits.zig");
+        if (!limits.rate(coll, false, 1 + limits.conditions(&f))) return err(req, .resource_exhausted, "read rate limit exceeded");
+        if (@import("limits.zig").check(coll, sp.timeout, &f, false)) |why| return err(req, .invalid_argument, why);
+    }
     if (coll.exceedsQueryLimit(sp.limit)) return err(req, .invalid_argument, "limit exceeds strict_mode_config.max_query_limit");
 
     // Validate the projection even on an empty page.

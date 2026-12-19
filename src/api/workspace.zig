@@ -39,7 +39,7 @@ pub const Workspace = struct {
     sparse_values: []f32 = &.{},
     sparse_scratch: ?core.sparse.Space.Scratch = null,
     /// `ensureFusion`'s buffer.
-    fusion: []index.Candidate = &.{},
+    fusion: [msg.QueryPoints.max_depth][]index.Candidate = @splat(&.{}),
     /// `ensureMmr`'s buffer.
     mmr: []index.Candidate = &.{},
     /// A decoded multivector (upsert or query), `max_multi_floats` long.
@@ -141,9 +141,9 @@ pub const Workspace = struct {
     }
 
     /// Every prefetch stage's ranking of a fusion query, side by side.
-    pub fn ensureFusion(self: *Workspace, alloc: std.mem.Allocator) ![]index.Candidate {
-        if (self.fusion.len == 0) self.fusion = try alloc.alloc(index.Candidate, msg.max_prefetch * max_limit);
-        return self.fusion;
+    pub fn ensureFusion(self: *Workspace, alloc: std.mem.Allocator, depth: usize) ![]index.Candidate {
+        if (self.fusion[depth].len == 0) self.fusion[depth] = try alloc.alloc(index.Candidate, msg.max_prefetch * max_limit);
+        return self.fusion[depth];
     }
 
     /// MMR's candidates and their best similarities, `2 * max_limit`. Its
@@ -246,7 +246,7 @@ pub const Workspace = struct {
         alloc.free(self.sparse_indices);
         alloc.free(self.sparse_values);
         if (self.sparse_scratch) |*s| s.deinit(alloc);
-        alloc.free(self.fusion);
+        for (self.fusion) |buf| alloc.free(buf);
         alloc.free(self.mmr);
         alloc.free(self.multi);
         alloc.free(self.sample_out);

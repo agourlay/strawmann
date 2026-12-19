@@ -138,7 +138,7 @@ test "a sparse vector decodes in the oneof and the legacy layouts, and its lengt
     }
 }
 
-test "a nested (array element) field index is refused by name, in every variant" {
+test "a nested field index retains its array path in every variant" {
     // Each `PayloadIndexParams` variant with its `nested` field set.
     for (1..9) |variant| {
         var buf: [64]u8 = undefined;
@@ -150,8 +150,7 @@ test "a nested (array element) field index is refused by name, in every variant"
         try w.endNested(vp);
         try w.endNested(pip);
         var r = Reader.init(w.written());
-        try testing.expectError(DecodeError.Unimplemented, CreateFieldIndexCollection.decode(&r));
-        try testing.expectEqualStrings("nested (array element) payload indexes", errs.unimplemented_detail);
+        try testing.expectEqualStrings("offers", (try CreateFieldIndexCollection.decode(&r)).nested.?);
     }
 }
 
@@ -743,17 +742,19 @@ test "VERIFIED field numbers: the ones that were wrong before checking" {
     }
 
     // `prefetch` is 2: kept as a stage, whose own `prefetch` (1) is a nested
-    // stage, refused by name.
+    // stage. Its own limit must survive decoding.
     {
         var w = Writer.init(&buf);
         const pn = try w.beginNested(2, 2);
-        try w.writeVarintField(1, 1);
+        const inner = try w.beginNested(1, 2);
+        try w.writeVarintField(7, 5);
+        try w.endNested(inner);
         try w.endNested(pn);
         var r = Reader.init(w.written());
         const q = try QueryPoints.decode(&r);
         try testing.expectEqual(@as(usize, 1), q.prefetch_len);
-        try testing.expectError(DecodeError.Unimplemented, q.prefetchStage(0));
-        try testing.expectEqualStrings("nested prefetch stages", errs.unimplemented_detail);
+        const stage = try q.prefetchStage(0);
+        try testing.expectEqual(@as(u64, 5), (try stage.prefetchStage(0)).limit);
     }
 }
 
@@ -1360,7 +1361,7 @@ test "query options distinguish absent, disabled, invalid and unsupported" {
     try testing.expect((try decodeOptions(SearchParams, &.{})).hnsw_ef == null);
     try testing.expectError(DecodeError.InvalidArgument, decodeOptions(SearchParams, &.{ 8, 0 }));
     try testing.expectError(DecodeError.InvalidArgument, decodeOptions(QueryPoints, &.{ 0x78, 0 }));
-    try testing.expectError(DecodeError.Unimplemented, decodeOptions(QueryPoints, &.{ 0x72, 0 }));
+    try testing.expectError(DecodeError.InvalidArgument, decodeOptions(QueryPoints, &.{ 0x72, 0 }));
     _ = try decodeOptions(QueryPoints, &.{ 0x82, 1, 2, 8, 0 });
     try testing.expectError(DecodeError.Unimplemented, decodeOptions(QueryPoints, &.{ 0x82, 1, 2, 8, 1 }));
     try testing.expectEqual(.fail_batch, (try decodeOptions(QueryBatchPoints, &.{ 0x28, 0 })).on_error);
@@ -1368,13 +1369,13 @@ test "query options distinguish absent, disabled, invalid and unsupported" {
     try testing.expectError(DecodeError.InvalidArgument, decodeOptions(QueryBatchPoints, &.{ 0x28, 9 }));
 }
 
-test "collection options reject zero factors and unsupported strict constraints" {
+test "collection options reject zero factors and decode strict timeouts" {
     for ([_]u8{ 7, 11, 12 }) |field| {
         var r = Reader.init(&.{ field << 3, 0 });
         try testing.expectError(DecodeError.InvalidArgument, messages.CreateCollection.decode(&r));
     }
     var r = Reader.init(&.{ 0x8a, 1, 2, 0x18, 5 });
-    try testing.expectError(DecodeError.Unimplemented, messages.CreateCollection.decode(&r));
+    try testing.expectEqual(5, (try messages.CreateCollection.decode(&r)).limits.max_timeout.?);
 }
 
 test "query timeouts, read consistency and ACORN bounds" {
@@ -1385,7 +1386,7 @@ test "query timeouts, read consistency and ACORN bounds" {
     _ = try decodeOptions(QueryPoints, &.{ 0x62, 2, 0x10, 2 });
     try testing.expectEqual(0.4, (try decodeOptions(SearchParams, &.{ 0x2a, 2, 8, 1 })).acorn_max_selectivity.?);
     try testing.expectEqual(0, (try decodeOptions(SearchParams, &.{ 0x2a, 2, 8, 0 })).acorn_max_selectivity.?);
-    try testing.expectError(DecodeError.Unimplemented, decodeOptions(SearchParams, &.{ 0x32, 2, 10, 0 }));
+    try testing.expect((try decodeOptions(SearchParams, &.{ 0x32, 2, 10, 0 })).idf_corpus != null);
     try testing.expectError(DecodeError.Unimplemented, decodeOptions(SearchParams, &.{ 0x38, 1 }));
 }
 

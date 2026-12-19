@@ -1,9 +1,5 @@
-//! Qdrant's `word` tokenizer and token pipeline, the subset decisions.md
-//! (2026-10-07) puts in scope: split on every character that is not
-//! alphanumeric, then lowercase, then drop English stopwords (checked on the
-//! lowercased token, before stemming), then stem with the English Snowball
-//! stemmer (`full_text_index/tokenizers/{mod,tokens_processor}.rs` at
-//! 850859ec9).
+//! Qdrant text indexing and query tokenization. Word, prefix, code and
+//! whitespace tokens share case conversion, stopword removal and stemming.
 //!
 //! "Alphanumeric" and "lowercase" are Rust's (`char::is_alphanumeric`,
 //! `str::to_lowercase`, final sigma included), from `unicode_tables.zig`,
@@ -16,7 +12,14 @@ const stopwords_english = @import("stopwords_english.zig");
 const snowball = @import("snowball.zig");
 const stem_english = @import("stem_english.zig");
 
+pub const Kind = enum(u8) { word, whitespace, prefix, code };
 pub const Options = struct {
+    nested: bool = false,
+    kind: Kind = .word,
+    min_len: u32 = 1,
+    max_len: u32 = std.math.maxInt(u32),
+    custom: []const u8 = "",
+
     /// Qdrant's default is on.
     lowercase: bool = true,
     english_stopwords: bool = false,
@@ -30,6 +33,26 @@ pub const Options = struct {
     /// `phrase` filter with no point (`get_document` is None), and so does
     /// this one.
     phrase_matching: bool = false,
+    pub fn eql(a: Options, b: Options) bool {
+        var l = a;
+        var r = b;
+        l.custom = "";
+        r.custom = "";
+        return std.meta.eql(l, r) and std.mem.eql(u8, a.custom, b.custom);
+    }
+
+    fn stopped(self: Options, token: []const u8) bool {
+        if (self.english_stopwords and stopword_set.has(token)) return true;
+        var r = @import("../wire.zig").Reader.init(self.custom);
+        while (!r.atEnd()) {
+            const t = r.tag() catch return false;
+            if (t.field == 2) {
+                const word = r.bytes() catch return false;
+                if (if (self.lowercase) std.ascii.eqlIgnoreCase(word, token) else std.mem.eql(u8, word, token)) return true;
+            } else r.skip(t.wire_type) catch return false;
+        }
+        return false;
+    }
 };
 
 const stopword_set = std.StaticStringMap(void).initComptime(blk: {
@@ -152,6 +175,12 @@ pub const TokenIterator = struct {
     opts: Options,
     text: []const u8,
     pos: usize = 0,
+    mode: enum { document, query, ranking, phrase } = .document,
+    prefix: []const u8 = "",
+    prefix_end: usize = 0,
+    prefix_len: usize = 0,
+    joined: std.ArrayList(u8) = .empty,
+    identifier_end: usize = 0,
     lowered: std.ArrayList(u8) = .empty,
     stemmed: std.ArrayList(u8) = .empty,
 
@@ -160,6 +189,7 @@ pub const TokenIterator = struct {
     }
 
     pub fn deinit(self: *TokenIterator) void {
+        self.joined.deinit(self.gpa);
         self.lowered.deinit(self.gpa);
         self.stemmed.deinit(self.gpa);
     }
@@ -167,6 +197,14 @@ pub const TokenIterator = struct {
     /// The next maximal run of alphanumeric characters, as bytes of `text`.
     fn nextPiece(self: *TokenIterator) !?[]const u8 {
         const s = self.text;
+        if (self.opts.kind == .whitespace) {
+            while (self.pos < s.len and std.ascii.isWhitespace(s[self.pos])) self.pos += 1;
+            const start = self.pos;
+            while (self.pos < s.len and !std.ascii.isWhitespace(s[self.pos])) self.pos += 1;
+            if (start == self.pos) return null;
+            if (!std.unicode.utf8ValidateSlice(s[start..self.pos])) return error.Utf8InvalidStartByte;
+            return s[start..self.pos];
+        }
         // Skip separators.
         while (self.pos < s.len) {
             const n, const alnum = try charAt(s, self.pos);
@@ -175,7 +213,20 @@ pub const TokenIterator = struct {
         }
         if (self.pos >= s.len) return null;
         const start = self.pos;
+        if (self.opts.kind == .code and self.mode != .query and self.mode != .phrase and start >= self.identifier_end) {
+            self.joined.clearRetainingCapacity();
+            var parts: usize = 1;
+            var j = start;
+            while (j < s.len and (std.ascii.isAlphanumeric(s[j]) or s[j] == '_')) : (j += 1) {
+                if (s[j] == '_') continue;
+                if (j > start and (s[j - 1] == '_' or boundary(s, j))) parts += 1;
+                try self.joined.append(self.gpa, s[j]);
+            }
+            self.identifier_end = j;
+            if (parts > 1) return self.joined.items;
+        }
         while (self.pos < s.len) {
+            if (self.opts.kind == .code and self.pos > start and boundary(s, self.pos)) break;
             const n, const alnum = try charAt(s, self.pos);
             if (!alnum) break;
             self.pos += n;
@@ -196,7 +247,22 @@ pub const TokenIterator = struct {
         return .{ n, isAlphanumeric(cp) };
     }
 
+    fn boundary(s: []const u8, i: usize) bool {
+        return std.ascii.isUpper(s[i]) and (!std.ascii.isUpper(s[i - 1]) or
+            (i + 1 < s.len and std.ascii.isLower(s[i + 1]) and !(s[i + 1] == 's' and (i + 2 == s.len or !std.ascii.isLower(s[i + 2])))));
+    }
+
+    fn nextPrefix(self: *TokenIterator) ?[]const u8 {
+        while (self.prefix_end < self.prefix.len and self.prefix_len < self.opts.max_len) {
+            self.prefix_end += std.unicode.utf8ByteSequenceLength(self.prefix[self.prefix_end]) catch return null;
+            self.prefix_len += 1;
+            if (self.prefix_len >= self.opts.min_len) return self.prefix[0..self.prefix_end];
+        }
+        return null;
+    }
+
     pub fn next(self: *TokenIterator) !?[]const u8 {
+        if (self.nextPrefix()) |part| return part;
         while (try self.nextPiece()) |piece| {
             var token: []const u8 = piece;
             if (self.opts.lowercase) {
@@ -204,10 +270,27 @@ pub const TokenIterator = struct {
                 try appendLowercase(self.gpa, &self.lowered, piece);
                 token = self.lowered.items;
             }
-            if (self.opts.english_stopwords and stopword_set.has(token)) continue;
+            if (self.opts.kind == .prefix and (self.mode == .query or self.mode == .ranking)) {
+                var end: usize = 0;
+                var count: usize = 0;
+                while (end < token.len and count < self.opts.max_len) : (count += 1) end += try std.unicode.utf8ByteSequenceLength(token[end]);
+                return token[0..end];
+            }
+            if (self.opts.kind != .prefix and (self.opts.min_len > 1 or self.opts.max_len != std.math.maxInt(u32))) {
+                const len = try std.unicode.utf8CountCodepoints(token);
+                if (len < self.opts.min_len or len > self.opts.max_len) continue;
+            }
+            if (self.opts.stopped(token)) continue;
             if (self.opts.english_stemmer) {
                 try self.stemmed.resize(self.gpa, token.len + snowball.capacity_slack);
                 token = stemEnglish(self.stemmed.items, token);
+            }
+            if (self.opts.kind == .prefix) {
+                self.prefix = token;
+                self.prefix_len = 0;
+                self.prefix_end = 0;
+                if (self.nextPrefix()) |part| return part;
+                continue;
             }
             return token;
         }
@@ -304,4 +387,11 @@ fn tokenMismatches(gpa: std.mem.Allocator, opts: Options, sample: []const u8) !u
 
 test "the tokenizer agrees with the oracle on Unicode text" {
     try testing.expectEqual(@as(usize, 0), try tokenMismatches(testing.allocator, .{}, token_sample));
+}
+
+test "tokenizers apply prefix lengths to code points and keep identifier parts" {
+    try expectTokens(.{ .kind = .prefix, .min_len = 2, .max_len = 3 }, "Élan x", &.{ "él", "éla" });
+    try expectTokens(.{ .kind = .code }, "httpServer_id", &.{ "httpserverid", "http", "server", "id" });
+    try expectTokens(.{ .kind = .whitespace, .custom = "\x12\x03THE" }, "The cat-dog\tsat.", &.{ "cat-dog", "sat." });
+    try expectTokens(.{ .min_len = 2, .max_len = 3 }, "a Åb abcd", &.{"åb"});
 }

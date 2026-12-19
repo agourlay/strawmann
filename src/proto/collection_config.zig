@@ -73,7 +73,7 @@ pub const VectorParams = struct {
     multivector_comparator: ?i32 = null,
 
     fn plain(self: VectorParams) bool {
-        return (self.datatype == 0 or self.datatype == 1) and self.multivector_comparator == null and
+        return self.multivector_comparator == null and
             self.quantization_raw == null and (self.memory == 3 or (self.memory == 0 and self.on_disk == null)) and
             self.hnsw_m == null and self.hnsw_on_disk == null and self.hnsw_memory == 0 and
             self.hnsw_ef_construct == null and self.hnsw_full_scan_threshold == null and self.hnsw_payload_m == null;
@@ -124,6 +124,7 @@ pub const VectorParams = struct {
 pub const SparseVectorEntry = struct {
     name: []const u8 = &.{},
     modifier: u64 = 0,
+    has_modifier: bool = false,
     datatype: u64 = 0,
     /// `on_disk: true` or any `memory`: a placement the index does not have.
     placement_requested: bool = false,
@@ -147,14 +148,17 @@ pub const SparseVectorEntry = struct {
                                         // `full_scan_threshold`: when Qdrant scans
                                         // instead of using postings, which here
                                         // are always exact and always used.
-                                        2 => out.placement_requested = out.placement_requested or try ix.boolean(),
+                                        2 => out.placement_requested = (try ix.boolean()) or out.placement_requested,
                                         3 => out.datatype = try ix.varint(),
-                                        4 => out.placement_requested = out.placement_requested or (try ix.varint()) != 0,
+                                        4 => out.placement_requested = (try ix.varint()) != 0 or out.placement_requested,
                                         else => try ix.skip(it.wire_type),
                                     }
                                 }
                             },
-                            2 => out.modifier = try p.varint(),
+                            2 => {
+                                out.has_modifier = true;
+                                out.modifier = try p.varint();
+                            },
                             else => try p.skip(pt.wire_type),
                         }
                     }
@@ -215,6 +219,7 @@ pub const HnswConfigDiff = struct {
 pub const CreateCollection = struct {
     name: []const u8 = &.{},
     rescoring: quant.RescoringStrategy = .auto,
+    limits: @import("../core/strict.zig").Limits = .{},
     strict_enabled: ?bool = null,
     max_query_limit: ?u32 = null,
     has_metadata: bool = false,
@@ -232,6 +237,7 @@ pub const CreateCollection = struct {
     sparse_name: ?[]const u8 = null,
     /// The sparse space's `Modifier`: `Idf` (1) rather than `None` (0).
     sparse_idf: bool = false,
+    sparse_datatype: @import("../dist/dist.zig").Datatype = .float32,
     // The collection-level `hnsw_config` (field 4) and `quantization_config`
     // (field 14). bfb puts *both* here (`from_args.rs`: `.hnsw_config(...)`,
     // `.quantization_config(...)` on the `CreateCollectionBuilder`), and so
@@ -248,14 +254,14 @@ pub const CreateCollection = struct {
 
     pub const metadata_field = 18;
 
-    fn strictMode(self: *CreateCollection, r: *Reader) DecodeError!void {
+    pub fn strictMode(self: *CreateCollection, r: *Reader) DecodeError!void {
         while (!r.atEnd()) {
             const t = try r.tag();
             switch (t.field) {
                 1 => self.strict_enabled = try r.boolean(),
                 2 => self.max_query_limit = std.math.cast(u32, try r.varint()) orelse return invalidArgument("max_query_limit exceeds uint32"),
                 // Accepting an unknown constraint would promise enforcement.
-                else => return unimplemented("strict_mode_config supports only enabled and max_query_limit"),
+                else => if (!(try self.limits.read(t.field, r))) return unimplemented("unknown strict_mode_config constraint"),
             }
         }
     }
@@ -271,13 +277,14 @@ pub const CreateCollection = struct {
     fn addDense(self: *CreateCollection, key: []const u8, params: VectorParams) DecodeError!void {
         if (params.size == 0) return invalidArgument("vector size must be non-zero");
         if (self.params) |current| {
-            const promote = !params.plain();
+            const promote = !params.plain() or (current.plain() and current.datatype <= 1 and params.datatype > 1);
             const extra = if (promote) current else params;
-            if (!extra.plain()) return unimplemented("additional dense spaces require plain in-memory float32 vectors");
+            if (!extra.plain()) return unimplemented("additional dense spaces require in-memory vectors without custom indexes");
+            const dtype = @import("../dist/dist.zig").Datatype.fromProto(extra.datatype) orelse return invalidArgument("unknown datatype");
             const metric = @import("../dist/dist.zig").Metric.fromProto(extra.distance) orelse return invalidArgument("invalid distance");
             try self.appendSpace(.{
                 .name = if (promote) self.dense_name else key,
-                .kind = .{ .dense = .{ .dim = @intCast(extra.size), .metric = metric } },
+                .kind = .{ .dense = .{ .dim = @intCast(extra.size), .metric = metric, .datatype = dtype } },
             });
             if (!promote) return;
         }
@@ -425,16 +432,18 @@ pub const CreateCollection = struct {
                         const sp = try SparseVectorEntry.decode(&entry);
                         if (sp.name.len == 0) return invalidArgument("a sparse vector needs a name");
                         if (sp.placement_requested) return unimplemented("sparse index on_disk / memory: the inverted index is always in RAM");
-                        if (sp.datatype > 1) return unimplemented("a sparse index datatype other than float32");
+                        if (sp.datatype > 3) return invalidArgument("sparse vectors do not support this datatype");
+                        const datatype = @import("../dist/dist.zig").Datatype.fromProto(@intCast(sp.datatype)).?;
                         if (sp.modifier > 1) return invalidArgument("unknown sparse modifier");
                         if (out.sparse_name) |current| {
-                            if (sp.modifier == 0) {
+                            if (sp.modifier == 0 and datatype == .float32) {
                                 try out.appendSpace(.{ .name = sp.name, .kind = .sparse });
                                 continue;
                             }
-                            if (out.sparse_idf) return unimplemented("multiple sparse spaces with modifiers");
+                            if (out.sparse_idf or out.sparse_datatype != .float32) return unimplemented("multiple sparse spaces with custom indexing");
                             try out.appendSpace(.{ .name = current, .kind = .sparse });
                         }
+                        out.sparse_datatype = datatype;
                         out.sparse_idf = sp.modifier == 1;
                         out.sparse_name = sp.name;
                     }
@@ -556,13 +565,22 @@ pub const QuantSpec = struct {
 /// silent degradation). `always_ram` and `memory` place the codes
 /// (`quantized.codesPlacement`).
 pub fn decodeQuantizationConfig(raw: []const u8) DecodeError!QuantSpec {
+    return decodeQuantization(raw, false);
+}
+
+pub fn decodeQuantization(raw: []const u8, diff: bool) DecodeError!QuantSpec {
     var r = Reader.init(raw);
     // A oneof set twice keeps the last variant, as protobuf decodes it and
     // as every other decoder here does.
     var result: QuantSpec = .{};
     while (!r.atEnd()) {
         const t = r.tag() catch return invalidArgument("malformed quantization_config");
-        switch (t.field) {
+        if (diff and t.field == 3) {
+            _ = try r.bytes();
+            result = .{};
+            continue;
+        }
+        switch (if (diff and t.field >= 4) t.field - 1 else t.field) {
             1 => {
                 // ScalarQuantization { QuantizationType type = 1;
                 //                      optional float quantile = 2;

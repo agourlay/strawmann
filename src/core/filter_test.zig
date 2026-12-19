@@ -458,3 +458,32 @@ test "a datetime range matches parsed strings and any list element, never a numb
     try se.add(.must, .{ .key = "d", .match = .{ .is_empty = false } });
     try testing.expect(store.select(&se, &bits, 8) == null);
 }
+
+test "prefix and except matches distinguish case, missing fields and excluded values" {
+    var store = try Store.init(testing.allocator, 2);
+    defer store.deinit(testing.allocator);
+    var e: [64]u8 = undefined;
+    var m: [128]u8 = undefined;
+    try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "a", value_string, "Red")}), 3);
+    var f = keywordFilter("a", "");
+    f.must[0].match = .{ .prefix = "Re" };
+    try testing.expect(store.matches(0, &f));
+    f.must[0].match = .{ .prefix = "re" };
+    try testing.expect(!store.matches(0, &f));
+    f.must[0].match = .{ .except_keywords = "\x0a\x03Red" };
+    try testing.expect(!store.matches(0, &f));
+    f.must[0].match = .{ .except_keywords = "\x0a\x03red" };
+    try testing.expect(store.matches(0, &f));
+    try testing.expect(!store.matches(1, &f));
+}
+
+test "slices partition numeric and UUID point IDs" {
+    for ([_]@import("ids.zig").ExternalId{ .{ .num = 0 }, .{ .num = 47 }, .{ .uuid = 0x5c4704cd90984c78a401ac7d3f26735f } }) |id| {
+        var count: usize = 0;
+        for (0..7) |i| {
+            const slice = subject.Slice{ .total = 7, .index = @intCast(i) };
+            if (slice.contains(id)) count += 1;
+        }
+        try testing.expectEqual(1, count);
+    }
+}
