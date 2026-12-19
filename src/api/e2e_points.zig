@@ -143,6 +143,54 @@ test "e2e: query by ID, recommendation and discovery exclude references and isol
     try add(&w, 3, "c", &.{ 0, 1 });
     try add(&w, 4, "d", null);
     _ = try call(&c, "/qdrant.Points/Upsert", w, &out);
+    // MMR's ID must also be excluded from a sibling before its limit.
+    for ([_]usize{ 0, 1 }) |mmr_stage| {
+        w = try start(&buf);
+        for (0..2) |i| {
+            const stage = try w.beginNested(2, 2);
+            const query = try w.beginNested(2, 2);
+            if (i == mmr_stage) {
+                const mmr = try w.beginNested(9, 2);
+                try message(&w, 1, &.{ 10, 2, 8, 1 });
+                try message(&w, 2, &.{ 24, 2 });
+                try w.endNested(mmr);
+            } else {
+                const nearest = try w.beginNested(1, 2);
+                const dense = try w.beginNested(2, 2);
+                try w.writePackedFloats(1, &.{ 1, 0 });
+                try w.endNested(dense);
+                try w.endNested(nearest);
+            }
+            try w.endNested(query);
+            try w.writeVarintField(7, 1);
+            try w.endNested(stage);
+        }
+        try message(&w, 3, &.{ 48, 0 });
+        var hits = proto.messages.RepeatedField.init(try call(&c, "/qdrant.Points/Query", w, &out), 1);
+        try testing.expectEqual(2, try number(try fieldAt((try hits.nextNested()).?.buf, &.{1}), 1));
+        try testing.expect(try hits.nextNested() == null);
+    }
+    // ID 1 would consume the only prefetch slot if excluded during rescoring.
+    for ([_]u32{ 1, 2, 3 }) |kind| {
+        w = try start(&buf);
+        const stage = try w.beginNested(2, 2);
+        const prequery = try w.beginNested(2, 2);
+        const nearest = try w.beginNested(1, 2);
+        const dense = try w.beginNested(2, 2);
+        try w.writePackedFloats(1, &.{ 1, 0 });
+        try w.endNested(dense);
+        try w.endNested(nearest);
+        try w.endNested(prequery);
+        try w.writeVarintField(7, 1);
+        try w.endNested(stage);
+        const root = try w.beginNested(3, 2);
+        const example = try w.beginNested(kind, 2);
+        if (kind == 1) try client.writePointId(&w, 1) else try message(&w, 1, &.{ 10, 2, 8, 1 });
+        try w.endNested(example);
+        try w.endNested(root);
+        const top = try fieldAt(try call(&c, "/qdrant.Points/Query", w, &out), &.{ 1, 1 });
+        try testing.expectEqual(2, try number(top, 1));
+    }
     w = try start(&buf);
     try w.writeVarintField(5, 1);
     for ([_]u8{ 1, 2, 2, 3 }, [_]u8{ 1, 9, 1, 1 }) |kind, id| {
@@ -519,5 +567,58 @@ test "named vector map order preserves storage options, default vector and resco
         try w.endNested(pt);
         try testing.expectEqual(.invalid_argument, (try c.call("/qdrant.Points/Upsert", w.written(), &out)).status);
         try testing.expectEqual(3, try count(&c, try start(&buf), &out));
+    }
+}
+
+test "DeleteVectors stops at the end of the first chunk with a missing ID" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [8192]u8 = undefined;
+    var out: [8192]u8 = undefined;
+    _ = try c.call("/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "items", 2, 3), &out);
+    for ([_]usize{ 1, 32, 33 }) |missing| {
+        var w = try start(&buf);
+        for (1..45) |i| try add(&w, i, "a", &.{ 1, 0 });
+        _ = try call(&c, "/qdrant.Points/Upsert", w, &out);
+        w = try start(&buf);
+        const selector = try w.beginNested(3, 2);
+        const ids = try w.beginNested(1, 2);
+        for (1..45) |i| try client.writePointId(&w, if (i == missing) 999 else i);
+        try w.endNested(ids);
+        try w.endNested(selector);
+        try message(&w, 4, &.{ 10, 0 });
+        const response = try c.call("/qdrant.Points/DeleteVectors", w.written(), &out);
+        try testing.expectEqual(.not_found, response.status);
+        w = try start(&buf);
+        const filter = try w.beginNested(2, 2);
+        const cond = try w.beginNested(2, 2);
+        try message(&w, 7, &.{ 10, 0 });
+        try w.endNested(cond);
+        try w.endNested(filter);
+        try testing.expectEqual(@as(u64, if (missing <= 32) 13 else 1), try count(&c, w, &out));
+    }
+}
+
+test "index timeout reports the wait outcome separately from index creation" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [1024]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    _ = try c.call("/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "items", 2, 3), &out);
+    for ([_]bool{ true, false }) |wait| {
+        var w = try start(&buf);
+        try w.writeVarintFieldAlways(2, @intFromBool(wait));
+        try w.writeStringField(3, "color");
+        try w.writeVarintFieldAlways(4, 0);
+        try w.writeVarintFieldAlways(7, 0);
+        const result = try fieldAt(try call(&c, "/qdrant.Points/CreateFieldIndex", w, &out), &.{1});
+        try testing.expectEqual(@as(u64, if (wait) 4 else 1), try number(result, 2));
+        w = try start(&buf);
+        try w.writeStringField(2, "color");
+        _ = try call(&c, "/qdrant.Points/Facet", w, &out);
     }
 }

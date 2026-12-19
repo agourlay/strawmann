@@ -423,8 +423,8 @@ test "e2e: filters on nested payload paths return the brute-force filtered top-k
             try testing.expectEqual(@as(usize, 2), try readPayloadSchema(info.body, &schema));
             try testing.expectEqualStrings("m[].k", schema[0].name);
             try testing.expectEqual(@as(u64, 1), schema[0].data_type);
-            // Two `k`s per point, one `n`.
-            try testing.expectEqual(@as(u64, 2 * n), schema[0].points);
+            // Both k values on the same point count once.
+            try testing.expectEqual(@as(u64, n), schema[0].points);
             try testing.expectEqualStrings("m[].n", schema[1].name);
             try testing.expectEqual(@as(u64, n), schema[1].points);
         }

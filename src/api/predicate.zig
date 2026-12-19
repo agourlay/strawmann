@@ -13,18 +13,21 @@ const Context = engine_mod.Context;
 pub const PredicateState = struct {
     bits: core.payload.BitsCtx,
     eval: core.payload.EvalCtx,
-    /// The request's filter with its full-text matches bound to their
-    /// fields' tokenizers (`Store.bindText`), when it has any.
+    /// The filter bound to its text and integer index settings.
     bound: core.payload.Filter,
+    prefetch: GatedCtx,
     gated: GatedCtx,
 };
 
-/// The request's predicate ANDed with a group query's round filter
-/// (`core.groups.Run.admits`), which `PredicateState.gated` holds while a
-/// `QueryGroups` runs.
+/// Combine the request predicate with a prefetch exclusion or group round.
 const GatedCtx = struct {
     inner: ?index.hnsw.Index.Filter,
     gate: index.hnsw.Index.Filter,
+
+    fn combine(self: *GatedCtx, base: ?Prepared, gate: index.hnsw.Index.Filter, bound: usize) Prepared {
+        self.* = .{ .inner = if (base) |b| b.filter else null, .gate = gate };
+        return .{ .filter = .{ .pred = pred, .ctx = self }, .selected = null, .bound = bound };
+    }
 
     fn pred(ctx: *const anyopaque, node: u32) bool {
         const self: *const GatedCtx = @ptrCast(@alignCast(ctx));
@@ -33,11 +36,11 @@ const GatedCtx = struct {
     }
 };
 
-/// The predicate a query's search takes: its filter's, and a group round's
-/// when one is running. Null for neither. Gated, the selection is unknown,
-/// so the planner evaluates rather than scans a bitset.
+/// Combine the query filter, prefetch exclusions and group round. An
+/// additional predicate makes the size of the selection unknown.
 pub fn requestPredicate(ctx: *Context, coll: *core.Collection, filter_opt: *const ?core.payload.Filter, state: *PredicateState) ?Prepared {
-    const base: ?Prepared = if (filter_opt.*) |*f| preparePredicate(ctx, coll, f, state) else null;
+    var base: ?Prepared = if (filter_opt.*) |*f| preparePredicate(ctx, coll, f, state) else null;
+    if (ctx.workspace.prefetch_filter) |gate| base = state.prefetch.combine(base, gate, coll.id_space.count());
     const run = ctx.workspace.group_run orelse return base;
     if (run.round_cands) |cands| {
         // The round's points are listed: those the request's filter admits
@@ -61,12 +64,7 @@ pub fn requestPredicate(ctx: *Context, coll: *core.Collection, filter_opt: *cons
             .bound = bound,
         };
     }
-    state.gated = .{ .inner = if (base) |b| b.filter else null, .gate = run.filter() };
-    return .{
-        .filter = .{ .pred = GatedCtx.pred, .ctx = &state.gated },
-        .selected = null,
-        .bound = coll.id_space.count(),
-    };
+    return state.gated.combine(base, run.filter(), coll.id_space.count());
 }
 
 const Prepared = struct {
@@ -82,9 +80,9 @@ const Prepared = struct {
 /// bitset when a `must` condition has one, else by direct evaluation.
 /// `ensureHnsw` must have run, so `filter_bits` covers the collection.
 pub fn preparePredicate(ctx: *Context, coll: *core.Collection, request_filter: *const core.payload.Filter, state: *PredicateState) Prepared {
-    const f: *const core.payload.Filter = if (request_filter.hasText()) blk: {
+    const f: *const core.payload.Filter = if (request_filter.needsBinding()) blk: {
         state.bound = request_filter.*;
-        coll.payload.bindText(&state.bound);
+        coll.payload.bindIndexes(&state.bound);
         break :blk &state.bound;
     } else request_filter;
     const bound = coll.id_space.count();

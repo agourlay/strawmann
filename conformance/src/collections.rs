@@ -55,7 +55,7 @@ pub async fn run_drop_collections(url: &str, collections: &str) -> anyhow::Resul
     let eng = engine::Engine::connect_quiet("drop", url)?;
     for name in collection_names(collections) {
         let before = eng.count(name).await.ok();
-        eng.delete_collection(name).await;
+        eng.delete_collection(name).await?;
         match before {
             Some(n) => println!("  dropped {name} ({n} points)"),
             None => println!("  {name}: absent"),

@@ -34,19 +34,23 @@ const value_double = value_mod.value_double;
 const value_integer = value_mod.value_integer;
 const value_string = value_mod.value_string;
 
-test "a range on an integer field holding a double is read from the blobs, and a float field answers it" {
+test "an indexed integer range skips fractions and accepts whole doubles while a float range keeps both" {
     var store = try Store.init(testing.allocator, 4);
     defer store.deinit(testing.allocator);
     try store.createIndex(testing.allocator, "n", .integer, 0);
     var e: [64]u8 = undefined;
     var m: [128]u8 = undefined;
-    // A double under an integer field has no posting, and a range admits it.
+    // Compare the postings with the same bound predicate used for rewrites.
     try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "n", value_double, 2.5)}), 3);
     try store.set(testing.allocator, 1, mapBytes(&m, &.{entryBytes(&e, "n", value_integer, 2)}), 3);
     var bits: [1]u64 = undefined;
-    const f = rangeFilter("n", Range.fromBounds(null, null, 2, null));
-    try testing.expect(store.select(&f, &bits, 2) == null);
-    try testing.expect(store.matches(0, &f));
+    try store.set(testing.allocator, 2, mapBytes(&m, &.{entryBytes(&e, "n", value_double, 3.0)}), 3);
+    var f = rangeFilter("n", Range.fromBounds(null, null, 2, null));
+    store.bindIndexes(&f);
+    try testing.expectEqual(2, store.select(&f, &bits, 3).?.count);
+    try testing.expectEqual(@as(u64, 0b110), bits[0]);
+    try testing.expect(!store.matches(0, &f));
+    try testing.expect(store.matches(2, &f));
     try testing.expect(store.matches(1, &f));
     // A float field answers it, and ingests both.
     try store.createIndex(testing.allocator, "f", .float, 2);
@@ -105,7 +109,6 @@ test "an integer field answers a range from its sorted values, as the blobs do" 
         }
         try testing.expectEqual(want, sel.count);
     }
-    try testing.expect(!store.field("n").?.index.integer.has_double);
 }
 
 /// The float index against two references: a scan of the blobs (what an
@@ -261,9 +264,8 @@ test "an index on a nested path holds what a condition on that path reads, and a
     try store.createIndex(testing.allocator, "a[].b[]", .float, 7);
     try store.createIndex(testing.allocator, "\"a\".b", .integer, 7);
     for (shapes[7..], 7..) |p, i| try store.set(testing.allocator, @intCast(i), p, 3);
-    // The same path however spelled is one field; another kind on it is refused.
+    // The same path however spelled is one field.
     try store.createIndex(testing.allocator, "\"a\"[].\"b\"", .keyword, 14);
-    try testing.expectError(error.IndexKindMismatch, store.createIndex(testing.allocator, "a[].b", .integer, 14));
     try testing.expectError(error.InvalidPath, store.createIndex(testing.allocator, "a b", .keyword, 14));
     try testing.expectEqual(@as(usize, 3), store.fields.items.len);
     try testing.expectEqual(Kind.keyword, store.field("a[].\"b\"").?.kind());

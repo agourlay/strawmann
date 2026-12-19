@@ -105,12 +105,111 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
 
     let engines = connect_both(strawmann_url, qdrant_url).await?;
 
-    let collection = "conformance";
-    for e in &engines {
-        eprintln!("[{}] recreating collection", e.label);
+    // §8.4: ε is derived, not chosen. The calibrated cell from
+    // `docs/tolerance.md` when there is one for this (metric, dim); else the
+    // floor from the expected summation error, and the run says so rather
+    // than a round number being invented.
+    let (eps, eps_source) = crate::score::tolerance::resolve_epsilon(m, base.dim, epsilon_override);
+    eprintln!("{}", eps_source.line(&eps));
+    let mut scratch = super::scratch::Scratch::new(&engines);
+    let result = run_tiers(
+        &mut scratch,
+        Inputs {
+            base: &base,
+            queries: &queries,
+            gt: &gt,
+            m,
+            limit,
+            max_tier,
+            eps: &eps,
+        },
+    )
+    .await;
+    scratch.cleanup().await;
+    let tiers = result?;
+
+    // The build identity §8 binds the row to. These default to "unknown", and
+    // for a long time nothing set them — so the gate bound the dataset, the
+    // checksums and the outcomes, but not the build under test, which is the
+    // one thing "the same build, on the same data" names first. `fullrun.py`
+    // sets all three; a run that does not is warned about rather than left to
+    // produce a confidently anonymous row.
+    let crate::build::BuildIdentity {
+        qdrant_version,
+        strawmann_commit,
+        isa_build,
+    } = crate::build::BuildIdentity::from_env();
+    // The same rule the licence bit uses, so the warning and the bit cannot
+    // disagree. It used to test two of the three variables it asks for.
+    if !crate::build::identity_known(&strawmann_commit, &qdrant_version, &isa_build) {
+        eprintln!(
+            "WARNING: this row identifies its builds as strawmann={strawmann_commit} \
+qdrant={qdrant_version} isa={isa_build}. §8 binds a perf row to 'the same build'; set STRAWMANN_COMMIT, \
+STRAWMANN_ISA_BUILD and QDRANT_VERSION (fullrun.py does). The hash is still printed, but \
+the row licenses no claim (`ConformanceRow::build_identity_known`)."
+        );
+    }
+
+    let row = differ::ConformanceRow {
+        // The name, not the path: the hash is an identity that has to survive
+        // being computed on another machine.
+        dataset: dataset_name(dataset, base_path),
+        metric: m,
+        dim: base.dim,
+        qdrant_version,
+        strawmann_commit,
+        isa_build,
+        tiers,
+        base_checksum: gt.base_checksum,
+        query_checksum: gt.query_checksum,
+        epsilon: eps.value,
+        epsilon_relative: eps.relative,
+        limit,
+    };
+
+    if let Some(path) = json_out {
+        let out = differ_row_json(&row, eps_source, base_path);
+        write_json(path, &out)?;
+        eprintln!("wrote {}", path.display());
+    }
+
+    for line in differ_verdict_lines(&row) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+struct Inputs<'a> {
+    base: &'a crate::datasets::Vectors,
+    queries: &'a crate::datasets::Vectors,
+    gt: &'a oracle::GroundTruth,
+    m: oracle::Metric,
+    limit: usize,
+    max_tier: MaxTier,
+    eps: &'a crate::score::tolerance::Epsilon,
+}
+
+async fn run_tiers(
+    scratch: &mut super::scratch::Scratch<'_>,
+    inputs: Inputs<'_>,
+) -> anyhow::Result<Vec<differ::TierResult>> {
+    let Inputs {
+        base,
+        queries,
+        gt,
+        m,
+        limit,
+        max_tier,
+        eps,
+    } = inputs;
+    let engines = scratch.engines;
+    let collection = super::scratch::run_name();
+    let collection = collection.as_str();
+    for e in engines {
+        eprintln!("[{}] creating {collection}", e.label);
         eprintln!("[{}] upserting {} points", e.label, base.n);
         let spec = engine::CollectionSpec::new(base.dim as u64, m, base.n as u64);
-        e.load(collection, &base, spec, None, 600).await?;
+        scratch.load(e, collection, base, spec, None, 600).await?;
         // The pin, read back. T3 compares recall at a nominal `ef`, and an
         // engine searching several graphs at that `ef` reports a higher one
         // without being more accurate -- which is how the
@@ -161,7 +260,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
             query_first(
                 &engines[0],
                 collection,
-                &queries,
+                queries,
                 queries.n,
                 limit,
                 SearchOpts::exact(),
@@ -170,7 +269,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
             query_first(
                 &engines[1],
                 collection,
-                &queries,
+                queries,
                 queries.n,
                 limit,
                 SearchOpts::exact(),
@@ -184,12 +283,6 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     println!("{}", differ::claims_banner());
     println!();
 
-    // §8.4: ε is derived, not chosen. The calibrated cell from
-    // `docs/tolerance.md` when there is one for this (metric, dim); else the
-    // floor from the expected summation error, and the run says so rather
-    // than a round number being invented.
-    let (eps, eps_source) = crate::score::tolerance::resolve_epsilon(m, base.dim, epsilon_override);
-    eprintln!("{}", eps_source.line(&eps));
     // §4.3's tie clause judged on the oracle's own fp64 score for each
     // returned point (T3 and T4 go through `relevance::evaluate`).
     let rescorer = oracle::Rescorer::new(m, &base.data, base.n, &queries.data, queries.n, base.dim);
@@ -197,14 +290,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     if max_tier >= MaxTier::T1 {
         report(
             &mut tiers,
-            differ::compare_exact(
-                &ours_exact,
-                &theirs_exact,
-                &gt,
-                &eps,
-                limit,
-                Some(&rescorer),
-            ),
+            differ::compare_exact(&ours_exact, &theirs_exact, gt, eps, limit, Some(&rescorer)),
         );
     }
 
@@ -212,7 +298,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
         // --- T2: rank agreement under ties ---
         report(
             &mut tiers,
-            differ::compare_ranks(&ours_exact, &theirs_exact, &eps),
+            differ::compare_ranks(&ours_exact, &theirs_exact, eps),
         );
     }
 
@@ -222,7 +308,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
         let ours_ann = query_first(
             &engines[0],
             collection,
-            &queries,
+            queries,
             queries.n,
             limit,
             SearchOpts::ann(first_ef),
@@ -231,7 +317,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
         let theirs_ann = query_first(
             &engines[1],
             collection,
-            &queries,
+            queries,
             queries.n,
             limit,
             SearchOpts::ann(first_ef),
@@ -240,7 +326,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
         // Matched recall, not equal ef (§8.5): start at the ladder's shared
         // first rung, then raise the less accurate engine (`differ::t3_next`).
         let eval =
-            |r: &[relevance::Returned]| relevance::evaluate(&gt, r, &eps, limit, Some(&rescorer));
+            |r: &[relevance::Returned]| relevance::evaluate(gt, r, eps, limit, Some(&rescorer));
         let mut steps = vec![differ::T3Step {
             ef_ours: first_ef,
             ef_theirs: first_ef,
@@ -260,7 +346,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
                 let got = query_first(
                     &engines[i],
                     collection,
-                    &queries,
+                    queries,
                     queries.n,
                     limit,
                     SearchOpts::ann(ef),
@@ -288,177 +374,130 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // points, and re-optimising the collection under T3's ANN queries would
     // measure a different index than the one that went green.
     if max_tier >= MaxTier::T1 {
-        let r = super::metamorphic::run_metamorphic(
-            &engines, collection, &base, &queries, limit, m, &eps,
-        )
-        .await?;
+        let r =
+            super::metamorphic::run_metamorphic(engines, collection, base, queries, limit, m, eps)
+                .await?;
         report(&mut tiers, r);
     }
 
-    // --- T4: quantization fidelity ---
-    //
-    // §8.5 calls this "the tier that catches the most seductive class of bug".
-    // It was implemented and unit-tested but never invoked from a run, so
-    // `--max-tier T4` silently topped out at T3 and the whole §6.7 quantization
-    // axis went unchecked against Qdrant.
-    //
-    // It needs its own collection: the same points with SQ8 configured, so the
-    // *only* difference between the two score sets is the encoding.
     if max_tier >= MaxTier::T4 {
-        let qcoll = format!("{collection}_sq8");
-        let spec = engine::CollectionSpec {
-            sq8: true,
-            ..engine::CollectionSpec::new(base.dim as u64, m, base.n as u64)
-        };
-        for e in &engines {
-            e.load(&qcoll, &base, spec, None, 3600).await?;
-        }
-        for (i, e) in engines.iter().enumerate() {
-            // Quantized scores, then the same queries forced onto the fp32 path
-            // via `ignore`. Rescore stays off: with it on we would measure the
-            // rescorer, not the encoding.
-            let q = query_first(
-                e,
-                &qcoll,
-                &queries,
-                queries.n,
-                limit,
-                SearchOpts {
-                    quant: Some(QuantSearch::Quantized { rescore: false }),
-                    ..SearchOpts::ann(128)
-                },
-            )
-            .await?;
-            let f = query_first(
-                e,
-                &qcoll,
-                &queries,
-                queries.n,
-                limit,
-                SearchOpts {
-                    quant: Some(QuantSearch::Fp32),
-                    ..SearchOpts::ann(128)
-                },
-            )
-            .await?;
-            let label = e.label.as_str();
-
-            // §8.6: "Quantization dominance: with `rescore = true` and
-            // oversampling `n`, recall is monotonically non-decreasing in `n`."
-            //
-            // This is the property that catches a quantizer sold as a speedup
-            // because it searches less, and it needs a *sweep* rather than a
-            // single point, which is why it sits here beside T4 rather than in
-            // `run_metamorphic`. README finding 6 records the case it is
-            // watching for: oversampling without rescore is inert, and recall@10
-            // stayed flat from 1x to 16x.
-            let mut curve: Vec<(f64, f64)> = Vec::new();
-            for ov in [1.0f64, 2.0, 4.0, 8.0] {
-                let r = query_first(
-                    e,
-                    &qcoll,
-                    &queries,
-                    queries.n,
-                    limit,
-                    SearchOpts {
-                        quant: Some(QuantSearch::Quantized { rescore: true }),
-                        oversampling: Some(ov),
-                        ..SearchOpts::ann(128)
-                    },
-                )
-                .await?;
-                let evaluation = relevance::evaluate(&gt, &r, &eps, limit, Some(&rescorer));
-                anyhow::ensure!(
-                    !evaluation.invalid()
-                        && evaluation.recall_at_10.is_finite()
-                        && r.len() == queries.n,
-                    "{label}: invalid T4 rescore at {ov}x: {}",
-                    evaluation.describe()
-                );
-                curve.push((ov, evaluation.recall_at_10));
-            }
-            let p = metamorphic::quantization_dominance(&curve);
-            println!(
-                "  §8.6 quantization_dominance/{label}: {}, recall@10 {}",
-                if p.held { "holds" } else { "VIOLATED" },
-                curve
-                    .iter()
-                    .map(|(o, r)| format!("{o:.0}x={r:.4}"))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
-            if !p.held {
-                println!("    {}", p.detail);
-            }
-
-            // The tier's verdict is the fidelity numbers *and* the dominance
-            // property together; see `quantization_fidelity`.
-            let mut r = differ::quantization_fidelity(&q, &f, &gt, &format!("sq8/{label}"), &p);
-            // Qdrant's fidelity is a finding about Qdrant, reported in the
-            // row; strawmann's is the tier of the row under test
-            // (`TierResult::advisory`).
-            r.advisory = i != 0;
-            report(&mut tiers, r);
-        }
+        quantization_tier(scratch, collection, inputs, &rescorer, &mut tiers).await?;
     }
+    Ok(tiers)
+}
 
-    // The scratch collections are this run's and stay resident otherwise:
-    // two full-capacity collections per engine at the headline tier, on the
-    // host decisions.md item 7 records being OOM-killed.
-    for e in &engines {
-        e.delete_collection(collection).await;
-        if max_tier >= MaxTier::T4 {
-            e.delete_collection(&format!("{collection}_sq8")).await;
-        }
-    }
-
-    // The build identity §8 binds the row to. These default to "unknown", and
-    // for a long time nothing set them — so the gate bound the dataset, the
-    // checksums and the outcomes, but not the build under test, which is the
-    // one thing "the same build, on the same data" names first. `fullrun.py`
-    // sets all three; a run that does not is warned about rather than left to
-    // produce a confidently anonymous row.
-    let crate::build::BuildIdentity {
-        qdrant_version,
-        strawmann_commit,
-        isa_build,
-    } = crate::build::BuildIdentity::from_env();
-    // The same rule the licence bit uses, so the warning and the bit cannot
-    // disagree. It used to test two of the three variables it asks for.
-    if !crate::build::identity_known(&strawmann_commit, &qdrant_version, &isa_build) {
-        eprintln!(
-            "WARNING: this row identifies its builds as strawmann={strawmann_commit} \
-qdrant={qdrant_version} isa={isa_build}. §8 binds a perf row to 'the same build'; set STRAWMANN_COMMIT, \
-STRAWMANN_ISA_BUILD and QDRANT_VERSION (fullrun.py does). The hash is still printed, but \
-the row licenses no claim (`ConformanceRow::build_identity_known`)."
-        );
-    }
-
-    let row = differ::ConformanceRow {
-        // The name, not the path: the hash is an identity that has to survive
-        // being computed on another machine.
-        dataset: dataset_name(dataset, base_path),
-        metric: m,
-        dim: base.dim,
-        qdrant_version,
-        strawmann_commit,
-        isa_build,
-        tiers,
-        base_checksum: gt.base_checksum,
-        query_checksum: gt.query_checksum,
-        epsilon: eps.value,
-        epsilon_relative: eps.relative,
+/// T4 compares quantized and fp32 scores on a separate SQ8 collection.
+async fn quantization_tier(
+    scratch: &mut super::scratch::Scratch<'_>,
+    collection: &str,
+    inputs: Inputs<'_>,
+    rescorer: &oracle::Rescorer<'_>,
+    tiers: &mut Vec<differ::TierResult>,
+) -> anyhow::Result<()> {
+    let Inputs {
+        base,
+        queries,
+        gt,
+        m,
         limit,
+        eps,
+        ..
+    } = inputs;
+    let engines = scratch.engines;
+    let qcoll = format!("{collection}_sq8");
+    let spec = engine::CollectionSpec {
+        sq8: true,
+        ..engine::CollectionSpec::new(base.dim as u64, m, base.n as u64)
     };
-
-    if let Some(path) = json_out {
-        let out = differ_row_json(&row, eps_source, base_path);
-        write_json(path, &out)?;
-        eprintln!("wrote {}", path.display());
+    for e in engines {
+        scratch.load(e, &qcoll, base, spec, None, 3600).await?;
     }
+    for (i, e) in engines.iter().enumerate() {
+        // Quantized scores, then the same queries forced onto the fp32 path
+        // via `ignore`. Rescore stays off: with it on we would measure the
+        // rescorer, not the encoding.
+        let q = query_first(
+            e,
+            &qcoll,
+            queries,
+            queries.n,
+            limit,
+            SearchOpts {
+                quant: Some(QuantSearch::Quantized { rescore: false }),
+                ..SearchOpts::ann(128)
+            },
+        )
+        .await?;
+        let f = query_first(
+            e,
+            &qcoll,
+            queries,
+            queries.n,
+            limit,
+            SearchOpts {
+                quant: Some(QuantSearch::Fp32),
+                ..SearchOpts::ann(128)
+            },
+        )
+        .await?;
+        let label = e.label.as_str();
 
-    for line in differ_verdict_lines(&row) {
-        println!("{line}");
+        // §8.6: "Quantization dominance: with `rescore = true` and
+        // oversampling `n`, recall is monotonically non-decreasing in `n`."
+        //
+        // This is the property that catches a quantizer sold as a speedup
+        // because it searches less, and it needs a *sweep* rather than a
+        // single point, which is why it sits here beside T4 rather than in
+        // `run_metamorphic`. README finding 6 records the case it is
+        // watching for: oversampling without rescore is inert, and recall@10
+        // stayed flat from 1x to 16x.
+        let mut curve: Vec<(f64, f64)> = Vec::new();
+        for ov in [1.0f64, 2.0, 4.0, 8.0] {
+            let r = query_first(
+                e,
+                &qcoll,
+                queries,
+                queries.n,
+                limit,
+                SearchOpts {
+                    quant: Some(QuantSearch::Quantized { rescore: true }),
+                    oversampling: Some(ov),
+                    ..SearchOpts::ann(128)
+                },
+            )
+            .await?;
+            let evaluation = relevance::evaluate(gt, &r, eps, limit, Some(rescorer));
+            anyhow::ensure!(
+                !evaluation.invalid()
+                    && evaluation.recall_at_10.is_finite()
+                    && r.len() == queries.n,
+                "{label}: invalid T4 rescore at {ov}x: {}",
+                evaluation.describe()
+            );
+            curve.push((ov, evaluation.recall_at_10));
+        }
+        let p = metamorphic::quantization_dominance(&curve);
+        println!(
+            "  §8.6 quantization_dominance/{label}: {}, recall@10 {}",
+            if p.held { "holds" } else { "VIOLATED" },
+            curve
+                .iter()
+                .map(|(o, r)| format!("{o:.0}x={r:.4}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        if !p.held {
+            println!("    {}", p.detail);
+        }
+
+        // The tier's verdict is the fidelity numbers *and* the dominance
+        // property together; see `quantization_fidelity`.
+        let mut r = differ::quantization_fidelity(&q, &f, gt, &format!("sq8/{label}"), &p);
+        // Qdrant's fidelity is a finding about Qdrant, reported in the
+        // row; strawmann's is the tier of the row under test
+        // (`TierResult::advisory`).
+        r.advisory = i != 0;
+        report(tiers, r);
     }
     Ok(())
 }

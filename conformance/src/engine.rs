@@ -401,14 +401,15 @@ pub fn numeric_id(id: Option<&PointId>) -> Option<u64> {
 impl Engine {
     /// Drop `name` if it exists and create it as `spec` says.
     pub async fn recreate(&self, name: &str, spec: CollectionSpec) -> anyhow::Result<()> {
+        self.delete_collection(name).await?;
+        self.create(name, spec).await
+    }
+
+    /// Create only. A name collision must leave the existing collection alone.
+    pub async fn create(&self, name: &str, spec: CollectionSpec) -> anyhow::Result<()> {
         use qdrant_client::qdrant::{
             HnswConfigDiffBuilder, QuantizationType, ScalarQuantizationBuilder,
         };
-
-        let _ = self
-            .client
-            .delete_collection(DeleteCollectionBuilder::new(name))
-            .await;
 
         let mut b = CreateCollectionBuilder::new(name)
             .vectors_config(VectorParamsBuilder::new(spec.dim, to_distance(spec.metric)))
@@ -431,7 +432,8 @@ impl Engine {
                     .always_ram(true),
             );
         }
-        self.client.create_collection(b).await?;
+        let response = self.client.create_collection(b).await?;
+        anyhow::ensure!(response.result, "engine did not create collection {name}");
         Ok(())
     }
 
@@ -446,6 +448,16 @@ impl Engine {
         timeout_secs: u64,
     ) -> anyhow::Result<LoadTimes> {
         self.recreate(name, spec).await?;
+        self.populate(name, base, order, timeout_secs).await
+    }
+
+    pub async fn populate(
+        &self,
+        name: &str,
+        base: &crate::datasets::Vectors,
+        order: Option<&[u32]>,
+        timeout_secs: u64,
+    ) -> anyhow::Result<LoadTimes> {
         let t = std::time::Instant::now();
         match order {
             Some(o) => self.upsert_in_order(name, &base.data, base.dim, o).await?,
@@ -532,12 +544,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Drop a scratch collection; a failure to drop is not a finding.
-    pub async fn delete_collection(&self, name: &str) {
-        let _ = self
-            .client
+    pub async fn delete_collection(&self, name: &str) -> anyhow::Result<()> {
+        self.client
             .delete_collection(DeleteCollectionBuilder::new(name))
-            .await;
+            .await?;
+        Ok(())
     }
 
     pub async fn upsert(

@@ -21,7 +21,6 @@ const keyElem = value_mod.keyElem;
 const max_path_steps = path_mod.max_path_steps;
 const parseDatetime = value_mod.parseDatetime;
 const parsePath = path_mod.parsePath;
-const valueNumber = value_mod.valueNumber;
 const valueShape = value_mod.valueShape;
 const visitPath = path_mod.visitPath;
 
@@ -215,6 +214,14 @@ pub const Condition = struct {
     /// Only a `range` or a `datetime_range`. Rare enough that no index
     /// answers it; `cheapestMust` passes over it and the blobs decide.
     or_match: ?Match = null,
+    integer_mode: ?value_mod.IntegerMode = null,
+
+    pub fn needsBinding(self: Condition) bool {
+        return switch (self.match) {
+            .text, .integer, .integers, .range => true,
+            else => self.or_match != null and self.or_match.? == .range,
+        };
+    }
 };
 
 /// Conditions per clause. bfb's W12 sends one; the bound exists so a
@@ -347,11 +354,10 @@ pub const Filter = struct {
         return self.steps[c.rest.start..][0..c.rest.len];
     }
 
-    /// Whether any condition is a full-text match, which `Store.bindText`
-    /// binds to its field's tokenizer.
-    pub fn hasText(self: *const Filter) bool {
+    /// Tokenization and numeric conversion depend on the field's index.
+    pub fn needsBinding(self: *const Filter) bool {
         for ([_][]const Condition{ self.musts(), self.mustNots(), self.shoulds() }) |cs| {
-            for (cs) |c| if (c.match == .text) return true;
+            for (cs) |c| if (c.needsBinding()) return true;
         }
         return false;
     }
@@ -412,7 +418,7 @@ fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
         v.m.init(c.match.text);
         return object.visit(c.key, rest, &v);
     }
-    var v = ConditionVisitor{ .match = c.match, .or_match = c.or_match };
+    var v = ConditionVisitor{ .match = c.match, .or_match = c.or_match, .integer_mode = c.integer_mode };
     if (object.visit(c.key, rest, &v)) return true;
     return !v.present and missingMatches(c.match);
 }
@@ -435,12 +441,13 @@ const IndexedTextVisitor = struct {
 const ConditionVisitor = struct {
     match: Match,
     or_match: ?Match = null,
+    integer_mode: ?value_mod.IntegerMode = null,
     present: bool = false,
 
     pub fn visit(self: *ConditionVisitor, value: []const u8) bool {
         self.present = true;
-        if (valueMatches(value, self.match)) return true;
-        if (self.or_match) |m| if (valueMatches(value, m)) return true;
+        if (valueMatches(value, self.match, self.integer_mode)) return true;
+        if (self.or_match) |m| if (valueMatches(value, m, self.integer_mode)) return true;
         return false;
     }
 };
@@ -461,7 +468,7 @@ fn missingMatches(m: Match) bool {
 /// conditions look at the whole value instead: Qdrant's
 /// `FieldCondition::check` tests them on the value before (and instead of)
 /// the per-element `_check`.
-fn valueMatches(value: []const u8, m: Match) bool {
+fn valueMatches(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) bool {
     switch (m) {
         .values_count, .is_empty, .is_null => {
             const s = valueShape(value) orelse return false;
@@ -472,47 +479,8 @@ fn valueMatches(value: []const u8, m: Match) bool {
                 else => unreachable,
             };
         },
-        else => return valueMatchesAt(value, m),
+        else => return valueMatchesAt(value, m, mode),
     }
-}
-
-/// What a formula reads at a payload path (`FormulaScorer`'s
-/// `get_payload_value`): Qdrant collects the values there, a list's
-/// elements each one, and takes a single one as the variable; none is
-/// missing, and several, or one that is not a number, is not a number.
-pub const NumberAt = union(enum) { missing, number: f64, not_number };
-
-pub fn numberAt(blob: []const u8, c: Condition, rest: []const PathStep) NumberAt {
-    const Visitor = struct {
-        count: usize = 0,
-        last: ?f64 = null,
-
-        pub fn visit(self: *@This(), value: []const u8) bool {
-            const d = decode(value) catch {
-                self.add(null);
-                return false;
-            };
-            if (d != .list) {
-                self.add(valueNumber(value));
-                return false;
-            }
-            var it = Elems.init(d.list);
-            while (it.next() catch return false) |elem| self.add(valueNumber(elem));
-            return false;
-        }
-
-        fn add(self: *@This(), n: ?f64) void {
-            self.count += 1;
-            self.last = n;
-        }
-    };
-    var v = Visitor{};
-    _ = visitPath(blob, c.key, rest, &v);
-    return switch (v.count) {
-        0 => .missing,
-        1 => if (v.last) |n| .{ .number = n } else .not_number,
-        else => .not_number,
-    };
 }
 
 /// Which key kinds a payload index holds (`Store.keyIndexKinds`).
@@ -559,9 +527,15 @@ pub fn mustRangeMatches(blob: []const u8, filter: *const Filter, start: usize, l
 /// Whether one of a `Value`'s scalars matches, a list's elements each one
 /// (`Scalars`), so a multi-valued keyword field (`["a", "b"]`) matches
 /// either. A malformed value matches nothing past the fault.
-fn valueMatchesAt(value: []const u8, m: Match) bool {
+fn valueMatchesAt(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) bool {
+    const indexed = if (mode) |cap| switch (m) {
+        .integer, .integers => cap != .range_only,
+        .range => cap != .lookup_only,
+        else => false,
+    } else false;
     var it = Scalars.init(value) catch return false;
-    while (it.next() catch return false) |d| {
+    while (it.next() catch return false) |item| {
+        const d: value_mod.Decoded = if (indexed) .{ .integer = value_mod.indexedInteger(item) orelse continue } else item;
         switch (d) {
             .string => |s| switch (m) {
                 .substring => |part| if (std.mem.indexOf(u8, s, part) != null) return true,

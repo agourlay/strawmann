@@ -74,7 +74,7 @@ pub fn textFilter(key: []const u8, query: []const u8, kind: TextKind) Filter {
 
 pub fn boundText(store: *const Store, key: []const u8, query: []const u8, kind: TextKind) Filter {
     var f = textFilter(key, query, kind);
-    store.bindText(&f);
+    store.bindIndexes(&f);
     return f;
 }
 

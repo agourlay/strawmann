@@ -133,13 +133,15 @@ test "the index selects exactly the matching points, whether built before or aft
     // A bound below the postings: offsets past it are not admitted.
     try testing.expectEqual(@as(usize, 4), store.select(&keywordFilter("a", "k1"), &bits, 16).?.count);
 
-    // The same kind again is a no-op; another kind on the name is refused.
+    // Rebuilding the same path replaces its old index.
     try store.createIndex(testing.allocator, "a", .keyword, 64);
-    try testing.expectError(error.IndexKindMismatch, store.createIndex(testing.allocator, "a", .integer, 64));
+    try store.createIndex(testing.allocator, "a", .integer, 64);
+    try testing.expectEqual(Kind.integer, store.field("a").?.kind());
+    try testing.expectEqual(0, store.field("a").?.points);
     try testing.expectEqual(@as(usize, 1), store.fields.items.len);
 }
 
-test "a text field and a keyword field refuse each other's name, and a text field selects nothing" {
+test "a text field and keyword field can replace each other" {
     var store = try Store.init(testing.allocator, 8);
     defer store.deinit(testing.allocator);
     var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 8);
@@ -149,8 +151,13 @@ test "a text field and a keyword field refuse each other's name, and a text fiel
     try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "t", value_string, "k1")}), 3);
     try store.createTextIndex(testing.allocator, "t", .{}, 1, &deleted);
     try store.createIndex(testing.allocator, "a", .keyword, 1);
-    try testing.expectError(error.IndexKindMismatch, store.createIndex(testing.allocator, "t", .keyword, 1));
-    try testing.expectError(error.IndexKindMismatch, store.createTextIndex(testing.allocator, "a", .{}, 1, &deleted));
+    try store.createIndex(testing.allocator, "t", .keyword, 1);
+    try store.createTextIndex(testing.allocator, "a", .{}, 1, &deleted);
+    try testing.expectEqual(1, store.field("t").?.points);
+    try testing.expectEqual(Kind.keyword, store.field("t").?.kind());
+    try testing.expectEqual(Kind.text, store.field("a").?.kind());
+    try store.createTextIndex(testing.allocator, "t", .{}, 1, &deleted);
+    try store.createIndex(testing.allocator, "a", .keyword, 1);
     try testing.expectEqual(Kind.text, store.field("t").?.kind());
     try testing.expectEqual(Kind.keyword, store.field("a").?.kind());
     // A keyword match on the text field has no posting list to read.
@@ -172,7 +179,7 @@ test "a full-text match reads an indexed field with the index's tokenizer, and t
 
     // Unindexed: the default tokenizer, no stemming, read from the blobs.
     var unindexed = textFilter("t", "running", .all);
-    store.bindText(&unindexed);
+    store.bindIndexes(&unindexed);
     try testing.expect(store.select(&unindexed, &bits, 8) == null);
     try testing.expect(store.matches(0, &unindexed));
     try testing.expect(!store.matches(1, &unindexed));
@@ -181,14 +188,14 @@ test "a full-text match reads an indexed field with the index's tokenizer, and t
     // Indexed with the English stemmer: "running" is "run", in both sides.
     try store.createTextIndex(testing.allocator, "t", .{ .english_stemmer = true, .scoring = false, .phrase_matching = true }, 8, &deleted);
     var stemmed = textFilter("t", "running", .all);
-    store.bindText(&stemmed);
+    store.bindIndexes(&stemmed);
     try testing.expect(stemmed.must[0].match.text.opts.english_stemmer);
     const sel = store.select(&stemmed, &bits, 8).?;
     try testing.expectEqual(@as(usize, 3), sel.count);
     for (0..8) |i| try testing.expectEqual(i == 0 or i == 1 or i == 3, testBit(&bits, @intCast(i)));
     // The field `u` is not indexed: the condition binds nothing there.
     var other = textFilter("u", "running", .all);
-    store.bindText(&other);
+    store.bindIndexes(&other);
     try testing.expect(!other.must[0].match.text.opts.english_stemmer);
 
     // `any` reads every token's postings, a phrase the rarest token's, and
@@ -554,4 +561,28 @@ test "a rejected second text field leaves the first field and arena reusable" {
     try testing.expect(!first.current(first.postingsOf(apple)[0]));
     try testing.expectEqual(1, first.postingsOf(first.lookup("pear").?).len);
     try testing.expectEqual(1, second.documents);
+}
+
+test "indexed membership counts live points once through repeated writes and replacement" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v: pt.Vb = .{ .a = arena.allocator() };
+    const blob = v.payload(&.{.{ "k", v.list(&.{ v.str("red"), v.str("blue") }) }});
+    var store = try Store.init(testing.allocator, 8);
+    defer store.deinit(testing.allocator);
+    try store.createIndex(testing.allocator, "k", .keyword, 0);
+    for (0..3) |_| {
+        try store.set(testing.allocator, 0, blob, 3);
+        try testing.expectEqual(1, store.field("k").?.points);
+    }
+    try store.set(testing.allocator, 1, blob, 3);
+    try testing.expectEqual(2, store.field("k").?.points);
+    try store.set(testing.allocator, 1, &.{}, 3);
+    try testing.expectEqual(1, store.field("k").?.points);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, store.createIndex(failing.allocator(), "k", .integer, 2));
+    try testing.expectEqual(Kind.keyword, store.field("k").?.kind());
+    try testing.expectEqual(1, store.field("k").?.points);
+    store.forgetPoint(0);
+    try testing.expectEqual(0, store.field("k").?.points);
 }

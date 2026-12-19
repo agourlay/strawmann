@@ -4,7 +4,6 @@ const dist = @import("../dist/dist.zig");
 const std = @import("std");
 const core = @import("../core/core.zig");
 const index = @import("../index/index.zig");
-const wire = @import("../wire.zig");
 const msg = @import("../proto/messages.zig");
 const Context = @import("engine.zig").Context;
 const predicate = @import("predicate.zig");
@@ -12,11 +11,11 @@ const points = @import("points.zig");
 const dense = @import("dense_search.zig");
 const reply = @import("reply.zig");
 const Pair = core.sparse.Pair;
-const Reader = wire.Reader;
 const Allocator = std.mem.Allocator;
 
 const Strategy = enum { nearest, average, best, sum, discover, context };
-const Input = union(enum) { row: []const f32, pairs: []const Pair };
+const example_inputs = @import("example_inputs.zig");
+const Input = union(enum) { row: []const f32, multi: []const f32, pairs: []const Pair };
 const Scorer = union(enum) {
     probe: core.collection.Probe,
     row: []const f32,
@@ -84,7 +83,7 @@ const Plan = struct {
                     return .{ .pairs = coll.sparse.?.vectors[off] };
                 }
                 if (!coll.hasDense(off)) return error.VectorMissing;
-                if (coll.multi) |*multi| return .{ .row = multi.get(off) };
+                if (coll.multi) |*multi| return .{ .multi = multi.get(off) };
                 return .{ .row = coll.space.readInto(off, try self.alloc.alloc(f32, dim)) };
             },
             .dense => |d| {
@@ -97,7 +96,7 @@ const Plan = struct {
                 if (self.column != null or self.sparse or coll.multi == null) return error.InvalidArgument;
                 const buf = try self.alloc.alloc(f32, m.raw.len / 4);
                 const n = try m.copyInto(buf, dim);
-                return .{ .row = buf[0..n] };
+                return .{ .multi = buf[0..n] };
             },
             .sparse => |s| {
                 if (!self.sparse) return error.InvalidArgument;
@@ -113,7 +112,7 @@ const Plan = struct {
 
     fn scorer(self: *Plan, input: Input) !Scorer {
         switch (input) {
-            .row => |v| {
+            .row, .multi => |v| {
                 const row = try self.alloc.dupe(f32, v);
                 if (self.column) |c| {
                     if (!points.allFinite(row)) return error.InvalidArgument;
@@ -138,59 +137,21 @@ const Plan = struct {
         }
     }
 
-    fn read(self: *Plan, r: *Reader) !Input {
-        var sub = try r.nested();
-        return self.resolve(try msg.VectorInput.decode(&sub));
-    }
-
-    fn context(self: *Plan, r: *Reader) !void {
-        while (!r.atEnd()) {
-            const t = try r.tag();
-            if (t.field != 1) {
-                try r.skip(t.wire_type);
-                continue;
-            }
-            var pair = try r.nested();
-            var pos: ?Input = null;
-            var neg: ?Input = null;
-            while (!pair.atEnd()) {
-                const k = try pair.tag();
-                switch (k.field) {
-                    1 => pos = try self.read(&pair),
-                    2 => neg = try self.read(&pair),
-                    else => try pair.skip(k.wire_type),
-                }
-            }
-            try self.positive.append(self.alloc, pos orelse return error.InvalidArgument);
-            try self.negative.append(self.alloc, neg orelse return error.InvalidArgument);
+    pub fn accept(self: *Plan, role: example_inputs.Role, raw: msg.VectorInput) !void {
+        const input = try self.resolve(raw);
+        switch (role) {
+            .target => self.target = try self.scorer(input),
+            .positive => try self.positive.append(self.alloc, input),
+            .negative => try self.negative.append(self.alloc, input),
         }
     }
 
     fn prepare(self: *Plan, query: msg.Query) !void {
-        if (query == .nearest) {
-            self.target = try self.scorer(try self.resolve(query.nearest));
-            return;
-        }
-        const ex = query.examples;
-        self.kind = switch (ex.kind) {
+        if (query == .examples) self.kind = switch (query.examples.kind) {
             inline else => |kind| @field(Strategy, @tagName(kind)),
         };
-        var r = Reader.init(ex.raw);
-        if (self.kind == .context) {
-            try self.context(&r);
-        } else while (!r.atEnd()) {
-            const t = try r.tag();
-            switch (t.field) {
-                1 => if (self.kind == .discover) {
-                    self.target = try self.scorer(try self.read(&r));
-                } else try self.positive.append(self.alloc, try self.read(&r)),
-                2 => if (self.kind == .discover) {
-                    var child = try r.nested();
-                    try self.context(&child);
-                } else try self.negative.append(self.alloc, try self.read(&r)),
-                else => try r.skip(t.wire_type),
-            }
-        }
+        try example_inputs.visit(query, self);
+        if (self.kind == .nearest) return;
         if (self.kind == .discover and self.target == null) return error.InvalidArgument;
         if (self.kind == .average) {
             if (self.positive.items.len == 0) return error.InvalidArgument;
@@ -210,12 +171,18 @@ const Plan = struct {
 
     fn average(self: *Plan) !Input {
         const groups = [2][]const Input{ self.positive.items, self.negative.items };
-        if (self.column == null and self.coll.multi != null and !self.sparse) {
+        // A MaxSim collection can also be queried with dense examples.
+        // Only actual multivectors concatenate, including single-row ones.
+        const kind = std.meta.activeTag(groups[0][0]);
+        for (groups) |group| for (group) |v| {
+            if (std.meta.activeTag(v) != kind) return error.InvalidArgument;
+        };
+        if (kind == .multi) {
             var rows: std.ArrayList(f32) = .empty;
             for (groups, 0..) |inputs, i| for (inputs) |v| {
-                for (v.row) |x| try rows.append(self.alloc, if (i == 0) x else -x);
+                for (v.multi) |x| try rows.append(self.alloc, if (i == 0) x else -x);
             };
-            return .{ .row = rows.items };
+            return .{ .multi = rows.items };
         }
         const dim = self.dim;
         const row = try self.alloc.alloc(f32, dim);
@@ -226,6 +193,7 @@ const Plan = struct {
             const factor: f32 = if (i == 1) -1 else if (groups[1].len == 0) 1 else 2;
             const scale = factor / @as(f32, @floatFromInt(inputs.len));
             for (inputs) |input| switch (input) {
+                .multi => unreachable,
                 .row => |v| for (row, v) |*y, x| {
                     y.* += scale * x;
                 },
@@ -294,9 +262,9 @@ fn scaled(x: f32) f32 {
 threadlocal var missing_vector: [512]u8 = undefined;
 pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, filter: ?core.payload.Filter, want: usize, candidates: ?[]const index.Candidate) reply.Searched {
     const name = q.using orelse "";
-    const column = if (coll.extraIndex(name)) |i| &coll.extra[i] else null;
-    const sparse = if (column) |c| c.kind == .sparse else coll.sparse != null and std.mem.eql(u8, name, coll.sparse.?.name);
-    if (column == null and !sparse and (!coll.config.has_dense or !std.mem.eql(u8, name, coll.config.dense_name))) return reply.refuse(.invalid_argument, "Wrong input: Not existing vector name");
+    const space = coll.vectorColumn(name) orelse return reply.refuse(.invalid_argument, "Wrong input: Not existing vector name");
+    const column = if (space == .extra) &coll.extra[space.extra] else null;
+    const sparse = space.isSparse(coll);
     var arena = std.heap.ArenaAllocator.init(ctx.engine.alloc);
     defer arena.deinit();
     var plan: Plan = .{ .coll = coll, .alloc = arena.allocator(), .sparse = sparse, .column = column, .dim = if (column != null and !sparse) column.?.kind.dense.dim else coll.config.dim };

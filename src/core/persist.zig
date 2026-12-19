@@ -16,6 +16,11 @@ const hnsw = @import("../index/hnsw.zig");
 const dist = @import("../dist/dist.zig");
 const payload_mod = @import("payload.zig");
 
+// Preserve the original schema tag for the default integer index. Older
+// readers reject unfamiliar tags instead of silently enabling a capability.
+const lookup_only_tag = @backingInt(payload_mod.Kind.integer) | 0x40;
+const range_only_tag = @backingInt(payload_mod.Kind.integer) | 0x80;
+
 // =========================================================================
 // §6.4, persistence
 // =========================================================================
@@ -251,7 +256,14 @@ fn writeSnapshot(coll: *const Collection, dir: []const u8) !void {
         defer coll.alloc.free(buf);
         var w: usize = 0;
         for (coll.payload.fields.items) |f| {
-            buf[w] = @backingInt(f.kind());
+            buf[w] = switch (f.index) {
+                .integer => |*ii| switch (ii.mode) {
+                    .lookup_only => lookup_only_tag,
+                    .range_only => range_only_tag,
+                    .both => @backingInt(f.kind()),
+                },
+                else => @backingInt(f.kind()),
+            };
             std.mem.writeInt(u16, buf[w + 1 ..][0..2], @intCast(f.name.len), .little);
             @memcpy(buf[w + 3 ..][0..f.name.len], f.name);
             w += 3 + f.name.len;
@@ -583,7 +595,15 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
             var r: usize = 0;
             for (0..@intCast(sh.count)) |_| {
                 if (r + 3 > bytes) return error.ShortFile;
-                const kind = std.enums.fromInt(payload_mod.Kind, buf[r]) orelse return error.BadPayloadIndexKind;
+                const mode: payload_mod.IntegerMode = switch (buf[r]) {
+                    lookup_only_tag => .lookup_only,
+                    range_only_tag => .range_only,
+                    else => .both,
+                };
+                const kind: payload_mod.Kind = if (mode == .both)
+                    std.enums.fromInt(payload_mod.Kind, buf[r]) orelse return error.BadPayloadIndexKind
+                else
+                    .integer;
                 const name_len = std.mem.readInt(u16, buf[r + 1 ..][0..2], .little);
                 r += 3;
                 if (r + name_len > bytes) return error.ShortFile;
@@ -602,7 +622,7 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
                         .phrase_matching = flags & 16 != 0,
                     }, n, &coll.deleted.bits);
                 } else {
-                    try coll.payload.createIndex(alloc, field_name, kind.scalar().?, n);
+                    try coll.payload.createIndexWithMode(alloc, field_name, kind.scalar().?, n, mode, &coll.deleted.bits);
                 }
             }
         } else |_| {}

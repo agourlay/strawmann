@@ -92,7 +92,7 @@ Each maps to a spec section by name.
 | `unicode-tables` | | strawmANN's `word` tokenizer tables, as Zig source, from this Rust standard library |
 | `token-sample` | | text values with the oracle's tokens, what strawmANN's tokenizer is checked against |
 | `convert-vecs`, `convert-parquet`, `convert-npy` | 9 | dataset conversion; §4.3 makes `fbin` canonical |
-| `drop-collections` | 8.5 | delete the scratch collections a differ run leaves on both engines |
+| `drop-collections` | 8.5 | delete explicitly named scratch collections after interrupted runs |
 | `scroll-check` | 12 | page a collection with `Scroll` through the real client, checking `prost` decodes what we emit |
 | `collection-info` | 4, 8.9 | read back what a collection **is** (segments, config) from the engine, as JSON, rather than what it was asked to be |
 | `datasets` | 4.2 | list the dataset tiers |
@@ -227,6 +227,11 @@ cargo run --release -- differ \
   --ground-truth .../sift1m.euclid.k100.gt.json \
   --json ../bench/results/strawmann/conformance.json
 ```
+
+The differ creates run-specific scratch collections on both engines. It removes the
+collections it created on success and on a returned error. An interrupted process
+can leave scratch collections behind. Use the names in its log with
+`drop-collections` to remove them.
 
 `bench/harness/fullrun.py` does all of this in order, and is the intended way
 to produce a full run. Including the detail that the differ is the **only**

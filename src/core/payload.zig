@@ -91,6 +91,7 @@ pub const WireEntries = value_mod.WireEntries;
 pub const splitEntry = value_mod.splitEntry;
 pub const frameInto = value_mod.frameInto;
 pub const Kind = field_index_mod.Kind;
+pub const IntegerMode = value_mod.IntegerMode;
 pub const ScalarKind = field_index_mod.ScalarKind;
 pub const FloatEntry = field_index_mod.FloatEntry;
 pub const max_blob = value_mod.max_blob;

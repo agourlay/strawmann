@@ -117,6 +117,12 @@ class RetentionTests(unittest.TestCase):
     def _prunable(self, **kw):
         return [p.name for p in self.fr.prunable(now=self.OLD, **kw)]
 
+    def test_fresh_directory_with_old_contents_protects_the_pair(self):
+        self._label("qd-restored")
+        revived = self._label("sm-restored-rep1")
+        os.utime(revived, (self.OLD, self.OLD))
+        self.assertEqual(self._prunable(), [])
+
     def test_an_old_uncited_label_is_disposable(self):
         self._label("exp-w9-cached")
         self.assertEqual(self._prunable(), ["exp-w9-cached"])

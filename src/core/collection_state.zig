@@ -180,8 +180,6 @@ pub const Error = error{
     OutOfMemory,
     /// A payload blob past `payload.max_blob`, or malformed map entries.
     PayloadRejected,
-    /// `CreateFieldIndex` on a field already indexed as another type.
-    IndexKindMismatch,
     /// A non-fp32 datatype at a dimension whose converted query would not fit
     /// the fixed stack buffer the query path uses (§6.3 forbids allocating
     /// there). fp32 collections are never affected.
@@ -678,8 +676,24 @@ pub const Collection = struct {
         @atomicStore(u64, &self.point_versions[off], self.operation_id, .release);
     }
 
-    pub fn extraIndex(self: *const Collection, name: []const u8) ?usize {
-        for (self.extra, 0..) |column, i| if (std.mem.eql(u8, name, column.name)) return i;
+    pub const VectorColumn = union(enum) {
+        dense,
+        sparse,
+        extra: usize,
+
+        pub fn isSparse(self: VectorColumn, coll: *const Collection) bool {
+            return switch (self) {
+                .dense => false,
+                .sparse => true,
+                .extra => |i| coll.extra[i].kind == .sparse,
+            };
+        }
+    };
+
+    pub fn vectorColumn(self: *const Collection, name: []const u8) ?VectorColumn {
+        if (self.config.has_dense and std.mem.eql(u8, name, self.config.dense_name)) return .dense;
+        if (self.sparse) |*sp| if (std.mem.eql(u8, name, sp.name)) return .sparse;
+        for (self.extra, 0..) |column, i| if (std.mem.eql(u8, name, column.name)) return .{ .extra = i };
         return null;
     }
 
@@ -748,100 +762,27 @@ pub const Collection = struct {
         };
     }
 
-    /// The writer owns unpublished tail rows and append-only arena cursors.
-    /// No fallible work remains when the first row is published. Readers
-    /// retain the usual per-point visibility during a successful commit.
-    pub const WriteBatch = struct {
-        coll: *Collection,
-        points: []PreparedPoint,
-        len: usize = 0,
-        scratch: std.heap.ArenaAllocator,
-        destinations: point_write.Destinations = .{},
-        payload_mark: payload_mod.Store.Checkpoint,
-        multi_mark: usize,
-        overwrites: bool = false,
-        committed: bool = false,
+    pub const WriteBatch = point_write.Batch(Collection, Error);
 
-        pub fn end(self: *WriteBatch) void {
-            const c = self.coll;
-            defer c.write_lock.unlock();
-            defer self.scratch.deinit();
-            if (self.committed) return;
-            for (self.points[0..self.len]) |pt| {
-                if (pt.pairs) |pairs| c.sparse.?.cancel(pairs);
-                for (pt.extra) |row| row.free(c.alloc);
-            }
-            c.payload.rewind(c.alloc, self.payload_mark);
-            if (c.multi) |*m| m.next = self.multi_mark;
-        }
+    /// No fallible work remains when the first row is published. The caller
+    /// holds the collection writer lock until the batch commits or rolls back.
+    pub fn publishBatch(c: *Collection, prepared: []const PreparedPoint, overwrites: bool) Error!void {
+        // Drain pre-overwrite readers before locking the payload index.
+        // A reader may itself be waiting to acquire its shared side.
+        if (overwrites) beginInPlace(c);
+        const indexed = c.payload.fields.items.len != 0;
+        if (indexed) c.payload.index_lock.lock();
+        defer if (indexed) c.payload.index_lock.unlock();
+        if (indexed) for (prepared) |pt| {
+            if (pt.patch != null) continue;
+            c.payload.prepareIndexes(c.alloc, pt.mutation.offset(), pt.payload.bytes) catch |e| return payloadError(e);
+        };
+        c.dropScrollOrder();
+        c.operation_id += 1;
+        for (prepared) |pt| c.commitPoint(pt);
+    }
 
-        pub fn stage(self: *WriteBatch, id: ExternalId, vector: Vector, sparse: ?sparse_mod.Space.Input, payload: []const u8, map_field: u32) Error!u32 {
-            std.debug.assert(!self.committed and self.len < self.points.len);
-            const c = self.coll;
-            const dim = c.config.dim;
-            const flat = switch (vector) {
-                .absent => |v| if (v.len == dim) v else return Error.DimensionMismatch,
-                .dense => |v| if (c.config.has_dense and v.len == dim) v else return Error.DimensionMismatch,
-                .multi => |v| if (c.multi != null and v.len != 0 and v.len % dim == 0) v else return Error.DimensionMismatch,
-            };
-            if (sparse != null and c.sparse == null) return Error.DimensionMismatch;
-            const alloc = self.scratch.allocator();
-            const multiple = self.points.len > 1;
-            const mutation = try self.destinations.reserve(alloc, &c.id_space, id, &c.unlinked, multiple);
-            const off = mutation.offset();
-            const blob = c.payload.stage(c.alloc, payload, map_field) catch |e| return payloadError(e);
-            const vec = flat[0..dim];
-            const preprocessing = if (vector == .absent) dist.norm.Preprocessed.not_applicable else dist.norm.preprocessInPlace(c.config.datatype, c.config.metric, vec);
-            var i: usize = dim;
-            while (i < flat.len) : (i += dim) _ = dist.norm.preprocessInPlace(c.config.datatype, c.config.metric, flat[i .. i + dim]);
-            const slot: ?u64 = if (c.multi) |*m| (if (vector == .absent) 0 else m.prepare(flat) catch |e| return multiError(e)) else null;
-            // New rows are outside the published count. Only an overwrite
-            // needs to retain its input across reuse of the decoder scratch.
-            var replacement: []const f32 = &.{};
-            if (mutation == .overwrite) {
-                self.overwrites = true;
-                replacement = if (multiple) try alloc.dupe(f32, vec) else vec;
-            } else c.space.write(off, vec);
-            const pairs = if (sparse) |input| c.sparse.?.prepare(input) catch |e| switch (e) {
-                error.LengthMismatch => return Error.DimensionMismatch,
-                else => |other| return other,
-            } else null;
-            self.points[self.len] = .{
-                .id = id,
-                .mutation = mutation,
-                .has_dense = vector != .absent,
-                .vec = replacement,
-                .payload = blob,
-                .preprocessing = preprocessing,
-                .slot = slot,
-                .pairs = pairs,
-            };
-            self.len += 1;
-            return off;
-        }
-
-        pub fn commit(self: *WriteBatch) Error!void {
-            std.debug.assert(!self.committed);
-            self.points = self.points[0..self.len];
-            const c = self.coll;
-            // Drain pre-overwrite readers before locking the payload index.
-            // A reader may itself be waiting to acquire its shared side.
-            if (self.overwrites) beginInPlace(c);
-            const indexed = c.payload.fields.items.len != 0;
-            if (indexed) c.payload.index_lock.lock();
-            defer if (indexed) c.payload.index_lock.unlock();
-            if (indexed) for (self.points) |pt| {
-                if (pt.patch != null) continue;
-                c.payload.prepareIndexes(c.alloc, pt.mutation.offset(), pt.payload.bytes) catch |e| return payloadError(e);
-            };
-            c.dropScrollOrder();
-            c.operation_id += 1;
-            for (self.points) |pt| c.commitPoint(pt);
-            self.committed = true;
-        }
-    };
-
-    fn payloadError(e: anyerror) Error {
+    pub fn payloadError(e: anyerror) Error {
         return switch (e) {
             error.OutOfMemory => Error.OutOfMemory,
             error.PayloadArenaFull => Error.PayloadArenaFull,
@@ -930,22 +871,16 @@ pub const Collection = struct {
         self.scroll_state.retire(self.alloc, &self.active_searches);
     }
 
-    fn multiError(e: multi_mod.Error) Error {
-        return switch (e) {
-            error.OutOfMemory => Error.OutOfMemory,
-            error.Empty, error.Ragged => Error.DimensionMismatch,
-            error.TooMany => Error.MultivectorTooLarge,
-            error.StoreFull => Error.MultivectorStoreFull,
-        };
-    }
-
     /// `CreateFieldIndex`: index `name` as `kind` over every point so far.
     pub fn createPayloadIndex(self: *Collection, name: []const u8, kind: payload_mod.ScalarKind) Error!void {
+        return self.createPayloadIndexWithMode(name, kind, .both);
+    }
+
+    pub fn createPayloadIndexWithMode(self: *Collection, name: []const u8, kind: payload_mod.ScalarKind, mode: payload_mod.IntegerMode) Error!void {
         self.write_lock.lock();
         defer self.write_lock.unlock();
-        self.payload.createIndex(self.alloc, name, kind, self.id_space.count()) catch |e| return switch (e) {
+        self.payload.createIndexWithMode(self.alloc, name, kind, self.id_space.count(), mode, &self.deleted.bits) catch |e| return switch (e) {
             error.OutOfMemory => Error.OutOfMemory,
-            error.IndexKindMismatch => Error.IndexKindMismatch,
             else => Error.PayloadRejected,
         };
     }
@@ -956,7 +891,6 @@ pub const Collection = struct {
         defer self.write_lock.unlock();
         self.payload.createTextIndex(self.alloc, name, opts, self.id_space.count(), &self.deleted.bits) catch |e| return switch (e) {
             error.OutOfMemory => Error.OutOfMemory,
-            error.IndexKindMismatch => Error.IndexKindMismatch,
             else => Error.PayloadRejected,
         };
     }

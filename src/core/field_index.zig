@@ -53,12 +53,12 @@ pub fn forEachOrderValue(blob: []const u8, first: []const u8, rest: []const Path
         }
 
         fn scalar(self: *@This(), d: Decoded) void {
+            if (self.kind == .integer) {
+                const v = value_mod.indexedInteger(d) orelse return;
+                return self.inner.value(.{ .int = v }, .{ .float = @floatFromInt(v) });
+            }
             switch (d) {
-                .integer => |v| switch (self.kind) {
-                    .integer => self.inner.value(.{ .int = v }, .{ .float = @floatFromInt(v) }),
-                    .float => self.inner.value(.{ .float = @floatFromInt(v) }, .{ .float = @floatFromInt(v) }),
-                    .datetime => {},
-                },
+                .integer => |v| if (self.kind == .float) self.inner.value(.{ .float = @floatFromInt(v) }, .{ .float = @floatFromInt(v) }),
                 .double => |v| if (self.kind == .float and !std.math.isNan(v)) self.inner.value(.{ .float = v }, .{ .float = v }),
                 .string => |str| {
                     if (self.kind != .datetime) return;
@@ -328,8 +328,7 @@ pub fn SortedIndex(comptime V: type, comptime R: type) type {
             return r.belowHi(e.v);
         }
 
-        /// Entries `r` admits, for the planner. Over-counts as `points`
-        /// does: a point with several values in range, or an overwritten
+        /// Entries `r` admits, for the planner. A point with several values in range, or an overwritten
         /// one, counts once per entry.
         pub fn count(self: *const Self, r: R) usize {
             var n = self.span(r).len;
@@ -351,11 +350,13 @@ pub const Field = struct {
     first: []const u8,
     steps: []PathStep,
     index: Index,
-    /// Postings written, which over-counts overwritten points the same way
-    /// the postings do. Reported as `PayloadSchemaInfo.points`.
+    /// Distinct live offsets, independent of stale and multi-value postings.
     points: usize = 0,
-    /// Unpublished postings must not inflate the count returned by Get.
-    pending_points: usize = 0,
+    members: std.bit_set.Dynamic,
+    /// One flag per prepared non-empty scalar blob, in commit order.
+    pending: std.ArrayList(bool) = .empty,
+    committed: usize = 0,
+    matched: bool = false,
     /// The store's capacity, which a dense posting's bitset spans.
     capacity: usize = 0,
 
@@ -380,10 +381,7 @@ pub const Field = struct {
         /// an integer as `f64` (`valueMatchesAt`), so the entries are exactly
         /// what a range admits from the field's integers.
         sorted: FloatIndex = .{},
-        /// A `double_value` was written on this field. The index holds no
-        /// doubles and a range admits them, so from then on a range on the
-        /// field is read from the blobs, the index never missing a point.
-        has_double: bool = false,
+        mode: value_mod.IntegerMode = .both,
     };
 
     pub fn kind(self: *const Field) Kind {
@@ -407,7 +405,9 @@ pub const Field = struct {
         var buf: [max_path_steps]PathStep = undefined;
         const p = try parsePath(owned, &buf);
         const steps = try alloc.dupe(PathStep, buf[0..p.steps]);
-        return .{ .name = owned, .first = p.first, .steps = steps, .index = index, .capacity = capacity };
+        errdefer alloc.free(steps);
+        const members = try std.bit_set.Dynamic.initEmpty(alloc, if (index == .text) 0 else capacity);
+        return .{ .members = members, .name = owned, .first = p.first, .steps = steps, .index = index, .capacity = capacity };
     }
 
     pub fn deinit(self: *Field, alloc: std.mem.Allocator) void {
@@ -439,6 +439,8 @@ pub const Field = struct {
                 alloc.destroy(ti);
             },
         }
+        self.members.deinit(alloc);
+        self.pending.deinit(alloc);
         alloc.free(self.steps);
         alloc.free(self.name);
     }
@@ -458,7 +460,7 @@ pub const Field = struct {
         while (try it.next()) |d| switch (d) {
             .boolean => |b| if (self.index == .boolean) {
                 try self.index.boolean[@intFromBool(b)].append(alloc, offset, self.capacity);
-                self.pending_points += 1;
+                self.matched = true;
             },
             .string => |s| try self.addString(alloc, offset, s),
             .integer => |v| try self.addNumber(alloc, offset, v),
@@ -470,28 +472,41 @@ pub const Field = struct {
     /// Scalar postings are verified against the published blob. Text
     /// statistics stay pending until every field can commit.
     pub fn prepareBlob(self: *Field, alloc: std.mem.Allocator, offset: u32, blob: []const u8) !void {
+        self.matched = false;
         var strings: std.ArrayList([]const u8) = .empty;
         defer strings.deinit(alloc);
         var v = IndexVisitor{ .f = self, .alloc = alloc, .offset = offset, .strings = if (self.index == .text) &strings else null };
         _ = visitPath(blob, self.first, self.steps, &v);
         if (v.err) |e| return e;
-        if (self.index != .text) return;
-        try self.index.text.prepare(offset, strings.items);
+        if (self.index == .text) return self.index.text.prepare(offset, strings.items);
+        try self.pending.append(alloc, self.matched);
     }
 
     pub fn cancelPending(self: *Field) void {
-        self.pending_points = 0;
+        self.pending.clearRetainingCapacity();
+        self.committed = 0;
         if (self.index == .text) self.index.text.cancel();
     }
 
-    /// The caller holds the index lock until the entire batch is visible.
-    /// Scalar counts can publish together. Text documents commit in order.
+    /// The index lock spans the batch. Repeated offsets commit in input order.
     pub fn commitBlob(self: *Field, offset: u32, has_blob: bool) void {
-        self.points += self.pending_points;
-        self.pending_points = 0;
         if (self.index == .text) {
             if (has_blob) self.index.text.commit(offset) else self.index.text.remove(offset);
+            self.points = self.index.text.documents;
+            return;
         }
+        const present = if (has_blob) blk: {
+            const value = self.pending.items[self.committed];
+            self.committed += 1;
+            if (self.committed == self.pending.items.len) {
+                self.pending.clearRetainingCapacity();
+                self.committed = 0;
+            }
+            break :blk value;
+        } else false;
+        if (present == self.members.isSet(offset)) return;
+        self.members.setValue(offset, present);
+        if (present) self.points += 1 else self.points -= 1;
     }
 
     const IndexVisitor = struct {
@@ -526,14 +541,14 @@ pub const Field = struct {
                 const e = try map.getOrPut(alloc, id.uuid);
                 if (!e.found_existing) e.value_ptr.* = .{};
                 try e.value_ptr.append(alloc, offset, self.capacity);
-                self.pending_points += 1;
+                self.matched = true;
             },
             .keyword => try self.addKeyword(alloc, offset, s),
             .datetime => |*di| {
                 const at = parseDatetime(s) orelse return;
                 try di.sorted.add(alloc, microsKey(at), offset);
                 if (at.micros >= 1_000_000) di.leap = true;
-                self.pending_points += 1;
+                self.matched = true;
             },
             else => {},
         }
@@ -554,7 +569,7 @@ pub const Field = struct {
             gop.value_ptr.* = .{};
         }
         try gop.value_ptr.append(alloc, offset, self.capacity);
-        self.pending_points += 1;
+        self.matched = true;
     }
 
     /// An integer value: a posting on an integer field, an `f64` entry on a
@@ -568,25 +583,29 @@ pub const Field = struct {
         }
     }
 
-    /// A `double_value`, which only a float field indexes, so the index
-    /// holds what a range admits.
+    /// Integer fields also take doubles that round-trip through i64.
     fn addDouble(self: *Field, alloc: std.mem.Allocator, offset: u32, v: f64) !void {
         if (self.index == .float) try self.addFloat(alloc, offset, v);
-        if (self.index == .integer and !std.math.isNan(v)) self.index.integer.has_double = true;
+        if (self.index == .integer) {
+            const n = value_mod.indexedInteger(.{ .double = v }) orelse return;
+            try self.addInteger(alloc, offset, n);
+        }
     }
 
     fn addFloat(self: *Field, alloc: std.mem.Allocator, offset: u32, v: f64) IndexError!void {
         if (std.math.isNan(v)) return;
         try self.index.float.add(alloc, v, offset);
-        self.pending_points += 1;
+        self.matched = true;
     }
 
     fn addInteger(self: *Field, alloc: std.mem.Allocator, offset: u32, v: i64) !void {
         const ii = &self.index.integer;
-        const gop = try ii.postings.getOrPut(alloc, v);
-        if (!gop.found_existing) gop.value_ptr.* = .{};
-        try gop.value_ptr.append(alloc, offset, self.capacity);
-        try ii.sorted.add(alloc, @floatFromInt(v), offset);
-        self.pending_points += 1;
+        if (ii.mode != .range_only) {
+            const gop = try ii.postings.getOrPut(alloc, v);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            try gop.value_ptr.append(alloc, offset, self.capacity);
+        }
+        if (ii.mode != .lookup_only) try ii.sorted.add(alloc, @floatFromInt(v), offset);
+        self.matched = true;
     }
 };

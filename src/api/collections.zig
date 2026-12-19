@@ -78,44 +78,10 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     if (p.size > ctx.engine.max_dim) {
         return err(req, .invalid_argument, "vector size exceeds this server's --max-dim");
     }
-    // §5.5's residency, as Qdrant's `VectorParams.memory` (with the deprecated
-    // `on_disk` still honoured behind it). This used to be a flat refusal
-    // naming §1, which conflated two different things: §1's non-goal is
-    // *disk-resident (larger-than-RAM) operation*, an engine that keeps working
-    // when the data does not fit. Choosing where bytes that do fit are held is
-    // not that, it is §5.5's subject, and refusing it meant a Qdrant run
-    // configured the way Qdrant defaults to configure itself had no strawmANN
-    // arm to compare against at all.
-    //
-    // Unstated stays `pinned`, which is *not* Qdrant's default (`Cached`). See
-    // `storage.Placement.resolve` for why that divergence is kept rather than
-    // fixed, and `README`'s placement section for how it is reported.
-    // A `memory` value we do not recognise is refused rather than falling
-    // through to the default. Falling through would answer a request for a
-    // placement this build has never heard of by quietly serving the one it
-    // likes best, and the client would have no way to tell.
-    if (p.memory != 0 and storage.Placement.fromProto(p.memory) == null) {
-        return err(req, .invalid_argument, "unknown vectors_config.memory value; expected Cold, Cached or Pinned");
-    }
-    const placement = storage.Placement.resolve(p.memory, p.on_disk) orelse
-        ctx.engine.default_placement;
-    if (placement.isMapped() and ctx.engine.data_dir == null) {
-        return err(req, .failed_precondition, "cached and cold placement need a file to map; start the server with --data-dir <path>");
-    }
-    if (placement.isMapped()) if (arenaNameError(name)) |m| return err(req, .invalid_argument, m);
-
-    // The graph's links, under the same three placements as the arena and
-    // Qdrant's `GraphLinksResidency`: `Cold` maps them unpopulated, `Cached`
-    // populated, `Pinned` on the heap (`collection.mapGraph`). Unstated is
-    // pinned, the engine's default, whatever the vectors' placement.
-    if (p.hnsw_memory != 0 and storage.Placement.fromProto(p.hnsw_memory) == null) {
-        return err(req, .invalid_argument, "unknown hnsw_config.memory value; expected Cold, Cached or Pinned");
-    }
-    const graph_placement = storage.Placement.resolve(p.hnsw_memory, p.hnsw_on_disk) orelse .pinned;
-    if (graph_placement.isMapped() and ctx.engine.data_dir == null) {
-        return err(req, .failed_precondition, "a cached or cold graph (hnsw_config.memory / on_disk) needs a file to map; start the server with --data-dir <path>");
-    }
-
+    // SAFETY: resolvePlacement initializes both fields before returning success.
+    var placements: Placements = undefined;
+    if (resolvePlacement(ctx, req, name, p, &placements)) |failure| return failure;
+    const placement = placements.vectors;
     const metric = dist.Metric.fromProto(p.distance) orelse
         return err(req, .invalid_argument, "unknown or unset distance metric");
 
@@ -170,6 +136,117 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         return err(req, .failed_precondition, "cached or cold quantized codes (quantization_config memory) need a file to map; start the server with --data-dir <path>");
     }
 
+    if (validateIndex(req, p, metric, datatype, qspec, placement)) |failure| return failure;
+    // Metadata uses the same map<string, Value> encoding as a point's
+    // payload. Keep only the entries, even if other fields separate them.
+    var metadata: std.ArrayList(u8) = .empty;
+    defer metadata.deinit(ctx.engine.alloc);
+    var entry_count: usize = 0;
+    if (cc.has_metadata) {
+        var entries = core.payload.WireEntries.init(body, msg.CreateCollection.metadata_field);
+        while (entries.next() catch |e| return decodeErr(req, e)) |entry| {
+            msg.validateEntry(entry) catch |e| return decodeErr(req, e);
+            core.payload.frameInto(&metadata, ctx.engine.alloc, entry) catch
+                return err(req, .resource_exhausted, "out of memory storing collection metadata");
+            entry_count += 1;
+        }
+    }
+    // Budget all names and metadata for Collections/Get. Each extra map
+    // entry needs at most 32 bytes beyond its name for framing and params.
+    var names_len = cc.dense_name.len + if (cc.sparse_name) |sn| sn.len else 0;
+    for (cc.extra[0..cc.extra_len]) |spec| {
+        if (spec.kind == .dense and spec.kind.dense.dim > ctx.engine.max_dim) return err(req, .invalid_argument, "vector size exceeds --max-dim");
+        names_len += spec.name.len + 32;
+    }
+    const budget = @min(out.available().len, (1 << 21) - 1);
+    if (metadata.items.len + entry_count + names_len + 1024 > budget)
+        return err(req, .resource_exhausted, "collection config exceeds the response budget");
+
+    const cfg = core.Config{
+        .extra = cc.extra[0..cc.extra_len],
+        .dim = @intCast(p.size),
+        .has_dense = cc.params != null,
+        .metric = metric,
+        .datatype = datatype,
+        .capacity = ctx.engine.default_capacity,
+        .huge_pages = ctx.engine.huge_pages,
+        .placement = placement,
+        .graph_placement = placements.graph,
+        .codes_placement = codes_placement,
+        .dir = ctx.engine.data_dir,
+        .hnsw_m = if (p.hnsw_m) |m| @intCast(m) else 16,
+        .deleted_threshold = cc.deleted_threshold,
+        .vacuum_min_vector_number = @intCast(@min(cc.vacuum_min_vector_number, @as(u64, std.math.maxInt(usize)))),
+        .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| @intCast(e) else 100,
+        .hnsw_payload_m = if (p.hnsw_payload_m) |m| @intCast(m) else null,
+        .metadata = metadata.items,
+        .rescoring = cc.rescoring,
+        .strict_enabled = cc.strict_enabled,
+        .max_query_limit = cc.max_query_limit,
+        .dense_name = cc.dense_name,
+        .dense_map = cc.dense_map,
+        .sparse_name = cc.sparse_name,
+        .sparse_modifier = if (cc.sparse_idf) .idf else .none,
+        .multivector = p.multivector_comparator != null,
+        // Absent means Qdrant's default; a u64 on the wire, saturated rather
+        // than trapped on a 32-bit host.
+        .hnsw_full_scan_threshold_kb = if (p.hnsw_full_scan_threshold) |t|
+            @intCast(@min(t, @as(u64, std.math.maxInt(usize))))
+        else
+            core.collection.default_full_scan_threshold_kb,
+    };
+    return publishCollection(ctx, req, out, name, cfg, qspec);
+}
+
+const Placements = struct {
+    vectors: storage.Placement,
+    graph: storage.Placement,
+};
+
+fn resolvePlacement(ctx: *Context, req: *const server.Request, name: []const u8, p: msg.VectorParams, result: *Placements) ?server.Completion {
+    // §5.5's residency, as Qdrant's `VectorParams.memory` (with the deprecated
+    // `on_disk` still honoured behind it). This used to be a flat refusal
+    // naming §1, which conflated two different things: §1's non-goal is
+    // *disk-resident (larger-than-RAM) operation*, an engine that keeps working
+    // when the data does not fit. Choosing where bytes that do fit are held is
+    // not that, it is §5.5's subject, and refusing it meant a Qdrant run
+    // configured the way Qdrant defaults to configure itself had no strawmANN
+    // arm to compare against at all.
+    //
+    // Unstated stays `pinned`, which is *not* Qdrant's default (`Cached`). See
+    // `storage.Placement.resolve` for why that divergence is kept rather than
+    // fixed, and `README`'s placement section for how it is reported.
+    // A `memory` value we do not recognise is refused rather than falling
+    // through to the default. Falling through would answer a request for a
+    // placement this build has never heard of by quietly serving the one it
+    // likes best, and the client would have no way to tell.
+    if (p.memory != 0 and storage.Placement.fromProto(p.memory) == null) {
+        return err(req, .invalid_argument, "unknown vectors_config.memory value; expected Cold, Cached or Pinned");
+    }
+    const placement = storage.Placement.resolve(p.memory, p.on_disk) orelse
+        ctx.engine.default_placement;
+    if (placement.isMapped() and ctx.engine.data_dir == null) {
+        return err(req, .failed_precondition, "cached and cold placement need a file to map; start the server with --data-dir <path>");
+    }
+    if (placement.isMapped()) if (arenaNameError(name)) |m| return err(req, .invalid_argument, m);
+
+    // The graph's links, under the same three placements as the arena and
+    // Qdrant's `GraphLinksResidency`: `Cold` maps them unpopulated, `Cached`
+    // populated, `Pinned` on the heap (`collection.mapGraph`). Unstated is
+    // pinned, the engine's default, whatever the vectors' placement.
+    if (p.hnsw_memory != 0 and storage.Placement.fromProto(p.hnsw_memory) == null) {
+        return err(req, .invalid_argument, "unknown hnsw_config.memory value; expected Cold, Cached or Pinned");
+    }
+    const graph_placement = storage.Placement.resolve(p.hnsw_memory, p.hnsw_on_disk) orelse .pinned;
+    if (graph_placement.isMapped() and ctx.engine.data_dir == null) {
+        return err(req, .failed_precondition, "a cached or cold graph (hnsw_config.memory / on_disk) needs a file to map; start the server with --data-dir <path>");
+    }
+
+    result.* = .{ .vectors = placement, .graph = graph_placement };
+    return null;
+}
+
+fn validateIndex(req: *const server.Request, p: msg.VectorParams, metric: dist.Metric, datatype: dist.Datatype, qspec: msg.QuantSpec, placement: storage.Placement) ?server.Completion {
     // Qdrant's `multivector_config`, comparator MaxSim (0, its only value),
     // on what `core/multivector.zig` implements: fp32 sub-vectors, in RAM,
     // under cosine or dot. `Cached` is accepted: the arena row is mapped as
@@ -178,7 +255,6 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     // `Cold` is refused: nothing here faults a sub-vector in from a file. Qdrant's MaxSim on Euclid and Manhattan skips the
     // metric's postprocessing (`score_max_similarity`), a score this engine
     // does not reproduce, so those are refused rather than approximated.
-    const multivector = p.multivector_comparator != null;
     if (p.multivector_comparator) |c| {
         if (c != 0) return err(req, .invalid_argument, "unknown multivector comparator; expected MaxSim");
         if (metric == .euclid or metric == .manhattan) return err(req, .unimplemented, "multivectors with Euclid or Manhattan distance");
@@ -214,64 +290,10 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         }
     }
 
-    // Metadata uses the same map<string, Value> encoding as a point's
-    // payload. Keep only the entries, even if other fields separate them.
-    var metadata: std.ArrayList(u8) = .empty;
-    defer metadata.deinit(ctx.engine.alloc);
-    var entry_count: usize = 0;
-    if (cc.has_metadata) {
-        var entries = core.payload.WireEntries.init(body, msg.CreateCollection.metadata_field);
-        while (entries.next() catch |e| return decodeErr(req, e)) |entry| {
-            msg.validateEntry(entry) catch |e| return decodeErr(req, e);
-            core.payload.frameInto(&metadata, ctx.engine.alloc, entry) catch
-                return err(req, .resource_exhausted, "out of memory storing collection metadata");
-            entry_count += 1;
-        }
-    }
-    // Budget all names and metadata for Collections/Get. Each extra map
-    // entry needs at most 32 bytes beyond its name for framing and params.
-    var names_len = cc.dense_name.len + if (cc.sparse_name) |sn| sn.len else 0;
-    for (cc.extra[0..cc.extra_len]) |spec| {
-        if (spec.kind == .dense and spec.kind.dense.dim > ctx.engine.max_dim) return err(req, .invalid_argument, "vector size exceeds --max-dim");
-        names_len += spec.name.len + 32;
-    }
-    const budget = @min(out.available().len, (1 << 21) - 1);
-    if (metadata.items.len + entry_count + names_len + 1024 > budget)
-        return err(req, .resource_exhausted, "collection config exceeds the response budget");
+    return null;
+}
 
-    const cfg = core.Config{
-        .extra = cc.extra[0..cc.extra_len],
-        .dim = @intCast(p.size),
-        .has_dense = cc.params != null,
-        .metric = metric,
-        .datatype = datatype,
-        .capacity = ctx.engine.default_capacity,
-        .huge_pages = ctx.engine.huge_pages,
-        .placement = placement,
-        .graph_placement = graph_placement,
-        .codes_placement = codes_placement,
-        .dir = ctx.engine.data_dir,
-        .hnsw_m = if (p.hnsw_m) |m| @intCast(m) else 16,
-        .deleted_threshold = cc.deleted_threshold,
-        .vacuum_min_vector_number = @intCast(@min(cc.vacuum_min_vector_number, @as(u64, std.math.maxInt(usize)))),
-        .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| @intCast(e) else 100,
-        .hnsw_payload_m = if (p.hnsw_payload_m) |m| @intCast(m) else null,
-        .metadata = metadata.items,
-        .rescoring = cc.rescoring,
-        .strict_enabled = cc.strict_enabled,
-        .max_query_limit = cc.max_query_limit,
-        .dense_name = cc.dense_name,
-        .dense_map = cc.dense_map,
-        .sparse_name = cc.sparse_name,
-        .sparse_modifier = if (cc.sparse_idf) .idf else .none,
-        .multivector = multivector,
-        // Absent means Qdrant's default; a u64 on the wire, saturated rather
-        // than trapped on a 32-bit host.
-        .hnsw_full_scan_threshold_kb = if (p.hnsw_full_scan_threshold) |t|
-            @intCast(@min(t, @as(u64, std.math.maxInt(usize))))
-        else
-            core.collection.default_full_scan_threshold_kb,
-    };
+fn publishCollection(ctx: *Context, req: *const server.Request, out: *server.ResponseBuf, name: []const u8, cfg: core.Config, qspec: msg.QuantSpec) server.Completion {
     // The placement failures are separated from a plain allocation failure
     // because they are the client's to fix and the message says how. A mapped
     // placement that fell back to pinned would answer the request and measure
@@ -382,6 +404,14 @@ fn writePayloadSchema(w: *wire.Writer, coll: *core.Collection) wire.Writer.Error
         try w.writeStringField(1, f.name);
         const info = try w.beginNested(2, 2);
         try w.writeVarintField(1, f.kind().schemaType());
+        if (f.index == .integer and f.index.integer.mode != .both) {
+            const params = try w.beginNested(2, 1);
+            const integer = try w.beginNested(2, 1);
+            try w.writeVarintFieldAlways(1, @intFromBool(f.index.integer.mode != .range_only));
+            try w.writeVarintFieldAlways(2, @intFromBool(f.index.integer.mode != .lookup_only));
+            try w.endNested(integer);
+            try w.endNested(params);
+        }
         try w.writeVarintFieldAlways(3, f.points); // `optional uint64 points`
         try w.endNested(info);
         try w.endNested(entry);

@@ -358,7 +358,7 @@ test "order: an integer field ascending and descending, a row per value, ties by
     try put(&c, 10, .{ .i = 5 });
     try put(&c, 11, .{ .list = &.{ .{ .i = 1 }, .{ .i = 9 }, .{ .i = 1 } } });
     try put(&c, 12, .{ .i = 5 });
-    try put(&c, 13, .{ .dbl = 2.5 }); // an integer index holds no double
+    try put(&c, 13, .{ .dbl = 2.5 }); // an integer index skips fractions
     try put(&c, 14, .{ .s = "7" });
     try c.createPayloadIndex("k", .integer);
     try put(&c, 15, .{ .i = 3 }); // in the tail

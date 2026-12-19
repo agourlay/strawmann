@@ -330,9 +330,15 @@ pub fn payloadEncodedBound(blob: []const u8) usize {
     return 2 * blob.len;
 }
 
+pub const WriteOptions = struct {
+    wait: bool = false,
+    timeout: ?u64 = null,
+};
+
 /// `UpsertPoints { string collection_name = 1; bool wait = 2;
 ///                 repeated PointStruct points = 3; WriteOrdering ordering = 4;
-///                 ShardKeySelector shard_key_selector = 5; }`
+///                 ShardKeySelector shard_key_selector = 5; Filter update_filter = 6;
+///                 uint64 timeout = 7; UpdateMode update_mode = 8; }`
 ///
 /// Count point envelopes here to size the batch. The handler decodes
 /// each point once and stages new vectors in unpublished arena rows.
@@ -344,7 +350,7 @@ pub const UpsertPoints = struct {
     collection_name: []const u8 = &.{},
     /// §2: "**`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour
     /// it as 'visible to subsequent reads', not as 'fsynced'."
-    wait: bool = false,
+    options: WriteOptions = .{},
     body: []const u8 = &.{},
 
     pub fn decode(r: *Reader) DecodeError!UpsertPoints {
@@ -354,7 +360,7 @@ pub const UpsertPoints = struct {
             const t = try r.tag();
             switch (t.field) {
                 1 => out.collection_name = try r.bytes(),
-                2 => out.wait = try r.boolean(),
+                2 => out.options.wait = try r.boolean(),
                 3 => {
                     if (t.wire_type != .length_delimited) return DecodeError.InvalidArgument;
                     // At minimum an id and a vector envelope. Reject short
@@ -365,6 +371,7 @@ pub const UpsertPoints = struct {
                 4 => try r.skip(t.wire_type), // WriteOrdering: accepted, ignored
                 5 => return unimplemented("sharding (§1 non-goal)"),
                 6 => out.update_filter = try r.bytes(),
+                7 => out.options.timeout = try queries_mod.readTimeout(r),
                 8 => out.mode = switch (try r.varint()) {
                     0 => .upsert,
                     1 => .insert_only,
@@ -402,7 +409,7 @@ pub const UpsertPoints = struct {
 /// ordering = 6; timeout = 7; }` (VERIFIED, points.proto).
 pub const CreateFieldIndexCollection = struct {
     collection_name: []const u8 = &.{},
-    wait: bool = false,
+    options: WriteOptions = .{},
     field_name: []const u8 = &.{},
     /// `optional FieldType field_type`: null when absent, which is not
     /// keyword (Keyword is 0 sent explicitly, as bfb does for `-k`).
@@ -411,6 +418,7 @@ pub const CreateFieldIndexCollection = struct {
     /// (text 1, integer 2, keyword 3, ...), so the handler can check it
     /// against `field_type` as Qdrant does.
     params_variant: ?u32 = null,
+    integer_mode: value_mod.IntegerMode = .both,
     /// `PayloadIndexParams.text_index_params` (field 1 of its oneof), when sent.
     text_params: ?TextIndexParams = null,
 
@@ -420,17 +428,15 @@ pub const CreateFieldIndexCollection = struct {
             const t = try r.tag();
             switch (t.field) {
                 1 => out.collection_name = try r.bytes(),
-                2 => out.wait = try r.boolean(),
+                2 => out.options.wait = try r.boolean(),
                 3 => out.field_name = try r.bytes(),
                 4 => out.field_type = try r.varint(),
                 // `PayloadIndexParams { oneof index_params { TextIndexParams
                 // text_index_params = 1; IntegerIndexParams = 2;
                 // KeywordIndexParams = 3; ... } }` (VERIFIED, collections.proto
                 // at Qdrant 850859ec9). The text index's parameters decide what
-                // it computes and are read; the keyword and integer ones
-                // (`is_tenant, on_disk, enable_hnsw, prefix, memory`) tune an
-                // index whose only representation here is a posting list, and
-                // are accepted and ignored, like `WriteOrdering`. Every
+                // it computes. Integer indexes must enable at least one
+                // capability. Storage and tuning options are ignored. Every
                 // variant's `nested` changes what is indexed, and is refused.
                 5 => {
                     var sub = try r.nested();
@@ -444,7 +450,7 @@ pub const CreateFieldIndexCollection = struct {
                             },
                             2...8 => {
                                 var vp = try sub.nested();
-                                try refuseNestedIndex(&vp, nested_field[pt.field]);
+                                out.integer_mode = try validateIndexParams(&vp, pt.field);
                                 out.text_params = null;
                                 out.params_variant = pt.field;
                             },
@@ -452,7 +458,7 @@ pub const CreateFieldIndexCollection = struct {
                         }
                     }
                 },
-                6, 7 => try r.skip(t.wire_type),
+                7 => out.options.timeout = try r.varint(),
                 else => try r.skip(t.wire_type),
             }
         }
@@ -473,12 +479,21 @@ pub const CreateFieldIndexCollection = struct {
 
     /// An array-element (`nested`) index is not built here; refuse it by
     /// name rather than build a flat index over the same path.
-    fn refuseNestedIndex(r: *Reader, field: u32) DecodeError!void {
+    fn validateIndexParams(r: *Reader, variant: u32) DecodeError!value_mod.IntegerMode {
+        // IntegerIndexParams.lookup and .range both default to true.
+        var lookup = true;
+        var range = true;
         while (!r.atEnd()) {
             const t = try r.tag();
-            if (t.field == field) return unimplemented("nested (array element) payload indexes");
-            try r.skip(t.wire_type);
+            if (t.field == nested_field[variant]) return unimplemented("nested (array element) payload indexes");
+            if (variant == 2) switch (t.field) {
+                1 => lookup = try r.boolean(),
+                2 => range = try r.boolean(),
+                else => try r.skip(t.wire_type),
+            } else try r.skip(t.wire_type);
         }
+        if (!lookup and !range) return invalidArgument("the 'lookup' and 'range' capabilities can't be both disabled");
+        return if (!lookup) .range_only else if (!range) .lookup_only else .both;
     }
 };
 
@@ -605,58 +620,24 @@ pub const TextIndexParams = struct {
     }
 };
 
-/// `SetPayloadPoints { collection_name = 1; wait = 2; map<string, Value>
-/// payload = 3; PointsSelector points_selector = 5; ordering = 6;
-/// shard_key_selector = 7; key = 8; timeout = 9; }` (VERIFIED, points.proto).
-/// `PointsSelector { PointsIdsList points = 1; Filter filter = 2; }`,
-/// `PointsIdsList { repeated PointId ids = 1; }`.
-pub const SetPayloadPoints = struct {
-    key: ?[]const u8 = null,
-    collection_name: []const u8 = &.{},
-    wait: bool = false,
-    /// As `PointStruct.payload_raw`: the span of the map entries.
-    payload_raw: ?[]const u8 = null,
-    /// `PointsIdsList` bytes, when the selector is a list of ids.
-    ids_raw: ?[]const u8 = null,
-    /// `Filter` bytes, when the selector is a filter.
-    filter_raw: ?[]const u8 = null,
+pub const PointsSelector = union(enum) {
+    ids: []const u8,
+    filter: []const u8,
 
-    pub const payload_field: u32 = 3;
-
-    pub fn decode(r: *Reader) DecodeError!SetPayloadPoints {
-        var out: SetPayloadPoints = .{};
-        var payload_start: ?usize = null;
-        var payload_end: usize = 0;
-        while (!r.atEnd()) {
-            const before = r.pos;
-            const t = try r.tag();
-            switch (t.field) {
-                1 => out.collection_name = try r.bytes(),
-                2 => out.wait = try r.boolean(),
-                payload_field => {
-                    if (t.wire_type != .length_delimited) return error.InvalidWireType;
-                    try validateEntry(try r.bytes());
-                    if (payload_start == null) payload_start = before;
-                    payload_end = r.pos;
-                },
-                5 => {
-                    var sel = try r.nested();
-                    while (!sel.atEnd()) {
-                        const st = try sel.tag();
-                        switch (st.field) {
-                            1 => out.ids_raw = try sel.bytes(),
-                            2 => out.filter_raw = try sel.bytes(),
-                            else => try sel.skip(st.wire_type),
-                        }
-                    }
-                },
-                7 => return unimplemented("sharding (§1 non-goal)"),
-                8 => out.key = try r.bytes(),
-                else => try r.skip(t.wire_type),
+    fn decode(r: *Reader, previous: ?PointsSelector) DecodeError!PointsSelector {
+        var sub = try r.nested();
+        var result = previous;
+        while (!sub.atEnd()) {
+            const tag = try sub.tag();
+            if (tag.field != 1 and tag.field != 2) {
+                try sub.skip(tag.wire_type);
+                continue;
             }
+            if (result != null) return invalidArgument("conflicting points selectors");
+            const raw = try sub.bytes();
+            result = if (tag.field == 1) .{ .ids = raw } else .{ .filter = raw };
         }
-        out.payload_raw = if (payload_start) |s| r.buf[s..payload_end] else null;
-        return out;
+        return result orelse invalidArgument("points selector is required");
     }
 
     /// The ids of a `PointsIdsList` selector.
@@ -669,8 +650,51 @@ pub const SetPayloadPoints = struct {
         }
     };
 
-    pub fn idIterator(self: SetPayloadPoints) IdIterator {
-        return .{ .inner = RepeatedField.init(self.ids_raw orelse &.{}, 1) };
+    pub fn idIterator(self: PointsSelector) IdIterator {
+        return .{ .inner = RepeatedField.init(self.ids, 1) };
+    }
+};
+
+/// `SetPayloadPoints { collection_name = 1; wait = 2; map<string, Value>
+/// payload = 3; PointsSelector points_selector = 5; ordering = 6;
+/// shard_key_selector = 7; key = 8; timeout = 9; }` (VERIFIED, points.proto).
+/// `PointsSelector { PointsIdsList points = 1; Filter filter = 2; }`,
+/// `PointsIdsList { repeated PointId ids = 1; }`.
+pub const SetPayloadPoints = struct {
+    key: ?[]const u8 = null,
+    collection_name: []const u8 = &.{},
+    options: WriteOptions = .{},
+    /// As `PointStruct.payload_raw`: the span of the map entries.
+    payload_raw: ?[]const u8 = null,
+    selector: ?PointsSelector = null,
+
+    pub const payload_field: u32 = 3;
+
+    pub fn decode(r: *Reader) DecodeError!SetPayloadPoints {
+        var out: SetPayloadPoints = .{};
+        var payload_start: ?usize = null;
+        var payload_end: usize = 0;
+        while (!r.atEnd()) {
+            const before = r.pos;
+            const t = try r.tag();
+            switch (t.field) {
+                1 => out.collection_name = try r.bytes(),
+                2 => out.options.wait = try r.boolean(),
+                payload_field => {
+                    if (t.wire_type != .length_delimited) return error.InvalidWireType;
+                    try validateEntry(try r.bytes());
+                    if (payload_start == null) payload_start = before;
+                    payload_end = r.pos;
+                },
+                5 => out.selector = try PointsSelector.decode(r, out.selector),
+                7 => return unimplemented("sharding (§1 non-goal)"),
+                8 => out.key = try r.bytes(),
+                9 => out.options.timeout = try queries_mod.readTimeout(r),
+                else => try r.skip(t.wire_type),
+            }
+        }
+        out.payload_raw = if (payload_start) |s| r.buf[s..payload_end] else null;
+        return out;
     }
 };
 
@@ -684,9 +708,8 @@ pub const SetPayloadPoints = struct {
 /// points.proto at Qdrant 850859ec9).
 pub const DeletePoints = struct {
     collection_name: []const u8 = &.{},
-    wait: bool = false,
-    ids_raw: ?[]const u8 = null,
-    filter_raw: ?[]const u8 = null,
+    options: WriteOptions = .{},
+    selector: ?PointsSelector = null,
 
     vectors_raw: ?[]const u8 = null,
     pub fn decode(r: *Reader) DecodeError!DeletePoints {
@@ -699,32 +722,22 @@ pub const DeletePoints = struct {
             const t = try r.tag();
             switch (t.field) {
                 1 => out.collection_name = try r.bytes(),
-                2 => out.wait = try r.boolean(),
-                3 => {
-                    var sel = try r.nested();
-                    while (!sel.atEnd()) {
-                        const st = try sel.tag();
-                        switch (st.field) {
-                            1 => out.ids_raw = try sel.bytes(),
-                            2 => out.filter_raw = try sel.bytes(),
-                            else => try sel.skip(st.wire_type),
-                        }
-                    }
-                },
+                2 => out.options.wait = try r.boolean(),
+                3 => out.selector = try PointsSelector.decode(r, out.selector),
                 4 => if (vectors_only) {
                     out.vectors_raw = try r.bytes();
                 } else try r.skip(t.wire_type),
-                5, 6 => if ((t.field == 6) == vectors_only) {
-                    return unimplemented("sharding (§1 non-goal)");
+                5 => if (vectors_only) try r.skip(t.wire_type) else return unimplemented("sharding (§1 non-goal)"),
+                6 => if (vectors_only) return unimplemented("sharding (§1 non-goal)") else {
+                    out.options.timeout = try queries_mod.readTimeout(r);
+                },
+                7 => if (vectors_only) {
+                    out.options.timeout = try queries_mod.readTimeout(r);
                 } else try r.skip(t.wire_type),
                 else => try r.skip(t.wire_type),
             }
         }
         return out;
-    }
-
-    pub fn idIterator(self: DeletePoints) SetPayloadPoints.IdIterator {
-        return .{ .inner = RepeatedField.init(self.ids_raw orelse &.{}, 1) };
     }
 };
 
@@ -799,14 +812,6 @@ pub const QueryBatchResponseWriter = struct {
     pub fn endBatch(self: *QueryBatchResponseWriter, n: Writer.Nested) Writer.Error!void {
         return self.w.endNested(n);
     }
-
-    pub fn point(self: *QueryBatchResponseWriter, p: ScoredPoint) Writer.Error!void {
-        // Two length bytes hold 16 KiB; a payload can be larger, and a body
-        // that outgrows its reservation is an encode failure mid-response.
-        const n = try self.w.beginNested(1, if (p.payload.len > 8000) 3 else 2);
-        try p.encode(self.w);
-        try self.w.endNested(n);
-    }
 };
 
 /// `UpdateResult { uint64 operation_id = 1; UpdateStatus status = 2; }`
@@ -816,6 +821,7 @@ pub const UpdateStatus = enum(u32) {
     acknowledged = 1,
     completed = 2,
     clock_rejected = 3,
+    wait_timeout = 4,
 };
 
 /// `time` is not written here: the server appends it to every response

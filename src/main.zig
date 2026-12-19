@@ -155,11 +155,13 @@ test "--filtered-plan parses auto as the model and refuses an unknown plan" {
     try std.testing.expectEqual(@as(?api.FilteredPlan, null), (Options{}).filtered_plan);
 }
 
-fn validateMaxDim(n: usize) error{MaxDimTooLarge}!void {
+fn validateMaxDim(n: usize) error{ MaxDimTooLarge, ZeroDimension }!void {
+    if (n == 0) return error.ZeroDimension;
     if (n > max_dim_limit) return error.MaxDimTooLarge;
 }
 
 test "--max-dim refuses a value the integer kernels could overflow at" {
+    try std.testing.expectError(error.ZeroDimension, validateMaxDim(0));
     try validateMaxDim(1);
     try validateMaxDim(4096);
     try validateMaxDim(max_dim_limit);
@@ -351,7 +353,7 @@ fn usage(w: *Io.Writer) !void {
         \\  --io-threads <n>     I/O threads            (default {d}, at least 1)
         \\  --workers <n>        query workers          (default {d}, at least 1)
         \\  --capacity <n>       preallocated points    (default {d}, at least 1)
-        \\  --max-dim <n>        largest accepted dim   (default {d}, at most {d})
+        \\  --max-dim <n>        largest accepted dim   (default {d}, at most {d}, minimum 1)
         \\  --streams <n>        streams per connection (default {d}, at most {d})
         \\  --connections <n>    connections per io thr (default {d}, at least 1)
         \\  --idle-timeout <s>   close a connection quiet this long with no
@@ -480,14 +482,7 @@ test "--io-threads, --workers, --streams and --connections refuse the values tha
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), spelled) != null);
 }
 
-pub fn main(init: std.process.Init) !void {
-    const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
-
-    var stdout_buffer: [8192]u8 = undefined;
-    var fw: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
-    const w = &fw.interface;
-
+fn parseOptions(args: []const [:0]const u8, w: *Io.Writer) !?Options {
     var opts: Options = .{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -511,7 +506,7 @@ pub fn main(init: std.process.Init) !void {
             .help => {
                 try usage(w);
                 try w.flush();
-                return;
+                return null;
             },
             .pin => opts.pin = true,
             .no_huge_pages => opts.huge_pages = false,
@@ -529,7 +524,7 @@ pub fn main(init: std.process.Init) !void {
             .max_dim => {
                 opts.max_dim = try parse(usize, .max_dim, next(args, &i), w);
                 validateMaxDim(opts.max_dim) catch {
-                    try w.print("error: --max-dim {d} exceeds {d}, the largest dimension the integer (SQ8 / uint8) kernels are overflow-free at; above it a score can wrap silently\n", .{ opts.max_dim, max_dim_limit });
+                    try w.print("error: --max-dim must be between 1 and {d}, got {d}\n", .{ max_dim_limit, opts.max_dim });
                     try w.flush();
                     return error.BadArgument;
                 };
@@ -560,6 +555,49 @@ pub fn main(init: std.process.Init) !void {
         return error.BadArgument;
     };
 
+    return opts;
+}
+
+fn printProbe(w: *Io.Writer, gpa: std.mem.Allocator, bandwidth: bool) !void {
+    try w.print("build mode             : {s}\n", .{build_options.optimize_mode});
+    try w.print("isa build              : {s}\n", .{build_options.isa_build_name});
+    try w.print("visited set            : {s}\n", .{build_options.visited_set});
+    try w.print("f32 lanes / accumulators: {d} / {d}\n", .{ dist.native.lanes, dist.native.accumulators });
+    // The query path scores through `dist.native` (the kernels compiled
+    // for this build's target, `isa build` above); `dispatch.active` is
+    // the comptime-selected vtable the micro-benchmarks and `-Dforce-isa`
+    // drive. This line used to be labelled as the tier the kernels
+    // dispatch to, which no served query consults. `--probe` is the
+    // harness's fallback when no server log survives, so it says the same
+    // things the banner does.
+    try w.print("dispatch table         : {s} (bench and --probe; queries use the isa build's kernels)\n", .{dist.dispatch.active.label()});
+    try w.print("compiled vnni (u8xi8)  : {}\n", .{dist.dot_i8.u8i8_native.uses_vnni});
+    try w.print("cores                  : {d}\n", .{std.Thread.getCpuCount() catch 0});
+    if (!bandwidth) {
+        try w.print("bandwidth              : not probed (--no-bandwidth-probe)\n", .{});
+    } else if (sysinfo.probe(gpa)) |bw| {
+        try w.print("bandwidth aggregate    : {d:.1} GB/s ({d} threads)\n", .{ bw.aggregate_gbps, bw.threads });
+        try w.print("bandwidth single core  : {d:.1} GB/s ({d:.0}% of bus)\n", .{ bw.single_gbps, bw.singleCoreFraction() * 100 });
+        try w.print("sweep 1M x 128 fp32    : {d:.1}/s\n", .{bw.sweepsPerSecond(1_000_000, 128)});
+        try w.print("sweep 1M x 1536 fp32   : {d:.2}/s\n", .{bw.sweepsPerSecond(1_000_000, 1536)});
+    } else {
+        try w.print("bandwidth              : probe failed\n", .{});
+    }
+    try w.flush();
+}
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    var stdout_buffer: [8192]u8 = undefined;
+    var fw: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
+    const w = &fw.interface;
+
+    const opts = (parseOptions(args, w) catch |e| switch (e) {
+        error.BadArgument, error.MissingValue => std.process.exit(2),
+        else => return e,
+    }) orelse return;
     const gpa = init.gpa;
 
     var engine = api.Engine.init(gpa);
@@ -613,32 +651,7 @@ pub fn main(init: std.process.Init) !void {
     // binding a port or allocating a collection, so `scripts/doctor.py` can ask
     // the real binary rather than reimplementing the capability checks and
     // drifting from them.
-    if (opts.probe_only) {
-        try w.print("build mode             : {s}\n", .{build_options.optimize_mode});
-        try w.print("isa build              : {s}\n", .{build_options.isa_build_name});
-        try w.print("visited set            : {s}\n", .{build_options.visited_set});
-        try w.print("f32 lanes / accumulators: {d} / {d}\n", .{ dist.native.lanes, dist.native.accumulators });
-        // The query path scores through `dist.native` (the kernels compiled
-        // for this build's target, `isa build` above); `dispatch.active` is
-        // the comptime-selected vtable the micro-benchmarks and `-Dforce-isa`
-        // drive. This line used to be labelled as the tier the kernels
-        // dispatch to, which no served query consults. `--probe` is the
-        // harness's fallback when no server log survives, so it says the same
-        // things the banner does.
-        try w.print("dispatch table         : {s} (bench and --probe; queries use the isa build's kernels)\n", .{dist.dispatch.active.label()});
-        try w.print("compiled vnni (u8xi8)  : {}\n", .{dist.dot_i8.u8i8_native.uses_vnni});
-        try w.print("cores                  : {d}\n", .{std.Thread.getCpuCount() catch 0});
-        if (sysinfo.probe(gpa)) |bw| {
-            try w.print("bandwidth aggregate    : {d:.1} GB/s ({d} threads)\n", .{ bw.aggregate_gbps, bw.threads });
-            try w.print("bandwidth single core  : {d:.1} GB/s ({d:.0}% of bus)\n", .{ bw.single_gbps, bw.singleCoreFraction() * 100 });
-            try w.print("sweep 1M x 128 fp32    : {d:.1}/s\n", .{bw.sweepsPerSecond(1_000_000, 128)});
-            try w.print("sweep 1M x 1536 fp32   : {d:.2}/s\n", .{bw.sweepsPerSecond(1_000_000, 1536)});
-        } else {
-            try w.print("bandwidth              : probe failed\n", .{});
-        }
-        try w.flush();
-        return;
-    }
+    if (opts.probe_only) return printProbe(w, gpa, opts.bandwidth_probe);
 
     // §6.3 / §7.1: pinning is explicit and declared. Workers take the low
     // CPUs of the pool, one each; I/O threads take the spare ones.

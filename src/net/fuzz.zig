@@ -223,11 +223,11 @@ pub fn fuzzProtoMessages(input: []const u8) void {
     }
     {
         var r = proto.Reader.init(input);
-        if (msg.DeletePoints.decode(&r)) |dp| drainIds(dp.idIterator()) else |_| {}
+        if (msg.DeletePoints.decode(&r)) |dp| drainSelector(dp.selector) else |_| {}
     }
     {
         var r = proto.Reader.init(input);
-        if (msg.SetPayloadPoints.decode(&r)) |sp| drainIds(sp.idIterator()) else |_| {}
+        if (msg.SetPayloadPoints.decode(&r)) |sp| drainSelector(sp.selector) else |_| {}
     }
 }
 
@@ -241,7 +241,10 @@ fn fuzzQuery(q: proto.messages.QueryPoints) void {
 }
 
 /// Every id of a selector, bounded so a self-referential frame cannot loop.
-fn drainIds(it_in: proto.messages.SetPayloadPoints.IdIterator) void {
+fn drainSelector(raw: ?proto.messages.PointsSelector) void {
+    const selection = raw orelse return;
+    if (selection != .ids) return;
+    const it_in = selection.idIterator();
     var it = it_in;
     var n: usize = 0;
     while (it.next() catch null) |_| {
@@ -705,9 +708,9 @@ fn checkSeeds(seeds: [9][]const u8) !void {
     r = proto.Reader.init(seeds[5]);
     try t.expect((try msg.CreateFieldIndexCollection.decode(&r)).text_params != null);
     r = proto.Reader.init(seeds[6]);
-    try t.expect((try msg.DeletePoints.decode(&r)).ids_raw != null);
+    try t.expect((try msg.DeletePoints.decode(&r)).selector.? == .ids);
     r = proto.Reader.init(seeds[7]);
-    try t.expect((try msg.SetPayloadPoints.decode(&r)).ids_raw != null);
+    try t.expect((try msg.SetPayloadPoints.decode(&r)).selector.? == .ids);
     try t.expect((try msg.decodeQuantizationConfig(seeds[8])).mode == .turbo);
 }
 

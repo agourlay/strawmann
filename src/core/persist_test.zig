@@ -35,6 +35,34 @@ fn snapshotFile(buf: []u8, dir: []const u8, name: []const u8) ![]const u8 {
     return std.mem.print(buf, "{s}/.strawmann-snapshot/{s}", .{ dir, name });
 }
 
+test "integer index capabilities survive a snapshot" {
+    var c = try makeCollection(4, .dot, 16);
+    defer c.deinit();
+    try c.createPayloadIndexWithMode("a", .integer, .lookup_only);
+    try c.createPayloadIndexWithMode("b", .integer, .range_only);
+    try c.createPayloadIndex("c", .integer);
+
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "integer_modes");
+    try save(&c, dir);
+    var restored = try load(testing.allocator, "test", dir, .pinned);
+    defer restored.deinit();
+    const store = &restored.payload;
+    try testing.expect(store.orderKind("a", &.{}) == null);
+    try testing.expect(store.keyIndexKinds("a", &.{}).integers);
+    try testing.expect(store.orderKind("b", &.{}) == .integer);
+    try testing.expect(!store.keyIndexKinds("b", &.{}).integers);
+    const Empty = struct {
+        pub fn posting(_: @This(), _: u32) void {
+            unreachable;
+        }
+    };
+    try testing.expect(!store.keyPostings("b", &.{}, .{ .integer = 1 }, Empty{}));
+    try testing.expect(store.keyPostings("a", &.{}, .{ .integer = 1 }, Empty{}));
+    try testing.expect(store.orderKind("c", &.{}) == .integer);
+    try testing.expect(store.keyIndexKinds("c", &.{}).integers);
+}
+
 test "§6.4: a point moved by a vacuum reloads at its new offset" {
     var c = try makeCollection(8, .euclid, 1024);
     defer c.deinit();

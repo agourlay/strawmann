@@ -3296,9 +3296,11 @@ The third of the three features of 2026-12-13.
   (34fd4cd, stacked on #199), so the rows are refused by name
   (`BFB_LACKS`) until that lands and the pin moves. A 20k smoke had
   strawmANN level with Qdrant (1.0x to 1.06x).
-- **Not done.** An integer index created with `range: false` still serves
-  an order here, where Qdrant refuses it: the flag is accepted and ignored,
-  and persisting it is not worth an index format change for an error path.
+- **Updated 2026-12-19.** The Qdrant OpenAPI comparison showed that the
+  integer index capabilities also affect facets and formula values.
+  Lookup-only indexes now refuse ordering and range-only indexes refuse
+  facets. The snapshot keeps the existing tag for a full integer index
+  and uses distinct tags for the two restricted modes.
 
 ## The filtered feature rows take Qdrant's shipped full-scan threshold, decided 2026-12-15
 

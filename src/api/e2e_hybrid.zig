@@ -46,6 +46,7 @@ fn buildRerankQuery(buf: []u8, name: []const u8, q: []const f32, opts: struct {
     diversity: ?f32 = null,
     candidates_limit: ?u32 = null,
     formula: ?[]const u8 = null,
+    default_key: ?[]const u8 = null,
     prefetch: bool = true,
     stage_limit: u64 = 10,
 }) ![]const u8 {
@@ -71,6 +72,14 @@ fn buildRerankQuery(buf: []u8, name: []const u8, q: []const f32, opts: struct {
         const e = try w.beginNested(1, 3);
         try w.raw(expr);
         try w.endNested(e);
+        if (opts.default_key) |key| {
+            const entry = try w.beginNested(2, 2);
+            try w.writeStringField(1, key);
+            const value = try w.beginNested(2, 2);
+            try w.writeVarintField(3, 7);
+            try w.endNested(value);
+            try w.endNested(entry);
+        }
         try w.endNested(f);
         try w.endNested(query);
     } else {
@@ -175,6 +184,22 @@ test "e2e: MMR spreads the picks and a formula rescores a prefetch, as Qdrant an
         const resp = try c.call("/qdrant.Points/QueryBatch", try buildRerankQuery(&req_buf, "rr", &q, .{ .limit = 2, .formula = ew.written() }), &out);
         try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
         try testing.expect(std.mem.indexOf(u8, resp.message, "Expected number value for price") != null);
+    }
+    // A float index skips the strings stored in "a". Only then can the
+    // formula use its default in place of those non-numeric values.
+    ew = wire.Writer.init(&expr_buf);
+    try ew.writeStringField(2, "a");
+    for ([_]bool{ false, true }) |indexed| {
+        if (indexed) {
+            const cf = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "rr", "a", 2), &out);
+            try testing.expectEqual(grpc.Status.ok, cf.status);
+        }
+        const resp = try c.call("/qdrant.Points/QueryBatch", try buildRerankQuery(&req_buf, "rr", &q, .{ .limit = 2, .formula = ew.written(), .default_key = "a" }), &out);
+        if (indexed) {
+            try testing.expectEqual(grpc.Status.ok, resp.status);
+            try testing.expectEqual(2, try readFirstBatch(resp.body, &ids, &scores));
+            try testing.expectEqualSlices(f32, &.{ 7, 7 }, scores[0..2]);
+        } else try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
     }
     // A stage's own refusal is reported (and taken, so it cannot attach
     // itself to a later request on the worker).
@@ -802,6 +827,51 @@ fn buildCreateMultiAt(buf: []u8, name: []const u8, dim: u64, distance: u64, memo
     try w.endNested(vp);
     try w.endNested(vc);
     return w.written();
+}
+
+test "e2e: average recommendations distinguish dense examples from one-row multivectors" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    const created = try c.call("/qdrant.Collections/Create", try buildCreateMulti(&buf, "mv", 2, 3), &out);
+    try testing.expectEqual(grpc.Status.ok, created.status);
+    const upsert = try c.call("/qdrant.Points/Upsert", try buildUpsertMulti(&buf, "mv", 1, &.{ &.{ -1, 1 }, &.{ -3, 3 } }), &out);
+    try testing.expectEqual(grpc.Status.ok, upsert.status);
+
+    for ([_]enum { dense, multi, mixed }{ .dense, .multi, .mixed }) |kind| {
+        var w = wire.Writer.init(&buf);
+        try w.writeStringField(1, "mv");
+        const point = try w.beginNested(2, 2);
+        const query = try w.beginNested(3, 2);
+        const rec = try w.beginNested(2, 2);
+        for ([_][]const f32{ &.{ 1, 2 }, &.{ 3, 4 } }, 1..) |row, field| {
+            const example = try w.beginNested(@intCast(field), 2);
+            if (kind == .multi or (kind == .mixed and field == 2)) {
+                try writeMulti(&w, 4, &.{row});
+            } else {
+                const dense = try w.beginNested(2, 2);
+                try w.writePackedFloats(1, row);
+                try w.endNested(dense);
+            }
+            try w.endNested(example);
+        }
+        try w.endNested(rec);
+        try w.endNested(query);
+        try w.endNested(point);
+        const resp = try c.call("/qdrant.Points/QueryBatch", w.written(), &out);
+        if (kind == .mixed) {
+            try testing.expectEqual(grpc.Status.invalid_argument, resp.status);
+            continue;
+        }
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        var ids: [1]u64 = undefined;
+        var scores: [1]f32 = undefined;
+        try testing.expectEqual(1, try readFirstBatch(resp.body, &ids, &scores));
+        try testing.expectEqual(@as(f32, if (kind == .dense) 3 else 2), scores[0]);
+    }
 }
 
 test "e2e: multivectors scored by MaxSim, a dense query as a set of one, with Qdrant's refusals" {

@@ -181,10 +181,8 @@ pub const Store = struct {
         return self.slots[offset].load(.acquire) != 0;
     }
 
-    /// Point each full-text match in `filter` at its field's text index
-    /// options, as Qdrant tokenizes a match on an indexed field with the
-    /// index's tokenizer. A field without one keeps the default.
-    pub fn bindText(self: *const Store, filter: *Filter) void {
+    /// Bind index-specific tokenization and numeric conversions once per filter.
+    pub fn bindIndexes(self: *const Store, filter: *Filter) void {
         const rw: *RwLock = @constCast(&self.index_lock);
         rw.lockShared();
         defer rw.unlockShared();
@@ -199,20 +197,21 @@ pub const Store = struct {
             .{ &filter.should, filter.should_len },
         }) |arr| {
             for (arr[0][0..arr[1]]) |*c| {
-                if (c.match == .text) self.bindField(c, c.key, filter.restOf(c.*));
+                if (c.needsBinding()) self.bindField(c, c.key, filter.restOf(c.*));
             }
         }
     }
 
     fn bindField(self: *const Store, c: *Condition, first: []const u8, rest: []const PathStep) void {
         const f = self.fieldAt(first, rest) orelse return;
-        if (f.index == .text) {
+        if (f.index == .integer) c.integer_mode = f.index.integer.mode;
+        if (f.index == .text and c.match == .text) {
             c.match.text.opts = f.index.text.opts;
             c.match.text.indexed = true;
         }
     }
 
-    // Nested predicates evaluate relative paths, but their text indexes
+    // Nested predicates evaluate relative paths, but their indexes
     // are registered on the full path, including every enclosing array.
     fn bindGroup(self: *const Store, filter: *Filter, start: u8, end: u8, steps: []PathStep, depth: usize) void {
         var i = start;
@@ -224,7 +223,7 @@ pub const Store = struct {
                 .ids, .vector => {},
                 .nested, .field => |slot| {
                     const c = &filter.must[slot];
-                    if (node.test_value == .field and c.match != .text) continue;
+                    if (node.test_value == .field and !c.needsBinding()) continue;
                     const rest = filter.restOf(c.*);
                     const len = depth + 1 + rest.len;
                     if (len > steps.len) continue; // too deep to have an index
@@ -401,7 +400,7 @@ pub const Store = struct {
         if (self.fields.items.len == 0) return;
         self.index_lock.lock();
         defer self.index_lock.unlock();
-        for (self.fields.items) |*f| if (f.index == .text) f.index.text.remove(offset);
+        for (self.fields.items) |*f| f.commitBlob(offset, false);
     }
 
     /// `CreateFieldIndex` for a BM25 text field: tokenized with `opts`, over
@@ -416,9 +415,7 @@ pub const Store = struct {
         deleted: *const std.bit_set.Dynamic,
     ) !void {
         if (try self.fieldPath(name)) |f| {
-            if (f.index != .text) return error.IndexKindMismatch;
-            if (!std.meta.eql(f.index.text.opts, opts)) return error.IndexKindMismatch;
-            return;
+            if (f.index == .text and std.meta.eql(f.index.text.opts, opts)) return;
         }
         const ti = try alloc.create(text.TextIndex);
         ti.* = text.TextIndex.init(alloc, opts);
@@ -450,6 +447,14 @@ pub const Store = struct {
         }
         self.index_lock.lock();
         defer self.index_lock.unlock();
+        // Replace only after a successful backfill. Readers keep the old
+        // index until this exclusive lock has drained all outstanding uses.
+        for (self.fields.items) |*old| {
+            if (!old.hasPath(f.first, f.steps)) continue;
+            old.deinit(alloc);
+            old.* = f.*;
+            return;
+        }
         try self.fields.append(alloc, f.*);
     }
 
@@ -491,7 +496,7 @@ pub const Store = struct {
         rw.lockShared();
         defer rw.unlockShared();
         const f = self.fieldAt(first, rest) orelse return .{ .strings = false, .integers = false };
-        return .{ .strings = f.index == .keyword, .integers = f.index == .integer };
+        return .{ .strings = f.index == .keyword, .integers = f.index == .integer and f.index.integer.mode != .range_only };
     }
 
     /// Call `visitor.posting(offset)` for each offset the index on the path
@@ -509,7 +514,7 @@ pub const Store = struct {
                 else => return false,
             },
             .integer => |n| switch (f.index) {
-                .integer => |*ii| ii.postings.getPtr(n),
+                .integer => |*ii| if (ii.mode == .range_only) return false else ii.postings.getPtr(n),
                 else => return false,
             },
             .null, .other => return false,
@@ -526,7 +531,7 @@ pub const Store = struct {
         defer rw.unlockShared();
         const f = self.fieldAt(first, rest) orelse return null;
         return switch (f.index) {
-            .integer => .integer,
+            .integer => |*ii| if (ii.mode == .lookup_only) null else .integer,
             .float => .float,
             .datetime => .datetime,
             .keyword, .uuid, .boolean, .text => null,
@@ -542,7 +547,7 @@ pub const Store = struct {
         defer rw.unlockShared();
         const f = self.fieldAt(first, rest) orelse return false;
         switch (f.index) {
-            .integer => |*ii| visitor.entries(.integer, .{ .float = .{ .sorted = ii.sorted.sorted.items, .tail = ii.sorted.tail.items } }),
+            .integer => |*ii| if (ii.mode == .lookup_only) return false else visitor.entries(.integer, .{ .float = .{ .sorted = ii.sorted.sorted.items, .tail = ii.sorted.tail.items } }),
             .float => |*fi| visitor.entries(.float, .{ .float = .{ .sorted = fi.sorted.items, .tail = fi.tail.items } }),
             .datetime => |*di| visitor.entries(.datetime, .{ .micros = .{ .sorted = di.sorted.sorted.items, .tail = di.sorted.tail.items } }),
             .keyword, .uuid, .boolean, .text => return false,
@@ -572,23 +577,26 @@ pub const Store = struct {
 
     /// `CreateFieldIndex`: index `name` as `kind` over the `count` points
     /// stored so far, and every point written from now on. Idempotent for the
-    /// same kind; a different kind on an existing name is refused.
+    /// same type and options. A changed definition rebuilds the field.
     pub fn createIndex(self: *Store, alloc: std.mem.Allocator, name: []const u8, kind: ScalarKind, count: usize) !void {
+        return self.createIndexWithMode(alloc, name, kind, count, .both, null);
+    }
+
+    pub fn createIndexWithMode(self: *Store, alloc: std.mem.Allocator, name: []const u8, kind: ScalarKind, count: usize, mode: value_mod.IntegerMode, deleted: ?*const std.bit_set.Dynamic) !void {
         if (try self.fieldPath(name)) |f| {
-            if (f.kind() != kind.kind()) return error.IndexKindMismatch;
-            return;
+            if (f.kind() == kind.kind() and (f.index != .integer or f.index.integer.mode == mode)) return;
         }
         const index: Field.Index = switch (kind) {
             .boolean => .{ .boolean = .{ .{}, .{} } },
             .uuid => .{ .uuid = .empty },
             .keyword => .{ .keyword = .empty },
-            .integer => .{ .integer = .{} },
+            .integer => .{ .integer = .{ .mode = mode } },
             .float => .{ .float = .{} },
             .datetime => .{ .datetime = .{ .sorted = .{} } },
         };
         var f = try Field.init(alloc, name, index, self.slots.len);
         errdefer f.deinit(alloc);
-        try self.backfillAndPublish(alloc, &f, count, null);
+        try self.backfillAndPublish(alloc, &f, count, deleted);
     }
 
     /// Hand `sink.block(points)` the points of every payload block, Qdrant's
@@ -647,7 +655,7 @@ pub const Store = struct {
                     const list = e.value_ptr.list.items;
                     if (list.len < t or list.len > max_size) continue;
                     const match = @unionInit(Match, @tagName(kind), e.key_ptr.*);
-                    try self.emitBlock(alloc, &points, list, .{ .key = f.first, .match = match }, t, sink);
+                    try self.emitBlock(alloc, &points, list, .{ .key = f.first, .match = match, .integer_mode = if (kind == .integer) ix.mode else null }, t, sink);
                 }
             },
             .float => |*fi| {
@@ -790,7 +798,7 @@ pub const Store = struct {
                 return if (f.index.keyword.get(k)) |p| p.list.items.len else 0;
             },
             .integer => |i| {
-                if (f.index != .integer) return null;
+                if (f.index != .integer or f.index.integer.mode == .range_only) return null;
                 return if (f.index.integer.postings.get(i)) |p| p.list.items.len else 0;
             },
             .keywords => |list| {
@@ -803,7 +811,7 @@ pub const Store = struct {
                 return n;
             },
             .integers => |list| {
-                if (f.index != .integer) return null;
+                if (f.index != .integer or f.index.integer.mode == .range_only) return null;
                 var n: usize = 0;
                 var it = RepeatedIntegers.init(list);
                 while (it.next() catch return null) |v| {
@@ -811,14 +819,9 @@ pub const Store = struct {
                 }
                 return n;
             },
-            // A float field answers a range, and an integer field from its
-            // sorted copy until a `double_value` reaches it: that index holds
-            // no doubles, which a range admits, so reading a range from it
-            // then could miss points (the module doc: the index may
-            // over-approximate, never miss); the blobs decide.
             .range => |r| switch (f.index) {
                 .float => |*fi| return fi.count(r),
-                .integer => |*ii| return if (ii.has_double) null else ii.sorted.count(r),
+                .integer => |*ii| return if (ii.mode == .lookup_only) null else ii.sorted.count(r),
                 else => return null,
             },
             .datetime => |r| {

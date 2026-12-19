@@ -71,6 +71,7 @@ pub const Formula = struct {
     vars: filter.Filter = .{},
     // SAFETY: only the first `vars.must_len` entries are read.
     var_names: [filter.max_conditions][]const u8 = undefined,
+    var_sources: [filter.max_conditions]@import("formula_value.zig").Source = @splat(.payload),
     var_defaults: [filter.max_conditions]Default = @splat(.none),
     /// Conditions, condition `i` all of `conds.must[cond_start[i]..][0..cond_len[i]]`.
     conds: filter.Filter = .{},

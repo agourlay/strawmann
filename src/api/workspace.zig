@@ -64,6 +64,8 @@ pub const Workspace = struct {
     /// which every search of the round ANDs in (`requestPredicate`).
     groups: core.groups.Scratch = .{},
     group_run: ?*const core.groups.Run = null,
+    /// Borrowed from collectStages while its prefetch queries run.
+    prefetch_filter: ?index.hnsw.Index.Filter = null,
     /// An `order_by`'s rows, and the value of each result it answered
     /// (`ensureOrder`), read by `encodeOne` beside `results`.
     order: core.order.Scratch = .{},

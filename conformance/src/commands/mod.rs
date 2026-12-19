@@ -7,4 +7,5 @@ pub mod differ;
 pub mod metamorphic;
 pub mod oracle;
 pub mod relevance;
+mod scratch;
 pub mod text;

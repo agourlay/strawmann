@@ -111,15 +111,25 @@ pub async fn run_metamorphic(
         // Sized for the whole base (`base.n`), though they hold `n_perm`
         // rows: the segment ceiling this sets is the main collection's.
         let spec = engine::CollectionSpec::new(base.dim as u64, m, base.n as u64);
-        e.load(&perm_fwd, base, spec, Some(&fwd), 600).await?;
-        e.load(&perm_rev, base, spec, Some(&rev), 600).await?;
-        let from_fwd = query_first(e, &perm_fwd, queries, nq, limit, SearchOpts::exact()).await?;
-        let from_rev = query_first(e, &perm_rev, queries, nq, limit, SearchOpts::exact()).await?;
-        props.push(metamorphic::permutation_invariance(
-            &from_fwd, &from_rev, eps,
-        ));
-        e.delete_collection(&perm_fwd).await;
-        e.delete_collection(&perm_rev).await;
+        let mut scratch = super::scratch::Scratch::new(engines);
+        let permutation: anyhow::Result<_> = async {
+            scratch
+                .load(e, &perm_fwd, base, spec, Some(&fwd), 600)
+                .await?;
+            scratch
+                .load(e, &perm_rev, base, spec, Some(&rev), 600)
+                .await?;
+            let from_fwd =
+                query_first(e, &perm_fwd, queries, nq, limit, SearchOpts::exact()).await?;
+            let from_rev =
+                query_first(e, &perm_rev, queries, nq, limit, SearchOpts::exact()).await?;
+            Ok(metamorphic::permutation_invariance(
+                &from_fwd, &from_rev, eps,
+            ))
+        }
+        .await;
+        scratch.cleanup().await;
+        props.push(permutation?);
 
         // The weaker cousin, under its own name: the same queries in reverse
         // batch order, compared position-for-position after reversing back.

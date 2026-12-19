@@ -580,7 +580,7 @@ test "e2e: a float index answers range gt with the exact filtered top-k, through
         for (pts[0..10], truth[0..10]) |p, want| try testing.expectEqual(want, p.id);
     }
 
-    // The schema reports the field as `Float = 3`, over every value written.
+    // The rewrite preserves membership and the deletion removes one point.
     {
         var w = wire.Writer.init(&req_buf);
         try w.writeStringField(1, "fl");
@@ -589,7 +589,7 @@ test "e2e: a float index answers range gt with the exact filtered top-k, through
         try testing.expectEqual(@as(usize, 1), try readPayloadSchema(resp.body, &schema));
         try testing.expectEqualStrings("similarity", schema[0].name);
         try testing.expectEqual(@as(u64, 3), schema[0].data_type);
-        try testing.expectEqual(@as(u64, n + 1), schema[0].points);
+        try testing.expectEqual(@as(u64, n - 1), schema[0].points);
     }
 }
 
@@ -856,6 +856,60 @@ test "e2e: SetPayload merges keys, and a filter sees the merged value" {
     try testing.expectEqual(grpc.Status.ok, pq.status);
     try testing.expectEqual(@as(usize, 1), try readFirstBatchPayloads(pq.body, &pts));
     try testing.expectEqual(@as(u64, 0), pts[0].id);
+}
+
+test "e2e: integer index flags control facets and ordered reads" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 16]u8 = undefined;
+    var out: [1 << 16]u8 = undefined;
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&req_buf, "rf", 2, 3), &out);
+
+    // Disabling both integer index capabilities must fail before creation.
+    // A subsequent keyword index on the same path must still succeed.
+    const IntegerCase = struct { key: []const u8, lookup: ?bool = null, range: ?bool = null, status: grpc.Status = .ok };
+    for ([_]IntegerCase{
+        .{ .key = "invalid", .lookup = false, .range = false, .status = .invalid_argument },
+        .{ .key = "lookup", .lookup = true, .range = false },
+        .{ .key = "range", .lookup = false, .range = true },
+        .{ .key = "no_lookup", .lookup = false },
+        .{ .key = "no_range", .range = false },
+        .{ .key = "both" },
+        .{ .key = "range", .lookup = true, .range = false },
+        .{ .key = "range", .lookup = false, .range = true },
+    }) |case| {
+        var wf = wire.Writer.init(&req_buf);
+        try wf.writeStringField(1, "rf");
+        try wf.writeStringField(3, case.key);
+        try wf.writeVarintField(4, 1);
+        const params = try wf.beginNested(5, 2);
+        const integer = try wf.beginNested(2, 2);
+        if (case.lookup) |v| try wf.writeVarintFieldAlways(1, @intFromBool(v));
+        if (case.range) |v| try wf.writeVarintFieldAlways(2, @intFromBool(v));
+        try wf.endNested(integer);
+        try wf.endNested(params);
+        const created = try c.call("/qdrant.Points/CreateFieldIndex", wf.written(), &out);
+        try testing.expectEqual(case.status, created.status);
+        if (case.status != .ok) continue;
+
+        wf = wire.Writer.init(&req_buf);
+        try wf.writeStringField(1, "rf");
+        try wf.writeStringField(2, case.key);
+        const facet = try c.call("/qdrant.Points/Facet", wf.written(), &out);
+        try testing.expectEqual(if (case.lookup == false) grpc.Status.invalid_argument else grpc.Status.ok, facet.status);
+
+        wf = wire.Writer.init(&req_buf);
+        try wf.writeStringField(1, "rf");
+        const order = try wf.beginNested(10, 2);
+        try wf.writeStringField(1, case.key);
+        try wf.endNested(order);
+        const scroll = try c.call("/qdrant.Points/Scroll", wf.written(), &out);
+        try testing.expectEqual(if (case.range == false) grpc.Status.invalid_argument else grpc.Status.ok, scroll.status);
+    }
+    const keyword = try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "rf", "invalid", 0), &out);
+    try testing.expectEqual(grpc.Status.ok, keyword.status);
 }
 
 test "e2e: filter constructs outside the keyword/integer match are refused by name" {

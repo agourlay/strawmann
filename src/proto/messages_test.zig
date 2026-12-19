@@ -550,7 +550,7 @@ test "UpsertPoints iterates points without materialising a list" {
     var r = Reader.init(w.written());
     const up = try UpsertPoints.decode(&r);
     try testing.expectEqualStrings("c", up.collection_name);
-    try testing.expect(up.wait);
+    try testing.expect(up.options.wait);
 
     var it = up.pointIterator();
     var count: usize = 0;
@@ -1394,4 +1394,22 @@ test "wire map validation checks nested values before storage" {
     try testing.expectError(error.InvalidWireType, messages.validateEntry("\x12\x06\x3a\x04\x0a\x02\x1a\x00"));
     try testing.expectError(error.InvalidArgument, messages.validateEntry("\x12\x03\x22\x01\xff"));
     try testing.expectError(error.InvalidArgument, messages.validateEntry("\x0a\x01\xff"));
+}
+
+test "write timeouts respect each RPC field and zero handling" {
+    inline for (.{ messages.UpsertPoints, messages.SetPayloadPoints, messages.DeletePoints }, .{ 7, 9, 6 }) |T, field| {
+        try testing.expectEqual(3, (try decodeOptions(T, &.{ field << 3, 3 })).options.timeout.?);
+        try testing.expect((try decodeOptions(T, &.{ field << 3, 0 })).options.timeout == null);
+    }
+    var r = Reader.init(&.{ 56, 4 });
+    try testing.expectEqual(4, (try messages.DeletePoints.decodeWrite(&r, true)).options.timeout.?);
+    try testing.expectEqual(0, (try decodeOptions(CreateFieldIndexCollection, &.{ 26, 1, 'x', 56, 0 })).options.timeout.?);
+}
+
+test "point mutations reject conflicting selectors before applying IDs" {
+    inline for (.{ messages.SetPayloadPoints, messages.DeletePoints }, .{ 5, 3 }) |T, field| {
+        const tag = (field << 3) | 2;
+        try testing.expectError(DecodeError.InvalidArgument, decodeOptions(T, &.{ tag, 4, 10, 0, 18, 0 }));
+        try testing.expectError(DecodeError.InvalidArgument, decodeOptions(T, &.{ tag, 2, 10, 0, tag, 2, 18, 0 }));
+    }
 }

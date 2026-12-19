@@ -40,6 +40,13 @@ class RunPlanTests(FullrunCase):
                     self.assertEqual(self.f.main(base + args), 2)
 
 
+def init_test_repo(repo):
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "commit.gpgsign", "false"], check=True)
+
+
 class BfbPinTests(unittest.TestCase):
     """§9 pins the toolchain because "a benchmark that silently changes its load
     generator is not a benchmark", and nothing enforced it for the one tool that
@@ -49,12 +56,10 @@ class BfbPinTests(unittest.TestCase):
         repo = Path(td) / "bfb"
         (repo / "target/release").mkdir(parents=True)
         (repo / "target/release/bfb").write_text("")
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+        init_test_repo(repo)
         (repo / "x").write_text(head)
         subprocess.run(["git", "-C", str(repo), "add", "x"], check=True)
-        subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit", "-qm", head], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", head], check=True)
         # Touched *after* the commit, because that is what "built from this
         # checkout" means and `stale_bfb_binary` now says so. Created before
         # it, these fixtures would have been stale or not depending on which
@@ -917,10 +922,7 @@ class DirtyScopeTests(unittest.TestCase):
 
     def _repo(self, td):
         r = Path(td)
-        for cmd in (["init", "-q", str(r)], ):
-            subprocess.run(["git", *cmd], check=True)
-        subprocess.run(["git", "-C", str(r), "config", "user.email", "t@t"], check=True)
-        subprocess.run(["git", "-C", str(r), "config", "user.name", "t"], check=True)
+        init_test_repo(r)
         (r / "src").mkdir()
         (r / "src/main.zig").write_text("pub fn main() void {}\n")
         (r / "build.zig").write_text("// build\n")

@@ -36,10 +36,14 @@ pub fn notFound(req: *const server.Request) server.Completion {
 
 /// Include worker queue time in the query budget. Check at work boundaries
 /// and before returning hits, without a clock read on untimed requests.
-pub fn queryExpired(req: *const server.Request, seconds: ?u64) ?server.Completion {
-    const limit = seconds orelse return null;
+pub fn expired(req: *const server.Request, seconds: ?u64) bool {
+    const limit = seconds orelse return false;
     const now = @import("../sysinfo.zig").monotonicNs();
-    if (now -| req.started_ns < limit *| std.time.ns_per_s) return null;
+    return now -| req.started_ns >= limit *| std.time.ns_per_s;
+}
+
+pub fn queryExpired(req: *const server.Request, seconds: ?u64) ?server.Completion {
+    if (!expired(req, seconds)) return null;
     return err(req, .deadline_exceeded, "query timeout exceeded");
 }
 

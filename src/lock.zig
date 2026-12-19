@@ -62,6 +62,10 @@ pub const Mutex = struct {
     const locked: u32 = 1;
     const contended: u32 = 2;
 
+    pub fn contendedForTest(self: *const Mutex) bool {
+        return self.state.load(.acquire) == contended;
+    }
+
     pub fn lock(self: *Mutex) void {
         if (self.state.cmpxchgWeak(unlocked, locked, .acquire, .monotonic) == null) return;
         while (self.state.swap(contended, .acquire) != unlocked) {

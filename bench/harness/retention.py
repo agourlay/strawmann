@@ -93,8 +93,7 @@ def prunable(keep: set[str] | None = None, retain_days: int = RETAIN_DAYS,
             return True
         if any(d.rglob("*.md")) or any(d.rglob("report-*.html")):
             return True
-        newest = max((p.stat().st_mtime for p in d.rglob("*")), default=d.stat().st_mtime)
-        return newest > cutoff
+        return d.stat().st_mtime > cutoff or any(p.stat().st_mtime > cutoff for p in d.rglob("*"))
 
     # A fold, its `-repN` passes and the other engine's arm are one measurement,
     # kept or removed whole: judged one directory at a time, 1014 removed

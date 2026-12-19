@@ -11,6 +11,11 @@ const selector_mod = @import("vector_selector.zig");
 pub const Projection = selector_mod.Projection;
 pub const resolve = selector_mod.resolve;
 pub fn retrieved(w: *Writer, field: u32, coll: *core.Collection, off: u32, with_payload: bool, selector: ?qry.PayloadSelector, vectors: Projection, value: ?core.payload.OrderValue) Writer.Error!void {
+    // A replacement may free sparse storage or overwrite a dense row.
+    // Read the payload inside the same critical section as the vectors.
+    if (vectors.requested) coll.write_lock.lock();
+    defer if (vectors.requested) coll.write_lock.unlock();
+    if (coll.deleted.isSet(off)) return;
     var uuid: [36]u8 = undefined;
     const nested = try w.beginNested(field, 3);
     const point: msg.RetrievedPoint = .{
@@ -24,20 +29,34 @@ pub fn retrieved(w: *Writer, field: u32, coll: *core.Collection, off: u32, with_
     try w.endNested(nested);
 }
 
-pub fn scored(w: *Writer, field: u32, coll: *core.Collection, off: u32, input: msg.ScoredPoint, selector: ?qry.PayloadSelector, vectors: Projection) Writer.Error!void {
+const Hit = struct {
+    score: f32,
+    with_payload: bool = false,
+    order_value: ?core.payload.OrderValue = null,
+};
+
+pub fn scored(w: *Writer, field: u32, coll: *core.Collection, off: u32, hit: Hit, selector: ?qry.PayloadSelector, vectors: Projection) Writer.Error!void {
+    const locked = vectors.requested or hit.with_payload or selector != null;
+    if (locked) coll.write_lock.lock();
+    defer if (locked) coll.write_lock.unlock();
+    if (coll.deleted.isSet(off)) return;
+    var uuid: [36]u8 = undefined;
     const nested = try w.beginNested(field, 3);
-    var point = input;
-    if (selector != null) point.payload = &.{};
+    const point: msg.ScoredPoint = .{
+        .id = points.toPointId(coll.id_space.external(off), &uuid),
+        .score = hit.score,
+        .version = coll.pointVersion(off),
+        .payload = if (hit.with_payload and selector == null) coll.payload.get(off) else &.{},
+        .order_value = hit.order_value,
+    };
     try point.encode(w);
-    if (selector) |s| try s.write(w, input.payload);
+    if (selector) |s| try s.write(w, coll.payload.get(off));
     if (vectors.requested) try writeVectors(w, 6, coll, off, vectors);
     try w.endNested(nested);
 }
 
+/// The caller holds the writer lock for this entire point.
 fn writeVectors(w: *Writer, field: u32, coll: *core.Collection, off: u32, selection: Projection) Writer.Error!void {
-    // A replacement may free sparse storage or overwrite a dense row.
-    coll.write_lock.lock();
-    defer coll.write_lock.unlock();
     const dense = selection.mask.dense and coll.hasDense(off);
     const sparse = selection.mask.sparse and coll.hasSparse(off);
     const outer = try w.beginNested(field, 4);
@@ -122,4 +141,57 @@ fn writeSparse(w: *Writer, items: []const core.sparse.Pair) Writer.Error!void {
     }
     try w.endNested(pairs);
     try w.endNested(vector);
+}
+
+test "a point projection waiting on an overwrite reads its new payload and vectors together" {
+    const t = std.testing;
+    var coll = try core.Collection.init(t.allocator, "projection", .{ .dim = 1, .metric = .dot, .capacity = 1 });
+    defer coll.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const vb: @import("../core/payload_testing.zig").Vb = .{ .a = arena.allocator() };
+    var first = [_]f32{1};
+    const id = core.ExternalId{ .num = 1 };
+    const off = try coll.upsertWithPayload(id, &first, vb.payload(&.{.{ "x", vb.int(1) }}), 3);
+    const Reader = struct {
+        data: [256]u8 = @splat(0),
+        len: usize = 0,
+
+        fn run(self: *@This(), collection: *core.Collection, offset: u32) void {
+            var w = Writer.init(&self.data);
+            retrieved(&w, 1, collection, offset, true, null, resolve(collection, .all).?, null) catch return;
+            self.len = w.pos;
+        }
+    };
+    var during: Reader = .{};
+    var after: Reader = .{};
+    var row = [_]f32{2};
+    var prepared: [1]core.Collection.PreparedPoint = undefined;
+    {
+        var batch = coll.beginWrite(&prepared);
+        var thread: ?std.Thread = null;
+        defer if (thread) |r| r.join();
+        defer batch.end();
+        _ = try batch.stage(id, .{ .dense = &row }, null, vb.payload(&.{.{ "x", vb.int(2) }}), 3);
+        thread = try std.Thread.spawn(.{}, Reader.run, .{ &during, &coll, off });
+        // Wait for the mutex's contended state, so this also exercises a
+        // reader that got as far as vector encoding before the commit.
+        const start = @import("../sysinfo.zig").monotonicNs();
+        while (!coll.write_lock.contendedForTest()) {
+            if (@import("../sysinfo.zig").monotonicNs() -| start > 5 * std.time.ns_per_s) return error.ReaderDidNotWait;
+            std.Thread.yield() catch {};
+        }
+        try batch.commit();
+    }
+    after.run(&coll, off);
+    try t.expect(after.len > 0);
+    try t.expectEqualSlices(u8, after.data[0..after.len], during.data[0..during.len]);
+
+    // Bound a real scored point with a payload projection and a vector.
+    const selector = qry.PayloadSelector{ .include = true, .paths = &.{ 10, 1, 'x' } };
+    var w = Writer.init(&after.data);
+    const vectors = resolve(&coll, .all).?;
+    try scored(&w, 1, &coll, off, .{ .score = 1, .with_payload = true }, selector, vectors);
+    var short = Writer.init(during.data[0 .. w.pos - 1]);
+    try t.expectError(error.BufferTooSmall, scored(&short, 1, &coll, off, .{ .score = 1, .with_payload = true }, selector, vectors));
 }

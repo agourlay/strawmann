@@ -329,6 +329,18 @@ pub const Decoded = union(enum) {
     list: []const u8,
 };
 
+/// The valid combinations of IntegerIndexParams.lookup and .range.
+pub const IntegerMode = enum { both, lookup_only, range_only };
+
+/// Qdrant's value_to_integer also accepts an exactly integral double.
+pub fn indexedInteger(d: Decoded) ?i64 {
+    return switch (d) {
+        .integer => |n| n,
+        .double => |x| if (x >= -0x1p63 and x < 0x1p63 and @trunc(x) == x) @intFromFloat(x) else null,
+        else => null,
+    };
+}
+
 pub fn decode(value: []const u8) wire.Error!Decoded {
     var r = wire.Reader.init(value);
     var out: Decoded = .null;

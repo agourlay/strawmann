@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const filter = @import("filter.zig");
+const formula_value = @import("formula_value.zig");
 const ast = @import("formula_ast.zig");
 
 const Formula = ast.Formula;
@@ -48,7 +49,7 @@ fn eval(f: *const Formula, i: u16, p: Point, detail: *[]const u8) EvalError!f64 
         .payload => {
             const c = f.vars.must[n.a];
             detail.* = f.var_names[n.a];
-            return switch (filter.numberAt(p.blob, c, f.vars.restOf(c))) {
+            return switch (formula_value.numberAt(p.blob, c.key, f.vars.restOf(c), f.var_sources[n.a])) {
                 .number => |x| x,
                 .not_number => error.NotANumber,
                 .missing => switch (f.var_defaults[n.a]) {

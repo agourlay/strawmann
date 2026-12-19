@@ -15,6 +15,8 @@ pub fn allFinite(v: []const f32) bool {
     return true;
 }
 
+pub const Action = union(enum) { validate_only, replace, patch: columns.Mask };
+
 pub const Input = struct {
     changed: columns.Mask = .{},
     primary: ?msg.Vector = null,
@@ -24,37 +26,16 @@ pub const Input = struct {
 
     pub fn parse(self: *Input, req: *const server.Request, coll: *core.Collection, pt: msg.PointStruct) ?server.Completion {
         switch (pt.vectors) {
-            .single => |v| switch (v) {
-                .dense, .multi => {
-                    if (coll.config.dense_name.len == 0) {
-                        self.primary = v;
-                    } else if (coll.extraIndex("")) |i| {
-                        self.extra[i] = v;
-                        self.changed.extra |= columns.Mask.bit(i);
-                    } else return err(req, .invalid_argument, "a named vector needs its name");
-                },
-                .sparse => return err(req, .invalid_argument, "a sparse vector must be sent under its name"),
+            .single => |v| {
+                if (v == .sparse) return err(req, .invalid_argument, "a sparse vector must be sent under its name");
+                const column = coll.vectorColumn("") orelse return err(req, .invalid_argument, "a named vector needs its name");
+                if (self.assign(req, column, v)) |failure| return failure;
             },
             .named => |bytes| {
                 var nit = msg.NamedVectorIterator.init(bytes);
                 while (nit.next() catch |e| return decodeErr(req, e)) |e| {
-                    if (coll.sparse) |*sp| if (std.mem.eql(u8, e.name, sp.name)) {
-                        if (e.vector != .sparse) return err(req, .invalid_argument, "a dense vector under the sparse vector's name");
-                        self.sparse_opt = e.vector.sparse;
-                        continue;
-                    };
-                    if (coll.extraIndex(e.name)) |i| {
-                        self.extra[i] = e.vector;
-                        self.changed.extra |= columns.Mask.bit(i);
-                        continue;
-                    }
-                    if (!std.mem.eql(u8, e.name, coll.config.dense_name)) {
-                        return err(req, .invalid_argument, "Wrong input: Not existing vector name");
-                    }
-                    switch (e.vector) {
-                        .dense, .multi => self.primary = e.vector,
-                        .sparse => return err(req, .invalid_argument, "a sparse vector under the dense vector's name"),
-                    }
+                    const column = coll.vectorColumn(e.name) orelse return err(req, .invalid_argument, "Wrong input: Not existing vector name");
+                    if (self.assign(req, column, e.vector)) |failure| return failure;
                 }
             },
             .none => return err(req, .invalid_argument, "point has no vector"),
@@ -63,13 +44,31 @@ pub const Input = struct {
         self.changed.sparse = self.sparse_opt != null;
         return null;
     }
-    pub fn stage(self: *const Input, ctx: *Context, req: *const server.Request, batch: *core.Collection.WriteBatch, pt: msg.PointStruct, external: core.ExternalId, vectors_only: bool, skip: bool) ?server.Completion {
+
+    fn assign(self: *Input, req: *const server.Request, column: core.Collection.VectorColumn, vector: msg.Vector) ?server.Completion {
+        switch (column) {
+            .dense => {
+                if (vector == .sparse) return err(req, .invalid_argument, "a sparse vector under the dense vector's name");
+                self.primary = vector;
+            },
+            .sparse => {
+                if (vector != .sparse) return err(req, .invalid_argument, "a dense vector under the sparse vector's name");
+                self.sparse_opt = vector.sparse;
+            },
+            .extra => |i| {
+                self.extra[i] = vector;
+                self.changed.extra |= columns.Mask.bit(i);
+            },
+        }
+        return null;
+    }
+
+    pub fn stage(self: *const Input, ctx: *Context, req: *const server.Request, batch: *core.Collection.WriteBatch, pt: msg.PointStruct, external: core.ExternalId, action: Action) ?server.Completion {
         const coll = batch.coll;
         const primary = self.primary;
         const sparse_opt = self.sparse_opt;
         // Every point needs an arena row. A multivector's first row
         // already lives in mutable scratch, just like a decoded dense row.
-        if (primary != null and !coll.config.has_dense) return err(req, .invalid_argument, "collection has no dense vector");
         const vector: core.Collection.Vector = if (primary) |input| switch (input) {
             .multi => |mv| blk: {
                 if (coll.multi == null) return err(req, .invalid_argument, "Wrong input: a multivector sent to a vector that is not one");
@@ -106,7 +105,7 @@ pub const Input = struct {
             .indices = ctx.workspace.sparse_indices[0..sparse_n],
             .values = ctx.workspace.sparse_values[0..sparse_n],
         } else null;
-        if (vectors_only and self.changed.empty()) return err(req, .invalid_argument, "must specify vectors to update for point");
+        const skip = action == .validate_only;
         // The condition selects writes, not which inputs must be valid.
         // Validate skipped vectors without reserving any published rows.
         var extra: []columns.Row = &.{};
@@ -121,7 +120,7 @@ pub const Input = struct {
         } else {
             _ = batch.stage(external, vector, sparse, payload_bytes, msg.PointStruct.payload_field) catch |e| return writeFailure(req, e);
             const staged = &batch.points[batch.len - 1];
-            if (vectors_only) staged.patch = self.changed;
+            if (action == .patch) staged.patch = action.patch;
             if (self.changed.extra != 0) {
                 extra = batch.scratch.allocator().alloc(columns.Row, coll.extra.len) catch return err(req, .resource_exhausted, "out of memory staging vectors");
                 @memset(extra, .none);

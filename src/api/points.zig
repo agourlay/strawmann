@@ -49,19 +49,18 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
         var batch = coll.beginWrite(points);
         defer batch.end();
         var condition = if (up.update_filter) |raw| msg.decodeFilter(raw) catch |e| return decodeErr(req, e) else null;
-        if (condition) |*f| if (f.hasText()) coll.payload.bindText(f);
+        if (condition) |*f| if (f.needsBinding()) coll.payload.bindIndexes(f);
         var it = up.pointIterator();
         it.vectors_only = vectors_only;
         while (it.next() catch |e| return decodeErr(req, e)) |pt| {
             const external = toExternalId(pt.id) orelse
                 return err(req, .invalid_argument, "malformed point id");
 
-            const skip = if (!vectors_only and condition == null and up.mode == .upsert) false else if (coll.liveOffset(external)) |off|
-                up.mode == .insert_only or (if (condition) |*f| !predicate.matchesPoint(coll, f, off) else false)
-            else if (vectors_only) return err(req, .not_found, "point not found") else up.mode == .update_only;
             var input: vector_input.Input = .{};
             if (input.parse(req, coll, pt)) |failure| return failure;
-            if (input.stage(ctx, req, &batch, pt, external, vectors_only, skip)) |failure| return failure;
+            if (vectors_only and input.changed.empty()) return err(req, .invalid_argument, "must specify vectors to update for point");
+            const action = writeAction(coll, external, up.mode, if (condition) |*f| f else null, if (vectors_only) input.changed else null) orelse return err(req, .not_found, "point not found");
+            if (input.stage(ctx, req, &batch, pt, external, action)) |failure| return failure;
         }
         batch.commit() catch |e| return vector_input.writeFailure(req, e);
         break :operation coll.operation_id;
@@ -74,12 +73,23 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     // it as 'visible to subsequent reads', not as 'fsynced'." Writes land in
     // the arena synchronously here, so they are already visible; the flag
     // changes only which status we report.
-    const status: msg.UpdateStatus = if (up.wait) .completed else .acknowledged;
-    return writeOperationResponse(req, out, op, status);
+    return writeOperationResponse(req, out, op, up.options);
 }
 
-/// `PointsOperationResponse`, with the collection's next operation id.
-fn writeOperationResponse(req: *const server.Request, out: *server.ResponseBuf, op: u64, status: msg.UpdateStatus) server.Completion {
+fn writeAction(coll: *core.Collection, id: core.ExternalId, mode: msg.UpsertPoints.Mode, condition: ?*const core.payload.Filter, patch: ?columns.Mask) ?vector_input.Action {
+    if (patch == null and mode == .upsert and condition == null) return .replace;
+    const off = coll.liveOffset(id) orelse {
+        if (patch != null) return null;
+        return if (mode == .update_only) .validate_only else .replace;
+    };
+    if (mode == .insert_only) return .validate_only;
+    if (condition) |f| if (!predicate.matchesPoint(coll, f, off)) return .validate_only;
+    return if (patch) |mask| .{ .patch = mask } else .replace;
+}
+
+/// Expiration changes the acknowledgement, never rolls back a published operation.
+fn writeOperationResponse(req: *const server.Request, out: *server.ResponseBuf, op: u64, options: msg.WriteOptions) server.Completion {
+    const status: msg.UpdateStatus = if (!options.wait) .acknowledged else if (reply_mod.expired(req, options.timeout)) .wait_timeout else .completed;
     var w = wire.Writer.init(out.available());
     const resp = msg.PointsOperationResponse{
         .operation_id = op,
@@ -137,17 +147,13 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
             .refused => |f| return err(req, f.status, f.message),
         };
         break :blk coll.createPayloadTextIndex(cf.field_name, opts);
-    } else coll.createPayloadIndex(cf.field_name, kind.scalar().?);
+    } else coll.createPayloadIndexWithMode(cf.field_name, kind.scalar().?, cf.integer_mode);
     built catch |e| return switch (e) {
-        core.collection.Error.IndexKindMismatch => err(req, .invalid_argument, "field is already indexed as another type"),
         core.collection.Error.OutOfMemory => err(req, .resource_exhausted, "out of memory building the payload index"),
         else => err(req, .internal, "payload index build failed"),
     };
 
-    // Built synchronously, so it is complete whether or not `wait` was
-    // asked; the status reports `wait` as upsert's does, which is what
-    // Qdrant answers (Acknowledged without it).
-    return writeOperationResponse(req, out, coll.nextOperationId(), if (cf.wait) .completed else .acknowledged);
+    return writeOperationResponse(req, out, coll.nextOperationId(), cf.options);
 }
 
 /// `textIndexOptions`'s answer: the options to build, or the refusal.
@@ -207,14 +213,14 @@ fn applyPatch(req: *const server.Request, coll: *core.Collection, offsets: []con
     return null;
 }
 
-fn mutateFiltered(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, raw: []const u8, mutation: Mutation, wait: bool) server.Completion {
+fn mutateFiltered(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, raw: []const u8, mutation: Mutation, options: msg.WriteOptions) server.Completion {
     var filter = msg.decodeFilter(raw) catch |e| return decodeErr(req, e);
     var removed = false;
     defer if (removed) core.collection.invalidateIndex(coll);
     const op = operation: {
         coll.write_lock.lock();
         defer coll.write_lock.unlock();
-        if (filter.hasText()) coll.payload.bindText(&filter);
+        if (filter.needsBinding()) coll.payload.bindIndexes(&filter);
         var offsets: std.ArrayList(u32) = .empty;
         defer offsets.deinit(coll.alloc);
         for (0..coll.id_space.count()) |i| {
@@ -233,10 +239,10 @@ fn mutateFiltered(req: *const server.Request, out: *server.ResponseBuf, coll: *c
         for (offsets.items) |off| coll.markChanged(off);
         break :operation coll.operation_id;
     };
-    return writeOperationResponse(req, out, op, if (wait) .completed else .acknowledged);
+    return writeOperationResponse(req, out, op, options);
 }
 
-fn validateIds(req: *const server.Request, ids: msg.SetPayloadPoints.IdIterator) ?server.Completion {
+fn validateIds(req: *const server.Request, ids: msg.PointsSelector.IdIterator) ?server.Completion {
     var it = ids;
     while (it.next() catch |e| return decodeErr(req, e)) |pid| {
         if (toExternalId(pid) == null) return err(req, .invalid_argument, "malformed point id");
@@ -260,34 +266,7 @@ pub fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8,
         if (selected.mask.empty()) return err(req, .invalid_argument, "empty vector names");
         break :blk .{ .remove_vectors = selected.mask };
     } else .delete;
-    if (dp.filter_raw) |raw| {
-        if (dp.ids_raw != null) return err(req, .invalid_argument, "conflicting points selectors");
-        return mutateFiltered(req, out, coll, raw, mutation, dp.wait);
-    }
-    if (dp.ids_raw == null) return err(req, .invalid_argument, "points selector is required");
-
-    var it = dp.idIterator();
-    if (validateIds(req, it)) |failure| return failure;
-    if (mutation == .remove_vectors) {
-        coll.write_lock.lock();
-        defer coll.write_lock.unlock();
-        while (it.next() catch |e| return decodeErr(req, e)) |pid| {
-            const off = coll.liveOffset(toExternalId(pid).?) orelse continue;
-            coll.removeVectorsLocked(off, mutation.remove_vectors);
-        }
-        coll.operation_id += 1;
-        return writeOperationResponse(req, out, coll.operation_id, if (dp.wait) .completed else .acknowledged);
-    }
-    // As an upsert does: a delete that makes a vacuum due must take the
-    // collection out of `.ready`, or the poll that would start the rebuild
-    // (`ensureIndexBuilding`) never does (`core.collection.vacuumDue`).
-    var deleted: usize = 0;
-    defer if (deleted > 0) core.collection.invalidateIndex(coll);
-    while (it.next() catch |e| return decodeErr(req, e)) |pid| {
-        const external = toExternalId(pid).?;
-        if (coll.delete(external)) deleted += 1;
-    }
-    return writeOperationResponse(req, out, coll.nextOperationId(), if (dp.wait) .completed else .acknowledged);
+    return mutateSelected(req, out, coll, dp.selector, mutation, dp.options);
 }
 
 /// §2 phase 2: `/qdrant.Points/SetPayload`, `--set-payload`. Merges the
@@ -307,22 +286,30 @@ pub fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, o
         path[0] = .{ .key = parsed.first };
         patch.steps = path[0 .. parsed.steps + 1];
     }
-    if (sp.filter_raw) |raw| {
-        if (sp.ids_raw != null) return err(req, .invalid_argument, "conflicting points selectors");
-        return mutateFiltered(req, out, coll, raw, .{ .merge = patch }, sp.wait);
-    }
-    if (sp.ids_raw == null) return err(req, .invalid_argument, "points_selector is required");
+    return mutateSelected(req, out, coll, sp.selector, .{ .merge = patch }, sp.options);
+}
 
-    // Qdrant's `set_payload` (lib/shard/src/update/payload.rs at e58b886f3)
-    // applies the ids in chunks of `PAYLOAD_OP_BATCH_SIZE` = 32, and after a
-    // chunk answers `No point with id ... found` (NOT_FOUND) if any of its
-    // ids was missing: the chunk's existing points keep the new payload, and
-    // later chunks are not applied. Same here.
-    const chunk = 32;
-    var it = sp.idIterator();
+fn mutateSelected(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, selection: ?msg.PointsSelector, mutation: Mutation, options: msg.WriteOptions) server.Completion {
+    const selected = selection orelse return err(req, .invalid_argument, "points selector is required");
+    if (selected == .filter) return mutateFiltered(req, out, coll, selected.filter, mutation, options);
+    var it = selected.idIterator();
     if (validateIds(req, it)) |failure| return failure;
+    var removed = false;
+    defer if (removed) core.collection.invalidateIndex(coll);
     coll.write_lock.lock();
     defer coll.write_lock.unlock();
+    if (mutation == .delete) {
+        while (it.next() catch |e| return decodeErr(req, e)) |pid| {
+            removed = coll.deleteLocked(toExternalId(pid).?) or removed;
+        }
+        coll.operation_id += 1;
+        return writeOperationResponse(req, out, coll.operation_id, options);
+    }
+
+    // SetPayload and DeleteVectors apply the existing IDs in the first
+    // chunk containing a missing ID, then stop and return NOT_FOUND.
+    // Count input IDs before deduplication to preserve chunk boundaries.
+    const chunk = 32;
     var offsets: std.ArrayList(u32) = .empty;
     defer offsets.deinit(coll.alloc);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -336,11 +323,15 @@ pub fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, o
         } else missing = true;
         if (missing and i % chunk == chunk - 1) break;
     }
-    if (applyPatch(req, coll, offsets.items, patch)) |failure| return failure;
+    switch (mutation) {
+        .merge => |patch| if (applyPatch(req, coll, offsets.items, patch)) |failure| return failure,
+        .remove_vectors => |mask| for (offsets.items) |off| coll.removeVectorsLocked(off, mask),
+        .delete => unreachable,
+    }
     coll.operation_id += 1;
-    for (offsets.items) |off| coll.markChanged(off);
+    if (mutation == .merge) for (offsets.items) |off| coll.markChanged(off);
     if (missing) return err(req, .not_found, "point not found");
-    return writeOperationResponse(req, out, coll.operation_id, if (sp.wait) .completed else .acknowledged);
+    return writeOperationResponse(req, out, coll.operation_id, options);
 }
 
 /// `ExternalId` -> wire `PointId`.

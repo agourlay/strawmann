@@ -322,6 +322,25 @@ def table() -> list[Workload]:
     """§4's table. `docs/workloads.md` carries the per-flag reasoning."""
     if paths.is_text(CTX.DATASET):
         return text_table()
+    rows = (_baseline_rows() + _quantized_rows() + _recall_rows()
+            + _filter_and_scroll_rows() + _mixed_rows())
+    if CTX.OVERSAMPLING_POLICY is OversamplingPolicy.matched:
+        rows = [_matched_oversampling(w) for w in rows]
+    elif CTX.OVERSAMPLING_POLICY is OversamplingPolicy.pool:
+        rows = [_pool_oversampling(w) for w in rows]
+
+    # The ordering is load-bearing, so assert it rather than trusting the next
+    # reader to notice the comment.
+    assert rows[-2].id == "W11-steady", \
+        "W11-steady needs a bench2 with nothing pending, so it runs before W11"
+    assert rows[-1].id == "W11", "W11 mutates bench2 hardest and runs last"
+    # After W11 in the list, but `fullrun` runs them in a phase of their own
+    # (`feature_groups`), so the ordering above still holds for the rows
+    # that mutate bench2.
+    return rows + feature_table()
+
+
+def _baseline_rows() -> list[Workload]:
     rows: list[Workload] = [
         # W0, transport floor. d=4 makes the vector irrelevant; -p 1 makes the
         # number a per-request latency. The index must exist, or this measures
@@ -399,7 +418,12 @@ def table() -> list[Workload]:
                        "--search-limit", 10, "--search-hnsw-ef", 128, "--search-batch-size", 16,
                        *CTX.SATURATING_CLIENT),
                  query_collection="bench2", query_strategy="random-sample"),
+    ]
+    return rows
 
+
+def _quantized_rows() -> list[Workload]:
+    rows = [
         # W7 carries --quantization-rescore because oversampling without it is
         # inert: recall@10 is flat from 1x to 16x (README finding 6).
         Workload("W6-upload", "scalar quantization: load",
@@ -477,7 +501,11 @@ def table() -> list[Workload]:
                        "--search", "--search-exact", "--search-limit", 10, "-p", CTX.W9_PARALLEL),
                  query_collection="bench2"),
     ]
+    return rows
 
+
+def _recall_rows() -> list[Workload]:
+    rows = []
     # W10, recall control: latency only. Recall at matched ef comes from
     # `conformance relevance`, never from bfb (§4.1); the two join on ef.
     for ef in EF_LADDER:
@@ -485,8 +513,11 @@ def table() -> list[Workload]:
             f"W10-ef{ef}", f"recall control, ef={ef} (latency only)",
             flags("--collection-name", f"{C}2", "--skip-setup", "-n", CTX.QUERIES, "--search",
                   "--search-limit", 10, "--search-hnsw-ef", ef, "-p", 8), query_collection=f"{C}2"))
+    return rows
 
-    rows += [
+
+def _filter_and_scroll_rows() -> list[Workload]:
+    return [
         # W12, filtered. bfb builds the keyword index before the upload on both
         # engines — strawmANN answers `CreateFieldIndex` since 2026-09-03
         # (`core/payload.zig`, M7), so the `--skip-field-indices` this row
@@ -599,7 +630,11 @@ def table() -> list[Workload]:
         Workload("W13", "scroll / pagination",
                  flags("--collection-name", f"{C}2", "--skip-setup", "--scroll",
                        "-n", CTX.QUERIES, "-p", 8, "--search-limit", 10)),
+    ]
 
+
+def _mixed_rows() -> list[Workload]:
+    return [
         # Both mixed rows: two concurrent bfb processes, `background` appending
         # with `--skip-wait-index` while `args` searches `bench2` at ef=128. The
         # row's qps is the search's; the append rate and overlap are recorded
@@ -647,21 +682,6 @@ def table() -> list[Workload]:
                                   "-T", w11_throttle(w11_n(), CTX.W11_SPAN_S),
                                   "--skip-create", "--skip-wait-index")),
     ]
-
-    if CTX.OVERSAMPLING_POLICY is OversamplingPolicy.matched:
-        rows = [_matched_oversampling(w) for w in rows]
-    elif CTX.OVERSAMPLING_POLICY is OversamplingPolicy.pool:
-        rows = [_pool_oversampling(w) for w in rows]
-
-    # The ordering is load-bearing, so assert it rather than trusting the next
-    # reader to notice the comment.
-    assert rows[-2].id == "W11-steady", \
-        "W11-steady needs a bench2 with nothing pending, so it runs before W11"
-    assert rows[-1].id == "W11", "W11 mutates bench2 hardest and runs last"
-    # After W11 in the list, but `fullrun` runs them in a phase of their own
-    # (`feature_groups`), so the ordering above still holds for the rows
-    # that mutate bench2.
-    return rows + feature_table()
 
 
 #: What `OversamplingPolicy.matched` asks for. Two, because findings 42 swept
