@@ -337,8 +337,10 @@ impl Collection<'_> {
                 })
                 .await?
             }
-            Op::Batch { row, rank } => {
-                use q::points_update_operation::{Operation, PointStructList, SetPayload};
+            Op::Batch { row, rank, mark } => {
+                use q::points_update_operation::{
+                    DeletePayload, Operation, PointStructList, SetPayload,
+                };
                 let write = Operation::Upsert(PointStructList {
                     points: vec![point(row)],
                     ..Default::default()
@@ -348,7 +350,19 @@ impl Collection<'_> {
                     points_selector: Some(vec![id(row.id)].into()),
                     ..Default::default()
                 });
-                let operations = [write, set];
+                let mut operations = vec![write, set];
+                if let Some(tag) = mark {
+                    operations.push(Operation::SetPayload(SetPayload {
+                        payload: HashMap::from([("tag".into(), tag.clone().into())]),
+                        points_selector: Some(filter(&Predicate::AtLeast(*rank)).into()),
+                        ..Default::default()
+                    }));
+                    operations.push(Operation::DeletePayload(DeletePayload {
+                        keys: vec!["rank".into()],
+                        points_selector: Some(filter(&Predicate::Tag(tag.clone())).into()),
+                        ..Default::default()
+                    }));
+                }
                 let count = operations.len();
                 let operations = operations
                     .into_iter()

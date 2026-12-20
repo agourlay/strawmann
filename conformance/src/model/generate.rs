@@ -195,6 +195,7 @@ impl Generator {
             24 => Op::Batch {
                 row: self.row(id, state),
                 rank: self.0.random_range(-4..=5),
+                mark: state.rank_index.then(|| "red".into()),
             },
             7..=13 => {
                 let target = if self.coin() {

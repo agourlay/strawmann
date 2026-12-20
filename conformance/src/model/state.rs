@@ -324,6 +324,8 @@ pub enum Op {
     Batch {
         row: Row,
         rank: i16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<String>,
     },
     Modify {
         target: Target,
@@ -475,10 +477,21 @@ impl State {
                     }
                 }
             }
-            Op::Batch { row, rank } => {
+            Op::Batch { row, rank, mark } => {
                 let mut new = row.clone();
                 new.payload.rank = Some(*rank);
                 self.rows.insert(new.id, new);
+                // Each filter observes the results of all previous operations.
+                if let Some(tag) = mark {
+                    for row in self.rows.values_mut() {
+                        if row.payload.rank.is_some_and(|n| n >= *rank) {
+                            row.payload.tag = Some(tag.clone());
+                        }
+                        if row.payload.tag.as_ref() == Some(tag) {
+                            row.payload.rank = None;
+                        }
+                    }
+                }
             }
             Op::Modify { target, change } => self.rows.retain(|_, r| {
                 if !target.matches(r) {

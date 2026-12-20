@@ -20,6 +20,7 @@ pub struct Coverage {
     pub rebuild_probes: usize,
     pub ordered_rows: usize,
     pub split_ties: usize,
+    pub dependent_batches: usize,
 }
 
 impl Coverage {
@@ -63,7 +64,8 @@ pub fn summarize(trace: &Trace) -> Coverage {
                     }
                 }
             }
-            Op::Batch { row, .. } => {
+            Op::Batch { row, mark, .. } => {
+                stats.dependent_batches += usize::from(mark.is_some());
                 if !seen.insert(row.id) && !state.rows.contains_key(&row.id) {
                     stats.resurrected += 1;
                 }
