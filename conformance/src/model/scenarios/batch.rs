@@ -1,4 +1,5 @@
-use super::{Fixture, dense, point, q, records, status, write};
+use super::{Fixture, dense, point, q, query, ranked, records, status, write};
+use crate::model::{batch::with_missing, state::MissingKind};
 use anyhow::{Result, ensure};
 pub(super) async fn check(env: &mut Fixture<'_>, local: bool) -> Result<()> {
     let name = env.dense().await?;
@@ -41,6 +42,27 @@ pub(super) async fn check(env: &mut Fixture<'_>, local: bool) -> Result<()> {
             ensure!(
                 records(c, &name, None).await? == before,
                 "partial write batch at slot {index}"
+            );
+        }
+    }
+    let valid = [
+        query(&name, vec![1., 0.]).build(),
+        query(&name, vec![0., 1.]).build(),
+    ];
+    let first = c.query(valid[0].clone()).await?.result;
+    let last = c.query(valid[1].clone()).await?.result;
+    ranked(&first, &[(1, 2.), (2, 1.)])?;
+    ranked(&last, &[(2, 3.), (1, 1.)])?;
+    for i in 0..=2 {
+        let id = q::PointId::from(999_u64);
+        let slots =
+            with_missing(c, &name, valid.to_vec(), i, "main", id, MissingKind::Point).await?;
+        for (hits, expected) in slots.iter().zip([&first, &last]) {
+            ensure!(
+                hits.iter()
+                    .map(|h| (&h.id, h.score))
+                    .eq(expected.iter().map(|h| (&h.id, h.score))),
+                "batch results differ from separate query"
             );
         }
     }

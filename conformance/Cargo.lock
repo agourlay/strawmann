@@ -1962,6 +1962,7 @@ dependencies = [
  "arrow-schema",
  "clap",
  "parquet",
+ "prost",
  "qdrant-client",
  "qdrant-rust-stemmers",
  "rand",
@@ -1971,6 +1972,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tonic",
+ "tonic-prost",
 ]
 
 [[package]]

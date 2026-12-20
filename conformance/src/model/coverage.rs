@@ -14,6 +14,7 @@ pub struct Coverage {
     pub nonempty_facets: usize,
     pub by_id: usize,
     pub batched_queries: usize,
+    pub batch_errors: usize,
     pub paged_hits: usize,
     pub threshold_queries: usize,
     pub peak_rows: usize,
@@ -102,7 +103,8 @@ pub fn summarize(trace: &Trace) -> Coverage {
                 stats.nonempty_facets += usize::from(!state.facets(filter.as_ref()).is_empty());
             }
             Op::Search(search) => stats.search(&state, search, trace),
-            Op::QueryBatch { searches } => {
+            Op::QueryBatch { searches, missing } => {
+                stats.batch_errors += usize::from(missing.is_some());
                 stats.batched_queries += searches.len();
                 for search in searches {
                     stats.search(&state, search, trace);

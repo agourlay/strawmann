@@ -276,6 +276,7 @@ fn default_campaign_exercises_each_profile_and_observation() {
     );
     assert!(stats.iter().any(|c| c.split_ties > 0));
     assert!(stats.iter().any(|c| c.dependent_batches > 0));
+    assert!(stats.iter().any(|c| c.batch_errors > 0));
     assert!(
         stats
             .iter()
@@ -371,7 +372,7 @@ fn score_windows_exclude_source_and_apply_strict_metric_thresholds() {
     for op in &trace.ops[..2] {
         state.apply(op);
     }
-    let Op::QueryBatch { searches } = &trace.ops[2] else {
+    let Op::QueryBatch { searches, .. } = &trace.ops[2] else {
         panic!()
     };
     assert_eq!(searches[0].scores(&state, Metric::Dot), [(1, 6.0)]);

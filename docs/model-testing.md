@@ -22,7 +22,7 @@ Each [scenario](../conformance/src/model/scenarios/) has a fixed workload and ch
 | --- | --- |
 | `rebuild` | Replacing the last keyword or deleting and replacing a sparse vector leaves stale hits. Repeat facet, membership and sparse page reads on both the original and a fresh collection built from live rows. |
 | `sparse-idf` | Raw or IDF scores drift as one-, two- and five-term documents change. Recompute frequencies using only live sparse vectors. Include exact cancellation, a dense-only point and the disappearance and return of term 1024. |
-| `mixed-batch` | A bad vector in any of three positions leaks a partial write. |
+| `mixed-batch` | A bad vector in any of three positions leaks a partial write. A missing query ID loses its error code or ID, shifts slots or changes a successful neighbor's results. |
 | `payload-arrays` | Missing fields, nulls and empty arrays are conflated. Duplicates inflate facet counts. Nested conditions match across different objects. Check membership again after replacement. |
 | `capacity` | A fifth ID changes existing rows despite exhaustion. Deleting a point releases its reserved slot to an unrelated ID or prevents reuse by its original ID. |
 | `numeric` | Stored normalization, zero vectors, ties or distance ordering are wrong at dimensions 1, 7 and 8. Also check MaxSim with unequal document lengths. |

@@ -3,8 +3,8 @@
 use super::Trace;
 use super::order::{Direction, Order};
 use super::state::{
-    Change, Id, Input, Layout, Metric, Mode, Offer, Op, Payload, Predicate, Row, Search, Space,
-    State, Target, Vector,
+    Change, Id, Input, Layout, Metric, MissingKind, MissingQuery, Mode, Offer, Op, Payload,
+    Predicate, Row, Search, Space, State, Target, Vector,
 };
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -287,7 +287,21 @@ impl Generator {
             },
             29..=30 => {
                 let searches = vec![self.search(state, metric), self.search(state, metric)];
-                Op::QueryBatch { searches }
+                let missing = (choice == 30).then(|| {
+                    let space = searches[0].space;
+                    let (kind, id) = state
+                        .rows
+                        .values()
+                        .find(|r| !r.vectors.contains_key(&space))
+                        .map_or((MissingKind::Point, 255), |r| (MissingKind::Vector, r.id));
+                    MissingQuery {
+                        slot: id % 3,
+                        kind,
+                        id,
+                        space,
+                    }
+                });
+                Op::QueryBatch { searches, missing }
             }
             _ => Op::Search(self.search(state, metric)),
         }

@@ -1,4 +1,5 @@
 //! Stateful model testing through the public gRPC interface (§8.8).
+mod batch;
 mod coverage;
 mod generate;
 mod observations;

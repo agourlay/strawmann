@@ -49,8 +49,11 @@ arrow-schema = "60.0.0"
 rand = "0.10.0"
 rand_chacha = "0.10.0"
 
-[dev-dependencies]
+# The pinned client predates QueryBatch.on_error. Use its same wire
+# dependencies to read the extra per-query status fields.
+prost = "0.14"
 tonic = "0.14"
+tonic-prost = "0.14"
 
 [[bin]]
 name = "conformance"

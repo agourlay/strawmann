@@ -314,6 +314,22 @@ impl Search {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissingQuery {
+    pub slot: u8,
+    pub kind: MissingKind,
+    pub id: Id,
+    pub space: Space,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingKind {
+    Point,
+    Vector,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
@@ -370,6 +386,8 @@ pub enum Op {
     Search(Search),
     QueryBatch {
         searches: Vec<Search>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        missing: Option<MissingQuery>,
     },
     Rebuild {
         probes: Vec<Op>,
@@ -490,8 +508,21 @@ impl State {
                 self.indexed && *limit > 0 && filter.as_ref().is_none_or(valid_filter)
             }
             Op::Search(search) => search.valid(self),
-            Op::QueryBatch { searches } => {
-                (2..=4).contains(&searches.len()) && searches.iter().all(|s| s.valid(self))
+            Op::QueryBatch { searches, missing } => {
+                let valid_error = missing.is_none_or(|m| {
+                    usize::from(m.slot) <= searches.len()
+                        && self.active(m.space)
+                        && match m.kind {
+                            MissingKind::Point => !self.rows.contains_key(&m.id),
+                            MissingKind::Vector => self
+                                .rows
+                                .get(&m.id)
+                                .is_some_and(|r| !r.vectors.contains_key(&m.space)),
+                        }
+                });
+                valid_error
+                    && (2..=4).contains(&searches.len())
+                    && searches.iter().all(|s| s.valid(self))
             }
         }
     }

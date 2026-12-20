@@ -3,7 +3,8 @@
 use super::rpc::{Collection, filter, id};
 use super::runner::{Phase, Violation};
 use super::state::{
-    Change, Id, Layout, Metric, Op, Predicate, Row, Search, Space, State, Target, Vector,
+    Change, Id, Layout, Metric, MissingQuery, Op, Predicate, Row, Search, Space, State, Target,
+    Vector,
 };
 use anyhow::{Context, Result, ensure};
 use qdrant_client::qdrant as q;
@@ -305,9 +306,25 @@ impl Collection<'_> {
         Ok(())
     }
 
-    async fn query_batch(&self, state: &State, searches: &[Search]) -> Result<()> {
+    async fn query_batch(
+        &self,
+        state: &State,
+        searches: &[Search],
+        missing: Option<MissingQuery>,
+    ) -> Result<()> {
         let queries = searches.iter().map(|search| self.query(search)).collect();
-        let results: Vec<_> = {
+        let results = if let Some(m) = missing {
+            super::batch::with_missing(
+                self.client,
+                self.name,
+                queries,
+                m.slot.into(),
+                m.space.name(),
+                id(m.id),
+                m.kind,
+            )
+            .await?
+        } else {
             self.client
                 .query_batch(q::QueryBatchPoints {
                     collection_name: self.name.into(),
@@ -329,6 +346,7 @@ impl Collection<'_> {
             results.len()
         );
         for (index, (search, result)) in searches.iter().zip(results).enumerate() {
+            let index = index + usize::from(missing.is_some_and(|m| usize::from(m.slot) <= index));
             self.check_search(state, search, result)
                 .context(Phase::BatchItem(index))?;
         }
@@ -411,7 +429,9 @@ impl Collection<'_> {
                 self.check_search(state, search, hits)
                     .context(Phase::Search)
             }
-            Op::QueryBatch { searches } => self.query_batch(state, searches).await,
+            Op::QueryBatch { searches, missing } => {
+                self.query_batch(state, searches, *missing).await
+            }
             Op::Facet { filter, limit } => self
                 .facet(state, filter.as_ref(), *limit)
                 .await
