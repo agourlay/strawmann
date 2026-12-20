@@ -114,13 +114,18 @@ pub fn Scheduler(comptime Action: type) type {
         pub const limit = 4096;
         rng: std.Random.DefaultPrng,
         replay: ?[]const Action,
-        log: [limit]Action = undefined,
+        // Reduction only. An omitted or disabled choice takes the first
+        // enabled transition. The resulting full log is replayed strictly.
+        prefer: ?[]const ?Action = null,
+        deviations: usize = 0,
+        log: [limit]Action,
         count: usize = 0,
-        ready: [32]Action = undefined,
+        ready: [32]Action,
         len: usize = 0,
 
         pub fn init(seed: u64, replay: ?[]const Action) Self {
-            return .{ .rng = .init(seed), .replay = replay };
+            // SAFETY: count and len bound the initialized prefixes.
+            return .{ .rng = .init(seed), .replay = replay, .log = undefined, .ready = undefined };
         }
 
         pub fn add(self: *Self, event: Action) void {
@@ -139,7 +144,17 @@ pub fn Scheduler(comptime Action: type) type {
                     if (std.meta.eql(trace[self.count], candidate)) break :blk candidate;
                 }
                 return error.DisabledEvent;
+            } else if (self.prefer) |choices| blk: {
+                if (self.count < choices.len) {
+                    if (choices[self.count]) |wanted| {
+                        for (enabled) |candidate| {
+                            if (std.meta.eql(wanted, candidate)) break :blk candidate;
+                        }
+                    }
+                }
+                break :blk enabled[0];
             } else enabled[self.rng.random().uintLessThan(usize, enabled.len)];
+            if (!std.meta.eql(action, enabled[0])) self.deviations += 1;
             self.log[self.count] = action;
             self.count += 1;
             try time.VirtualTime.advance(std.time.ns_per_ms);

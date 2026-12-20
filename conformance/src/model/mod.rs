@@ -66,6 +66,9 @@ pub struct Args {
     /// Run in-process server schedules with the supplied strawmann-sim binary.
     #[arg(long, conflicts_with_all = ["simulate", "scenario", "steps", "binary", "qdrant"])]
     dss: Option<PathBuf>,
+    /// Require the standard server interleavings across a campaign.
+    #[arg(long, requires = "dss", conflicts_with_all = ["replay", "save_dss"])]
+    dss_coverage: bool,
     /// Save a single complete server schedule for exact replay.
     #[arg(long, requires = "dss", conflicts_with = "seeds")]
     save_dss: Option<PathBuf>,

@@ -1,5 +1,7 @@
 //! Run one isolated simulation process per history. Only the JSON protocol
 //! crosses the process boundary. No server, listener or data directory.
+mod audit;
+mod reduce;
 mod workload;
 
 use super::{Args, State};
@@ -18,6 +20,8 @@ struct History {
     version: u32,
     seed: u64,
     rounds: Vec<Round>,
+    #[serde(skip)]
+    deviations: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,14 +33,18 @@ struct Round {
 
 #[derive(Deserialize)]
 struct Report {
+    failure: Option<String>,
+    deviations: usize,
+    #[serde(default)]
     order: Vec<usize>,
     steps: Vec<Value>,
+    #[serde(default)]
     replies: Vec<Option<Reply>>,
 }
 
 impl History {
     fn new(seed: u64) -> Self {
-        use Request::*;
+        use Request::{Create, Delete, Query, Scroll, Upsert};
         let initial = (1..=16_i8).map(|k| (k.unsigned_abs(), k)).collect();
         let rounds = [
             vec![Call::new(Create)],
@@ -81,6 +89,7 @@ impl History {
         .collect();
         Self {
             version: 1,
+            deviations: 0,
             seed,
             rounds,
         }
@@ -107,50 +116,86 @@ impl History {
             })
     }
 
-    fn plan(&self) -> Value {
+    fn plan(&self, reduce: bool) -> Value {
         let rounds: Vec<_> = self
             .rounds
             .iter()
             .map(|r| {
                 let calls: Vec<_> = r.calls.iter().map(Call::wire).collect();
-                json!({"calls":calls,"replay":r.replay})
+                if reduce {
+                    json!({"calls":calls,"prefer":r.replay})
+                } else {
+                    json!({"calls":calls,"replay":r.replay})
+                }
             })
             .collect();
         json!({"seed": self.seed, "rounds":rounds})
     }
 
-    fn check(&mut self, reports: Vec<Report>) -> Result<usize> {
-        ensure!(self.rounds.len() == reports.len(), "round count mismatch");
+    fn check(&mut self, reports: Vec<Report>, reduce: bool) -> Result<()> {
+        self.deviations = 0;
         let mut state = State::default();
-        let mut events = 0;
-        for (i, (round, report)) in self.rounds.iter_mut().zip(reports).enumerate() {
-            ensure!(
-                round
-                    .replay
-                    .as_ref()
-                    .is_none_or(|steps| *steps == report.steps),
-                "schedule changed at round {i}"
-            );
-            events += report.steps.len();
+        let count = reports.len();
+        for (i, report) in reports.into_iter().enumerate() {
+            let round = self.rounds.get_mut(i).context("extra round")?;
+            if !reduce && let Some(replay) = &round.replay {
+                ensure!(
+                    *replay == report.steps,
+                    "schedule diverged at round {i}: {:?}",
+                    report.failure
+                );
+            }
+            self.deviations += report.deviations;
             round.replay = Some(report.steps);
-            let mut ids = report.order.clone();
-            ids.sort_unstable();
-            ensure!(
-                ids.iter().copied().eq(0..round.calls.len()) && report.replies.len() == ids.len(),
-                "invalid execution order"
-            );
-            for slot in report.order {
+            if let Some(reason) = report.failure {
+                ensure!(
+                    !matches!(
+                        reason.as_str(),
+                        "IncompleteSchedule" | "DisabledEvent" | "TrailingEvents"
+                    ),
+                    "invalid schedule at round {i}: {reason}"
+                );
+                return Err(reduce::Mismatch {
+                    round: i,
+                    reason: format!("server {reason}"),
+                }
+                .into());
+            }
+            let order = audit::order(round).with_context(|| reduce::Mismatch {
+                round: i,
+                reason: "invalid FIFO execution history".into(),
+            })?;
+            if order != report.order || report.replies.len() != order.len() {
+                return Err(reduce::Mismatch {
+                    round: i,
+                    reason: "unexpected execution order or reply count".into(),
+                }
+                .into());
+            }
+            for slot in order {
                 let call = &round.calls[slot];
-                call.check(&mut state, report.replies[slot].as_ref())
-                    .with_context(|| format!("round {i} slot {slot} {:?}", call.request))?;
+                if let Err(error) = call.check(&mut state, report.replies[slot].as_ref()) {
+                    let cause = error
+                        .downcast_ref::<super::runner::Violation>()
+                        .map_or_else(|| error.root_cause().to_string(), |v| v.0.into());
+                    return Err(error.context(reduce::Mismatch {
+                        round: i,
+                        reason: format!("peer {slot} {:?}: {cause}", call.request),
+                    }));
+                }
             }
         }
-        Ok(events)
+        ensure!(count == self.rounds.len(), "incomplete simulation");
+        Ok(())
     }
 
-    fn trial(&mut self, binary: &Path) -> Result<usize> {
+    fn trial(&mut self, binary: &Path, reduce: bool) -> Result<()> {
         ensure!(self.valid(), "invalid server simulation history");
-        let plan = serde_json::to_vec(&self.plan())?;
+        let plan = serde_json::to_vec(&self.plan(reduce))?;
+        ensure!(
+            plan.len() < 4 * 1024 * 1024,
+            "simulation plan exceeds input bound"
+        );
         let mut child = Command::new(binary)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -163,17 +208,18 @@ impl History {
             .context("missing simulator stdin")?
             .write_all(&plan);
         let output = child.wait_with_output()?;
-        ensure!(
-            output.status.success(),
-            "simulator {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        sent?;
         let reports = serde_json::Deserializer::from_slice(&output.stdout)
             .into_iter::<Report>()
             .collect::<Result<Vec<_>, _>>()?;
-        self.check(reports)
+        if !output.status.success() && !reports.last().is_some_and(|r| r.failure.is_some()) {
+            anyhow::bail!(
+                "simulator {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        sent?;
+        self.check(reports, reduce)
     }
 }
 
@@ -183,21 +229,80 @@ pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
     } else {
         args.seeds
     };
+    args.seed
+        .checked_add(u64::from(count - 1))
+        .context("seed overflow")?;
+    let mut coverage = audit::Coverage::default();
     for index in 0..count {
         let mut history: History = if let Some(path) = &args.replay {
-            serde_json::from_slice(&fs::read(path)?)?
+            let history: History = serde_json::from_slice(&fs::read(path)?)?;
+            ensure!(
+                history.rounds.iter().all(|r| r.replay.is_some()),
+                "missing server schedule"
+            );
+            history
         } else {
-            History::new(
-                args.seed
-                    .checked_add(index.into())
-                    .context("seed overflow")?,
-            )
+            History::new(args.seed + u64::from(index))
         };
-        let result = history.trial(binary);
+        let seed = history.seed;
+        if let Err(error) = history.trial(binary, false) {
+            if let Some(failure) = error.downcast_ref::<reduce::Mismatch>() {
+                history.rounds.truncate(failure.round + 1);
+                reduce::save(args, binary, &history, failure, &error)?;
+            }
+            return Err(error.context(format!("DSS seed {seed}")));
+        }
         if let Some(path) = &args.save_dss {
             fs::File::create_new(path)?.write_all(&serde_json::to_vec_pretty(&history)?)?;
         }
-        println!("DSS seed {} passed {} events", history.seed, result?);
+        println!(
+            "DSS seed {} passed {} events",
+            history.seed,
+            coverage.observe(&history)
+        );
+    }
+    println!("DSS {coverage:?}");
+    if args.dss_coverage {
+        ensure!(
+            coverage.complete(),
+            "DSS campaign missed a required interleaving"
+        );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_history_round_trips_and_rejects_ambiguous_inputs() {
+        let mut history = History::new(u64::MAX);
+        assert!(history.valid());
+        assert_eq!(
+            history,
+            serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap()
+        );
+        history.rounds[1].calls[0].request = Request::Upsert(vec![(1, 1), (1, 2)]);
+        assert!(!history.valid());
+        history.rounds[1].calls[0].request = Request::Create;
+        assert!(!history.valid());
+    }
+
+    #[test]
+    fn server_mode_cannot_silently_ignore_live_options() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["conformance", "model", "--dss", "sim"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--seed", "0", "--seeds", "32", "--dss-coverage"]).is_ok());
+        assert!(parse(&["--replay", "trace.json"]).is_ok());
+        for option in ["--qdrant", "--binary", "--steps", "--simulate"] {
+            assert!(parse(&[option, "1"]).is_err());
+        }
+    }
 }

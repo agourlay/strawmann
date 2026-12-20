@@ -24,6 +24,7 @@ const Scheduler = schedule.Scheduler(Action);
 const Round = struct {
     calls: []const wire.Call,
     replay: ?[]const Action = null,
+    prefer: ?[]const ?Action = null,
 };
 const Plan = struct { seed: u64, rounds: []const Round };
 
@@ -47,7 +48,7 @@ const Machine = struct {
     engine: *api.Engine,
     scheduler: Scheduler,
     peers: []wire.Peer,
-    order: [2]u8 = undefined,
+    order: [2]u8 = @splat(0),
     executed: usize = 0,
     paused: ?Interleave.Point = null,
     failure: ?anyerror = null,
@@ -160,18 +161,31 @@ fn runRound(alloc: std.mem.Allocator, srv: *net.Server, engine: *api.Engine, rou
         .peers = peers,
         .scheduler = Scheduler.init(seed, round.replay),
     };
-    errdefer emit(alloc, .{ .failure = true, .steps = machine.scheduler.log[0..machine.scheduler.count] }) catch {};
+    machine.scheduler.prefer = round.prefer;
     Interleave.current = .{ .context = &machine, .callback = Machine.pause };
     defer Interleave.current = null;
+    drive(alloc, &machine) catch |err| {
+        const scheduler = &machine.scheduler;
+        try emit(alloc, .{ .failure = err, .steps = scheduler.log[0..scheduler.count], .deviations = scheduler.deviations });
+        return err;
+    };
+}
+
+fn drive(alloc: std.mem.Allocator, machine: *Machine) !void {
     while (machine.ready()) try machine.step(try machine.scheduler.next());
     const steps = try machine.scheduler.finish();
     var replies: [2]?wire.Reply = @splat(null);
-    for (peers, 0..) |*peer, i| {
+    for (machine.peers, 0..) |*peer, i| {
         replies[i] = try peer.reply(alloc);
         peer.socket.close();
     }
     try machine.workers.verify();
-    try emit(alloc, .{ .order = machine.order[0..machine.executed], .steps = steps, .replies = replies[0..peers.len] });
+    try emit(alloc, .{
+        .order = machine.order[0..machine.executed],
+        .steps = steps,
+        .deviations = machine.scheduler.deviations,
+        .replies = replies[0..machine.peers.len],
+    });
 }
 
 pub fn main(init: std.process.Init) !void {

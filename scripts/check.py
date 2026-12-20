@@ -618,15 +618,34 @@ def check_ci() -> int:
 
 
 def check_model() -> int:
+    from model_differential import digest
+
     # Separate prefix keeps the release binary used for benchmarks intact.
-    build = subprocess.run(["zig", "build", "server", "--prefix", "zig-out/model"], cwd=ROOT)
+    build = subprocess.run(["zig", "build", "server", "simulator", "--prefix", "zig-out/model"], cwd=ROOT)
     if build.returncode:
         return build.returncode
-    return subprocess.run(
-        ["cargo", "run", "--locked", "--", "model",
-         "--binary", "../zig-out/model/bin/strawmann"],
-        cwd=ROOT / "conformance",
-    ).returncode
+    conf = ROOT / "conformance"
+    build = subprocess.run(["cargo", "build", "--locked"], cwd=conf)
+    if build.returncode:
+        return build.returncode
+    runner = conf / "target/debug/conformance"
+    simulator = ROOT / "zig-out/model/bin/strawmann-sim"
+    server = ROOT / "zig-out/model/bin/strawmann"
+    hashes = {name: digest(path) for name, path in (
+        ("runner", runner), ("simulator", simulator), ("strawmann", server)
+    )}
+    env = {**os.environ, "MODEL_EXECUTABLES": json.dumps(hashes)}
+    dss = [runner, "model", "--dss", simulator]
+    # Check exact replay on a recorded history as well as the coverage of
+    # the campaign. Each trial also has an internal event budget.
+    with tempfile.TemporaryDirectory(prefix="model-dss-") as directory:
+        path = Path(directory) / "schedule.json"
+        for args in (["--seed", "0", "--save-dss", path], ["--replay", path],
+                     ["--seed", "0", "--seeds", "32", "--dss-coverage"]):
+            trial = subprocess.run([*dss, *args], cwd=conf, env=env, timeout=180)
+            if trial.returncode:
+                return trial.returncode
+    return subprocess.run([runner, "model", "--binary", server], cwd=conf, env=env).returncode
 
 
 def internal_checks() -> dict[str, object]:

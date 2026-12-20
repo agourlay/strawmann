@@ -36,6 +36,30 @@ Each [scenario](../conformance/src/model/scenarios/) has a fixed workload and ch
 
 The ordered concurrency cases wait for each write and take a snapshot between them. The race starts two writes and a read through separate clients. Its intermediate and final snapshots must fit a single legal serialization. Repeating the scenario reproduces the schedule and inputs. The operating system controls which racing request finishes first.
 
+## Deterministic server simulation
+
+The local model gate also runs 32 schedules through a [single-threaded Zig simulator](../src/sim/main.zig). It checks a saved replay first. Each history has a fresh in-memory engine. The simulator uses no ports or database directories. The Rust runner sends synthetic protobuf requests over pipes and checks the responses against its own row and scoring models.
+
+Run these commands from the repository root to reproduce the CI campaign or keep a schedule for later. Choose an unused filename for `--save-dss`.
+
+```sh
+zig build simulator --prefix zig-out/model
+cargo build --locked --manifest-path conformance/Cargo.toml
+runner=conformance/target/debug/conformance
+sim=zig-out/model/bin/strawmann-sim
+"$runner" model --dss "$sim" --seed 0 --seeds 32 --dss-coverage
+"$runner" model --dss "$sim" --seed 7 --save-dss conformance/target/server-7.json
+"$runner" model --dss "$sim" --replay conformance/target/server-7.json
+```
+
+A round submits one or two calls. The [scheduler](../src/net/schedule.zig) advances virtual time by one millisecond per event. It can split a request, dequeue it on either logical worker, run a handler, publish a result, drain a completion, or flush part of a response. The peer can reset a stream, disconnect with a request in flight or withhold the HTTP/2 stream window until a WINDOW_UPDATE. The runner checks stream ownership after each event and checks for missing or duplicate responses. A reset can hide the reply to a successful write. Later reads must still see the effect of that write.
+
+The engine schedules serial HNSW builds and tail drains through the same triggers as the live server. Foreground work can run immediately before graph publication and on either side of tail linking. The coverage check requires actual handler execution at all three points, reversed worker execution order, stream reset, disconnect and window recovery. The [Rust audit](../conformance/src/model/dss/audit.rs) reconstructs execution order from the last input fragment and FIFO dequeue events, then checks the reported order. The workload is deliberately small enough to use a large search breadth relative to the graph and check top hits against an exhaustive scan.
+
+A history is bounded to 64 rounds and 4,096 events per round. Replay rejects disabled, missing or surplus steps. For a model mismatch or a reported simulator invariant failure, the runner saves the failing prefix, manifest and diagnostic under `conformance/target/model-failures/` when run from `conformance/`. The [reducer](../conformance/src/model/dss/reduce.rs) removes earlier rounds, calls, faults and scheduling choices under the same 64-trial cap as the live model. It confirms the final history in a fresh process with exact replay. Use the same `--dss` and `--replay` command for `original.json` or `reduced.json`.
+
+This first workload covers named dense vectors, writes, deletes, scroll and query. Each foreground handler runs to completion. The simulator disables batch fan-out and exact-scan gathering and runs index helpers serially. Kernel scheduling, arbitrary lock interleavings, persistence and hardware memory ordering remain outside this model. Keep the live concurrency and differential tests alongside it.
+
 ## Deterministic client simulation
 
 To inspect a schedule offline, run these commands from the repository root. The first command prints a complete JSON history without starting a server. The second runs that exact history locally. The third generates the same schedule and checks both engines using the pinned Qdrant build.
