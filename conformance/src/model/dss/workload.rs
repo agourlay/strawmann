@@ -16,6 +16,7 @@ const NAME: &str = "dss";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
+    Model(Box<super::features::Probe>),
     Create,
     Upsert(Vec<(u8, i8)>),
     Delete(u8),
@@ -87,6 +88,7 @@ impl Call {
 
     pub fn wire(&self) -> Value {
         let (method, body) = match &self.request {
+            Request::Model(p) => p.wire(),
             Request::Drop => (
                 "drop",
                 q::DeleteCollectionBuilder::new(NAME)
@@ -193,6 +195,7 @@ impl Call {
         ensure!(reply.status == 0, "unexpected gRPC status {}", reply.status);
         let body = reply.body.as_slice();
         let seconds = match self.request {
+            Request::Model(_) => anyhow::bail!("unexpected model call"),
             Request::Create | Request::Recreate | Request::Drop | Request::Limit(_) => {
                 let created = q::CollectionOperationResponse::decode(body)?;
                 ensure!(created.result, "create refused");
@@ -250,6 +253,7 @@ impl Call {
                 target: Target::Id(*key),
                 change: Change::Delete,
             }),
+            Request::Model(_) => unreachable!(),
             Request::Drop | Request::Recreate => *state = State::default(),
             Request::Create
             | Request::Limit(_)

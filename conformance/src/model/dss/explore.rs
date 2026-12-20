@@ -1,6 +1,6 @@
 //! Alternate bounded single deviations from the observed schedule with
 //! descendants of schedules that discover new event transitions.
-use super::{History, Mode};
+use super::{History, Mode, Request};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -21,8 +21,16 @@ fn transitions(history: &History, seen: &mut BTreeSet<String>) -> usize {
     let before = seen.len();
     for round in &history.rounds {
         let steps = round.replay.as_deref().unwrap_or_default();
+        let family = if let Request::Model(p) = &round.calls[0].request {
+            p.label()
+        } else {
+            ""
+        };
         for pair in steps.windows(2) {
-            seen.insert(format!("{:?}:{}>{}", round.options.mode, pair[0], pair[1]));
+            seen.insert(format!(
+                "{:?}/{family}:{}>{}",
+                round.options.mode, pair[0], pair[1]
+            ));
         }
     }
     seen.len() - before
@@ -32,11 +40,31 @@ fn transitions(history: &History, seen: &mut BTreeSet<String>) -> usize {
 // prefix ends with an action known to have been enabled at the branch.
 fn choices(history: &History, parent: Option<(usize, usize)>, limit: usize) -> VecDeque<Choice> {
     let mut rounds: Vec<_> = (0..history.rounds.len()).collect();
-    rounds.sort_by_key(|&i| match history.rounds[i].options.mode {
-        Mode::Foreground => 0,
-        Mode::Persistent | Mode::Backpressure | Mode::Saturate => 1,
-        Mode::Normal | Mode::Rate | Mode::Allocation | Mode::BuildFailure | Mode::Recovery => 2,
-    });
+    // Spread small budgets over different classes of races. Rotate the
+    // starting round with the schedule seed, preserving exact replay.
+    let length = rounds.len();
+    rounds.rotate_left(history.seed as usize % length);
+    let mut families = BTreeSet::new();
+    let mut priority = vec![0; length];
+    for &i in &rounds {
+        let r = &history.rounds[i];
+        let family = match (&r.calls[0].request, r.options.mode) {
+            (_, Mode::Foreground) if r.calls.len() == 3 => 0,
+            (Request::Model(p), _) if p.fanout() > 0 => 1,
+            (_, Mode::Model) if r.calls.len() == 2 => 2,
+            _ if history.branches[i]
+                .iter()
+                .any(|b| b.action.get("insert_node").is_some()) =>
+            {
+                3
+            }
+            (_, Mode::Foreground) => 4,
+            (_, Mode::Persistent | Mode::Backpressure | Mode::Saturate) => 5,
+            _ => 6,
+        };
+        priority[i] = family + if families.insert(family) { 0 } else { 7 };
+    }
+    rounds.sort_by_key(|&i| priority[i]);
     let mut queues = vec![];
     for i in rounds {
         if parent.is_some_and(|(round, _)| i != round) {
@@ -51,6 +79,7 @@ fn choices(history: &History, parent: Option<(usize, usize)>, limit: usize) -> V
             let priority = |a: &Value| {
                 a.get("resume_rpc").is_some()
                     || a.get("resume_index").is_some()
+                    || a.get("insert_node").is_some()
                     || a.get("cancel").is_some()
                     || a.get("connection_credit").is_some()
             };

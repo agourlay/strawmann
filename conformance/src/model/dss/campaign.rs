@@ -17,6 +17,7 @@ pub(super) struct Seeds {
 pub(super) enum Mode {
     #[default]
     Normal,
+    Model,
     Persistent,
     Saturate,
     Backpressure,
@@ -34,6 +35,8 @@ pub(super) struct Options {
     pub fragment: Option<u64>,
     pub window: u8,
     pub delay_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_after: Option<u16>,
 }
 
 impl Default for Options {
@@ -43,6 +46,7 @@ impl Default for Options {
             fragment: None,
             window: 2,
             delay_ms: 0,
+            fail_after: None,
         }
     }
 }
@@ -67,6 +71,12 @@ impl Round {
             return false;
         }
         use Request::{Drop, Limit, Query, Recreate, Scroll, Upsert};
+        if options
+            .fail_after
+            .is_some_and(|n| n > 256 || !matches!(options.mode, Mode::Model | Mode::BuildFailure))
+        {
+            return false;
+        }
         if options.mode != Mode::Rate && options.delay_ms != 0 {
             return false;
         }
@@ -98,6 +108,13 @@ impl Round {
         let requests: Vec<_> = self.calls.iter().map(|c| &c.request).collect();
         match options.mode {
             Mode::Normal | Mode::Persistent => unreachable!(),
+            Mode::Model => match requests.as_slice() {
+                [Request::Model(_)] => true,
+                [Request::Model(a), Request::Model(b)] => {
+                    options.fail_after.is_none() && a.can_race(b)
+                }
+                _ => false,
+            },
             Mode::Saturate => matches!(requests.as_slice(), [Upsert(_), Upsert(_)]),
             Mode::Backpressure => matches!(requests.as_slice(), [Query, Scroll]),
             Mode::Rate => requests
@@ -107,7 +124,10 @@ impl Round {
             Mode::BuildFailure | Mode::Recovery => matches!(requests.as_slice(), [Query]),
             Mode::Foreground => matches!(
                 requests.as_slice(),
-                [Scroll, Upsert(_) | Drop] | [Upsert(_), Scroll | Drop] | [Recreate, Scroll]
+                [Upsert(_), Upsert(_), Scroll]
+                    | [Scroll, Upsert(_) | Drop]
+                    | [Upsert(_), Scroll | Drop]
+                    | [Recreate, Scroll]
             ),
         }
     }
@@ -134,7 +154,7 @@ impl History {
             workload: workload.unwrap_or(seed ^ 0x827a_56cf_b921_730d),
             fault: fault.unwrap_or(seed ^ 0xf201_ace0_04b5_c471),
         };
-        h.version = 2;
+        h.version = 3;
         h.seeds = Some(seeds);
         let mut ops = ChaCha8Rng::seed_from_u64(seeds.workload);
         let mut faults = ChaCha8Rng::seed_from_u64(seeds.fault);
@@ -209,6 +229,14 @@ impl History {
             Round::case(Mode::Foreground, [Request::Recreate, Scroll]),
             Round::case(Mode::Normal, [Scroll, Query]),
         ]);
+        for other in [5, 6] {
+            h.rounds.push(Round::case(
+                Mode::Foreground,
+                [Upsert(vec![(5, 31)]), Upsert(vec![(other, 44)]), Scroll],
+            ));
+            h.rounds.push(Round::case(Mode::Normal, [Scroll, Query]));
+        }
+        super::features::extend(&mut h.rounds, seeds.workload);
         for round in &mut h.rounds {
             round.options.fragment = Some(faults.random());
             if round.shared {
@@ -336,6 +364,7 @@ impl Rate {
             | Request::Delete(_)
             | Request::Scroll
             | Request::Query
+            | Request::Model(_)
             | Request::TimedQuery => {}
         }
         false
@@ -364,18 +393,20 @@ mod tests {
         assert_eq!(baseline.rounds, schedule.rounds);
         assert_ne!(baseline.rounds, workload.rounds);
         assert_ne!(baseline.rounds, faults.rounds);
-        for ((a, b), c) in baseline
-            .rounds
-            .iter()
-            .zip(workload.rounds)
-            .zip(faults.rounds)
-        {
+        // A different workload may generate more pages and a different
+        // number of observers. Fragment and fault draws still agree for
+        // corresponding rounds and peers.
+        for (a, b) in baseline.rounds.iter().zip(workload.rounds) {
             assert_eq!(a.options, b.options);
-            assert_eq!(a.calls.len(), b.calls.len());
-            assert_eq!(a.calls.len(), c.calls.len());
-            for ((x, y), z) in a.calls.iter().zip(b.calls).zip(c.calls) {
+            for (x, y) in a.calls.iter().zip(b.calls) {
                 assert_eq!(x.fault, y.fault);
-                assert_eq!(x.request, z.request);
+            }
+        }
+        assert_eq!(baseline.rounds.len(), faults.rounds.len());
+        for (a, b) in baseline.rounds.iter().zip(faults.rounds) {
+            assert_eq!(a.calls.len(), b.calls.len());
+            for (x, y) in a.calls.iter().zip(b.calls) {
+                assert_eq!(x.request, y.request);
             }
         }
     }

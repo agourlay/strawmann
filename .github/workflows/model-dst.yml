@@ -53,6 +53,7 @@ jobs:
           export MODEL_EXECUTABLES=$(printf '{"runner":"%s","simulator":"%s"}' \
             "$(sha256sum "$runner" | cut -d' ' -f1)" "$(sha256sum "$sim" | cut -d' ' -f1)")
           echo "First seed $seed, binaries $MODEL_EXECUTABLES"
+          "$runner" model --dss "$sim" --schedule-seed "$seed" --allocation-sweep
           "$runner" model --dss "$sim" --schedule-seed "$seed" --seeds 256 --dss-coverage
           "$runner" model --dss "$sim" --schedule-seed "$seed" --seeds 32 \
             --workload-seed "$seed" --fault-seed 27 --explore 8

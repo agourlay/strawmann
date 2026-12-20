@@ -99,6 +99,15 @@ fn readChunk(chunk: []const u64, iters: usize, sink: *u64) void {
 /// Only the simulator executable and unit tests can substitute virtual time.
 /// Server and benchmark builds compile out the thread-local lookup.
 pub const simulation = @hasDecl(@import("root"), "deterministic_simulation") and @import("root").deterministic_simulation;
+
+/// Two builders can claim independent positions before either inserts.
+/// Only the simulation build installs this thread-local scheduler.
+pub const IndexSchedule = struct {
+    context: *anyopaque,
+    choose: *const fn (*anyopaque, [2]?u32) anyerror!u8,
+    pub threadlocal var current: ?IndexSchedule = null;
+};
+
 pub const VirtualTime = struct {
     threadlocal var current: ?u64 = null;
 

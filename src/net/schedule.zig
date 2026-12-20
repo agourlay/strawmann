@@ -19,7 +19,8 @@ pub const Worker = union(enum) {
 
 pub const Workers = struct {
     server: *server.Server,
-    slots: [2]Worker = @splat(.idle),
+    slots: [3]Worker = @splat(.idle),
+    active: usize = 2,
 
     /// Single-threaded snapshots are safe between events. Each in-flight
     /// stream has exactly one owner across both queues and the worker slots.
@@ -44,19 +45,23 @@ pub const Workers = struct {
                 const parked = scratch.resp.stage != .none;
                 if (parked and (stream.state == .idle or stream.state == .orphaned)) return error.InvalidPending;
                 var count: usize = 0;
+                var batch: Batch = .{};
                 inline for (.{ &self.server.submit, &io.completions }) |queue| {
                     for (0..queue.count) |offset| {
                         const item = queue.items[(queue.head + offset) % queue.items.len];
-                        count += try owns(item, c, i, stream.id);
+                        if (@TypeOf(item) == server.Request) {
+                            count += try batch.track(item, c, i, stream.id);
+                        } else count += try owns(item, c, i, stream.id);
                     }
                 }
                 for (&self.slots) |*slot| {
                     switch (slot.*) {
                         .idle => {},
-                        .running => |req| count += try owns(req, c, i, stream.id),
+                        .running => |req| count += try batch.track(req, c, i, stream.id),
                         .finished => |cm| count += try owns(cm, c, i, stream.id),
                     }
                 }
+                if (batch.count > 0) held -= batch.count - 1;
                 if (count > 1) return error.DuplicateOwner;
                 if (c.state == .open and (count == 1) != (stream.state.ownedByWorker() and !parked)) return error.StreamOwnership;
                 owners += count;
@@ -67,6 +72,25 @@ pub const Workers = struct {
         if (total != held) return error.DanglingWork;
     }
 
+    // Detached sub-requests share one parent stream until its last
+    // finisher publishes. Each slot must belong to that same job once.
+    const Batch = struct {
+        job: ?*anyopaque = null,
+        seen: std.StaticBitSet(1024) = .empty,
+        count: usize = 0,
+
+        fn track(self: *Batch, req: server.Request, c: *server.Connection, i: usize, id: u31) !usize {
+            if (try owns(req, c, i, id) == 0) return 0;
+            const job = req.job orelse return 1;
+            if (self.job != null and self.job != job) return error.DuplicateOwner;
+            if (req.sub == 0 or req.sub >= 1024 or self.seen.isSet(req.sub)) return error.DuplicateSubjob;
+            self.job = job;
+            self.seen.set(req.sub);
+            self.count += 1;
+            return @intFromBool(self.count == 1);
+        }
+    };
+
     fn owns(item: anytype, c: *server.Connection, i: usize, id: u31) !usize {
         if (item.conn != c or item.stream_idx != i) return 0;
         if (item.stream_id != id) return error.ReusedSlot;
@@ -74,7 +98,7 @@ pub const Workers = struct {
     }
 
     pub fn enabled(self: *Workers, events: anytype) void {
-        for (&self.slots, 0..) |*slot, i| {
+        for (self.slots[0..self.active], 0..) |*slot, i| {
             const id: u8 = @intCast(i);
             switch (slot.*) {
                 .idle => if (self.server.submit.count != 0) {
@@ -94,8 +118,8 @@ pub const Workers = struct {
         switch (event) {
             .dequeue => |id| self.slots[id] = .{ .running = self.server.submit.tryPop().? },
             .execute => |id| {
-                const cm = server.executeRequest(self.server, id, self.slots[id].running) orelse return error.UnsupportedDetachedJob;
-                self.slots[id] = .{ .finished = cm };
+                const cm = server.executeRequest(self.server, id, self.slots[id].running);
+                self.slots[id] = if (cm) |done| .{ .finished = done } else .idle;
             },
             .publish => |id| {
                 if (!owner.completions.push(self.slots[id].finished)) return error.QueueUnavailable;

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const hnsw = @import("hnsw.zig");
+const sysinfo = @import("../sysinfo.zig");
 const parallel = @import("../parallel.zig");
 
 const Graph = hnsw.Graph;
@@ -187,31 +188,69 @@ pub fn extendParallel(
                 if (i >= sh.count) break;
                 const node: u32 = if (sh.graph.insert_order) |o| o[i] else @intCast(i);
                 if (node == sh.seed or sh.graph.leavesOut(node)) continue;
-                b.insertOne(node);
-
-                // Entry point promotion, under its own lock. The unlocked
-                // pre-check reads the packed word, so it is a consistent pair
-                // too; the locked re-check is what makes the decision.
-                const level = sh.graph.node_levels[node];
-                if (level > EntrySnapshot.unpack(sh.entry.load(.acquire)).max_level) {
-                    var c: u64 = 0;
-                    sh.entry_lock.lock(0, &c);
-                    if (level > EntrySnapshot.unpack(sh.entry.load(.acquire)).max_level) {
-                        // Graph fields first, then the word the readers use,
-                        // so a reader that observes the new word finds a graph
-                        // whose entry already reaches that level.
-                        sh.graph.max_level = level;
-                        sh.graph.entry_point = node;
-                        sh.entry.store((EntrySnapshot{ .entry_point = node, .max_level = level }).pack(), .release);
-                    }
-                    sh.entry_lock.unlock(0);
-                }
+                insert(sh, &b, node);
             }
             _ = sh.contention.fetchAdd(b.contention, .monotonic);
         }
+
+        fn insert(sh: *Shared, b: *Builder, node: u32) void {
+            b.insertOne(node);
+
+            // Entry point promotion, under its own lock. The unlocked
+            // pre-check reads the packed word, so it is a consistent pair
+            // too; the locked re-check is what makes the decision.
+            const level = sh.graph.node_levels[node];
+            if (level > EntrySnapshot.unpack(sh.entry.load(.acquire)).max_level) {
+                var c: u64 = 0;
+                sh.entry_lock.lock(0, &c);
+                if (level > EntrySnapshot.unpack(sh.entry.load(.acquire)).max_level) {
+                    // Graph fields first, then the word the readers use,
+                    // so a reader that observes the new word finds a graph
+                    // whose entry already reaches that level.
+                    sh.graph.max_level = level;
+                    sh.graph.entry_point = node;
+                    sh.entry.store((EntrySnapshot{ .entry_point = node, .max_level = level }).pack(), .release);
+                }
+                sh.entry_lock.unlock(0);
+            }
+        }
+
+        // Match the shared cursor in run(): each lane may own one claimed
+        // node. The scheduler decides which insertion and promotion finish
+        // next, using the same node locks, entry word and per-lane scratch.
+        fn simulate(sh: *Shared, hook: sysinfo.IndexSchedule) !usize {
+            var builders: [2]Builder = undefined;
+            var initialized: usize = 0;
+            defer for (builders[0..initialized]) |*b| b.deinit(sh.alloc);
+            for (&builders) |*b| {
+                b.* = try Builder.init(sh.alloc, sh.graph, sh.scorer);
+                initialized += 1;
+                b.locks = sh.locks;
+                b.entry = &sh.entry;
+                b.contention = 0;
+            }
+            var pending: [2]?u32 = @splat(null);
+            while (!sh.graph.cancelled()) {
+                for (&pending) |*slot| {
+                    while (slot.* == null and sh.next.load(.monotonic) < sh.count) {
+                        const i = sh.next.fetchAdd(1, .monotonic);
+                        const node: u32 = if (sh.graph.insert_order) |o| o[i] else @intCast(i);
+                        if (node != sh.seed and !sh.graph.leavesOut(node)) slot.* = node;
+                    }
+                }
+                if (pending[0] == null and pending[1] == null) break;
+                const lane = try hook.choose(hook.context, pending);
+                insert(sh, &builders[lane], pending[lane].?);
+                pending[lane] = null;
+            }
+            return builders.len;
+        }
     };
 
-    const spawned = try parallel.spawnWorkers(alloc, @max(1, threads), Worker.run, .{&shared});
+    const spawned = if (sysinfo.simulation and threads == 2 and sysinfo.IndexSchedule.current != null)
+        try Worker.simulate(&shared, sysinfo.IndexSchedule.current.?)
+    else
+        try parallel.spawnWorkers(alloc, @max(1, threads), Worker.run, .{&shared});
     if (spawned == 0) return error.SpawnFailed;
     // As `drainLive`: a worker that could not allocate leaves its share to
     // the others, and only a node left unlinked makes it an error.

@@ -174,7 +174,7 @@ pub(super) fn check_top(
     Ok(keys)
 }
 
-fn check_facets(
+pub(super) fn check_facets(
     state: &State,
     pred: Option<&Predicate>,
     limit: u8,
@@ -270,33 +270,7 @@ impl Collection<'_> {
         scores: Vec<(Id, f32)>,
         hits: Vec<q::ScoredPoint>,
     ) -> Result<()> {
-        let keys = check_top(
-            self.metric,
-            scores,
-            search.offset.into(),
-            search.limit.into(),
-            &hits,
-        )?;
-        for (key, hit) in keys.into_iter().zip(hits) {
-            if search.with_data {
-                check_row(
-                    &state.rows[&key],
-                    q::RetrievedPoint {
-                        payload: hit.payload,
-                        vectors: hit.vectors,
-                        ..Default::default()
-                    },
-                    self.metric,
-                )?;
-            } else {
-                invariant!(
-                    "unexpected query data",
-                    hit.payload.is_empty() && hit.vectors.is_none(),
-                    "slot {key}"
-                );
-            }
-        }
-        Ok(())
+        check_hits(self.metric, state, search, scores, hits)
     }
 
     async fn query_batch(
@@ -513,67 +487,106 @@ impl Collection<'_> {
             .await?
             .result
             .context("missing collection info")?;
-        for (field, enabled, kind) in [
-            ("tag", state.indexed, q::PayloadSchemaType::Keyword),
-            ("rank", state.rank_index, q::PayloadSchemaType::Integer),
-        ] {
-            invariant!(
-                "index schema",
-                info.payload_schema.get(field).map(|p| p.data_type)
-                    == enabled.then_some(kind as i32),
-                "expected {field} {kind:?}, enabled={enabled}, got {:?}",
-                info.payload_schema
-            );
-        }
+        check_schema(self.metric, state, info)
+    }
+}
+
+pub(super) fn check_schema(metric: Metric, state: &State, info: q::CollectionInfo) -> Result<()> {
+    for (field, enabled, kind) in [
+        ("tag", state.indexed, q::PayloadSchemaType::Keyword),
+        ("rank", state.rank_index, q::PayloadSchemaType::Integer),
+    ] {
         invariant!(
-            "extra indexes",
-            info.payload_schema.len() == usize::from(state.indexed) + usize::from(state.rank_index),
-            "got {:?}",
+            "index schema",
+            info.payload_schema.get(field).map(|p| p.data_type) == enabled.then_some(kind as i32),
+            "expected {field} {kind:?}, enabled={enabled}, got {:?}",
             info.payload_schema
         );
-        let params = info
-            .config
-            .and_then(|c| c.params)
-            .context("missing collection params")?;
-        let sparse = params.sparse_vectors_config.unwrap_or_default().map;
-        invariant!(
-            "sparse schema",
-            sparse.len() == usize::from(state.active(Space::Sparse))
-                && sparse.contains_key("sparse") == state.active(Space::Sparse),
-            "unexpected names"
-        );
-        let Some(q::vectors_config::Config::ParamsMap(m)) =
-            params.vectors_config.and_then(|c| c.config)
-        else {
-            anyhow::bail!("missing vector map")
-        };
-        invariant!(
-            "schema size",
-            m.map.len() == usize::from(state.active(Space::Main)) + usize::from(state.aux),
-            "{:?}",
-            m.map.keys()
-        );
-        for s in [Space::Main, Space::Aux] {
-            let config = m.map.get(s.name());
-            invariant!(
-                "vector name",
-                config.is_some() == state.active(s),
-                "schema: unexpected presence for {s:?}"
-            );
-            if let Some(c) = config {
-                let multi = s == Space::Main && state.layout == Layout::Multi;
-                invariant!(
-                    "vector params",
-                    c.size == 3
-                        && c.distance == self.metric.distance() as i32
-                        && c.multivector_config.map(|v| v.comparator)
-                            == multi.then_some(q::MultiVectorComparator::MaxSim as i32),
-                    "unexpected {s:?} config {c:?}"
-                );
-            }
-        }
-        Ok(())
     }
+    invariant!(
+        "extra indexes",
+        info.payload_schema.len() == usize::from(state.indexed) + usize::from(state.rank_index),
+        "got {:?}",
+        info.payload_schema
+    );
+    let params = info
+        .config
+        .and_then(|c| c.params)
+        .context("missing collection params")?;
+    let sparse = params.sparse_vectors_config.unwrap_or_default().map;
+    invariant!(
+        "sparse schema",
+        sparse.len() == usize::from(state.active(Space::Sparse))
+            && sparse.contains_key("sparse") == state.active(Space::Sparse),
+        "unexpected names"
+    );
+    let Some(q::vectors_config::Config::ParamsMap(m)) =
+        params.vectors_config.and_then(|c| c.config)
+    else {
+        anyhow::bail!("missing vector map")
+    };
+    invariant!(
+        "schema size",
+        m.map.len() == usize::from(state.active(Space::Main)) + usize::from(state.aux),
+        "{:?}",
+        m.map.keys()
+    );
+    for s in [Space::Main, Space::Aux] {
+        let config = m.map.get(s.name());
+        invariant!(
+            "vector name",
+            config.is_some() == state.active(s),
+            "schema: unexpected presence for {s:?}"
+        );
+        if let Some(c) = config {
+            let multi = s == Space::Main && state.layout == Layout::Multi;
+            invariant!(
+                "vector params",
+                c.size == 3
+                    && c.distance == metric.distance() as i32
+                    && c.multivector_config.map(|v| v.comparator)
+                        == multi.then_some(q::MultiVectorComparator::MaxSim as i32),
+                "unexpected {s:?} config {c:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_hits(
+    metric: Metric,
+    state: &State,
+    search: &Search,
+    scores: Vec<(Id, f32)>,
+    hits: Vec<q::ScoredPoint>,
+) -> Result<()> {
+    let keys = check_top(
+        metric,
+        scores,
+        search.offset.into(),
+        search.limit.into(),
+        &hits,
+    )?;
+    for (key, hit) in keys.into_iter().zip(hits) {
+        if search.with_data {
+            check_row(
+                &state.rows[&key],
+                q::RetrievedPoint {
+                    payload: hit.payload,
+                    vectors: hit.vectors,
+                    ..Default::default()
+                },
+                metric,
+            )?;
+        } else {
+            invariant!(
+                "unexpected query data",
+                hit.payload.is_empty() && hit.vectors.is_none(),
+                "slot {key}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

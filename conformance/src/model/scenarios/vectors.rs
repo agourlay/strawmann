@@ -61,9 +61,9 @@ pub(super) async fn rebuild(env: &mut Fixture<'_>) -> Result<()> {
     Ok(())
 }
 
-type Terms = BTreeMap<u32, i16>;
+pub(in crate::model) type Terms = BTreeMap<u32, i16>;
 
-fn sparse_point(key: u64, terms: &Terms) -> q::PointStruct {
+pub(in crate::model) fn sparse_point(key: u64, terms: &Terms) -> q::PointStruct {
     let v = q::Vector::new_sparse(
         terms.keys().copied().collect::<Vec<_>>(),
         terms.values().copied().map(f32::from).collect::<Vec<_>>(),
@@ -75,15 +75,27 @@ fn sparse_point(key: u64, terms: &Terms) -> q::PointStruct {
     }
 }
 
-fn score_terms(rows: &BTreeMap<u64, Terms>, terms: &Terms, idf: bool) -> Vec<(u64, f64)> {
+pub(in crate::model) fn score_terms(
+    rows: &BTreeMap<u64, Terms>,
+    terms: &Terms,
+    idf: bool,
+) -> Vec<(u64, f64)> {
+    score_with_corpus(rows, terms, idf.then_some(rows))
+}
+
+pub(in crate::model) fn score_with_corpus(
+    rows: &BTreeMap<u64, Terms>,
+    terms: &Terms,
+    corpus: Option<&BTreeMap<u64, Terms>>,
+) -> Vec<(u64, f64)> {
     let mut scores = Vec::new();
     for (&id, doc) in rows {
         let mut score = 0.;
         for (term, weight) in terms {
             if let Some(value) = doc.get(term) {
-                let df = rows.values().filter(|d| d.contains_key(term)).count();
-                let scale = if idf {
-                    ((rows.len() as f64 + 1.) / (df as f64 + 0.5)).ln()
+                let scale = if let Some(corpus) = corpus {
+                    let df = corpus.values().filter(|d| d.contains_key(term)).count();
+                    ((corpus.len() as f64 + 1.) / (df as f64 + 0.5)).ln()
                 } else {
                     1.
                 };

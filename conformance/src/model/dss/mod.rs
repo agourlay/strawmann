@@ -3,6 +3,7 @@
 mod audit;
 mod campaign;
 mod explore;
+mod features;
 use campaign::{Mode, Options, Seeds};
 mod linear;
 mod process;
@@ -108,7 +109,8 @@ impl Round {
                 })
                 && self.calls.iter().any(|c| c.fault == Fault::None)
         } else {
-            (1..=2).contains(&self.calls.len())
+            ((1..=2).contains(&self.calls.len())
+                || (self.calls.len() == 3 && self.options.mode == Mode::Foreground))
                 && self
                     .calls
                     .iter()
@@ -121,6 +123,8 @@ impl Round {
 
 #[derive(Deserialize)]
 struct Report {
+    #[serde(default)]
+    injected: bool,
     #[serde(default)]
     branches: Vec<explore::Branch>,
     #[serde(default)]
@@ -143,16 +147,19 @@ impl History {
     }
 
     fn valid(&self) -> bool {
-        ((self.version == 1 && self.seeds.is_none()) || (self.version == 2 && self.seeds.is_some()))
-            && (1..=64).contains(&self.rounds.len())
+        ((self.version == 1 && self.seeds.is_none())
+            || (matches!(self.version, 2 | 3) && self.seeds.is_some()))
+            && (1..=256).contains(&self.rounds.len())
             && self.rounds[0].calls == [Call::new(Request::Create)]
             && self.valid_lifecycle()
+            && features::valid(&self.rounds)
             && self.rounds.iter().enumerate().all(|(i, r)| {
                 r.valid_transport()
                     && r.valid_options()
                     && r.fingerprints.len() <= 4097
                     && r.replay.as_ref().is_none_or(|s| s.len() <= 4096)
                     && r.calls.iter().all(|c| match &c.request {
+                        Request::Model(_) => self.version == 3,
                         Request::Create => i == 0,
                         Request::Upsert(rows) => {
                             (1..=32).contains(&rows.len())
@@ -174,7 +181,7 @@ impl History {
     fn validate_replay(&self) -> Result<()> {
         for (i, round) in self.rounds.iter().enumerate() {
             let steps = round.replay.as_ref().context("missing server schedule")?;
-            if self.version == 2 {
+            if self.version >= 2 {
                 // A failed step ends the history before the final fingerprint.
                 let count = round.fingerprints.len();
                 ensure!(
@@ -194,9 +201,9 @@ impl History {
             .map(|r| {
                 let calls: Vec<_> = r.calls.iter().map(Call::wire).collect();
                 if reduce {
-                    json!({"explore":self.exploring,"options":r.options,"shared":r.shared,"calls":calls,"prefer":r.replay})
+                    json!({"parallel":self.version>=3,"explore":self.exploring,"options":r.options,"shared":r.shared,"calls":calls,"prefer":r.replay})
                 } else {
-                    json!({"explore":self.exploring,"options":r.options,"shared":r.shared,"calls":calls,"replay":r.replay})
+                    json!({"parallel":self.version>=3,"explore":self.exploring,"options":r.options,"shared":r.shared,"calls":calls,"replay":r.replay})
                 }
             })
             .collect();
@@ -215,6 +222,7 @@ impl History {
         let mut exists = false;
         let mut clock = 0u64;
         let mut rate = campaign::Rate::default();
+        let mut models = features::Models::default();
         let count = reports.len();
         for (i, report) in reports.into_iter().enumerate() {
             let round = self.rounds.get_mut(i).context("extra round")?;
@@ -258,8 +266,10 @@ impl History {
                 }
                 .into());
             }
+            let injected = round.options.fail_after.is_some() && report.injected;
+            coverage.sweep_faults += usize::from(injected);
             let order = coverage
-                .audit(round, &report.data, &report.replies)
+                .audit(round, &report.data, &report.replies, report.injected)
                 .map_err(|error| reduce::Mismatch {
                     round: i,
                     reason: format!("invalid server event history: {error:#}"),
@@ -302,7 +312,13 @@ impl History {
                     exists = call.request != Request::Drop;
                 }
                 let reply = &report.replies[slot];
-                let result = if round.options.mode == Mode::Allocation {
+                let result = if let Request::Model(p) = &call.request {
+                    if injected && reply.status != 0 {
+                        ensure_oom(reply)
+                    } else {
+                        models.check(p, reply, &mut coverage.semantic, elapsed_ms)
+                    }
+                } else if round.options.mode == Mode::Allocation {
                     campaign::exhausted(reply, "allocation failure")
                 } else if rate.denied(&call.request, start + u64::from(at_ms), coverage) {
                     campaign::exhausted(reply, "rate limit")
@@ -313,10 +329,17 @@ impl History {
                     let cause = error
                         .downcast_ref::<super::runner::Violation>()
                         .map_or_else(|| error.root_cause().to_string(), |v| v.0.into());
-                    let operation = if matches!(call.request, Request::Upsert(_)) {
-                        "Upsert".to_string()
-                    } else {
-                        format!("{:?}", call.request)
+                    let operation = match &call.request {
+                        Request::Upsert(_) => "Upsert".to_string(),
+                        Request::Model(p) => p.describe(),
+                        Request::Create
+                        | Request::Delete(_)
+                        | Request::Scroll
+                        | Request::Query
+                        | Request::TimedQuery
+                        | Request::Limit(_)
+                        | Request::Drop
+                        | Request::Recreate => format!("{:?}", call.request),
                     };
                     return Err(error.context(reduce::Mismatch {
                         round: i,
@@ -326,6 +349,7 @@ impl History {
             }
         }
         ensure!(count == self.rounds.len(), "incomplete simulation");
+        coverage.schedules += 1;
         Ok(())
     }
 
@@ -339,6 +363,17 @@ impl History {
         let reports = process::run(binary, plan, self.rounds.len())?;
         self.check(reports, reduce, coverage)
     }
+}
+
+fn ensure_oom(reply: &Reply) -> Result<()> {
+    // A worker scratch allocation can report INTERNAL. A storage allocation
+    // reports RESOURCE_EXHAUSTED. The next read checks rollback in either case.
+    ensure!(
+        reply.delivered && matches!(reply.status, 8 | 13) && reply.body.is_empty(),
+        "unexpected allocation refusal {}",
+        reply.status
+    );
+    Ok(())
 }
 
 fn failure_dir(args: &Args, seed: u64, detail: &anyhow::Error) -> Result<std::path::PathBuf> {
@@ -385,6 +420,9 @@ pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
         args.seeds
     };
     let first = args.schedule_seed.unwrap_or(args.seed);
+    if args.allocation_sweep {
+        return features::sweep(args, binary, first);
+    }
     first
         .checked_add(u64::from(count - 1))
         .context("seed overflow")?;
@@ -425,7 +463,7 @@ pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
     if args.dss_coverage {
         ensure!(
             coverage.complete(),
-            "DSS campaign missed a required interleaving"
+            "DSS campaign missed a required workload or interleaving"
         );
     }
     Ok(())
@@ -500,6 +538,7 @@ mod tests {
             let mut history = History::new(0);
             history.rounds[0].replay = Some(vec![json!({"receive":0}), json!({"flush":0})]);
             let report = Report {
+                injected: false,
                 branches: vec![],
                 fingerprints: vec![],
                 failure: Some(reason.into()),
@@ -537,6 +576,7 @@ mod tests {
         for failure in [None, Some("DisabledEvent".to_owned())] {
             let count = if failure.is_some() { 1 } else { 2 };
             let report = Report {
+                injected: false,
                 failure,
                 steps: steps[..count].to_vec(),
                 deviations: 0,
@@ -569,6 +609,7 @@ mod tests {
             )
         };
         assert!(parse(&["--seed", "0", "--seeds", "32", "--dss-coverage"]).is_ok());
+        assert!(parse(&["--workload-seed", "9", "--dss-coverage"]).is_err());
         assert!(parse(&["--replay", "trace.json"]).is_ok());
         for option in ["--qdrant", "--binary", "--steps", "--simulate"] {
             assert!(parse(&[option, "1"]).is_err());

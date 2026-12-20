@@ -1,4 +1,4 @@
-//! Pointer-free diagnostics for exact replay of the small dense workload.
+//! Pointer-free diagnostics for exact replay of the simulated collections.
 const std = @import("std");
 const straw = @import("strawmann");
 const Workers = straw.net.schedule.Workers;
@@ -14,8 +14,8 @@ pub fn fingerprint(workers: *Workers, engine: *Engine) u64 {
     const io = &workers.server.io[0];
     add(&h, workers.server.submit.count);
     add(&h, io.completions.count);
-    for (workers.slots) |slot| add(&h, std.meta.activeTag(slot));
-    for (io.conns) |*c| {
+    for (workers.slots[0..workers.active]) |slot| add(&h, std.meta.activeTag(slot));
+    for (io.conns[0..workers.active]) |*c| {
         add(&h, c.state);
         if (c.state == .free) continue;
         add(&h, c.inflight.load(.acquire));
@@ -31,7 +31,17 @@ pub fn fingerprint(workers: *Workers, engine: *Engine) u64 {
             add(&h, sc.resp.off);
         }
     }
-    if (engine.find("dss")) |coll| {
+    for (engine.collections.items) |coll| {
+        const primary = std.mem.eql(u8, coll.name, "dss");
+        if (!primary) {
+            h.update(coll.name);
+            add(&h, coll.payload.fields.items.len);
+            if (coll.sparse) |sp| {
+                add(&h, sp.holders);
+                add(&h, sp.stale);
+            }
+            for (coll.extra) |col| h.update(col.name);
+        }
         add(&h, coll.operation_id);
         add(&h, coll.users.load(.acquire));
         add(&h, coll.index_state.load(.acquire));
@@ -45,7 +55,25 @@ pub fn fingerprint(workers: *Workers, engine: *Engine) u64 {
             add(&h, coll.deleted.isSet(off));
             add(&h, coll.pointVersion(off));
             if (!coll.deleted.isSet(off)) {
-                h.update(coll.space.rowBytes(off));
+                if (!primary) add(&h, coll.hasDense(off));
+                if (coll.sparse) |sp| {
+                    add(&h, coll.hasSparse(off));
+                    add(&h, sp.gens[off]);
+                    h.update(std.mem.sliceAsBytes(sp.vectors[off]));
+                }
+                if (coll.hasDense(off)) {
+                    if (coll.multi) |*multi| {
+                        h.update(std.mem.sliceAsBytes(multi.get(off)));
+                    } else h.update(coll.space.rowBytes(off));
+                }
+                for (coll.extra) |col| {
+                    add(&h, col.has(off));
+                    if (col.has(off)) switch (col.rows[off]) {
+                        .none => unreachable,
+                        .sparse => |pairs| h.update(std.mem.sliceAsBytes(pairs)),
+                        .dense => |v| h.update(std.mem.sliceAsBytes(v)),
+                    };
+                }
                 h.update(coll.payload.get(off));
             }
         }
@@ -57,9 +85,9 @@ pub fn quiescent(workers: *Workers, engine: *Engine, keep: bool) !void {
     const io = &workers.server.io[0];
     if (workers.server.submit.count != 0 or io.completions.count != 0) return error.StrandedQueue;
     for (workers.slots) |slot| if (slot != .idle) return error.StrandedWorker;
-    for (io.conns) |*c| {
+    for (io.conns, 0..) |*c, index| {
         if (c.inflight.load(.acquire) != 0) return error.StrandedRequest;
-        if (!keep) {
+        if (!keep or index >= workers.active) {
             if (c.state != .free) return error.StrandedConnection;
             continue;
         }
@@ -68,7 +96,7 @@ pub fn quiescent(workers: *Workers, engine: *Engine, keep: bool) !void {
             if (sc.resp.stage != .none or c.h2c.streams[i].state != .idle) return error.StrandedStream;
         }
     }
-    if (engine.find("dss")) |coll| {
+    for (engine.collections.items) |coll| {
         if (coll.users.load(.acquire) != 1 or coll.active_searches.load(.acquire) != 0 or
             coll.searches_before_in_place.load(.acquire) != 0) return error.LeakedHandle;
         if (coll.index_state.load(.acquire) == .building or coll.lifecycle.drain_running.load(.acquire) or

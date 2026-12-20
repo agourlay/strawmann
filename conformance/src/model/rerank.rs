@@ -50,17 +50,7 @@ impl Collection<'_> {
         prefetch: &Search,
         rescore: &Search,
     ) -> Result<()> {
-        let first = self.query(prefetch);
-        let mut request = self.query(rescore);
-        request.prefetch.push(q::PrefetchQuery {
-            query: first.query,
-            using: first.using,
-            params: first.params,
-            filter: first.filter,
-            score_threshold: first.score_threshold,
-            limit: first.limit,
-            ..Default::default()
-        });
+        let request = rerank(self.query(prefetch), self.query(rescore));
         let hits = self.client.query(request).await?.result;
         self.check_hits(
             state,
@@ -69,4 +59,17 @@ impl Collection<'_> {
             hits,
         )
     }
+}
+
+pub(super) fn rerank(first: q::QueryPoints, mut request: q::QueryPoints) -> q::QueryPoints {
+    request.prefetch.push(q::PrefetchQuery {
+        query: first.query,
+        using: first.using,
+        params: first.params,
+        filter: first.filter,
+        score_threshold: first.score_threshold,
+        limit: first.limit,
+        ..Default::default()
+    });
+    request
 }

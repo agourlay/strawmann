@@ -1,11 +1,11 @@
 //! Small, deterministic state machines for transitions outside the v1 trace
 //! schema. Each case owns a fresh process or a set of disposable collections.
 mod batch;
-mod fusion;
+pub(super) mod fusion;
 mod lifecycle;
 mod payload;
 mod queries;
-mod vectors;
+pub(super) mod vectors;
 
 use super::Args;
 use super::runner::{Session, Target, status};
@@ -157,7 +157,7 @@ impl Fixture<'_> {
     }
 }
 
-fn point(id: u64, v: impl Into<q::Vector>) -> q::PointStruct {
+pub(super) fn point(id: u64, v: impl Into<q::Vector>) -> q::PointStruct {
     q::PointStruct {
         id: Some(id.into()),
         vectors: Some(HashMap::from([("main".to_string(), v.into())]).into()),
@@ -165,7 +165,7 @@ fn point(id: u64, v: impl Into<q::Vector>) -> q::PointStruct {
     }
 }
 
-fn dense(id: u64, v: [f32; 2]) -> q::PointStruct {
+pub(super) fn dense(id: u64, v: [f32; 2]) -> q::PointStruct {
     point(id, q::Vector::new_dense(v))
 }
 
@@ -182,14 +182,14 @@ async fn write(c: &Qdrant, name: &str, points: Vec<q::PointStruct>) -> Result<()
     Ok(())
 }
 
-fn query(name: &str, input: impl Into<q::Query>) -> q::QueryPointsBuilder {
+pub(super) fn query(name: &str, input: impl Into<q::Query>) -> q::QueryPointsBuilder {
     q::QueryPointsBuilder::new(name)
         .using("main")
         .query(input)
         .limit(16)
 }
 
-fn num(id: Option<&q::PointId>) -> Result<u64> {
+pub(super) fn num(id: Option<&q::PointId>) -> Result<u64> {
     match id.and_then(|id| id.point_id_options.as_ref()) {
         Some(q::point_id::PointIdOptions::Num(n)) => Ok(*n),
         other => anyhow::bail!("expected numeric ID, got {other:?}"),
@@ -223,7 +223,7 @@ async fn records(
 
 // Compare the full result, with a tolerance only for computed real scores.
 // Equal scores may reorder but never substitute an unrelated ID.
-fn ranked(hits: &[q::ScoredPoint], expected: &[(u64, f64)]) -> Result<()> {
+pub(super) fn ranked(hits: &[q::ScoredPoint], expected: &[(u64, f64)]) -> Result<()> {
     ensure!(
         hits.len() == expected.len(),
         "expected {expected:?}, got {hits:?}"

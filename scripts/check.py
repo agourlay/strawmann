@@ -664,6 +664,7 @@ def check_model() -> int:
             return 1
         for args in (
             ["--replay", paths[0]],
+            ["--seed", "0", "--allocation-sweep"],
             ["--seed", "0", "--seeds", "32", "--dss-coverage"],
             ["--workload-seed", "9", "--fault-seed", "27", "--schedule-seed", "4",
              "--seeds", "1", "--explore", "6"],

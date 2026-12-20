@@ -21,6 +21,8 @@ struct Request {
 struct Reply {
     #[prost(message, repeated, tag = "1")]
     slots: Vec<Slot>,
+    #[prost(double, tag = "2")]
+    time: f64,
 }
 #[derive(Clone, PartialEq, Message)]
 struct Slot {
@@ -85,6 +87,59 @@ pub(super) async fn with_missing(
         .await
         .context(Phase::QueryBatch)?
         .into_inner();
+    verify_missing(reply, count, index, id, kind)
+}
+
+pub(super) fn fail_query(
+    name: &str,
+    mut queries: Vec<q::QueryPoints>,
+    missing: super::state::MissingQuery,
+) -> Vec<u8> {
+    queries.insert(
+        missing.slot.into(),
+        q::QueryPointsBuilder::new(name)
+            .using(missing.space.name())
+            .query(super::rpc::id(missing.id))
+            .limit(1)
+            .build(),
+    );
+    Request {
+        collection: name.into(),
+        queries,
+        on_error: 1,
+    }
+    .encode_to_vec()
+}
+
+// Decode both policies with the extended slot type. The pinned client's
+// BatchResult silently drops field 2, making an error look like zero hits.
+pub(super) fn check_response(
+    bytes: &[u8],
+    searches: usize,
+    missing: Option<super::state::MissingQuery>,
+    elapsed_ms: u32,
+) -> Result<Vec<Vec<q::ScoredPoint>>> {
+    let reply = Reply::decode(bytes)?;
+    ensure!(reply.time == f64::from(elapsed_ms) / 1000., "batch latency");
+    match missing {
+        Some(m) => verify_missing(
+            reply,
+            searches + 1,
+            m.slot.into(),
+            super::rpc::id(m.id),
+            m.kind,
+        ),
+        None => checked_slots(reply.slots, searches, None),
+    }
+}
+
+fn verify_missing(
+    reply: Reply,
+    count: usize,
+    index: usize,
+    id: q::PointId,
+    kind: MissingKind,
+) -> Result<Vec<Vec<q::ScoredPoint>>> {
     let expected = match kind {
         MissingKind::Point => QueryError {
             code: 1,
@@ -92,23 +147,26 @@ pub(super) async fn with_missing(
         },
         MissingKind::Vector => QueryError { code: 2, id: None },
     };
-    checked_slots(reply.slots, count, index, &expected)
+    checked_slots(reply.slots, count, Some((index, &expected)))
 }
 
 fn checked_slots(
     slots: Vec<Slot>,
     count: usize,
-    index: usize,
-    expected: &QueryError,
+    missing: Option<(usize, &QueryError)>,
 ) -> Result<Vec<Vec<q::ScoredPoint>>> {
     ensure!(
         slots.len() == count,
         "expected {count} query slots, got {}",
         slots.len()
     );
+    ensure!(
+        missing.is_none_or(|(index, _)| index < count),
+        "missing slot out of bounds"
+    );
     let mut results = Vec::new();
     for (i, slot) in slots.into_iter().enumerate() {
-        if i == index {
+        if let Some((_, expected)) = missing.filter(|(index, _)| *index == i) {
             if !slot.hits.is_empty() || slot.error.as_ref() != Some(expected) {
                 return Err(anyhow::anyhow!("expected {expected:?}, got {slot:?}")
                     .context(Violation("missing query error"))
@@ -137,7 +195,7 @@ fn missing_query_errors_cannot_move_or_masquerade_as_empty_results() {
         error: Some(expected.clone()),
     };
     let empty = Slot::default();
-    let check = |a, b| checked_slots(vec![a, b], 2, 1, &expected);
+    let check = |a, b| checked_slots(vec![a, b], 2, Some((1, &expected)));
     assert!(check(empty.clone(), failure.clone()).is_ok());
     assert!(check(empty.clone(), empty.clone()).is_err());
     assert!(check(failure.clone(), empty.clone()).is_err());
@@ -169,4 +227,25 @@ fn missing_query_errors_cannot_move_or_masquerade_as_empty_results() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn successful_batch_rejects_an_error_in_an_empty_slot() {
+    let mut reply = Reply {
+        slots: vec![Slot::default(); 2],
+        time: 0.012,
+    };
+    let encoded = reply.encode_to_vec();
+    assert!(check_response(&encoded, 2, None, 12).is_ok());
+    assert!(check_response(&encoded, 2, None, 13).is_err());
+    reply.slots[1].error = Some(QueryError { code: 2, id: None });
+    let encoded = reply.encode_to_vec();
+    assert!(
+        q::QueryBatchResponse::decode(encoded.as_slice())
+            .unwrap()
+            .result[1]
+            .result
+            .is_empty()
+    );
+    assert!(check_response(&encoded, 2, None, 12).is_err());
 }

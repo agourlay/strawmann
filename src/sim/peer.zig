@@ -6,13 +6,33 @@ const net = @import("strawmann").net;
 const h2 = net.h2;
 
 pub const Call = struct {
-    method: enum { create, upsert, delete, scroll, query, timed_query, limit, drop, recreate },
+    method: enum { health, list, exists, schema, groups, get, count, facet, query_batch, update_batch, update_vectors, delete_vectors, merge, replace, clear, remove, create_index, drop_index, create_vector, drop_vector, create, upsert, delete, scroll, query, timed_query, limit, drop, recreate },
     body: []const u8,
     fault: enum { none, reset, disconnect } = .none,
     stall: bool = false,
 
     fn path(self: Call) []const u8 {
         return switch (self.method) {
+            .health => "/qdrant.Qdrant/HealthCheck",
+            .list => "/qdrant.Collections/List",
+            .exists => "/qdrant.Collections/CollectionExists",
+            .schema => "/qdrant.Collections/Get",
+            .groups => "/qdrant.Points/QueryGroups",
+            .get => "/qdrant.Points/Get",
+            .count => "/qdrant.Points/Count",
+            .facet => "/qdrant.Points/Facet",
+            .query_batch => "/qdrant.Points/QueryBatch",
+            .update_batch => "/qdrant.Points/UpdateBatch",
+            .update_vectors => "/qdrant.Points/UpdateVectors",
+            .delete_vectors => "/qdrant.Points/DeleteVectors",
+            .merge => "/qdrant.Points/SetPayload",
+            .replace => "/qdrant.Points/OverwritePayload",
+            .clear => "/qdrant.Points/ClearPayload",
+            .remove => "/qdrant.Points/DeletePayload",
+            .create_index => "/qdrant.Points/CreateFieldIndex",
+            .drop_index => "/qdrant.Points/DeleteFieldIndex",
+            .create_vector => "/qdrant.Points/CreateVectorName",
+            .drop_vector => "/qdrant.Points/DeleteVectorName",
             .limit => "/qdrant.Collections/Update",
             .drop => "/qdrant.Collections/Delete",
             .create, .recreate => "/qdrant.Collections/Create",
@@ -31,10 +51,11 @@ pub const Reply = struct {
 };
 
 pub const Options = struct {
-    mode: enum { normal, persistent, saturate, backpressure, rate, allocation, build_failure, recovery, foreground } = .normal,
+    mode: enum { model, normal, persistent, saturate, backpressure, rate, allocation, build_failure, recovery, foreground } = .normal,
     fragment: ?u64 = null,
     window: u8 = 2,
     delay_ms: u32 = 0,
+    fail_after: ?u16 = null,
 };
 
 pub const Session = struct {

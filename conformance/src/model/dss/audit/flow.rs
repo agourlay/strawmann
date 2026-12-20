@@ -97,6 +97,7 @@ pub(super) fn check(
             | Event::Work(_)
             | Event::Receive(_)
             | Event::AdvanceMs(_)
+            | Event::InsertNode { .. }
             | Event::Build {}
             | Event::DrainTail {}
             | Event::ResumeRpc { .. }

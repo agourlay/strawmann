@@ -678,7 +678,7 @@ fn publish(completion: Completion) void {
     while (!conn.owner.completions.push(completion)) {
         std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
     }
-    notify(conn.owner.event_fd);
+    if (!@import("../sysinfo.zig").simulation) notify(conn.owner.event_fd);
 }
 
 /// `message`, in the stream's arena `rb`: as is when it is already there,

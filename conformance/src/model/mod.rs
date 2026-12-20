@@ -78,8 +78,11 @@ pub struct Args {
     /// Additional systematic and coverage-guided schedules per seed.
     #[arg(long, requires="dss", conflicts_with_all=["replay","save_dss"], value_parser=clap::value_parser!(u32).range(1..=64))]
     explore: Option<u32>,
-    /// Require the standard server interleavings across a campaign.
-    #[arg(long, requires = "dss", conflicts_with_all = ["replay", "save_dss"])]
+    /// Fail each allocation in four isolated operations, through first uninjected success.
+    #[arg(long, requires="dss", conflicts_with_all=["replay","save_dss","seeds","explore","workload_seed","fault_seed","dss_coverage"])]
+    allocation_sweep: bool,
+    /// Require all feature scenarios and standard interleavings (use --seeds 32).
+    #[arg(long, requires = "dss", conflicts_with_all = ["replay", "save_dss", "workload_seed"])]
     dss_coverage: bool,
     /// Save a single complete server schedule for exact replay.
     #[arg(long, requires = "dss", conflicts_with = "seeds")]

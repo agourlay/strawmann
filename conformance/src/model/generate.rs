@@ -8,7 +8,7 @@ use super::state::{
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-struct Generator(ChaCha8Rng);
+pub(super) struct Generator(pub ChaCha8Rng);
 
 impl Generator {
     fn coin(&mut self) -> bool {
@@ -189,7 +189,7 @@ impl Generator {
         })
     }
 
-    fn next(&mut self, state: &State, metric: Metric) -> Op {
+    pub(super) fn next(&mut self, state: &State, metric: Metric) -> Op {
         let live = !state.rows.is_empty();
         let id = if live && self.coin() {
             self.live(state)

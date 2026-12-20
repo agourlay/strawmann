@@ -13,6 +13,7 @@ pub const deterministic_simulation = true;
 
 const Resume = struct { worker: u8, point: api.checkpoint.Point };
 const Action = union(enum) {
+    insert_node: struct { lane: u8, node: u32 },
     resume_rpc: Resume,
     work: schedule.Event,
     receive: u8,
@@ -29,6 +30,7 @@ const Action = union(enum) {
 const Scheduler = schedule.Scheduler(Action);
 const Branch = struct { step: usize, action: Action };
 const Round = struct {
+    parallel: bool = false,
     explore: bool = false,
     calls: []const wire.Call,
     options: wire.Options = .{},
@@ -39,7 +41,7 @@ const Round = struct {
 const Plan = struct { seed: u64, workload: ?u64 = null, rounds: []const Round };
 
 fn handler(ptr: *anyopaque, id: usize, req: *const net.Request, out: *net.ResponseBuf) net.Completion {
-    const contexts: *[2]api.Context = @ptrCast(@alignCast(ptr));
+    const contexts: *[3]api.Context = @ptrCast(@alignCast(ptr));
     return api.handle(&contexts[id], req, out);
 }
 
@@ -65,13 +67,14 @@ const Machine = struct {
     engine: *api.Engine,
     scheduler: Scheduler,
     peers: []wire.Peer,
-    order: [2]u8 = @splat(0),
+    order: [3]u8 = @splat(0),
     executed: usize = 0,
     advanced: bool = false,
     replenished: bool = false,
     paused: ?Interleave.Point = null,
     executing: ?u8 = null,
     rpc: ?Resume = null,
+    suspended: [3]bool = @splat(false),
     failure: ?anyerror = null,
 
     fn next(self: *Machine) !Action {
@@ -95,7 +98,7 @@ const Machine = struct {
 
     fn failNextAllocation(self: *Machine) void {
         self.allocator.has_induced_failure = false;
-        self.allocator.fail_index = self.allocator.alloc_index;
+        self.allocator.fail_index = self.allocator.alloc_index + (self.options.fail_after orelse 0);
     }
 
     fn restore(self: *Machine) void {
@@ -103,27 +106,52 @@ const Machine = struct {
         self.injected = self.allocator.has_induced_failure;
     }
 
+    fn chooseIndex(ptr: *anyopaque, nodes: [2]?u32) !u8 {
+        const self: *Machine = @ptrCast(@alignCast(ptr));
+        for (nodes, 0..) |maybe, lane| if (maybe) |node| {
+            self.scheduler.add(.{ .insert_node = .{ .lane = @intCast(lane), .node = node } });
+        };
+        return (try self.next()).insert_node.lane;
+    }
+
+    fn pendingIndex(self: *Machine, comptime kind: enum { build, drain }) ?*straw.core.Collection {
+        // Each read or write targets a single collection. Other jobs have
+        // drained before the next round starts.
+        for (self.engine.collections.items) |coll| {
+            switch (kind) {
+                .build => if (coll.index_state.load(.acquire) == .building) return coll,
+                .drain => if (coll.lifecycle.drain_running.load(.acquire)) return coll,
+            }
+        }
+        return null;
+    }
+
     fn build(self: *Machine) !void {
-        const coll = self.engine.find("dss").?;
+        const coll = self.pendingIndex(.build).?;
         const inject = self.options.mode == .build_failure and !self.injected;
         if (inject) self.failNextAllocation();
         defer if (inject) self.restore();
-        straw.core.collection.buildIndex(coll, .serial, 1) catch |err| {
+        const parallel = straw.sysinfo.IndexSchedule.current != null;
+        straw.core.collection.buildIndex(coll, if (parallel) .parallel else .serial, if (parallel) 2 else 1) catch |err| {
             if (!inject or err != error.OutOfMemory) return err;
             coll.buildFailed(err);
             if (coll.status() != .red) return error.UnreportedBuildFailure;
             return;
         };
-        if (inject) return error.MissedBuildFailure;
+        if (inject and self.options.fail_after == null) return error.MissedBuildFailure;
     }
 
     // A nested handler runs to completion on the other logical worker.
     // The suspended handler retains its request and its own workspace.
     fn pauseRpc(ptr: *anyopaque, point: api.checkpoint.Point) void {
         const self: *Machine = @ptrCast(@alignCast(ptr));
-        if (self.failure != null or self.rpc != null) return;
-        self.rpc = .{ .worker = self.executing.?, .point = point };
-        defer self.rpc = null;
+        if (self.failure != null or (self.rpc != null and self.peers.len == 2)) return;
+        const id = self.executing.?;
+        const previous = self.rpc;
+        self.rpc = .{ .worker = id, .point = point };
+        defer self.rpc = previous;
+        self.suspended[id] = true;
+        defer self.suspended[id] = false;
         self.pump(.resume_rpc);
     }
 
@@ -160,11 +188,9 @@ const Machine = struct {
 
     pub fn add(self: *Machine, event: schedule.Event) void {
         if (self.options.mode == .foreground and event == .execute and self.executed == 0) {
-            for (self.workers.slots) |slot_state| if (slot_state == .idle) return;
+            for (self.workers.slots[0..self.workers.active]) |slot_state| if (slot_state == .idle) return;
         }
-        if (self.rpc) |rpc| {
-            if (event == .execute and rpc.worker == event.execute) return;
-        }
+        if (event == .execute and self.suspended[event.execute]) return;
         if (event == .dequeue and self.options.mode == .saturate) {
             for (self.peers) |*peer| if (peer.sent != peer.input.len) return;
         }
@@ -235,10 +261,8 @@ const Machine = struct {
         } else if (self.paused) |point| {
             self.scheduler.add(.{ .resume_index = point });
         } else if (self.options.mode != .foreground or self.executed == self.peers.len) {
-            if (self.engine.find("dss")) |coll| {
-                if (coll.index_state.load(.acquire) == .building) self.scheduler.add(.{ .build = {} });
-                if (coll.lifecycle.drain_running.load(.acquire)) self.scheduler.add(.{ .drain_tail = {} });
-            }
+            if (self.pendingIndex(.build) != null) self.scheduler.add(.{ .build = {} });
+            if (self.pendingIndex(.drain) != null) self.scheduler.add(.{ .drain_tail = {} });
         }
         if (self.peers[0].shared) return self.sharedReady();
         const expected = self.peers.len - @as(usize, @intFromBool(self.options.mode == .saturate));
@@ -265,26 +289,26 @@ const Machine = struct {
     fn step(self: *Machine, action: Action) !void {
         switch (action) {
             .work => |event| {
-                const inject = event == .execute and self.options.mode == .allocation and !self.injected;
+                const inject = event == .execute and (self.options.mode == .allocation or (self.options.mode == .model and self.options.fail_after != null)) and !self.injected;
                 if (inject) self.failNextAllocation();
                 defer if (inject) self.restore();
                 const previous = self.executing;
                 defer self.executing = previous;
-                if (event == .execute) {
+                if (event == .execute and self.workers.slots[event.execute].running.job == null) {
                     if (self.executed == self.peers.len) return error.DuplicateExecution;
                     self.executing = event.execute;
                     self.order[self.executed] = self.slot(self.workers.slots[event.execute].running);
                     self.executed += 1;
                 }
                 try self.workers.step(event);
-                if (event == .execute) {
+                if (event == .execute and self.workers.slots[event.execute] == .finished) {
                     const completion = self.workers.slots[event.execute].finished;
                     try self.peers[self.slot(completion)].record(self.alloc, completion);
                 }
             },
-            .resume_index, .resume_rpc => unreachable,
+            .insert_node, .resume_index, .resume_rpc => unreachable,
             .build => try self.build(),
-            .drain_tail => straw.core.collection.drainTail(self.engine.find("dss").?, 1),
+            .drain_tail => straw.core.collection.drainTail(self.pendingIndex(.drain).?, 1),
             .receive => |i| try self.peers[i].receive(),
             .flush => |i| try self.peers[i].flush(self.alloc, self.scheduler.count - 1),
             .cancel => |i| try self.peers[i].cancel(),
@@ -301,7 +325,7 @@ const Machine = struct {
         }
         if (self.failure) |err| return err;
         try self.workers.verify();
-        if (self.engine.find("dss")) |coll| {
+        for (self.engine.collections.items) |coll| {
             const count = coll.graph_count.load(.acquire);
             if (count > coll.id_space.count()) return error.GraphBeyondRows;
             if (straw.core.collection.publishedGraph(coll)) |graph| {
@@ -312,13 +336,13 @@ const Machine = struct {
 };
 
 fn runRound(alloc: std.mem.Allocator, srv: *net.Server, engine: *api.Engine, round: Round, seed: u64, sessions: *[2]wire.Session, keep: bool, allocator: *std.testing.FailingAllocator) !void {
-    if (round.calls.len == 0 or round.calls.len > 2) return error.InvalidRound;
+    if (round.calls.len == 0 or round.calls.len > 3 or (round.calls.len == 3 and round.options.mode != .foreground)) return error.InvalidRound;
     for (round.calls) |call| {
         // A drop must never run on the suspended stack of an index writer.
         if (call.method == .drop and round.calls.len > 1 and round.options.mode != .foreground)
             return error.InvalidDropRound;
     }
-    if (round.options.mode == .foreground and round.calls.len != 2) return error.InvalidForegroundRound;
+    if (round.options.mode == .foreground and round.calls.len < 2) return error.InvalidForegroundRound;
     if (round.shared) {
         if (round.calls.len != 2) return error.InvalidSharedRound;
         if (round.calls[0].fault != .none and round.calls[1].fault != .none)
@@ -341,12 +365,14 @@ fn runRound(alloc: std.mem.Allocator, srv: *net.Server, engine: *api.Engine, rou
         .explore = round.explore,
         .options = round.options,
         .allocator = allocator,
-        .workers = .{ .server = srv },
+        .workers = .{ .server = srv, .active = @max(2, round.calls.len) },
         .engine = engine,
         .peers = peers,
         .scheduler = Scheduler.init(seed, round.replay),
     };
     machine.scheduler.prefer = round.prefer;
+    if (round.parallel) straw.sysinfo.IndexSchedule.current = .{ .context = &machine, .choose = Machine.chooseIndex };
+    defer straw.sysinfo.IndexSchedule.current = null;
     Interleave.current = .{ .context = &machine, .callback = Machine.pause };
     defer Interleave.current = null;
     if (round.options.mode == .foreground) api.checkpoint.current = .{ .context = &machine, .callback = Machine.pauseRpc };
@@ -367,7 +393,7 @@ fn drive(alloc: std.mem.Allocator, machine: *Machine, keep: bool) !void {
     while (machine.ready()) try machine.step(try machine.next());
     try machine.fingerprints.append(alloc, checks.fingerprint(&machine.workers, machine.engine));
     const steps = try machine.scheduler.finish();
-    if ((machine.options.mode == .allocation or machine.options.mode == .build_failure) and !machine.injected)
+    if ((machine.options.mode == .allocation or machine.options.mode == .build_failure) and !machine.injected and machine.options.fail_after == null)
         return error.MissedFaultInjection;
     if (machine.options.mode == .recovery) {
         const coll = machine.engine.find("dss") orelse return error.MissingCollection;
@@ -375,7 +401,7 @@ fn drive(alloc: std.mem.Allocator, machine: *Machine, keep: bool) !void {
             return error.UnrecoveredBuild;
     }
     // SAFETY: emit only the prefix initialized in the loop below.
-    var replies: [2]wire.Reply = undefined;
+    var replies: [3]wire.Reply = undefined;
     for (machine.peers, 0..) |*peer, i| {
         if (peer.owner) try wire.Peer.decode(alloc, if (peer.shared) machine.peers else machine.peers[i..][0..1]);
         replies[i] = try peer.reply();
@@ -391,6 +417,7 @@ fn drive(alloc: std.mem.Allocator, machine: *Machine, keep: bool) !void {
     try machine.workers.verify();
     try checks.quiescent(&machine.workers, machine.engine, keep);
     try emit(alloc, .{
+        .injected = machine.injected,
         .order = machine.order[0..machine.executed],
         .steps = steps,
         .fingerprints = machine.fingerprints.items,
@@ -412,7 +439,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (n == input.len) return error.InputTooLarge;
     const plan = try std.json.parseFromSliceLeaky(Plan, alloc, input[0..n], .{});
-    if (plan.rounds.len == 0 or plan.rounds.len > 64) return error.InvalidRoundCount;
+    if (plan.rounds.len == 0 or plan.rounds.len > 256) return error.InvalidRoundCount;
 
     straw.sysinfo.VirtualTime.start();
     defer straw.sysinfo.VirtualTime.stop();
@@ -430,17 +457,19 @@ fn simulate(alloc: std.mem.Allocator, allocator: *std.testing.FailingAllocator, 
     engine.huge_pages = false;
     engine.build_threads = 1;
     engine.build_mode = .serial;
-    engine.batch_fanout = false;
+    engine.batch_fanout = true;
     engine.exact_gather = false;
-    var contexts: [2]api.Context = undefined;
+    var contexts: [3]api.Context = undefined;
+    var initialized: usize = 0;
+    defer for (contexts[0..initialized]) |*ctx| ctx.workspace.deinit(engine_alloc);
     for (&contexts, 0..) |*ctx, i| {
         ctx.* = .{ .engine = &engine, .workspace = try api.Workspace.initSeeded(engine_alloc, engine.max_dim, plan.workload orelse plan.seed, i) };
+        initialized += 1;
     }
-    defer for (&contexts) |*ctx| ctx.workspace.deinit(engine_alloc);
     const srv = try net.Server.init(alloc, .{
         .addr = net.Address.init(net.Address.loopback, 0),
-        .worker_threads = 2,
-        .connections_per_io = 2,
+        .worker_threads = 3,
+        .connections_per_io = 3,
         .streams_per_conn = 2,
         .request_buffer = 16384,
         .response_buffer = 32768,

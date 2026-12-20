@@ -18,6 +18,7 @@ enum Event {
     AdvanceMs(u16),
     Cancel(usize),
     Work(Work),
+    InsertNode { lane: usize, node: usize },
     Build {},
     DrainTail {},
     ResumeIndex(Point),
@@ -196,6 +197,16 @@ impl Execution {
 
 #[derive(Default, Debug)]
 pub(super) struct Coverage {
+    pub requests: u64,
+    pub schedules: u64,
+    pub events: u64,
+    pub semantic: super::features::Semantics,
+    pub sweep_faults: usize,
+    pub subjobs: usize,
+    pub triple: usize,
+    pub model_read_first: usize,
+    pub model_write_first: usize,
+    builders: [usize; 2],
     pub overlap: usize,
     pub reversed_linearization: usize,
     pub drop_overlap: usize,
@@ -229,8 +240,11 @@ impl Coverage {
         round: &Round,
         data: &[Transfer],
         replies: &[Reply],
+        injected: bool,
     ) -> Result<Vec<Execution>> {
         let steps = round.replay.as_ref().context("missing steps")?;
+        self.requests += round.calls.len() as u64;
+        self.events += steps.len() as u64;
         let events: Vec<Event> = steps
             .iter()
             .cloned()
@@ -249,14 +263,33 @@ impl Coverage {
             }
         }
 
-        let mut workers = [Worker::Idle, Worker::Idle];
+        let mut workers: Vec<_> = (0..calls.len().max(2)).map(|_| Worker::Idle).collect();
+        let mut inserted = std::collections::BTreeSet::new();
         let mut requests = VecDeque::new();
         let mut completions = VecDeque::new();
-        let mut executed = vec![];
+        let mut executed: Vec<Execution> = vec![];
+        // A detached batch queues one sub-request for each query after
+        // slot zero. Its last finisher publishes the parent directly.
+        let mut jobs = if let Request::Model(p) = &calls[0].request {
+            p.fanout()
+        } else {
+            0
+        };
         let mut delivery = vec![Delivery::Waiting; calls.len()];
         let mut clock = Clock::default();
         let mut arrived = vec![0; calls.len()];
         let mut checkpoint = None;
+        // A build or drain may find no work. Once insertion or linking
+        // starts, only an injected build failure can skip publication.
+        let mut may_abort = injected && round.options.mode == Mode::BuildFailure;
+        let mut finish_index = |point: Option<Point>, has_nodes: bool| -> Result<()> {
+            ensure!(point != Some(Point::DrainPublish), "unfinished tail drain");
+            if point == Some(Point::GraphPublish) && has_nodes {
+                ensure!(may_abort, "unfinished parallel build");
+                may_abort = false;
+            }
+            Ok(())
+        };
         let mut start = 0;
         for (i, event) in events.into_iter().enumerate() {
             clock.now_ms += 1;
@@ -313,6 +346,22 @@ impl Coverage {
                             _ => {}
                         }
                     }
+                    if jobs > 0 {
+                        *worker = Worker::Idle;
+                        if let Some(parent) = executed.first_mut() {
+                            self.subjobs += 1;
+                            jobs -= 1;
+                            if jobs == 0 {
+                                parent.end_ms = clock.now_ms;
+                                parent.elapsed_ms = elapsed_ms;
+                                completions.push_back(slot);
+                            }
+                            continue;
+                        }
+                        requests.extend(std::iter::repeat_n(slot, jobs));
+                    } else {
+                        *worker = Worker::Finished(slot);
+                    }
                     executed.push(Execution {
                         slot,
                         elapsed_ms,
@@ -320,7 +369,6 @@ impl Coverage {
                         end_ms: clock.now_ms,
                         acquired_ms: None,
                     });
-                    *worker = Worker::Finished(slot);
                 }
                 Event::ResumeRpc { worker, point } => {
                     ensure!(
@@ -386,7 +434,19 @@ impl Coverage {
                     );
                     delivery[slot] = Delivery::Complete;
                 }
+                Event::InsertNode { lane, node } => {
+                    ensure!(
+                        lane < 2
+                            && node < 64
+                            && checkpoint == Some(Point::GraphPublish)
+                            && inserted.insert(node),
+                        "invalid parallel insertion"
+                    );
+                    self.builders[lane] += 1;
+                }
                 Event::Build {} | Event::DrainTail {} => {
+                    finish_index(checkpoint, !inserted.is_empty())?;
+                    inserted.clear();
                     checkpoint = Some(if matches!(event, Event::Build {}) {
                         Point::GraphPublish
                     } else {
@@ -412,13 +472,18 @@ impl Coverage {
                 }
             }
         }
+        finish_index(checkpoint, !inserted.is_empty())?;
         ensure!(
-            delivery.iter().all(|state| *state == Delivery::Complete),
+            jobs == 0
+                && requests.is_empty()
+                && completions.is_empty()
+                && workers.iter().all(|w| matches!(w, Worker::Idle))
+                && delivery.iter().all(|state| *state == Delivery::Complete),
             "incomplete stream lifecycle"
         );
         if round.options.mode == Mode::Foreground {
             for (i, op) in executed.iter().enumerate() {
-                let nested = i > 0 && op.at_ms < executed[0].end_ms;
+                let nested = calls.len() == 2 && i > 0 && op.at_ms < executed[0].end_ms;
                 op.validate_interval(
                     nested,
                     &calls[op.slot],
@@ -448,6 +513,14 @@ impl Coverage {
                 }
             }
         }
+        if round.options.mode == Mode::Model && calls.len() == 2 {
+            ensure!(executed.len() == 2, "missing concurrent model call");
+            if executed[0].slot == 0 {
+                self.model_write_first += 1;
+            } else {
+                self.model_read_first += 1;
+            }
+        }
         if let [a, b] = executed.as_slice()
             && arrived[a.slot] > arrived[b.slot]
         {
@@ -457,37 +530,44 @@ impl Coverage {
     }
 
     pub fn complete(&self) -> bool {
-        [
-            self.read_pauses,
-            self.write_pauses,
-            self.overlap,
-            self.drop_overlap,
-            self.reversed_linearization,
-            self.shed,
-            self.backpressure,
-            self.rate_denied,
-            self.rate_refilled,
-            self.during_build,
-            self.during_link,
-            self.during_drain_publish,
-            self.resets,
-            self.disconnects,
-            self.window_updates,
-            self.prefix_resets,
-            self.body_disconnects,
-            self.reversed_execution,
-            self.just_before_deadline,
-            self.at_deadline,
-            self.after_deadline,
-            self.first_credit[0],
-            self.first_credit[1],
-            self.first_reply[0],
-            self.first_reply[1],
-            self.sibling_before_reset,
-            self.sibling_after_reset,
-        ]
-        .into_iter()
-        .all(|n| n > 0)
+        self.semantic.covered()
+            && [
+                self.triple,
+                self.model_read_first,
+                self.model_write_first,
+                self.builders[0],
+                self.builders[1],
+                self.subjobs,
+                self.read_pauses,
+                self.write_pauses,
+                self.overlap,
+                self.drop_overlap,
+                self.reversed_linearization,
+                self.shed,
+                self.backpressure,
+                self.rate_denied,
+                self.rate_refilled,
+                self.during_build,
+                self.during_link,
+                self.during_drain_publish,
+                self.resets,
+                self.disconnects,
+                self.window_updates,
+                self.prefix_resets,
+                self.body_disconnects,
+                self.reversed_execution,
+                self.just_before_deadline,
+                self.at_deadline,
+                self.after_deadline,
+                self.first_credit[0],
+                self.first_credit[1],
+                self.first_reply[0],
+                self.first_reply[1],
+                self.sibling_before_reset,
+                self.sibling_after_reset,
+            ]
+            .into_iter()
+            .all(|n| n > 0)
     }
 }
 
@@ -551,10 +631,10 @@ mod tests {
             let mut short = steps.clone();
             short.remove(i);
             round.replay = Some(short);
-            assert!(coverage.audit(&round, &[], &[]).is_err());
+            assert!(coverage.audit(&round, &[], &[], false).is_err());
         }
         round.replay = Some(steps);
-        coverage.audit(&round, &[], &[]).unwrap();
+        coverage.audit(&round, &[], &[], false).unwrap();
         assert_eq!(coverage.prefix_resets, 1);
         assert_eq!(coverage.resets, 0);
         assert_eq!(coverage.window_updates, 0);
@@ -580,17 +660,47 @@ mod tests {
         ];
         round.replay = Some(steps.clone());
         assert_eq!(
-            coverage.audit(&round, &[], &[]).unwrap()[0].elapsed_ms,
+            coverage.audit(&round, &[], &[], false).unwrap()[0].elapsed_ms,
             1000
         );
         assert_eq!(coverage.at_deadline, 1);
         steps.swap(1, 2);
         round.replay = Some(steps.clone());
-        assert!(coverage.audit(&round, &[], &[]).is_err());
+        assert!(coverage.audit(&round, &[], &[], false).is_err());
         steps.swap(1, 2);
         steps[2] = json!({"advance_ms":999});
         round.replay = Some(steps);
-        assert!(coverage.audit(&round, &[], &[]).is_err());
+        assert!(coverage.audit(&round, &[], &[], false).is_err());
+    }
+
+    #[test]
+    fn index_work_requires_publication_before_quiescence_or_the_next_job() {
+        let round = Round::case(Mode::Normal, [Request::Query]);
+        let mut steps = vec![
+            json!({"receive":0}),
+            json!({"work":{"dequeue":0}}),
+            json!({"work":{"execute":0}}),
+            json!({"work":{"publish":0}}),
+            json!({"work":{"drain":{}}}),
+            json!({"build":{}}),
+            json!({"insert_node":{"lane":0,"node":1}}),
+        ];
+        let check = |steps: &[_], mode, injected| {
+            let mut r = round.clone();
+            r.options.mode = mode;
+            r.replay = Some(steps.to_vec());
+            Coverage::default().audit(&r, &[], &[], injected)
+        };
+        assert!(check(&steps, Mode::Normal, false).is_err());
+        assert!(check(&steps, Mode::BuildFailure, false).is_err());
+        check(&steps, Mode::BuildFailure, true).unwrap();
+        steps.push(json!({"drain_tail":{}}));
+        assert!(check(&steps, Mode::Normal, false).is_err());
+        steps.insert(7, json!({"resume_index":"graph_publish"}));
+        steps.push(json!({"resume_index":"drain_link"}));
+        assert!(check(&steps, Mode::Normal, false).is_err());
+        steps.push(json!({"resume_index":"drain_publish"}));
+        check(&steps, Mode::Normal, false).unwrap();
     }
 
     #[test]
@@ -612,7 +722,7 @@ mod tests {
         round.replay = Some(steps.clone());
         let mut coverage = Coverage::default();
         assert_eq!(
-            coverage.audit(&round, &[], &[]).unwrap(),
+            coverage.audit(&round, &[], &[], false).unwrap(),
             [
                 Execution {
                     slot: 1,
@@ -635,15 +745,15 @@ mod tests {
             let mut short = steps.clone();
             short.remove(i);
             round.replay = Some(short);
-            assert!(coverage.audit(&round, &[], &[]).is_err());
+            assert!(coverage.audit(&round, &[], &[], false).is_err());
         }
         round.calls[1].stall = true;
         let mut steps = steps;
         steps.insert(10, json!({"credit":1}));
         round.replay = Some(steps.clone());
-        assert!(coverage.audit(&round, &[], &[]).is_err());
+        assert!(coverage.audit(&round, &[], &[], false).is_err());
         steps.swap(10, 11);
         round.replay = Some(steps);
-        coverage.audit(&round, &[], &[]).unwrap();
+        coverage.audit(&round, &[], &[], false).unwrap();
     }
 }

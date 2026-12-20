@@ -6,15 +6,15 @@ use std::collections::{BTreeMap, HashMap};
 
 type Scores = Vec<(u64, f64)>;
 
-#[derive(Clone, Copy, Debug)]
-enum Fusion {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::model) enum Fusion {
     Reciprocal,
     Weighted,
     Distribution,
 }
 
 impl Fusion {
-    fn request(self, reversed: bool) -> q::Query {
+    pub(in crate::model) fn request(self, reversed: bool) -> q::Query {
         match self {
             Self::Reciprocal => q::Query::new_fusion(q::Fusion::Rrf),
             Self::Distribution => q::Query::new_fusion(q::Fusion::Dbsf),
@@ -29,7 +29,7 @@ impl Fusion {
         }
     }
 
-    fn scores(self, branches: &[Scores; 2]) -> Scores {
+    pub(in crate::model) fn scores(self, branches: &[Scores; 2]) -> Scores {
         let mut totals = BTreeMap::new();
         for (index, values) in branches.iter().enumerate() {
             if values.is_empty() {

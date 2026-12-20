@@ -148,7 +148,29 @@ pub(super) fn point(r: &Row) -> q::PointStruct {
     }
 }
 
-impl Collection<'_> {
+pub(super) struct Requests<'a> {
+    pub name: &'a str,
+    pub metric: Metric,
+    pub layout: Layout,
+}
+
+pub(super) enum Mutation {
+    Upsert(q::UpsertPoints),
+    Batch(q::UpdateBatchPoints),
+    UpdateVectors(q::UpdatePointVectors),
+    DeleteVectors(q::DeletePointVectors),
+    Delete(q::DeletePoints),
+    Merge(q::SetPayloadPoints),
+    Replace(q::SetPayloadPoints),
+    Remove(q::DeletePayloadPoints),
+    Clear(q::ClearPayloadPoints),
+    CreateIndex(q::CreateFieldIndexCollection),
+    DropIndex(q::DeleteFieldIndexCollection),
+    CreateVector(q::CreateVectorNameRequest),
+    DropVector(q::DeleteVectorNameRequest),
+}
+
+impl Requests<'_> {
     pub fn query(&self, search: &Search) -> q::QueryPoints {
         let input = match search.query {
             Input::Vector(v) => query_input(v),
@@ -171,7 +193,7 @@ impl Collection<'_> {
         req.build()
     }
 
-    pub async fn create(&self) -> Result<()> {
+    pub fn create(&self) -> q::CreateCollection {
         let mut vectors = q::VectorsConfigBuilder::default();
         let mut main = q::VectorParamsBuilder::new(3, self.metric.distance());
         if self.layout == Layout::Multi {
@@ -190,73 +212,53 @@ impl Collection<'_> {
                 map: HashMap::from([("sparse".into(), q::SparseVectorParams::default())]),
             });
         }
-        ensure!(
-            self.client.create_collection(request).await?.result,
-            "collection creation refused"
-        );
-        Ok(())
+        request.build()
     }
 
-    async fn modify(&self, target: &Target, change: &Change) -> Result<q::PointsOperationResponse> {
+    fn modify(&self, target: &Target, change: &Change) -> Mutation {
         let sel: q::PointsSelector = match target {
             Target::Id(key) => vec![id(*key)].into(),
             Target::Filter(f) => filter(f).into(),
         };
-        let c = self.client;
         let collection_name = self.name.into();
         let wait = Some(true);
-        Ok(match change {
-            Change::SetOffers(offers) => {
-                c.set_payload(q::SetPayloadPoints {
-                    collection_name,
-                    wait,
-                    points_selector: Some(sel),
-                    key: Some("meta".into()),
-                    payload: HashMap::from([("offers".into(), serde_json::json!(offers).into())]),
-                    ..Default::default()
-                })
-                .await?
-            }
-            Change::Delete => {
-                c.delete_points(q::DeletePoints {
-                    collection_name,
-                    wait,
-                    points: Some(sel),
-                    ..Default::default()
-                })
-                .await?
-            }
-            Change::Clear => {
-                c.clear_payload(q::ClearPayloadPoints {
-                    collection_name,
-                    wait,
-                    points: Some(sel),
-                    ..Default::default()
-                })
-                .await?
-            }
-            Change::RemoveTag => {
-                c.delete_payload(q::DeletePayloadPoints {
-                    collection_name,
-                    wait,
-                    points_selector: Some(sel),
-                    keys: vec!["tag".into()],
-                    ..Default::default()
-                })
-                .await?
-            }
-            Change::DropVector(s) => {
-                c.delete_vectors(q::DeletePointVectors {
-                    collection_name,
-                    wait,
-                    points_selector: Some(sel),
-                    vectors: Some(q::VectorsSelector {
-                        names: vec![s.name().into()],
-                    }),
-                    ..Default::default()
-                })
-                .await?
-            }
+        match change {
+            Change::SetOffers(offers) => Mutation::Merge(q::SetPayloadPoints {
+                collection_name,
+                wait,
+                points_selector: Some(sel),
+                key: Some("meta".into()),
+                payload: HashMap::from([("offers".into(), serde_json::json!(offers).into())]),
+                ..Default::default()
+            }),
+            Change::Delete => Mutation::Delete(q::DeletePoints {
+                collection_name,
+                wait,
+                points: Some(sel),
+                ..Default::default()
+            }),
+            Change::Clear => Mutation::Clear(q::ClearPayloadPoints {
+                collection_name,
+                wait,
+                points: Some(sel),
+                ..Default::default()
+            }),
+            Change::RemoveTag => Mutation::Remove(q::DeletePayloadPoints {
+                collection_name,
+                wait,
+                points_selector: Some(sel),
+                keys: vec!["tag".into()],
+                ..Default::default()
+            }),
+            Change::DropVector(s) => Mutation::DeleteVectors(q::DeletePointVectors {
+                collection_name,
+                wait,
+                points_selector: Some(sel),
+                vectors: Some(q::VectorsSelector {
+                    names: vec![s.name().into()],
+                }),
+                ..Default::default()
+            }),
             Change::Merge(p) | Change::Replace(p) => {
                 let req = q::SetPayloadPoints {
                     collection_name,
@@ -266,16 +268,15 @@ impl Collection<'_> {
                     ..Default::default()
                 };
                 if matches!(change, Change::Merge(_)) {
-                    c.set_payload(req).await?
+                    Mutation::Merge(req)
                 } else {
-                    c.overwrite_payload(req).await?
+                    Mutation::Replace(req)
                 }
             }
-        })
+        }
     }
 
-    pub async fn mutate(&self, op: &Op) -> Result<()> {
-        let c = self.client;
+    pub fn mutation(&self, op: &Op) -> Mutation {
         let collection_name = self.name.into();
         let wait = Some(true);
         let (field_name, kind) = if matches!(op, Op::RankIndex { .. }) {
@@ -284,7 +285,7 @@ impl Collection<'_> {
             ("tag".into(), q::FieldType::Keyword)
         };
         let vector_name = Space::Aux.name().into();
-        let response = match op {
+        match op {
             Op::Write { mode, rows } => {
                 let (update_mode, update_filter) = match mode {
                     Mode::Upsert => (None, None),
@@ -293,7 +294,7 @@ impl Collection<'_> {
                     Mode::If(f) => (None, Some(filter(f))),
                     Mode::UpdateIf(f) => (Some(q::UpdateMode::UpdateOnly as i32), Some(filter(f))),
                 };
-                c.upsert_points(q::UpsertPoints {
+                Mutation::Upsert(q::UpsertPoints {
                     collection_name,
                     wait,
                     points: rows.iter().map(point).collect(),
@@ -301,7 +302,6 @@ impl Collection<'_> {
                     update_filter,
                     ..Default::default()
                 })
-                .await?
             }
             Op::RejectBatch { id: key } => {
                 use q::points_update_operation::{ClearPayload, Operation, PointStructList};
@@ -313,7 +313,7 @@ impl Collection<'_> {
                     points: vec![invalid_point(*key)],
                     ..Default::default()
                 });
-                c.update_points_batch(q::UpdateBatchPoints {
+                Mutation::Batch(q::UpdateBatchPoints {
                     collection_name,
                     wait,
                     operations: [clear, bad]
@@ -324,18 +324,15 @@ impl Collection<'_> {
                         .collect(),
                     ..Default::default()
                 })
-                .await?;
-                return Ok(());
             }
             Op::Reject { first, last } => {
                 let bad = invalid_point(*last);
-                c.upsert_points(q::UpsertPoints {
+                Mutation::Upsert(q::UpsertPoints {
                     collection_name,
                     wait,
                     points: vec![point(first), bad],
                     ..Default::default()
                 })
-                .await?
             }
             Op::Batch { row, rank, mark } => {
                 use q::points_update_operation::{
@@ -363,32 +360,20 @@ impl Collection<'_> {
                         ..Default::default()
                     }));
                 }
-                let count = operations.len();
                 let operations = operations
                     .into_iter()
                     .map(|op| q::PointsUpdateOperation {
                         operation: Some(op),
                     })
                     .collect();
-                let result = c
-                    .update_points_batch(q::UpdateBatchPoints {
-                        collection_name,
-                        wait,
-                        operations,
-                        ..Default::default()
-                    })
-                    .await?
-                    .result;
-                ensure!(
-                    result.len() == count
-                        && result
-                            .iter()
-                            .all(|r| r.status() == q::UpdateStatus::Completed),
-                    "batch completion: expected {count} completed operations, got {result:?}"
-                );
-                return Ok(());
+                Mutation::Batch(q::UpdateBatchPoints {
+                    collection_name,
+                    wait,
+                    operations,
+                    ..Default::default()
+                })
             }
-            Op::Modify { target, change } => self.modify(target, change).await?,
+            Op::Modify { target, change } => self.modify(target, change),
             Op::Vector {
                 id: key,
                 space,
@@ -399,32 +384,29 @@ impl Collection<'_> {
                     id: Some(id(*key)),
                     vectors: Some(v.into()),
                 };
-                c.update_vectors(q::UpdatePointVectors {
+                Mutation::UpdateVectors(q::UpdatePointVectors {
                     collection_name,
                     wait,
                     points: vec![p],
                     ..Default::default()
                 })
-                .await?
             }
             Op::RankIndex { enabled: true } | Op::Index { enabled: true } => {
-                c.create_field_index(q::CreateFieldIndexCollection {
+                Mutation::CreateIndex(q::CreateFieldIndexCollection {
                     collection_name,
                     wait,
                     field_name,
                     field_type: Some(kind as i32),
                     ..Default::default()
                 })
-                .await?
             }
             Op::RankIndex { enabled: false } | Op::Index { enabled: false } => {
-                c.delete_field_index(q::DeleteFieldIndexCollection {
+                Mutation::DropIndex(q::DeleteFieldIndexCollection {
                     collection_name,
                     wait,
                     field_name,
                     ..Default::default()
                 })
-                .await?
             }
             Op::Aux { enabled: true } => {
                 let cfg = q::DenseVectorCreationConfig {
@@ -432,7 +414,7 @@ impl Collection<'_> {
                     distance: self.metric.distance() as i32,
                     ..Default::default()
                 };
-                c.create_vector_name(q::CreateVectorNameRequest {
+                Mutation::CreateVector(q::CreateVectorNameRequest {
                     collection_name,
                     wait,
                     vector_name,
@@ -441,17 +423,13 @@ impl Collection<'_> {
                     )),
                     ..Default::default()
                 })
-                .await?
             }
-            Op::Aux { enabled: false } => {
-                c.delete_vector_name(q::DeleteVectorNameRequest {
-                    collection_name,
-                    wait,
-                    vector_name,
-                    ..Default::default()
-                })
-                .await?
-            }
+            Op::Aux { enabled: false } => Mutation::DropVector(q::DeleteVectorNameRequest {
+                collection_name,
+                wait,
+                vector_name,
+                ..Default::default()
+            }),
             Op::Dispatch(_) => unreachable!("dispatch handled by runner"),
             Op::Order(_)
             | Op::Rerank { .. }
@@ -463,6 +441,58 @@ impl Collection<'_> {
             | Op::QueryBatch { .. } => {
                 unreachable!("read on mutation path")
             }
+        }
+    }
+}
+
+impl Collection<'_> {
+    fn requests(&self) -> Requests<'_> {
+        Requests {
+            name: self.name,
+            metric: self.metric,
+            layout: self.layout,
+        }
+    }
+    pub fn query(&self, search: &Search) -> q::QueryPoints {
+        self.requests().query(search)
+    }
+    pub async fn create(&self) -> Result<()> {
+        ensure!(
+            self.client
+                .create_collection(self.requests().create())
+                .await?
+                .result,
+            "collection creation refused"
+        );
+        Ok(())
+    }
+    pub async fn mutate(&self, op: &Op) -> Result<()> {
+        let c = self.client;
+        let response = match self.requests().mutation(op) {
+            Mutation::Batch(req) => {
+                let count = req.operations.len();
+                let result = c.update_points_batch(req).await?.result;
+                ensure!(
+                    result.len() == count
+                        && result
+                            .iter()
+                            .all(|r| r.status() == q::UpdateStatus::Completed),
+                    "batch completion: expected {count} completed operations, got {result:?}"
+                );
+                return Ok(());
+            }
+            Mutation::Upsert(r) => c.upsert_points(r).await?,
+            Mutation::UpdateVectors(r) => c.update_vectors(r).await?,
+            Mutation::DeleteVectors(r) => c.delete_vectors(r).await?,
+            Mutation::Delete(r) => c.delete_points(r).await?,
+            Mutation::Merge(r) => c.set_payload(r).await?,
+            Mutation::Replace(r) => c.overwrite_payload(r).await?,
+            Mutation::Remove(r) => c.delete_payload(r).await?,
+            Mutation::Clear(r) => c.clear_payload(r).await?,
+            Mutation::CreateIndex(r) => c.create_field_index(r).await?,
+            Mutation::DropIndex(r) => c.delete_field_index(r).await?,
+            Mutation::CreateVector(r) => c.create_vector_name(r).await?,
+            Mutation::DropVector(r) => c.delete_vector_name(r).await?,
         };
         ensure!(
             response

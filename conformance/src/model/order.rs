@@ -28,7 +28,7 @@ impl Order {
         rows
     }
 
-    fn request(&self, start: Option<i16>) -> q::OrderBy {
+    pub(super) fn request(&self, start: Option<i16>) -> q::OrderBy {
         q::OrderBy {
             key: "rank".into(),
             direction: Some(match self.direction {
@@ -83,6 +83,20 @@ impl OrderedRows<'_> {
         }
         Ok(())
     }
+}
+
+pub(super) fn check_first(
+    state: &State,
+    order: &Order,
+    points: Vec<q::RetrievedPoint>,
+) -> Result<()> {
+    OrderedRows {
+        state,
+        metric: Metric::Dot,
+        expected: order.expected(state),
+        seen: BTreeSet::new(),
+    }
+    .page(points, order.page.into())
 }
 
 impl Collection<'_> {
