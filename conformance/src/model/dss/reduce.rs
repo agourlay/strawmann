@@ -130,17 +130,11 @@ pub(super) fn save(
     failure: &Mismatch,
     detail: &anyhow::Error,
 ) -> Result<()> {
-    let dir = args.artifacts.join(format!(
-        "dss-{}-{:016x}",
-        original.seed,
-        rand::random::<u64>()
-    ));
-    fs::create_dir_all(&dir)?;
+    let dir = super::failure_dir(args, original.seed, detail)?;
     fs::write(
         dir.join("original.json"),
         serde_json::to_vec_pretty(original)?,
     )?;
-    fs::write(dir.join("error.txt"), format!("{detail:#}\n"))?;
     super::super::write_manifest(
         &dir,
         serde_json::json!({

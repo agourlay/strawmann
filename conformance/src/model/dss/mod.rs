@@ -1,6 +1,7 @@
 //! Run one isolated simulation process per history. Only the JSON protocol
 //! crosses the process boundary. No server, listener or data directory.
 mod audit;
+mod process;
 mod reduce;
 mod workload;
 
@@ -11,7 +12,6 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use workload::{Call, Fault, Reply, Request};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -210,31 +210,18 @@ impl History {
             plan.len() < 4 * 1024 * 1024,
             "simulation plan exceeds input bound"
         );
-        let mut child = Command::new(binary)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("start {}", binary.display()))?;
-        let sent = child
-            .stdin
-            .take()
-            .context("missing simulator stdin")?
-            .write_all(&plan);
-        let output = child.wait_with_output()?;
-        let reports = serde_json::Deserializer::from_slice(&output.stdout)
-            .into_iter::<Report>()
-            .collect::<Result<Vec<_>, _>>()?;
-        if !output.status.success() && !reports.last().is_some_and(|r| r.failure.is_some()) {
-            anyhow::bail!(
-                "simulator {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        sent?;
+        let reports = process::run(binary, plan, self.rounds.len())?;
         self.check(reports, reduce, coverage)
     }
+}
+
+fn failure_dir(args: &Args, seed: u64, detail: &anyhow::Error) -> Result<std::path::PathBuf> {
+    let dir = args
+        .artifacts
+        .join(format!("dss-{seed}-{:016x}", rand::random::<u64>()));
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("error.txt"), format!("{detail:#}\n"))?;
+    Ok(dir)
 }
 
 pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
@@ -263,6 +250,14 @@ pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
             if let Some(failure) = error.downcast_ref::<reduce::Mismatch>() {
                 history.rounds.truncate(failure.round + 1);
                 reduce::save(args, binary, &history, failure, &error)?;
+            } else if let Some(process::Failed(plan)) = error.downcast_ref() {
+                let dir = failure_dir(args, seed, &error)?;
+                fs::write(dir.join("plan.json"), plan)?;
+                super::write_manifest(
+                    &dir,
+                    json!({"target":"dss","version":history.version,"seed":seed,"reason":"simulator process failed"}),
+                )?;
+                eprintln!("DSS simulator input saved in {}", dir.display());
             }
             return Err(error.context(format!("DSS seed {seed}")));
         }

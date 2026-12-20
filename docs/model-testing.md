@@ -58,6 +58,8 @@ The engine schedules serial HNSW builds and tail drains through the same trigger
 
 A history is bounded to 64 rounds and 4,096 events per round. Replay rejects disabled, missing or surplus steps. For a model mismatch or a reported simulator invariant failure, the runner saves the failing prefix, manifest and diagnostic under `conformance/target/model-failures/` when run from `conformance/`. The [reducer](../conformance/src/model/dss/reduce.rs) removes earlier rounds, calls, faults and scheduling choices under the same 64-trial cap as the live model. It confirms the final history in a fresh process with exact replay. Use the same `--dss` and `--replay` command for `original.json` or `reduced.json`.
 
+Each simulator process has a ten-second wall-clock deadline, including pipe I/O. If a crash, timeout or malformed report prevents the runner from recording a complete history, it saves the exact simulator input as `plan.json` with diagnostics and a manifest. Run `"$sim" < plan.json` to repeat that input. Generated rounds select events from their seed, so use the same simulator build. Only histories with recorded steps support strict replay.
+
 This first workload covers named dense vectors, writes, deletes, scroll and query. Each foreground handler runs to completion. The simulator disables batch fan-out and exact-scan gathering and runs index helpers serially. Kernel scheduling, arbitrary lock interleavings, persistence and hardware memory ordering remain outside this model. Keep the live concurrency and differential tests alongside it.
 
 ## Deterministic client simulation
