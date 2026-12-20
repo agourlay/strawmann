@@ -625,10 +625,20 @@ def check_model() -> int:
     if build.returncode:
         return build.returncode
     conf = ROOT / "conformance"
-    build = subprocess.run(["cargo", "build", "--locked"], cwd=conf)
+    build = subprocess.run(
+        ["cargo", "build", "--locked", "--bin", "conformance", "--message-format=json-render-diagnostics"],
+        cwd=conf, stdout=subprocess.PIPE, text=True,
+    )
     if build.returncode:
         return build.returncode
-    runner = conf / "target/debug/conformance"
+    # Cargo can redirect its target directory. Hash and invoke the artifact
+    # from this build even when an older default build is still present.
+    runner, = (
+        Path(message["executable"])
+        for message in map(json.loads, build.stdout.splitlines())
+        if message.get("reason") == "compiler-artifact" and message.get("executable")
+        and message["target"]["name"] == "conformance"
+    )
     simulator = ROOT / "zig-out/model/bin/strawmann-sim"
     server = ROOT / "zig-out/model/bin/strawmann"
     hashes = {name: digest(path) for name, path in (
