@@ -396,6 +396,10 @@ impl Collection<'_> {
     pub async fn check(&self, state: &State, op: &Op) -> Result<()> {
         match op {
             Op::Order(order) => self.check_order(state, order).await,
+            Op::Rerank { prefetch, rescore } => self
+                .check_rerank(state, prefetch, rescore)
+                .await
+                .context(Phase::Rerank),
             Op::Rebuild { probes } => self.check_rebuild(state, probes).await,
             Op::Search(search) => {
                 let hits = self

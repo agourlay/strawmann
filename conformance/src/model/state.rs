@@ -353,6 +353,10 @@ pub enum Op {
         enabled: bool,
     },
     Order(super::order::Order),
+    Rerank {
+        prefetch: Search,
+        rescore: Search,
+    },
     Index {
         enabled: bool,
     },
@@ -383,6 +387,19 @@ pub struct State {
     pub indexed: bool,
     pub rank_index: bool,
     pub aux: bool,
+}
+
+impl Op {
+    // Removing writes during reduction can move a tie across the cutoff.
+    pub fn unambiguous(&self, state: &State, metric: Metric) -> bool {
+        if let Op::Rerank { prefetch, .. } = self {
+            return prefetch.complete_limit(state, metric) == usize::from(prefetch.limit);
+        }
+        if let Op::Rebuild { probes } = self {
+            return probes.iter().all(|op| op.unambiguous(state, metric));
+        }
+        true
+    }
 }
 
 impl State {
@@ -431,6 +448,17 @@ impl State {
             }
             Op::RankIndex { enabled } => *enabled != self.rank_index,
             Op::Order(order) => order.page > 0 && order.filter.as_ref().is_none_or(valid_filter),
+            Op::Rerank { prefetch, rescore } => {
+                prefetch.valid(self)
+                    && rescore.valid(self)
+                    && matches!(prefetch.query, Input::Vector(_))
+                    && matches!(rescore.query, Input::Vector(_))
+                    && prefetch.offset == 0
+                    && !prefetch.with_data
+                    && rescore.offset == 0
+                    && rescore.filter.is_none()
+                    && rescore.space != Space::Sparse
+            }
             Op::Index { enabled } => *enabled != self.indexed,
             Op::Aux { enabled } => *enabled != self.aux,
             Op::Vector { id, space, value } => {
@@ -449,6 +477,7 @@ impl State {
                         matches!(
                             probe,
                             Op::Order(_)
+                                | Op::Rerank { .. }
                                 | Op::Search(_)
                                 | Op::QueryBatch { .. }
                                 | Op::Get { .. }
@@ -538,6 +567,7 @@ impl State {
                 }
             }
             Op::Order(_)
+            | Op::Rerank { .. }
             | Op::Get { .. }
             | Op::RejectBatch { .. }
             | Op::Select { .. }

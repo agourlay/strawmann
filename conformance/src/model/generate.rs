@@ -148,6 +148,35 @@ impl Generator {
         }
     }
 
+    fn rerank(&mut self, state: &State, metric: Metric) -> Option<Op> {
+        let output = [Space::Main, Space::Aux]
+            .into_iter()
+            .find(|space| state.rows.values().any(|r| r.vectors.contains_key(space)))?;
+        let initial = if state.layout == Layout::Hybrid {
+            Space::Sparse
+        } else if output != Space::Aux && state.aux && self.coin() {
+            Space::Aux
+        } else {
+            output
+        };
+        let filter = self.coin().then(|| self.predicate(state));
+        let query = |g: &mut Self, space| Search {
+            space,
+            query: Input::Vector(g.vector(state, space)),
+            filter: None,
+            offset: 0,
+            limit: g.0.random_range(1..=5),
+            threshold: None,
+            with_data: false,
+        };
+        let mut prefetch = query(self, initial);
+        prefetch.filter = filter;
+        prefetch.limit = prefetch.complete_limit(state, metric).try_into().ok()?;
+        let mut rescore = query(self, output);
+        rescore.with_data = true;
+        Some(Op::Rerank { prefetch, rescore })
+    }
+
     fn order(&mut self, state: &State) -> Op {
         Op::Order(Order {
             direction: if self.coin() {
@@ -335,10 +364,11 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             84 | 127 => Some(Op::RankIndex { enabled: false }),
             9 | 37 | 72 | 85 | 97 | 118 => Some(reads.order(&state)),
             64 if step == 64 => Some(checkpoint(&state)),
+            n if n % 16 == 14 => reads.rerank(&state, metric),
             _ => None,
         };
         if let Some(op) = scheduled {
-            debug_assert!(state.valid(&op));
+            debug_assert!(state.valid(&op) && op.unambiguous(&state, metric));
             state.apply(&op);
             ops.push(op);
             continue;
@@ -373,6 +403,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             }
             Op::Write { .. }
             | Op::Order(_)
+            | Op::Rerank { .. }
             | Op::RankIndex { .. }
             | Op::Batch { .. }
             | Op::Modify { .. }

@@ -98,6 +98,7 @@ pub async fn shrink(
         !matches!(
             op,
             Op::Order(_)
+                | Op::Rerank { .. }
                 | Op::Select { .. }
                 | Op::Get { .. }
                 | Op::Rebuild { .. }

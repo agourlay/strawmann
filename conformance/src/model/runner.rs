@@ -86,6 +86,7 @@ pub enum Phase {
     Scroll,
     Get,
     Search,
+    Rerank,
     OrderScroll,
     OrderQuery,
     QueryBatch,

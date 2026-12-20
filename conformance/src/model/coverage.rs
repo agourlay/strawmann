@@ -21,6 +21,8 @@ pub struct Coverage {
     pub ordered_rows: usize,
     pub split_ties: usize,
     pub dependent_batches: usize,
+    pub reranked_hits: usize,
+    pub excluded_candidates: usize,
 }
 
 impl Coverage {
@@ -85,6 +87,12 @@ pub fn summarize(trace: &Trace) -> Coverage {
                         .filter(|(i, w)| (i + 1) % usize::from(order.page) == 0 && w[0].1 == w[1].1)
                         .count();
                 }
+            }
+            Op::Rerank { prefetch, rescore } => {
+                let results = prefetch.reranked(&state, trace.metric, rescore);
+                stats.reranked_hits += results.len().min(rescore.limit.into());
+                stats.excluded_candidates +=
+                    rescore.scores(&state, trace.metric).len() - results.len();
             }
             Op::Rebuild { probes } => stats.rebuild_probes += probes.len(),
             Op::Facet { filter, .. } => {

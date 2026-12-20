@@ -453,6 +453,7 @@ impl Collection<'_> {
                 .await?
             }
             Op::Order(_)
+            | Op::Rerank { .. }
             | Op::Get { .. }
             | Op::Select { .. }
             | Op::Search(_)

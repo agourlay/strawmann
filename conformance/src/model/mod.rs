@@ -5,6 +5,7 @@ mod observations;
 mod order;
 mod rebuild;
 mod reduce;
+mod rerank;
 mod rpc;
 mod runner;
 mod scenarios;
@@ -83,6 +84,7 @@ impl Trace {
                 | Op::Get { .. }
                 | Op::RankIndex { .. }
                 | Op::Order(_)
+                | Op::Rerank { .. }
                 | Op::Index { .. }
                 | Op::Aux { .. }
                 | Op::Select { .. }
@@ -106,7 +108,7 @@ impl Trace {
             && self.capacity > 0
             && !self.ops.is_empty()
             && self.ops.iter().all(|op| {
-                if !state.valid(op) {
+                if !state.valid(op) || !op.unambiguous(&state, self.metric) {
                     return false;
                 }
                 state.apply(op);

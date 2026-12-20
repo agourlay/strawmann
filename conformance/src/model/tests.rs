@@ -276,6 +276,11 @@ fn default_campaign_exercises_each_profile_and_observation() {
     );
     assert!(stats.iter().any(|c| c.split_ties > 0));
     assert!(stats.iter().any(|c| c.dependent_batches > 0));
+    assert!(
+        stats
+            .iter()
+            .any(|c| c.reranked_hits > 0 && c.excluded_candidates > 0)
+    );
     assert!(stats.iter().any(|c| c.peak_rows > 32));
     assert!(stats.iter().any(|c| c.peak_rows <= 16));
     assert!(stats.iter().all(|c| c.compound_filters > 0));
