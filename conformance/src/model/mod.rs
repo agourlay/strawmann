@@ -1,6 +1,7 @@
 //! Stateful model testing through the public gRPC interface (§8.8).
 mod batch;
 mod coverage;
+mod dss;
 mod generate;
 mod observations;
 mod order;
@@ -62,6 +63,12 @@ pub struct Args {
     /// Print the simulated history as JSON without starting any servers.
     #[arg(long, requires = "simulate", conflicts_with = "qdrant")]
     print_trace: bool,
+    /// Run in-process server schedules with the supplied strawmann-sim binary.
+    #[arg(long, conflicts_with_all = ["simulate", "scenario", "steps", "binary", "qdrant"])]
+    dss: Option<PathBuf>,
+    /// Save a single complete server schedule for exact replay.
+    #[arg(long, requires = "dss", conflicts_with = "seeds")]
+    save_dss: Option<PathBuf>,
     /// Run one saved JSON trace, bypassing generation and corpus cases.
     #[arg(long)]
     replay: Option<PathBuf>,
@@ -309,6 +316,9 @@ async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 pub async fn run(args: Args) -> Result<()> {
+    if let Some(binary) = &args.dss {
+        return dss::run(&args, binary);
+    }
     if let Some(seed) = args.simulate {
         let trace = simulation::trace(seed);
         ensure!(trace.valid(), "invalid simulated history");

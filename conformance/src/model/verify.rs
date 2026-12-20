@@ -124,7 +124,7 @@ pub(super) fn check_row(row: &Row, got: q::RetrievedPoint, metric: Metric) -> Re
     Ok(())
 }
 
-fn check_top(
+pub(super) fn check_top(
     metric: Metric,
     mut scores: Vec<(Id, f32)>,
     offset: usize,

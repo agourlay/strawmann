@@ -269,6 +269,18 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&install_server_native.step);
     b.step("server", "Build and install only the strawmann server").dependOn(&install_server_native.step);
 
+    const simulator = b.addExecutable(.{
+        .name = "strawmann-sim",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/sim/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "strawmann", .module = mod }},
+        }),
+    });
+    const install_sim = b.addInstallArtifact(simulator, .{});
+    b.step("simulator", "Build the deterministic model-test executable").dependOn(&install_sim.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

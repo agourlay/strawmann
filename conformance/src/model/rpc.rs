@@ -135,7 +135,7 @@ fn invalid_point(key: Id) -> q::PointStruct {
     }
 }
 
-fn point(r: &Row) -> q::PointStruct {
+pub(super) fn point(r: &Row) -> q::PointStruct {
     let v: HashMap<String, q::Vector> = r
         .vectors
         .iter()
