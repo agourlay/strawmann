@@ -1,6 +1,6 @@
 # Strawmann model testing
 
-Run the local CI check from the repository root. It builds the debug server and Rust client, replays the [regression corpus](../conformance/model-corpus/), runs the twelve scenarios below and exercises seven seeds of 150 operations each.
+Run the local CI check from the repository root. It builds the debug server and Rust client, replays the [regression corpus](../conformance/model-corpus/), runs the thirteen scenarios below and exercises seven seeds of 150 operations each.
 
 ```sh
 scripts/check.py --only '^model-test$'
@@ -28,6 +28,7 @@ Each [scenario](../conformance/src/model/scenarios/) has a fixed workload and ch
 | `numeric` | Stored normalization, zero vectors, ties or distance ordering are wrong at dimensions 1, 7 and 8. Also check MaxSim with unequal document lengths. |
 | `examples` | A changed example is ignored or returned as a hit. Compute average-vector recommendations and discovery context ranks plus target scores independently from the example vectors. |
 | `group-prefetch` | A candidate bypasses the inner filter or either ranking cutoff. Check the final ranking, group order and refill after a point changes teams. |
+| `fusion` | Dense and sparse top-three results combine incorrectly. Compute reciprocal rank fusion, weighted RRF and distribution-based score fusion from the live documents. Reverse branch order with the weights and shrink the sparse branch to one point and then none. |
 | `lookup` | Overlapping IDs cause local exclusion or fallback across collections. Replace and remove the source vector and check the destination separately. |
 | `text-geo` | Token membership, bounding-box membership or their intersection drifts after text and location updates. Compare exact counts with paged IDs. |
 | `strict` | The reported configuration and enforced limits disagree. Raise query and upsert limits from two to three and verify refusal, unchanged rows and subsequent success. |

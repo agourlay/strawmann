@@ -1,6 +1,7 @@
 //! Small, deterministic state machines for transitions outside the v1 trace
 //! schema. Each case owns a fresh process or a set of disposable collections.
 mod batch;
+mod fusion;
 mod lifecycle;
 mod payload;
 mod queries;
@@ -25,6 +26,7 @@ pub(super) enum Case {
     Numeric,
     Examples,
     GroupPrefetch,
+    Fusion,
     Lookup,
     TextGeo,
     Strict,
@@ -98,6 +100,7 @@ impl Fixture<'_> {
             Case::Capacity => lifecycle::capacity(self).await,
             Case::Numeric => vectors::numeric(self).await,
             Case::Examples => queries::examples(self).await,
+            Case::Fusion => fusion::check(self).await,
             Case::GroupPrefetch => queries::groups(self).await,
             Case::Lookup => queries::lookup(self).await,
             Case::TextGeo => payload::text_geo(self).await,
