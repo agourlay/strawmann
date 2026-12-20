@@ -858,27 +858,7 @@ fn acceptLoop(server: *Server, t: *IoThread) void {
         const c = &t.conns[ci];
         setNoDelay(fd);
         c.fd = fd;
-        c.state = .open;
-        c.in_len = 0;
-        c.out = h2.OutBuf.init(c.out_backing);
-        c.out_sent = 0;
-        c.h2c = h2.Connection.init(c.stream_bufs[0..server.config.streams_per_conn]);
-        // A frame larger than the read buffer can never be assembled: the read
-        // loop fills the buffer, the parser asks for more, and `compact` has
-        // nothing to remove, the connection stalls silently and forever.
-        // SETTINGS exists to prevent exactly this, so advertise what we can
-        // actually hold rather than the protocol maximum.
-        //
-        // RFC 9113 §6.5.2 floors SETTINGS_MAX_FRAME_SIZE at 16384, so a read
-        // buffer smaller than that is a configuration error rather than
-        // something to negotiate around.
-        c.h2c.local.max_frame_size = advertisedMaxFrame(server.config.read_buffer);
-        c.inflight = .{ .raw = 0 };
-        c.paused = false;
-        c.last_active_ns = nowNs();
-        c.accepted_ns = c.last_active_ns;
-        for (c.scratch) |*sc| sc.resp = .{};
-
+        initializeConnection(server, c);
         sys.epollAdd(t.epfd, fd, linux.EPOLL.IN, @intCast(ci)) catch {
             sys.close(fd);
             c.state = .free;
@@ -887,6 +867,80 @@ fn acceptLoop(server: *Server, t: *IoThread) void {
         t.stats.accepted += 1;
     }
 }
+
+fn initializeConnection(server: *Server, c: *Connection) void {
+    c.state = .open;
+    c.in_len = 0;
+    c.out = h2.OutBuf.init(c.out_backing);
+    c.out_sent = 0;
+    c.h2c = h2.Connection.init(c.stream_bufs[0..server.config.streams_per_conn]);
+    // A frame larger than the read buffer can never be assembled: the read
+    // loop fills the buffer, the parser asks for more, and `compact` has
+    // nothing to remove, the connection stalls silently and forever.
+    // SETTINGS exists to prevent exactly this, so advertise what we can
+    // actually hold rather than the protocol maximum.
+    //
+    // RFC 9113 §6.5.2 floors SETTINGS_MAX_FRAME_SIZE at 16384, so a read
+    // buffer smaller than that is a configuration error rather than
+    // something to negotiate around.
+    c.h2c.local.max_frame_size = advertisedMaxFrame(server.config.read_buffer);
+    c.inflight = .{ .raw = 0 };
+    c.paused = false;
+    c.last_active_ns = nowNs();
+    c.accepted_ns = c.last_active_ns;
+    for (c.scratch) |*sc| sc.resp = .{};
+}
+
+const simulation = @import("../sysinfo.zig").simulation or @import("builtin").is_test;
+
+/// In-memory peer. Parsing, stream ownership, flow control and teardown
+/// use the same transitions as epoll. A step copies only its byte budget.
+pub const Memory = struct {
+    server: *Server,
+    slot: usize,
+
+    pub fn connection(self: Memory) *Connection {
+        return &self.server.io[0].conns[self.slot];
+    }
+
+    pub fn open(self: Memory) !void {
+        if (!simulation) @compileError("in-memory connections require a simulation build");
+        const c = self.connection();
+        if (c.state != .free or c.fd != -1) return error.SlotBusy;
+        initializeConnection(self.server, c);
+    }
+
+    pub fn close(self: Memory) void {
+        const c = self.connection();
+        closeConn(c.owner, c, self.slot);
+    }
+
+    pub fn receive(self: Memory, input: []const u8) !void {
+        const c = self.connection();
+        if (c.state != .open or c.paused or input.len > c.in.len - c.in_len) return error.CannotReceive;
+        @memcpy(c.in[c.in_len..][0..input.len], input);
+        c.in_len += input.len;
+        c.last_active_ns = nowNs();
+        c.owner.stats.bytes_in += input.len;
+        parseInput(self.server, c.owner, c, self.slot);
+    }
+
+    pub fn flush(self: Memory, output: []u8) usize {
+        const c = self.connection();
+        const n = @min(output.len, c.out.len - c.out_sent);
+        @memcpy(output[0..n], c.out.written()[c.out_sent..][0..n]);
+        c.out_sent += n;
+        c.owner.stats.bytes_out += n;
+        if (c.out_sent == c.out.len) {
+            resumeOutput(c);
+            if (c.paused and c.out.available() >= h2.OutBuf.control_reserve) {
+                c.paused = false;
+                parseInput(self.server, c.owner, c, self.slot);
+            }
+        }
+        return n;
+    }
+};
 
 fn closeConn(t: *IoThread, c: *Connection, ci: usize) void {
     _ = ci;
@@ -902,7 +956,7 @@ fn closeConn(t: *IoThread, c: *Connection, ci: usize) void {
     // with work in flight kept its slot and its file descriptor forever, a
     // leak of both, and with `connections_per_io` slots the server eventually
     // stopped accepting.
-    sys.epollDel(t.epfd, c.fd);
+    if (!simulation or c.fd >= 0) sys.epollDel(t.epfd, c.fd);
     if (c.inflight.load(.acquire) != 0) {
         c.state = .closing;
         return;
@@ -1127,6 +1181,7 @@ pub fn applyCompletion(cm: Completion) void {
 /// difference would only matter if the response bodies were not already being
 /// built in place.
 fn flushOut(t: *IoThread, c: *Connection, ci: usize) void {
+    if (simulation and c.fd == -1) return;
     while (true) {
         while (c.out_sent < c.out.len) {
             const wrote = sys.write(c.fd, c.out.written()[c.out_sent..]) catch {
@@ -1142,16 +1197,20 @@ fn flushOut(t: *IoThread, c: *Connection, ci: usize) void {
             c.out_sent += wrote;
             t.stats.bytes_out += wrote;
         }
-        c.out.reset();
-        c.out_sent = 0;
-        // The buffer is empty again: parked responses can make progress.
-        // Their frames go out now rather than on the next flush, which for a
-        // paused reader with nothing else pending is one epoll timeout away.
-        resumePending(c);
+        resumeOutput(c);
         if (c.out.len == 0) break;
     }
     // As above: `c.fd` is registered while `c` is live.
     sys.epollMod(t.epfd, c.fd, wantEvents(c, false), @intCast(ci)) catch |e| std.log.debug("epoll_ctl(MOD): {t}", .{e});
+}
+
+fn resumeOutput(c: *Connection) void {
+    c.out.reset();
+    c.out_sent = 0;
+    // The buffer is empty again: parked responses can make progress.
+    // Their frames go out now rather than on the next flush, which for a
+    // paused reader with nothing else pending is one epoll timeout away.
+    resumePending(c);
 }
 
 /// epoll interest for a connection. Reading is suspended while the reader is
@@ -1824,4 +1883,31 @@ test "advertised max_frame_size must fit the read buffer, or a legal frame stall
     // The default protocol maximum does *not* fit the default read buffer,
     // which is exactly the mismatch that made this necessary.
     try testing.expect(h2.Settings.default_max_frame > usable);
+}
+
+test "simulation in-memory peer splits a preface and flushes one byte at a time" {
+    var context: u8 = 0;
+    const srv = try Server.init(testing.allocator, .{
+        .addr = Address.init(Address.loopback, 0),
+        .connections_per_io = 1,
+        .streams_per_conn = 1,
+        .request_buffer = 2048,
+        .response_buffer = 2048,
+    }, emptyOkDispatch, &context);
+    defer srv.deinit();
+    const peer: Memory = .{ .server = srv, .slot = 0 };
+    try peer.open();
+    try testing.expectError(error.SlotBusy, peer.open());
+    try peer.receive(h2.client_preface[0..5]);
+    try testing.expect(!peer.connection().h2c.preface_seen);
+    try peer.receive(h2.client_preface[5..]);
+    const expected = peer.connection().out.len;
+    try testing.expect(expected > 1);
+    var byte: [1]u8 = undefined;
+    for (0..expected) |_| try testing.expectEqual(1, peer.flush(&byte));
+    try testing.expectEqual(0, peer.flush(&byte));
+    peer.close();
+    try peer.open();
+    try testing.expect(!peer.connection().h2c.preface_seen);
+    peer.close();
 }
