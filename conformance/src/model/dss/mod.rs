@@ -41,6 +41,9 @@ impl History {
         let rounds = [
             vec![Call::new(Create)],
             vec![Call::new(Upsert(initial))],
+            // The first query starts the graph. One append then stays
+            // below the rebuild threshold and must be drained into it.
+            vec![Call::new(Query)],
             vec![Call::new(Upsert(vec![(17, 17)])), Call::new(Query)],
             vec![Call::new(Scroll), Call::new(Query)],
             vec![

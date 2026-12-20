@@ -90,7 +90,11 @@ impl Call {
                 );
                 let create = q::CreateCollectionBuilder::new(NAME)
                     .vectors_config(vectors)
-                    .hnsw_config(q::HnswConfigDiffBuilder::default().m(0))
+                    .hnsw_config(
+                        q::HnswConfigDiffBuilder::default()
+                            .m(16)
+                            .full_scan_threshold(0),
+                    )
                     .build();
                 ("create", create.encode_to_vec())
             }
@@ -129,7 +133,7 @@ impl Call {
                     .using("main")
                     .query(vec![1.0_f32, 0., 0.])
                     .limit(search().limit.into())
-                    .params(q::SearchParamsBuilder::default().exact(true))
+                    .params(q::SearchParamsBuilder::default().hnsw_ef(64))
                     .build()
                     .encode_to_vec(),
             ),

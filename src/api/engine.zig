@@ -248,6 +248,9 @@ pub const Engine = struct {
             coll.lifecycle.build_thread = null;
         }
         coll.build_prefetch = self.build_prefetch;
+        // In the simulator the .building state is the queued job. Its
+        // scheduler runs buildIndex on this thread in a later transition.
+        if (@import("../sysinfo.zig").simulation) return;
         const t = std.Thread.spawn(.{}, Task.run, .{ coll, self.build_mode, self.build_threads, self.build_cpus }) catch |cause| {
             coll.buildFailed(cause);
             return;
@@ -288,6 +291,8 @@ pub const Engine = struct {
             prev.join();
             coll.lifecycle.drain_thread = null;
         }
+        // drain_running likewise remains set until the scheduled drain.
+        if (@import("../sysinfo.zig").simulation) return;
         coll.lifecycle.drain_thread = std.Thread.spawn(.{}, Task.run, .{ coll, self.build_threads, self.build_cpus }) catch {
             coll.lifecycle.drain_running.store(false, .release);
             return;

@@ -13,6 +13,10 @@ const std = @import("std");
 /// thread of its own. What a failed spawn left without a thread runs here,
 /// after task 0. Returns once every task is done.
 pub fn runTasks(comptime T: type, alloc: std.mem.Allocator, tasks: []T, comptime run: fn (*T) void) error{OutOfMemory}!void {
+    if (@import("sysinfo.zig").simulation) {
+        for (tasks) |*task| run(task);
+        return;
+    }
     if (tasks.len == 1) {
         run(&tasks[0]);
         return;
@@ -32,6 +36,10 @@ pub fn runTasks(comptime T: type, alloc: std.mem.Allocator, tasks: []T, comptime
 /// Start up to `n` threads running `func` with `args`, stopping at the first
 /// that fails to spawn, and join them. Returns how many ran.
 pub fn spawnWorkers(alloc: std.mem.Allocator, n: usize, comptime func: anytype, args: anytype) error{OutOfMemory}!usize {
+    if (@import("sysinfo.zig").simulation) {
+        for (0..n) |_| @call(.auto, func, args);
+        return n;
+    }
     const handles = try alloc.alloc(std.Thread, n);
     defer alloc.free(handles);
     var spawned: usize = 0;

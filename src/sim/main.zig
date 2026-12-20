@@ -15,6 +15,8 @@ const Action = union(enum) {
     flush: u8,
     cancel: u8,
     credit: u8,
+    build: void,
+    drain_tail: void,
 };
 const Scheduler = schedule.Scheduler(Action);
 const Round = struct {
@@ -40,6 +42,7 @@ fn emit(alloc: std.mem.Allocator, result: anytype) !void {
 
 const Machine = struct {
     workers: schedule.Workers,
+    engine: *api.Engine,
     scheduler: Scheduler,
     peers: []wire.Peer,
     order: [2]u8 = undefined,
@@ -65,6 +68,10 @@ const Machine = struct {
 
     fn ready(self: *Machine) bool {
         self.workers.enabled(self);
+        if (self.engine.find("dss")) |coll| {
+            if (coll.index_state.load(.acquire) == .building) self.scheduler.add(.{ .build = {} });
+            if (coll.lifecycle.drain_running.load(.acquire)) self.scheduler.add(.{ .drain_tail = {} });
+        }
         var pending = self.executed != self.peers.len;
         for (self.peers, 0..) |peer, i| {
             const id: u8 = @intCast(i);
@@ -95,16 +102,25 @@ const Machine = struct {
                 }
                 try self.workers.step(event);
             },
+            .build => try straw.core.collection.buildIndex(self.engine.find("dss").?, .serial, 1),
+            .drain_tail => straw.core.collection.drainTail(self.engine.find("dss").?, 1),
             .receive => |i| try self.peers[i].receive(),
             .flush => |i| try self.peers[i].flush(),
             .cancel => |i| try self.peers[i].control(true),
             .credit => |i| try self.peers[i].control(false),
         }
         try self.workers.verify();
+        if (self.engine.find("dss")) |coll| {
+            const count = coll.graph_count.load(.acquire);
+            if (count > coll.id_space.count()) return error.GraphBeyondRows;
+            if (straw.core.collection.publishedGraph(coll)) |graph| {
+                if (graph.count != count) return error.GraphCountMismatch;
+            } else if (count != 0) return error.MissingGraph;
+        }
     }
 };
 
-fn runRound(alloc: std.mem.Allocator, srv: *net.Server, round: Round, seed: u64) !void {
+fn runRound(alloc: std.mem.Allocator, srv: *net.Server, engine: *api.Engine, round: Round, seed: u64) !void {
     if (round.calls.len == 0 or round.calls.len > 2) return error.InvalidRound;
     const peers = try alloc.alloc(wire.Peer, round.calls.len);
     for (peers, round.calls, 0..) |*peer, call, i| {
@@ -112,6 +128,7 @@ fn runRound(alloc: std.mem.Allocator, srv: *net.Server, round: Round, seed: u64)
     }
     var machine: Machine = .{
         .workers = .{ .server = srv },
+        .engine = engine,
         .peers = peers,
         .scheduler = Scheduler.init(seed, round.replay),
     };
@@ -170,6 +187,6 @@ pub fn main(init: std.process.Init) !void {
     for (plan.rounds, 0..) |round, i| {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        try runRound(arena.allocator(), srv, round, plan.seed +% (i *% 0x9e3779b97f4a7c15));
+        try runRound(arena.allocator(), srv, &engine, round, plan.seed +% (i *% 0x9e3779b97f4a7c15));
     }
 }
