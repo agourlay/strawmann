@@ -21,6 +21,58 @@ pub const Workers = struct {
     server: *server.Server,
     slots: [2]Worker = @splat(.idle),
 
+    /// Single-threaded snapshots are safe between events. Each in-flight
+    /// stream has exactly one owner across both queues and the worker slots.
+    pub fn verify(self: *Workers) !void {
+        const io = &self.server.io[0];
+        var total: usize = 0;
+        var held = self.server.submit.count + io.completions.count;
+        for (self.slots) |slot| {
+            if (slot != .idle) held += 1;
+        }
+        for (io.conns) |*c| {
+            const inflight = c.inflight.load(.acquire);
+            if (c.state == .free) {
+                if (inflight != 0) return error.FreeWithOwners;
+                continue;
+            }
+            if (c.state == .closing and inflight == 0) return error.StrandedClose;
+            if (c.out_sent > c.out.len or c.out.len > c.out.buf.len) return error.InvalidFlush;
+            var owners: usize = 0;
+            for (c.scratch, 0..) |*scratch, i| {
+                const stream = &c.h2c.streams[i];
+                const parked = scratch.resp.stage != .none;
+                if (parked and (stream.state == .idle or stream.state == .orphaned)) return error.InvalidPending;
+                var count: usize = 0;
+                inline for (.{ &self.server.submit, &io.completions }) |queue| {
+                    for (0..queue.count) |offset| {
+                        const item = queue.items[(queue.head + offset) % queue.items.len];
+                        count += try owns(item, c, i, stream.id);
+                    }
+                }
+                for (&self.slots) |*slot| {
+                    switch (slot.*) {
+                        .idle => {},
+                        .running => |req| count += try owns(req, c, i, stream.id),
+                        .finished => |cm| count += try owns(cm, c, i, stream.id),
+                    }
+                }
+                if (count > 1) return error.DuplicateOwner;
+                if (c.state == .open and (count == 1) != (stream.state.ownedByWorker() and !parked)) return error.StreamOwnership;
+                owners += count;
+            }
+            if (owners != inflight) return error.InflightMismatch;
+            total += owners;
+        }
+        if (total != held) return error.DanglingWork;
+    }
+
+    fn owns(item: anytype, c: *server.Connection, i: usize, id: u31) !usize {
+        if (item.conn != c or item.stream_idx != i) return 0;
+        if (item.stream_id != id) return error.ReusedSlot;
+        return 1;
+    }
+
     pub fn enabled(self: *Workers, events: anytype) void {
         for (&self.slots, 0..) |*slot, i| {
             const id: u8 = @intCast(i);
@@ -118,4 +170,44 @@ test "simulation scheduler rejects impossible replay, trailing events and deadlo
     try std.testing.expectEqual(2, (try scheduler.finish()).len);
     scheduler.add(.{ .drain = {} });
     try std.testing.expectError(error.IncompleteSchedule, scheduler.next());
+}
+
+test "simulation catches duplicate owners and holds a closing slot through completion" {
+    const Handler = struct {
+        fn run(_: *anyopaque, _: usize, req: *const server.Request, _: *server.ResponseBuf) server.Completion {
+            return .{ .conn = req.conn, .stream_id = req.stream_id, .stream_idx = req.stream_idx, .result = .{ .success = .{} } };
+        }
+    };
+    var context: u8 = 0;
+    const srv = try server.Server.init(std.testing.allocator, .{
+        .addr = server.Address.init(server.Address.loopback, 0),
+        .connections_per_io = 1,
+        .streams_per_conn = 1,
+    }, Handler.run, &context);
+    defer srv.deinit();
+    const peer: server.Memory = .{ .server = srv, .slot = 0 };
+    try peer.open();
+    const c = peer.connection();
+    const idx = try c.h2c.openStream(1);
+    c.h2c.streams[idx].state = .dispatched;
+    c.inflight.store(1, .release);
+    const req: server.Request = .{ .conn = c, .stream_idx = idx, .stream_id = 1, .path = "", .body = "" };
+    try std.testing.expect(srv.submit.push(req));
+    var workers: Workers = .{ .server = srv };
+    try workers.verify();
+    try workers.step(.{ .dequeue = 0 });
+    workers.slots[1] = .{ .running = req };
+    try std.testing.expectError(error.DuplicateOwner, workers.verify());
+    workers.slots[1] = .idle;
+    peer.close();
+    try std.testing.expectError(error.SlotBusy, peer.open());
+    try workers.verify();
+    try workers.step(.{ .execute = 0 });
+    try workers.verify();
+    try workers.step(.{ .publish = 0 });
+    try workers.verify();
+    try workers.step(.{ .drain = {} });
+    try workers.verify();
+    try peer.open();
+    peer.close();
 }
