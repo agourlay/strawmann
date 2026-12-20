@@ -1,0 +1,14 @@
+{
+  "version": 1, "capacity": 256, "seed": 6, "metric": "dot", "layout":"hybrid",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":0,"payload":{"tag":"red"},"vectors":{"main":[2,1,0],"sparse":{"indices":[1,101],"values":[1,-1]}}},
+      {"id":1,"payload":{},"vectors":{"sparse":{"indices":[3,103],"values":[2,1]}}}
+    ]},
+    {"op":"search","space":"sparse","query":{"indices":[1,101],"values":[1,1]},"limit":2},
+    {"op":"search","space":"sparse","filter":{"tag":"red"},"query":{"indices":[1,101],"values":[1,1]},"limit":2},
+    {"op":"vector","id":1,"space":"sparse","value":{"indices":[1,102],"values":[3,-2]}},
+    {"op":"search","space":"sparse","query":{"indices":[1,101],"values":[1,1]},"limit":2},
+    {"op":"get","id":0,"missing":4,"space":"sparse"}
+  ]
+}

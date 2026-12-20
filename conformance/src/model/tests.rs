@@ -1,0 +1,414 @@
+use super::state::{Change, Mode, Op, Payload, Predicate, Row, Space, State, Target};
+use super::{Trace, generate, reduce};
+use std::path::Path;
+
+fn corpus(name: &str) -> Trace {
+    Trace::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("model-corpus")
+            .join(name),
+    )
+    .unwrap()
+}
+
+#[test]
+fn generation_is_repeatable_and_round_trips_without_rng_state() {
+    for seed in 0..14 {
+        let trace = generate::trace(seed, 200);
+        assert!(trace.valid());
+        assert!(matches!(&trace.ops[64], Op::Rebuild { .. }));
+        assert!(super::coverage::summarize(&trace).rebuild_probes > 0);
+        let json = serde_json::to_string(&trace).unwrap();
+        assert_eq!(
+            json,
+            serde_json::to_string(&generate::trace(seed, 200)).unwrap()
+        );
+        assert_eq!(trace, serde_json::from_str(&json).unwrap());
+    }
+}
+
+#[test]
+fn malformed_or_impossible_traces_are_refused() {
+    let mut trace = corpus("vector-reuse.json");
+    trace.ops.remove(0);
+    assert!(!trace.valid());
+    trace.ops = vec![Op::Select {
+        filter: Predicate::MissingTag,
+        page: 0,
+    }];
+    assert!(!trace.valid());
+    trace.ops.clear();
+    assert!(!trace.valid());
+    assert!(serde_json::from_str::<Op>(r#"{"op":"index","enabled":false,"extra":true}"#).is_err());
+}
+
+#[test]
+fn conditions_read_the_old_row_and_do_not_gate_inserts() {
+    let mut model = State::default();
+    let row = |id, rank| Row {
+        id,
+        payload: Payload {
+            rank: Some(rank),
+            offers: None,
+            tag: None,
+        },
+        vectors: Default::default(),
+    };
+    model.apply(&Op::Write {
+        mode: Mode::Upsert,
+        rows: vec![row(0, 0), row(1, 1)],
+    });
+    model.apply(&Op::Write {
+        mode: Mode::If(Predicate::AtLeast(1)),
+        rows: vec![row(0, 8), row(1, 9), row(2, 0)],
+    });
+    assert_eq!(model.rows[&0], row(0, 0));
+    assert_eq!(model.rows[&1], row(1, 9));
+    assert_eq!(model.rows[&2], row(2, 0));
+    model.apply(&Op::Modify {
+        target: Target::Filter(Predicate::AtLeast(1)),
+        change: Change::Delete,
+    });
+    assert_eq!(model.rows.keys().copied().collect::<Vec<_>>(), [0, 2]);
+}
+
+#[test]
+fn reuse_does_not_restore_stale_vectors() {
+    let trace = corpus("vector-reuse.json");
+    let mut model = State::default();
+    for op in &trace.ops {
+        model.apply(op);
+        if matches!(op, Op::Select { .. }) {
+            assert_eq!(model.rows[&1].vectors.len(), 1);
+            assert_eq!(
+                model.rows[&1].vectors[&Space::Main],
+                super::state::Vector::Dense([2, 1, 0])
+            );
+            assert_eq!(model.rows[&1].payload.rank, Some(2));
+        }
+    }
+    assert_eq!(
+        model.rows[&1].vectors[&Space::Aux],
+        super::state::Vector::Dense([-1, 0, 1])
+    );
+}
+
+#[tokio::test]
+async fn reduction_preserves_trigger_and_dependencies() {
+    let trace = corpus("vector-reuse.json");
+    let reduced = reduce::shrink(&trace, 64, async |trial: &Trace| {
+        assert!(trial.valid());
+        assert_eq!(trial.ops.last(), trace.ops.last());
+        Ok(trial.ops.iter().any(|op| matches!(op, Op::Vector { .. })))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        reduced.ops.as_slice(),
+        [
+            Op::Aux { enabled: true },
+            Op::Batch { .. },
+            Op::Vector { .. },
+            Op::Search(_)
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn reduction_respects_budget_and_refuses_a_flaky_failure() {
+    let trace = corpus("rejected-write.json");
+    let mut runs = 0;
+    let result = reduce::shrink(&trace, 3, async |_: &Trace| {
+        runs += 1;
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert_eq!(runs, 3);
+    assert_eq!(result.ops.len(), 1);
+    let flaky = reduce::shrink(&trace, 12, async |_: &Trace| Ok(false))
+        .await
+        .unwrap();
+    assert_eq!(flaky, trace);
+}
+
+#[test]
+fn fixed_histories_reach_the_intended_branches() {
+    let stats = |name| super::coverage::summarize(&corpus(name));
+    assert_eq!(stats("stale-index.json").resurrected, 1);
+    assert_eq!(stats("conditional-mixed.json").skipped_rows, 3);
+    assert_eq!(stats("rejected-batch.json").rejection_checks, 1);
+    assert!(!corpus("rejected-batch.json").portable());
+    assert_eq!(stats("nested-offers.json").filter_hits, 2);
+    assert_eq!(stats("cursor-tie.json").filter_hits, 4);
+    for name in [
+        "rejected-batch.json",
+        "conditional-mixed.json",
+        "stale-index.json",
+        "cursor-tie.json",
+        "sparse-overlap.json",
+        "nested-offers.json",
+        "maxsim.json",
+        "query-window.json",
+        "facet-transitions.json",
+        "mixed-query-batch.json",
+        "vectorless-transition.json",
+        "local/facet-clear-rebuild.json",
+        "local/facet-last-value.json",
+        "local/sparse-page.json",
+        "local/sparse-replacement.json",
+        "local/sparse-filtered-replacement.json",
+    ] {
+        let t = corpus(name);
+        assert!(t.ops.len() <= 12);
+        let mut state = t.initial();
+        for op in &t.ops {
+            state.apply(op);
+            assert!(state.rows.len() <= 4);
+        }
+    }
+}
+
+#[test]
+fn vector_shapes_and_search_scores() {
+    use super::state::{Layout, Metric, Vector};
+    let mut trace = corpus("sparse-overlap.json");
+    trace.layout = Layout::Dense;
+    assert!(!trace.valid());
+    trace.layout = Layout::Hybrid;
+    let Op::Search(search) = &mut trace.ops[1] else {
+        panic!()
+    };
+    search.query = super::state::Input::Vector(Vector::Sparse {
+        indices: [3, 3],
+        values: [1, 1],
+    });
+    assert!(!trace.valid());
+    let sparse = |indices, values| Vector::Sparse { indices, values };
+    let q = sparse([1, 100], [2, 1]);
+    assert_eq!(q.score(sparse([1, 100], [1, -2]), Metric::Dot), Some(0.));
+    assert_eq!(q.score(sparse([2, 101], [1, -2]), Metric::Dot), None);
+    let query = Vector::Multi([[1, 0, 0], [0, 1, 0]]);
+    let stored = Vector::Multi([[2, 3, 0], [-1, -1, 0]]);
+    assert_eq!(query.score(stored, Metric::Dot), Some(5.));
+    assert_eq!(stored.score(query, Metric::Dot), Some(2.));
+    let dense = Vector::Dense([3, 4, 0]);
+    assert_eq!(
+        dense.score(Vector::Dense([0, 0, 0]), Metric::Cosine),
+        Some(0.)
+    );
+    assert_eq!(
+        dense.score(Vector::Dense([1, 0, 0]), Metric::Cosine),
+        Some(0.6)
+    );
+}
+
+#[test]
+fn reduction_distinguishes_target_operation_phase_and_invariant() {
+    use super::runner::{Failure, Phase, Violation};
+    let op = Op::Index { enabled: true };
+    let classify = |op: &Op, stage: Phase, field: &'static str, target: &'static str, slot: u8| {
+        let e = anyhow::anyhow!("slot {slot}")
+            .context(Violation(field))
+            .context(stage);
+        Failure::new(target, 0, op, &e).class
+    };
+    let original = classify(&op, Phase::PostWrite, "rank", "local", 0);
+    assert_eq!(
+        original,
+        classify(&op, Phase::PostWrite, "rank", "local", 3)
+    );
+    assert_ne!(original, classify(&op, Phase::PostWrite, "tag", "local", 0));
+    assert_ne!(original, classify(&op, Phase::Mutation, "rank", "local", 0));
+    assert_ne!(
+        original,
+        classify(&op, Phase::PostWrite, "rank", "reference", 0)
+    );
+    assert_ne!(
+        original,
+        classify(
+            &Op::Aux { enabled: true },
+            Phase::PostWrite,
+            "rank",
+            "local",
+            0
+        )
+    );
+}
+
+#[tokio::test]
+async fn reduced_failure_must_repeat_before_promotion() {
+    let trace = corpus("rejected-write.json");
+    let mut attempts = 0;
+    let result = reduce::shrink(&trace, 3, async |_: &Trace| {
+        attempts += 1;
+        Ok(attempts < 3)
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 3);
+    assert_eq!(result, trace);
+}
+
+#[test]
+fn default_campaign_exercises_each_profile_and_observation() {
+    use super::state::{Layout, Metric};
+    let mut profiles = Vec::new();
+    let mut stats = Vec::new();
+    for seed in 0..u64::from(super::DEFAULT_SEEDS) {
+        let t = generate::trace(seed, super::DEFAULT_STEPS);
+        assert!(t.valid());
+        assert_eq!(t.ops.len(), super::DEFAULT_STEPS as usize);
+        profiles.push((t.layout, t.metric));
+        stats.push(super::coverage::summarize(&t));
+    }
+    assert_eq!(
+        profiles,
+        [
+            (Layout::Dense, Metric::Dot),
+            (Layout::Dense, Metric::Manhattan),
+            (Layout::Dense, Metric::Euclid),
+            (Layout::Dense, Metric::Cosine),
+            (Layout::Hybrid, Metric::Dot),
+            (Layout::Multi, Metric::Dot),
+            (Layout::Vectorless, Metric::Dot),
+        ]
+    );
+    assert!(stats.iter().any(|c| c.split_ties > 0));
+    assert!(stats.iter().any(|c| c.peak_rows > 32));
+    assert!(stats.iter().any(|c| c.peak_rows <= 16));
+    assert!(stats.iter().all(|c| c.compound_filters > 0));
+    assert!(stats.iter().any(|c| c.nonempty_facets > 0));
+    assert!(stats.iter().any(|c| c.by_id > 0 && c.paged_hits > 0));
+    assert!(
+        stats
+            .iter()
+            .any(|c| c.threshold_queries > 0 && c.batched_queries > 0)
+    );
+    assert!(
+        stats
+            .iter()
+            .any(|c| c.skipped_rows > 0 && c.resurrected > 0 && c.rejection_checks > 0)
+    );
+}
+
+#[test]
+fn nested_conditions_distinguish_absent_fields_and_validate_all_branches() {
+    let trace = corpus("facet-transitions.json");
+    let mut state = trace.initial();
+    state.apply(&trace.ops[0]);
+    let except = Predicate::Except(vec!["red".into()]);
+    assert!(!except.matches(&state.rows[&3]));
+    assert!(Predicate::Not(Box::new(Predicate::Tag("red".into()))).matches(&state.rows[&3]));
+    let select = |minimum, space| Op::Select {
+        filter: Predicate::MinShould {
+            minimum,
+            conditions: vec![
+                Predicate::Ids(vec![0, 3]),
+                Predicate::Not(Box::new(Predicate::Has(space))),
+            ],
+        },
+        page: 1,
+    };
+    assert!(!state.valid(&select(0, Space::Main)));
+    assert!(!state.valid(&select(3, Space::Main)));
+    assert!(!state.valid(&select(1, Space::Aux)));
+    assert!(state.valid(&select(2, Space::Main)));
+    state.apply(&trace.ops[4]);
+    assert_eq!(state.rows[&0].payload.tag.as_deref(), Some("red"));
+    for key in [1, 2, 3] {
+        assert_eq!(state.rows[&key].payload.tag.as_deref(), Some("blue"));
+    }
+}
+
+#[test]
+fn reads_require_live_vector_and_index_dependencies_even_inside_batches() {
+    let mut t = corpus("mixed-query-batch.json");
+    t.ops.swap(2, 3);
+    assert!(!t.valid());
+    let mut t = corpus("query-window.json");
+    let Op::Write { rows, .. } = &mut t.ops[0] else {
+        panic!()
+    };
+    rows[1].vectors.clear();
+    t.ops.remove(1);
+    assert!(!t.valid());
+    let mut t = corpus("facet-transitions.json");
+    t.ops.remove(1);
+    assert!(!t.valid());
+    let mut t = corpus("vectorless-transition.json");
+    t.ops.swap(4, 5);
+    assert!(!t.valid());
+}
+
+#[test]
+fn score_windows_exclude_source_and_apply_strict_metric_thresholds() {
+    use super::state::Metric;
+    let trace = corpus("query-window.json");
+    let mut state = trace.initial();
+    state.apply(&trace.ops[0]);
+    let Op::Search(search) = &trace.ops[1] else {
+        panic!()
+    };
+    assert_eq!(search.scores(&state, Metric::Euclid), [(2, 3.0), (3, 3.0)]);
+    let trace = corpus("local/sparse-page.json");
+    let mut state = trace.initial();
+    for op in &trace.ops[..3] {
+        state.apply(op);
+    }
+    let Op::Search(search) = &trace.ops[3] else {
+        panic!()
+    };
+    assert_eq!(search.scores(&state, Metric::Dot), [(5, -2.0), (9, 2.0)]);
+    let trace = corpus("mixed-query-batch.json");
+    let mut state = trace.initial();
+    for op in &trace.ops[..2] {
+        state.apply(op);
+    }
+    let Op::QueryBatch { searches } = &trace.ops[2] else {
+        panic!()
+    };
+    assert_eq!(searches[0].scores(&state, Metric::Dot), [(1, 6.0)]);
+    assert_eq!(searches[1].scores(&state, Metric::Dot), [(1, -2.0)]);
+}
+
+#[tokio::test]
+async fn reduction_removes_irrelevant_rows_without_changing_trigger_or_capacity() {
+    let mut trace = generate::trace(0, 1);
+    trace.ops.push(Op::Select {
+        filter: Predicate::Ids(vec![202]),
+        page: 1,
+    });
+    let mut trials = 0;
+    let reduced = reduce::shrink(&trace, 32, async |t: &Trace| {
+        trials += 1;
+        assert!(t.valid());
+        assert_eq!(trace.capacity, t.capacity);
+        assert_eq!(t.ops.last(), trace.ops.last());
+        Ok(matches!(&t.ops[0], Op::Write { rows, .. } if rows.iter().any(|r| r.id == 202)))
+    })
+    .await
+    .unwrap();
+    assert!(trials <= 32);
+    assert_eq!(reduced.write_rows(), 1);
+    assert_eq!(trace.write_rows(), 40);
+}
+
+#[test]
+fn rebuild_replay_only_accepts_bounded_valid_reads() {
+    let state = State::default();
+    let read = Op::Select {
+        filter: Predicate::MissingTag,
+        page: 1,
+    };
+    let checkpoint = |probes| Op::Rebuild { probes };
+    assert!(state.valid(&checkpoint(vec![read.clone(); 8])));
+    assert!(!state.valid(&checkpoint(vec![])));
+    assert!(!state.valid(&checkpoint(vec![read.clone(); 9])));
+    assert!(!state.valid(&checkpoint(vec![Op::Index { enabled: true }])));
+    assert!(!state.valid(&checkpoint(vec![Op::Select {
+        filter: Predicate::MissingTag,
+        page: 0
+    }])));
+    assert!(!state.valid(&checkpoint(vec![checkpoint(vec![read])])));
+}

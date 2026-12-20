@@ -1,0 +1,19 @@
+{
+  "version": 1, "capacity": 256, "seed": 10, "metric": "euclid",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":0,"payload":{"tag":"red"},"vectors":{"main":[3,4,0]}},
+      {"id":1,"payload":{"rank":5},"vectors":{"main":[0,0,0]}},
+      {"id":2,"payload":{"tag":"blue"},"vectors":{"main":[0,3,0]}},
+      {"id":3,"payload":{"tag":"绿"},"vectors":{"main":[0,-3,0]}}
+    ]},
+    {"op":"search","space":"main","query":{"id":1},"offset":1,"threshold":5,"limit":3,"with_data":true},
+    {"op":"query_batch","searches":[
+      {"space":"main","query":[0,0,0],"threshold":3,"limit":3},
+      {"space":"main","query":{"id":1},"filter":{"ids":[1,2]},"limit":1,"with_data":true},
+      {"space":"main","query":[1,1,1],"offset":5,"limit":2}
+    ]},
+    {"op":"vector","id":1,"space":"main","value":[3,4,0]},
+    {"op":"search","space":"main","query":{"id":1},"threshold":1,"limit":2,"with_data":true}
+  ]
+}

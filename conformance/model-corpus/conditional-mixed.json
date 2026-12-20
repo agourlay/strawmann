@@ -1,0 +1,24 @@
+{
+  "version": 1, "capacity": 256, "seed": 4, "metric": "dot",
+  "ops": [
+    {"op":"aux","enabled":true},
+    {"op":"write","mode":"upsert","rows":[
+      {"id":0,"payload":{"tag":"red"},"vectors":{"main":[1,2,3]}},
+      {"id":1,"payload":{"tag":"blue","rank":4},"vectors":{"main":[4,5,6],"aux":[1,0,1]}}
+    ]},
+    {"op":"write","mode":{"if":{"tag":"red"}},"rows":[
+      {"id":0,"payload":{"tag":"blue"},"vectors":{}},
+      {"id":1,"payload":{"tag":"red"},"vectors":{}},
+      {"id":2,"payload":{"tag":"blue"},"vectors":{"main":[0,1,1]}}
+    ]},
+    {"op":"write","mode":"update","rows":[
+      {"id":0,"payload":{"rank":3},"vectors":{"main":[1,1,1]}},
+      {"id":3,"payload":{"rank":9},"vectors":{}}
+    ]},
+    {"op":"write","mode":"insert","rows":[
+      {"id":1,"payload":{"rank":8},"vectors":{}},
+      {"id":3,"payload":{"rank":2},"vectors":{}}
+    ]},
+    {"op":"get","id":1,"missing":4,"space":"aux"}
+  ]
+}

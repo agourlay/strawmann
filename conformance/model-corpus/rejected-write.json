@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "capacity": 256,
+  "seed": 1,
+  "metric": "manhattan",
+  "ops": [
+    {"op":"modify","target":{"id":4},"change":"remove_tag"},
+    {"op":"write","mode":"upsert","rows":[
+      {"id":4,"payload":{"tag":"red","rank":1},"vectors":{"main":[2,0,2]}},
+      {"id":1,"payload":{"tag":"rose","rank":2},"vectors":{}}
+    ]},
+    {"op":"index","enabled":true},
+    {"op":"reject","first":{"id":4,"payload":{"tag":"blue"},"vectors":{}},"last":3},
+    {"op":"select","filter":{"prefix":"r"},"page":1},
+    {"op":"modify","target":{"filter":{"both":["red",1]}},"change":{"merge":{"rank":3}}},
+    {"op":"index","enabled":false},
+    {"op":"select","filter":{"at_least":3},"page":1}
+  ]
+}

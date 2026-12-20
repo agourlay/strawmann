@@ -1,0 +1,14 @@
+{
+  "version": 1, "capacity": 256, "seed": 8, "metric": "dot",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":1,"payload":{"rank":1},"vectors":{"main":[2,0,1]}}
+    ]},
+    {"op":"modify","target":{"id":1},"change":{"set_offers":[{"shop":"red","price":3},{"shop":"blue","price":1}]}},
+    {"op":"select","filter":{"offer":["red",1]},"page":1},
+    {"op":"modify","target":{"id":1},"change":{"set_offers":[{"shop":"red","price":1}]}},
+    {"op":"select","filter":{"offer":["red",1]},"page":1},
+    {"op":"modify","target":{"filter":{"offer":["red",1]}},"change":"clear"},
+    {"op":"select","filter":{"offer":["red",1]},"page":1}
+  ]
+}

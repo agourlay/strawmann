@@ -1,0 +1,22 @@
+{
+  "version": 1, "capacity": 256, "seed": 12, "layout": "vectorless", "metric": "dot",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":0,"payload":{"tag":"red"},"vectors":{}},
+      {"id":1,"payload":{"tag":"blue","rank":7},"vectors":{}}
+    ]},
+    {"op":"index","enabled":true},
+    {"op":"write","mode":{"update_if":{"not":{"tag":"red"}}},"rows":[
+      {"id":0,"payload":{"rank":3},"vectors":{}},
+      {"id":1,"payload":{"tag":"blue","rank":4},"vectors":{}},
+      {"id":2,"payload":{"tag":"rose"},"vectors":{}}
+    ]},
+    {"op":"facet","filter":{"at_least":4},"limit":3},
+    {"op":"aux","enabled":true},
+    {"op":"vector","id":0,"space":"aux","value":[1,2,3]},
+    {"op":"vector","id":1,"space":"aux","value":[2,1,0]},
+    {"op":"search","space":"aux","query":{"id":1},"limit":2,"with_data":true},
+    {"op":"aux","enabled":false},
+    {"op":"select","filter":{"ids":[0,1,2]},"page":1}
+  ]
+}

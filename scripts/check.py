@@ -92,6 +92,9 @@ def steps() -> list[Step]:
                             "a silent change in vectorisation is a regression",
              [sys.executable, str(Path(__file__).resolve()), "--check-asm"]),
 
+        Step("model-test", "check saved histories, directed scenarios and generated histories against a debug server",
+             [sys.executable, str(Path(__file__).resolve()), "--check-model"]),
+
         Step("rust-test", "conformance harness: oracle, differ tiers, relevance metrics",
              ["cargo", "test", "--release", "--quiet"], cwd=ROOT / "conformance"),
 
@@ -614,10 +617,22 @@ def check_ci() -> int:
     return 0
 
 
+def check_model() -> int:
+    # Separate prefix keeps the release binary used for benchmarks intact.
+    build = subprocess.run(["zig", "build", "server", "--prefix", "zig-out/model"], cwd=ROOT)
+    if build.returncode:
+        return build.returncode
+    return subprocess.run(
+        ["cargo", "run", "--locked", "--", "model",
+         "--binary", "../zig-out/model/bin/strawmann"],
+        cwd=ROOT / "conformance",
+    ).returncode
+
+
 def internal_checks() -> dict[str, object]:
     """The checks a step runs as `check.py --<name>`, by flag. Hidden from
     `--help`: a person runs them through `--only <step>`."""
-    return {"canary": canary, "check-paths": check_paths, "check-ci": check_ci,
+    return {"check-model": check_model, "canary": canary, "check-paths": check_paths, "check-ci": check_ci,
             "check-report": check_report, "check-regression": check_regression,
             "check-syntax": check_syntax, "check-harness-unit": check_harness_unit,
             "check-kernel-align": check_kernel_align, "check-asm": check_asm}

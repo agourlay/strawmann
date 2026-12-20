@@ -1,0 +1,18 @@
+{
+  "version": 1, "capacity": 256, "seed": 11, "layout": "hybrid", "metric": "dot",
+  "ops": [
+    {"op":"aux","enabled":true},
+    {"op":"write","mode":"upsert","rows":[
+      {"id":0,"payload":{"tag":"red"},"vectors":{"main":[2,1,0],"sparse":{"indices":[1,101],"values":[1,1]}}},
+      {"id":1,"payload":{"tag":"rose"},"vectors":{"main":[2,2,0],"aux":[0,-1,0],"sparse":{"indices":[1,103],"values":[-2,1]}}},
+      {"id":2,"payload":{"rank":3},"vectors":{"main":[0,1,0],"aux":[2,1,0]}}
+    ]},
+    {"op":"query_batch","searches":[
+      {"space":"main","query":{"id":0},"threshold":1,"limit":2,"with_data":true},
+      {"space":"sparse","query":{"id":0},"limit":3},
+      {"space":"aux","query":[1,1,0],"filter":{"not":{"tag":"rose"}},"limit":3,"with_data":true}
+    ]},
+    {"op":"aux","enabled":false},
+    {"op":"search","space":"main","query":{"id":1},"limit":2,"with_data":true}
+  ]
+}

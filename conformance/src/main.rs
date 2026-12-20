@@ -29,6 +29,7 @@ mod engine;
 mod fixtures;
 mod hash;
 mod metamorphic;
+mod model;
 mod oracle;
 mod relevance;
 mod report;
@@ -68,6 +69,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check generated or replayed operation sequences against a state model.
+    Model(model::Args),
+
     /// §8.2 tier 1 / M-1: compute fp64 ground truth and cache it.
     Oracle(OracleRun),
 
@@ -247,6 +251,7 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Model(a) => model::run(a),
         Command::Relevance(a) => run_relevance(a),
 
         Command::DatasetTruthCheck(a) => run_dataset_truth_check(a),

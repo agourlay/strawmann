@@ -45,13 +45,12 @@ parquet = { version = "60.0.0", default-features = false, features = ["arrow", "
 arrow-array = "60.0.0"
 arrow-schema = "60.0.0"
 
-[dev-dependencies]
-# Only to construct a `tonic::Status` in the T0 status-code test; the runtime
-# path gets its statuses from `qdrant-client`, whose own tonic this pins to.
-tonic = "0.14"
-# Only the differ's boundary-tie tests draw random cases.
+# Repeatable model campaigns and boundary-tie tests.
 rand = "0.10.0"
 rand_chacha = "0.10.0"
+
+[dev-dependencies]
+tonic = "0.14"
 
 [[bin]]
 name = "conformance"

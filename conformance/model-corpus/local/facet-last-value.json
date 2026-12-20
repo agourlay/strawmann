@@ -1,0 +1,11 @@
+{
+  "version": 1, "capacity": 256, "seed": 1, "metric": "manhattan",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":8,"payload":{"tag":"red"},"vectors":{"main":[3,3,-3]}}
+    ]},
+    {"op":"index","enabled":true},
+    {"op":"modify","target":{"id":8},"change":{"merge":{"tag":"rose"}}},
+    {"op":"facet","limit":2}
+  ]
+}

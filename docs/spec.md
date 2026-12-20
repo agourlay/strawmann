@@ -758,6 +758,28 @@ Same input + same build + same thread count → bit-identical output. That prope
 - **Protocol fuzzing:** malformed HTTP/2 frames, truncated HPACK, oversized length prefixes, wrong wire types, deeply nested messages, dimension mismatches. Target: no crash, no hang, no UB, a clean gRPC error. Run against a `Debug` build so Zig's safety checks are live.
 - **Differential fuzzing:** randomly generated collections (dim, count, metric, ID type, batch shape) and operation sequences, run against both engines, asserting the T1-T2 tiers. Shrink failing cases to a minimal reproducer and check it into the regression corpus.
 
+#### Stateful gRPC model testing
+
+`scripts/check.py --only '^model-test$'` builds an isolated debug server, replays the sorted [regression corpus](../conformance/model-corpus/) then runs twelve directed scenarios and seeds 0 through 6 for 150 operations each. Each trial starts a fresh Strawmann process on loopback. The seven profiles cover dense Dot, Manhattan, Euclid and Cosine, hybrid dense and sparse Dot, two-row MaxSim, and a vectorless collection that can acquire and drop a named vector. Even seeds start with 40 points to cross the 32-row post-write page boundary. Odd seeds start empty and reuse 16 IDs.
+
+The Rust [state model](../conformance/src/model/state.rs) predicts write eligibility and the resulting rows. A full scroll checks every mutation, including rejected writes. The [reference scans](../conformance/src/model/observations.rs) compute exact keyword facets and search scores from live rows. Checks cover compound filters, nested array conditions, counts, cursors, selective retrieval, schema, query by ID, batched queries, projected results, strict score thresholds and offsets. Ties may cross either page boundary. The generator records follow-up reads after index creation, vector updates and some filtered edits. Coverage counters include nonempty facets, compound filters that matched, returned hits after an offset, and peak row count. At step 65 the runner rebuilds a second collection from live rows and checks recorded reads against both copies. See [the scenario matrix and replay guide](model-testing.md) to isolate a check with `--scenario`.
+
+The [scheduled comparison](../.github/workflows/model-differential.yml) runs seven consecutive seeds of 250 steps. The script starts Qdrant under a temporary root and verifies its revision against [the pin](../conformance/qdrant-revision). Run either check from the repository root.
+
+```sh
+scripts/check.py --only '^model-test$'
+python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/release/qdrant --seed 0
+```
+
+Omit `--seed` to draw a fresh base seed. A seed identifies a history within a particular generator build. For replay across generator changes use the saved JSON, which records all input values, the layout and the original physical capacity. The runner writes the failing prefix, diagnostic and manifest under `conformance/target/model-failures/` before shrinking. A shared budget of at most 64 trials covers reproduction, removal of earlier reads, operation chunks and rows from multi-point writes, and final confirmation. The reducer preserves prerequisites, the last operation, target, phase, batch slot and failure type. A smaller history must fail again on a fresh trial. After recording a generated mismatch the runner continues with the remaining seeds and exits with a failure summary. CI keeps failure artifacts for seven days. Replay a downloaded trace from the repository root with
+
+```sh
+conformance/target/debug/conformance model --binary zig-out/model/bin/strawmann --replay original.json
+python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/release/qdrant --replay original.json
+```
+
+Keep fixed cases small and synthetic. Check a minimized portable history into `conformance/model-corpus/`. A malformed trailing batch operation tests Strawmann's preflight guarantee and runs locally only. The [local cases](../conformance/model-corpus/local/) preserve divergences seen at the pin. They include sparse vector replacement by ID and by filter, an incorrect sparse page after replacement, and an obsolete facet bucket with count zero. Explicit `--replay` compares these files on both engines. Newly generated divergences still fail the scheduled comparison. Never commit storage directories, snapshots or WAL files.
+
 ### 8.9 The report
 
 One artifact, one row per (workload, ISA build, encoding, engine pair):

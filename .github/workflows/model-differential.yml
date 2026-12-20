@@ -1,0 +1,77 @@
+name: Differential model testing
+
+on:
+  schedule:
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: First seed of seven consecutive histories (empty for a random seed)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve pins
+        id: pins
+        run: |
+          echo "qdrant=$(cat conformance/qdrant-revision)" >> "$GITHUB_OUTPUT"
+          channel=$(sed -n 's/^ *channel *= *"\(.*\)" *$/\1/p' conformance/rust-toolchain.toml)
+          test -n "$channel"
+          echo "rust=$channel" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: qdrant/qdrant
+          ref: ${{ steps.pins.outputs.qdrant }}
+          path: upstream
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: |
+            upstream
+            conformance
+      - uses: ./upstream/.github/actions/setup-protoc
+      - name: Build pinned reference
+        working-directory: upstream
+        run: |
+          test "$(git rev-parse HEAD)" = "$(cat ../conformance/qdrant-revision)"
+          cargo build --locked --profile ci --bin qdrant
+      - name: Build debug server and runner
+        run: |
+          zig build server --prefix zig-out/model
+          cd conformance
+          cargo build --locked
+      - name: Compare disposable histories
+        timeout-minutes: 15
+        env:
+          FIRST_SEED: ${{ inputs.seed }}
+        run: |
+          args=()
+          if [[ -n "$FIRST_SEED" ]]; then args+=(--seed "$FIRST_SEED"); fi
+          python3 scripts/model_differential.py --qdrant-binary upstream/target/ci/qdrant "${args[@]}"
+
+      - name: Preserve failing histories
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: model-failures-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            conformance/target/model-failures/*/*.json
+            conformance/target/model-failures/*/error.txt

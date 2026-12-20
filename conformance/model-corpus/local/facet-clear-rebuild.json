@@ -1,0 +1,14 @@
+{
+  "version": 1, "capacity": 256, "seed": 0, "metric": "dot",
+  "ops": [
+    {"op":"index","enabled":true},
+    {"op":"write","mode":"upsert","rows":[
+      {"id":1,"payload":{"tag":"blue"},"vectors":{"main":[0,2,4]}}
+    ]},
+    {"op":"modify","target":{"filter":{"tag":"blue"}},"change":"clear"},
+    {"op":"rebuild","probes":[
+      {"op":"select","filter":{"tag":"blue"},"page":1},
+      {"op":"facet","limit":4}
+    ]}
+  ]
+}

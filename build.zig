@@ -265,7 +265,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    b.installArtifact(exe);
+    const install_server_native = b.addInstallArtifact(exe, .{});
+    b.getInstallStep().dependOn(&install_server_native.step);
+    b.step("server", "Build and install only the strawmann server").dependOn(&install_server_native.step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

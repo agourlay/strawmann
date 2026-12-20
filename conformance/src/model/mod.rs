@@ -1,0 +1,329 @@
+//! Stateful model testing through the public gRPC interface (§8.8).
+mod coverage;
+mod generate;
+mod observations;
+mod order;
+mod rebuild;
+mod reduce;
+mod rpc;
+mod runner;
+mod scenarios;
+mod state;
+#[cfg(test)]
+mod tests;
+mod verify;
+use anyhow::{Context, Result, ensure};
+use runner::Target;
+use serde::{Deserialize, Serialize};
+use state::{Layout, Metric, Op, State};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Trace {
+    version: u32,
+    seed: u64,
+    metric: Metric,
+    #[serde(default)]
+    layout: Layout,
+    capacity: usize,
+    ops: Vec<Op>,
+}
+
+const DEFAULT_SEEDS: u32 = 7;
+const DEFAULT_STEPS: u32 = 150;
+
+#[derive(clap::Args, Clone)]
+pub struct Args {
+    /// Path to a local Strawmann server. Runs on a private loopback port.
+    #[arg(long, default_value = "../zig-out/bin/strawmann")]
+    binary: PathBuf,
+    /// Also compare against a Qdrant gRPC URL using disposable collections.
+    #[arg(long)]
+    qdrant: Option<String>,
+    /// First seed. Subsequent seeds increment by one.
+    #[arg(long, default_value_t = 0, conflicts_with = "replay")]
+    seed: u64,
+    #[arg(long,default_value_t=DEFAULT_SEEDS,value_parser=clap::value_parser!(u32).range(1..),conflicts_with="replay")]
+    seeds: u32,
+    /// Operations per seed.
+    #[arg(long,default_value_t=DEFAULT_STEPS,value_parser=clap::value_parser!(u32).range(1..),conflicts_with="replay")]
+    steps: u32,
+    /// Run one deterministic scenario or the whole directed suite.
+    #[arg(long, conflicts_with_all = ["seed", "steps", "seeds", "replay"])]
+    scenario: Option<scenarios::Case>,
+    /// Run one saved JSON trace, bypassing generation and corpus cases.
+    #[arg(long)]
+    replay: Option<PathBuf>,
+    /// Maximum fresh trials to reduce a failing prefix. Zero disables reduction.
+    #[arg(long, default_value_t = 64,value_parser=clap::value_parser!(u32).range(0..=64))]
+    shrink_attempts: u32,
+    #[arg(long, default_value = "target/model-failures")]
+    artifacts: PathBuf,
+}
+
+impl Trace {
+    fn initial(&self) -> State {
+        State {
+            layout: self.layout,
+            ..State::default()
+        }
+    }
+    fn write_rows(&self) -> usize {
+        self.ops
+            .iter()
+            .map(|op| match op {
+                Op::Write { rows, .. } => rows.len(),
+                Op::Batch { .. } => 1,
+                Op::Reject { .. }
+                | Op::RejectBatch { .. }
+                | Op::Modify { .. }
+                | Op::Vector { .. }
+                | Op::Get { .. }
+                | Op::RankIndex { .. }
+                | Op::Order(_)
+                | Op::Index { .. }
+                | Op::Aux { .. }
+                | Op::Select { .. }
+                | Op::Search(_)
+                | Op::QueryBatch { .. }
+                | Op::Rebuild { .. }
+                | Op::Facet { .. } => 0,
+            })
+            .sum()
+    }
+    fn portable(&self) -> bool {
+        !self
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::RejectBatch { .. }))
+    }
+    fn valid(&self) -> bool {
+        let mut state = self.initial();
+        self.version == 1
+            && (self.layout == Layout::Dense || self.metric == Metric::Dot)
+            && self.capacity > 0
+            && !self.ops.is_empty()
+            && self.ops.iter().all(|op| {
+                if !state.valid(op) {
+                    return false;
+                }
+                state.apply(op);
+                true
+            })
+    }
+
+    fn load(path: &Path) -> Result<Self> {
+        let trace: Self = serde_json::from_slice(&fs::read(path)?)?;
+        ensure!(
+            trace.valid(),
+            "invalid operations or unsupported trace version in {}",
+            path.display()
+        );
+        Ok(trace)
+    }
+}
+
+/// Only a recorded model mismatch is recoverable between generated seeds.
+/// Setup, cleanup, serialization and other infrastructure errors stop the run.
+#[derive(Debug)]
+struct Mismatch(String);
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Mismatch {}
+
+fn write_manifest(dir: &Path, mut manifest: serde_json::Value) -> Result<()> {
+    for (field, key) in [
+        ("commit", "GITHUB_SHA"),
+        ("qdrant_revision", "MODEL_QDRANT_REVISION"),
+    ] {
+        manifest[field] = std::env::var(key).ok().into();
+    }
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok(())
+}
+
+async fn check(args: &Args, trace: &Trace, target: &Target<'_>) -> Result<()> {
+    let Some(failure) = target.trial(trace).await? else {
+        return Ok(());
+    };
+    let label = target.label();
+    let mut prefix = trace.clone();
+    prefix.ops.truncate(failure.at + 1);
+    eprintln!(
+        "{label} seed {} step {} {:?}: {}",
+        trace.seed,
+        prefix.ops.len(),
+        prefix.ops.last().unwrap(),
+        failure.detail
+    );
+    let dir = args.artifacts.join(format!(
+        "{}-{label}-{:016x}",
+        trace.seed,
+        rand::random::<u64>()
+    ));
+    fs::create_dir_all(&dir)?;
+    write_manifest(
+        &dir,
+        serde_json::json!({
+            "target":label, "step":prefix.ops.len(), "seed":trace.seed,"capacity":trace.capacity,
+            "layout":trace.layout,"metric":trace.metric,"version":trace.version,
+            "shrink_attempts":args.shrink_attempts,
+        }),
+    )?;
+    let mut file = dir.join("original.json");
+    fs::write(&file, serde_json::to_vec_pretty(&prefix)?)?;
+    fs::write(
+        dir.join("error.txt"),
+        format!("{label} step {}: {}\n", prefix.ops.len(), failure.detail),
+    )?;
+    eprintln!("saved failing prefix at {}", file.display());
+    // Preserve the local failure even if the second engine is unreachable.
+    let comparison = match (target, args.qdrant.as_deref()) {
+        (Target::Reference(_), _) => {
+            Some("Qdrant only. Strawmann passed the full history.".to_owned())
+        }
+        (Target::Local(_), Some(url)) if prefix.portable() => {
+            Some(match Target::Reference(url).trial(&prefix).await {
+                Ok(None) => "Strawmann only. Qdrant passed the failing prefix.".to_owned(),
+                Ok(Some(other)) => format!(
+                    "Both targets diverged. Qdrant failed at step {}: {}",
+                    other.at + 1,
+                    other.detail
+                ),
+                Err(error) => format!("Reference run failed: {error:#}"),
+            })
+        }
+        (Target::Local(_), _) => None,
+    };
+    if let Some(message) = comparison {
+        use std::io::Write;
+        eprintln!("{message}");
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("error.txt"))?,
+            "{message}"
+        )?;
+    }
+    let reduced = reduce::shrink(&prefix, args.shrink_attempts, async |candidate: &Trace| {
+        let Some(f) = target.trial(candidate).await? else {
+            return Ok(false);
+        };
+        Ok(f.at + 1 == candidate.ops.len() && f.class == failure.class)
+    })
+    .await?;
+    if reduced != prefix {
+        file = dir.join("reduced.json");
+        fs::write(&file, serde_json::to_vec_pretty(&reduced)?)?;
+        eprintln!(
+            "reduced {} operations to {} ({} to {} written rows)",
+            prefix.ops.len(),
+            reduced.ops.len(),
+            prefix.write_rows(),
+            reduced.write_rows()
+        );
+    }
+    // CI only prints the tail of a failed gate. Include the portable trace
+    // on one line so a regression survives the ephemeral workspace.
+    if std::env::var_os("CI").is_some() {
+        eprintln!("trace {}", serde_json::to_string(&reduced)?);
+    }
+    Err(Mismatch(format!(
+        "{label} mismatch. Replay with cargo run --locked -- model --binary {:?} {}--replay {:?}",
+        args.binary,
+        match target {
+            Target::Reference(_) => "--qdrant <URL> ",
+            Target::Local(_) => "",
+        },
+        file
+    ))
+    .into())
+}
+
+async fn run_trace(args: &Args, trace: &Trace) -> Result<()> {
+    check(args, trace, &Target::Local(&args.binary)).await?;
+    if trace.portable()
+        && let Some(url) = &args.qdrant
+    {
+        check(args, trace, &Target::Reference(url)).await?;
+    }
+    println!(
+        "{} seed {} {:?} {:?}: {} operations passed, {:?}",
+        if args.qdrant.is_some() && trace.portable() {
+            "strawmann + qdrant"
+        } else {
+            "strawmann"
+        },
+        trace.seed,
+        trace.layout,
+        trace.metric,
+        trace.ops.len(),
+        coverage::summarize(trace)
+    );
+    Ok(())
+}
+
+async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
+    let mut cases = fs::read_dir(root)?
+        .map(|e| e.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    cases.sort();
+    for file in cases {
+        if file.extension().is_some_and(|ext| ext == "json") {
+            println!("corpus {}", file.display());
+            run_trace(args, &Trace::load(&file)?).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+pub async fn run(args: Args) -> Result<()> {
+    if let Some(case) = args.scenario {
+        return scenarios::run(&args, case).await;
+    }
+    if let Some(file) = &args.replay {
+        return run_trace(&args, &Trace::load(file)?).await;
+    }
+    args.seed
+        .checked_add(u64::from(args.seeds - 1))
+        .context("seed range overflows u64")?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("model-corpus");
+    run_corpus(&args, &root).await?;
+    // The pinned reference has known divergences here. Explicit --replay
+    // still compares these files on both targets when given --qdrant.
+    let local = Args {
+        qdrant: None,
+        ..args.clone()
+    };
+    run_corpus(&local, &root.join("local")).await?;
+    let directed = scenarios::run(&args, scenarios::Case::All).await;
+    if let Err(e) = &directed {
+        eprintln!("Directed scenarios failed: {e:#}");
+    }
+    let mut failures = Vec::new();
+    for i in 0..args.seeds {
+        let trace = generate::trace(args.seed + u64::from(i), args.steps);
+        if let Err(error) = run_trace(&args, &trace).await {
+            if !error.is::<Mismatch>() {
+                return Err(error);
+            }
+            eprintln!("{error}");
+            failures.push(trace.seed);
+        }
+    }
+    ensure!(
+        failures.is_empty(),
+        "model mismatches at seeds {failures:?}"
+    );
+    directed
+}

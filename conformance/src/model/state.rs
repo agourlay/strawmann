@@ -1,0 +1,538 @@
+//! Pure reference semantics. Keep this independent of the client and the server.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub type Id = u8;
+pub type Dense = [i8; 3];
+
+// The dense representation keeps existing v1 JSON histories readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Vector {
+    Dense(Dense),
+    Sparse { indices: [u32; 2], values: [i8; 2] },
+    Multi([Dense; 2]),
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    #[default]
+    Dense,
+    Hybrid,
+    Multi,
+    Vectorless,
+}
+
+impl Layout {
+    fn accepts(self, space: Space, v: Vector) -> bool {
+        match (space, v) {
+            (Space::Sparse, Vector::Sparse { indices, values }) => {
+                self == Self::Hybrid && indices[0] < indices[1] && !values.contains(&0)
+            }
+            (Space::Main, Vector::Multi(_)) => self == Self::Multi,
+            (Space::Main, Vector::Dense(_)) => self != Self::Multi,
+            (Space::Aux, Vector::Dense(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Vector {
+    // A disjoint sparse row is absent. Shared dimensions can sum to zero.
+    pub fn score(self, stored: Self, metric: Metric) -> Option<f32> {
+        match (self, stored) {
+            (Self::Dense(a), Self::Dense(b)) => Some(metric.score(a, b)),
+            (
+                Self::Sparse {
+                    indices: a,
+                    values: x,
+                },
+                Self::Sparse {
+                    indices: b,
+                    values: y,
+                },
+            ) => {
+                let mut score = None;
+                for (i, v) in a.into_iter().zip(x) {
+                    if let Some(j) = b.iter().position(|k| *k == i) {
+                        *score.get_or_insert(0.0) += f32::from(v) * f32::from(y[j]);
+                    }
+                }
+                score
+            }
+            (Self::Multi(a), Self::Multi(b)) => Some(
+                a.into_iter()
+                    .map(|q| {
+                        b.into_iter()
+                            .map(|r| Metric::Dot.score(q, r))
+                            .fold(f32::NEG_INFINITY, f32::max)
+                    })
+                    .sum(),
+            ),
+            _ => unreachable!("trace validation enforces the space's shape"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Metric {
+    Dot,
+    Manhattan,
+    Euclid,
+    Cosine,
+}
+
+impl Metric {
+    pub fn normalized(self, v: Dense) -> [f32; 3] {
+        let v = v.map(f32::from);
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if self == Self::Cosine && norm != 0.0 {
+            v.map(|x| x / norm)
+        } else {
+            v
+        }
+    }
+    fn score(self, a: Dense, b: Dense) -> f32 {
+        if self == Self::Cosine {
+            let sum = |x: Dense| x.map(f64::from).iter().map(|v| v * v).sum::<f64>();
+            let norm = (sum(a) * sum(b)).sqrt();
+            if norm == 0.0 {
+                return 0.0;
+            }
+            let dot = a
+                .into_iter()
+                .zip(b)
+                .map(|(x, y)| f64::from(x) * f64::from(y))
+                .sum::<f64>();
+            return (dot / norm) as f32;
+        }
+        let terms = a.into_iter().zip(b).map(|(x, y)| {
+            let (x, y) = (f32::from(x), f32::from(y));
+            match self {
+                Self::Dot | Self::Cosine => x * y,
+                Self::Manhattan => (x - y).abs(),
+                Self::Euclid => (x - y) * (x - y),
+            }
+        });
+        let sum: f32 = terms.sum();
+        if self == Self::Euclid {
+            sum.sqrt()
+        } else {
+            sum
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Space {
+    Main,
+    Aux,
+    Sparse,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Offer {
+    pub shop: String,
+    pub price: i16,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Payload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offers: Option<Vec<Offer>>,
+    pub tag: Option<String>,
+    pub rank: Option<i16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Row {
+    pub id: Id,
+    pub vectors: BTreeMap<Space, Vector>,
+    pub payload: Payload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Predicate {
+    Tag(String),
+    Except(Vec<String>),
+    Ids(Vec<Id>),
+    Not(Box<Predicate>),
+    MinShould {
+        minimum: u8,
+        conditions: Vec<Predicate>,
+    },
+    Prefix(String),
+    AtLeast(i16),
+    Has(Space),
+    MissingTag,
+    Both(String, i16),
+    Offer(String, i16),
+}
+
+impl Predicate {
+    fn valid(&self, state: &State, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        match self {
+            Self::Has(space) => state.active(*space),
+            Self::Ids(ids) => !ids.is_empty(),
+            Self::Except(tags) => !tags.is_empty(),
+            Self::Not(condition) => condition.valid(state, depth + 1),
+            Self::MinShould {
+                minimum,
+                conditions,
+            } => {
+                (1..=conditions.len()).contains(&usize::from(*minimum))
+                    && conditions.len() <= 8
+                    && conditions.iter().all(|c| c.valid(state, depth + 1))
+            }
+            Self::Tag(_)
+            | Self::Prefix(_)
+            | Self::AtLeast(_)
+            | Self::MissingTag
+            | Self::Both(..)
+            | Self::Offer(..) => true,
+        }
+    }
+
+    pub fn matches(&self, row: &Row) -> bool {
+        let p = &row.payload;
+        match self {
+            Self::Except(tags) => p.tag.as_ref().is_some_and(|t| !tags.contains(t)),
+            Self::Ids(ids) => ids.contains(&row.id),
+            Self::Not(condition) => !condition.matches(row),
+            Self::MinShould {
+                minimum,
+                conditions,
+            } => conditions.iter().filter(|c| c.matches(row)).count() >= usize::from(*minimum),
+            Self::Tag(t) => p.tag.as_ref() == Some(t),
+            Self::Prefix(s) => p.tag.as_ref().is_some_and(|t| t.starts_with(s)),
+            Self::AtLeast(n) => p.rank.is_some_and(|r| r >= *n),
+            Self::Has(v) => row.vectors.contains_key(v),
+            Self::MissingTag => p.tag.is_none(),
+            Self::Offer(shop, price) => p
+                .offers
+                .iter()
+                .flatten()
+                .any(|o| &o.shop == shop && o.price <= *price),
+            Self::Both(t, n) => p.tag.as_ref() == Some(t) && p.rank.is_some_and(|r| r >= *n),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    Id(Id),
+    Filter(Predicate),
+}
+
+impl Target {
+    fn matches(&self, row: &Row) -> bool {
+        match self {
+            Self::Id(i) => row.id == *i,
+            Self::Filter(f) => f.matches(row),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Upsert,
+    Insert,
+    Update,
+    If(Predicate),
+    UpdateIf(Predicate),
+}
+
+impl Mode {
+    pub fn accepts(&self, old: Option<&Row>) -> bool {
+        match self {
+            Mode::Upsert => true,
+            Mode::Insert => old.is_none(),
+            Mode::Update => old.is_some(),
+            Mode::UpdateIf(f) => old.is_some_and(|r| f.matches(r)),
+            Mode::If(f) => old.is_none_or(|r| f.matches(r)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    SetOffers(Vec<Offer>),
+    Merge(Payload),
+    Replace(Payload),
+    RemoveTag,
+    Clear,
+    Delete,
+    DropVector(Space),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Input {
+    Vector(Vector),
+    ById { id: Id },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Search {
+    pub space: Space,
+    pub query: Input,
+    pub filter: Option<Predicate>,
+    pub limit: u8,
+    #[serde(default)]
+    pub offset: u8,
+    pub threshold: Option<i16>,
+    #[serde(default)]
+    pub with_data: bool,
+}
+
+impl Search {
+    fn valid(&self, state: &State) -> bool {
+        state.active(self.space)
+            && self.limit > 0
+            && self.filter.as_ref().is_none_or(|f| f.valid(state, 0))
+            && match self.query {
+                Input::Vector(v) => state.layout.accepts(self.space, v),
+                Input::ById { id } => state
+                    .rows
+                    .get(&id)
+                    .is_some_and(|r| r.vectors.contains_key(&self.space)),
+            }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Op {
+    Write {
+        mode: Mode,
+        rows: Vec<Row>,
+    },
+    Batch {
+        row: Row,
+        rank: i16,
+    },
+    Modify {
+        target: Target,
+        change: Change,
+    },
+    Vector {
+        id: Id,
+        space: Space,
+        value: Vector,
+    },
+    // The second row is sent with a truncated vector. No row may change.
+    Reject {
+        first: Row,
+        last: Id,
+    },
+    RejectBatch {
+        id: Id,
+    },
+    Get {
+        id: Id,
+        missing: Id,
+        space: Space,
+    },
+    RankIndex {
+        enabled: bool,
+    },
+    Order(super::order::Order),
+    Index {
+        enabled: bool,
+    },
+    Aux {
+        enabled: bool,
+    },
+    Select {
+        filter: Predicate,
+        page: u8,
+    },
+    Search(Search),
+    QueryBatch {
+        searches: Vec<Search>,
+    },
+    Rebuild {
+        probes: Vec<Op>,
+    },
+    Facet {
+        filter: Option<Predicate>,
+        limit: u8,
+    },
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    pub layout: Layout,
+    pub rows: BTreeMap<Id, Row>,
+    pub indexed: bool,
+    pub rank_index: bool,
+    pub aux: bool,
+}
+
+impl State {
+    pub fn active(&self, s: Space) -> bool {
+        match s {
+            Space::Main => self.layout != Layout::Vectorless,
+            Space::Aux => self.aux,
+            Space::Sparse => self.layout == Layout::Hybrid,
+        }
+    }
+
+    // Reject invalid subsequences during reduction. Removing a schema change
+    // cannot turn an ordinary vector operation into a negative test.
+    pub fn valid(&self, op: &Op) -> bool {
+        let valid_row = |r: &Row| {
+            r.vectors
+                .iter()
+                .all(|(s, v)| self.active(*s) && self.layout.accepts(*s, *v))
+        };
+        let valid_filter = |f: &Predicate| f.valid(self, 0);
+        match op {
+            Op::Write { mode, rows } => {
+                !rows.is_empty()
+                    && rows.iter().all(valid_row)
+                    && rows
+                        .iter()
+                        .enumerate()
+                        .all(|(i, r)| !rows[..i].iter().any(|a| a.id == r.id))
+                    && !matches!(mode, Mode::If(f) | Mode::UpdateIf(f) if !valid_filter(f))
+            }
+            Op::Batch { row, .. } => valid_row(row),
+            Op::RejectBatch { id } => {
+                self.active(Space::Main)
+                    && self
+                        .rows
+                        .get(id)
+                        .is_some_and(|r| r.payload != Payload::default())
+            }
+            Op::Get { id, missing, space } => {
+                self.rows.contains_key(id)
+                    && !self.rows.contains_key(missing)
+                    && self.active(*space)
+            }
+            Op::Reject { first, last } => {
+                self.active(Space::Main) && valid_row(first) && first.id != *last
+            }
+            Op::RankIndex { enabled } => *enabled != self.rank_index,
+            Op::Order(order) => order.page > 0 && order.filter.as_ref().is_none_or(valid_filter),
+            Op::Index { enabled } => *enabled != self.indexed,
+            Op::Aux { enabled } => *enabled != self.aux,
+            Op::Vector { id, space, value } => {
+                self.layout.accepts(*space, *value)
+                    && self.active(*space)
+                    && self.rows.contains_key(id)
+            }
+            Op::Modify { target, change } => {
+                !matches!(target,Target::Filter(f) if !valid_filter(f))
+                    && !matches!(change,Change::DropVector(s) if !self.active(*s))
+            }
+            Op::Select { filter, page } => *page > 0 && valid_filter(filter),
+            Op::Rebuild { probes } => {
+                (1..=8).contains(&probes.len())
+                    && probes.iter().all(|probe| {
+                        matches!(
+                            probe,
+                            Op::Order(_)
+                                | Op::Search(_)
+                                | Op::QueryBatch { .. }
+                                | Op::Get { .. }
+                                | Op::Select { .. }
+                                | Op::Facet { .. }
+                        ) && self.valid(probe)
+                    })
+            }
+            Op::Facet { filter, limit } => {
+                self.indexed && *limit > 0 && filter.as_ref().is_none_or(valid_filter)
+            }
+            Op::Search(search) => search.valid(self),
+            Op::QueryBatch { searches } => {
+                (2..=4).contains(&searches.len()) && searches.iter().all(|s| s.valid(self))
+            }
+        }
+    }
+
+    pub fn apply(&mut self, op: &Op) {
+        match op {
+            Op::Write { mode, rows } => {
+                for row in rows {
+                    let old = self.rows.get(&row.id);
+                    if mode.accepts(old) {
+                        self.rows.insert(row.id, row.clone());
+                    }
+                }
+            }
+            Op::Batch { row, rank } => {
+                let mut new = row.clone();
+                new.payload.rank = Some(*rank);
+                self.rows.insert(new.id, new);
+            }
+            Op::Modify { target, change } => self.rows.retain(|_, r| {
+                if !target.matches(r) {
+                    return true;
+                }
+                match change {
+                    Change::Delete => return false,
+                    Change::DropVector(v) => {
+                        r.vectors.remove(v);
+                    }
+                    Change::SetOffers(offers) => r.payload.offers = Some(offers.clone()),
+                    Change::Clear => r.payload = Payload::default(),
+                    Change::RemoveTag => r.payload.tag = None,
+                    Change::Replace(p) => r.payload = p.clone(),
+                    Change::Merge(p) => {
+                        if p.offers.is_some() {
+                            r.payload.offers.clone_from(&p.offers);
+                        }
+                        if let Some(t) = &p.tag {
+                            r.payload.tag = Some(t.clone());
+                        }
+                        if p.rank.is_some() {
+                            r.payload.rank = p.rank;
+                        }
+                    }
+                }
+                true
+            }),
+            Op::Vector { id, space, value } => {
+                self.rows
+                    .get_mut(id)
+                    .unwrap()
+                    .vectors
+                    .insert(*space, *value);
+            }
+            Op::RankIndex { enabled } => self.rank_index = *enabled,
+            Op::Index { enabled } => self.indexed = *enabled,
+            Op::Aux { enabled } => {
+                self.aux = *enabled;
+                if !enabled {
+                    for r in self.rows.values_mut() {
+                        r.vectors.remove(&Space::Aux);
+                    }
+                }
+            }
+            Op::Order(_)
+            | Op::Get { .. }
+            | Op::RejectBatch { .. }
+            | Op::Select { .. }
+            | Op::Rebuild { .. }
+            | Op::Facet { .. }
+            | Op::QueryBatch { .. }
+            | Op::Search(_)
+            | Op::Reject { .. } => {}
+        }
+    }
+}

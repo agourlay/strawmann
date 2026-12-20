@@ -1,0 +1,404 @@
+//! A small, hot ID pool exercises overwrites, deletes and resurrection.
+//! Bias selectors towards live rows without excluding misses.
+use super::Trace;
+use super::order::{Direction, Order};
+use super::state::{
+    Change, Id, Input, Layout, Metric, Mode, Offer, Op, Payload, Predicate, Row, Search, Space,
+    State, Target, Vector,
+};
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+struct Generator(ChaCha8Rng);
+
+impl Generator {
+    fn coin(&mut self) -> bool {
+        self.0.random()
+    }
+    fn vector(&mut self, state: &State, space: Space) -> Vector {
+        let mut dense = || std::array::from_fn(|_| self.0.random_range(-4..=4));
+        match space {
+            Space::Sparse => Vector::Sparse {
+                indices: [self.0.random_range(0..4), self.0.random_range(100..104)],
+                values: std::array::from_fn(|_| if self.coin() { 1 } else { -2 }),
+            },
+            Space::Main if state.layout == Layout::Multi => Vector::Multi([dense(), dense()]),
+            Space::Main | Space::Aux => Vector::Dense(dense()),
+        }
+    }
+    fn tag(&mut self) -> String {
+        ["red", "rose", "blue", "绿"][self.0.random_range(0..4)].into()
+    }
+    fn payload(&mut self) -> Payload {
+        let tag = self.coin().then(|| self.tag());
+        let rank = (tag.is_none() || self.coin()).then(|| self.0.random_range(-3..=4));
+        Payload {
+            tag,
+            rank,
+            offers: None,
+        }
+    }
+    fn row(&mut self, id: Id, state: &State) -> Row {
+        let mut row = Row {
+            id,
+            payload: self.payload(),
+            vectors: Default::default(),
+        };
+        if state.active(Space::Main) && self.0.random_ratio(4, 5) {
+            row.vectors
+                .insert(Space::Main, self.vector(state, Space::Main));
+        }
+        if state.aux && self.coin() {
+            row.vectors
+                .insert(Space::Aux, self.vector(state, Space::Aux));
+        }
+        if state.layout == Layout::Hybrid && self.coin() {
+            row.vectors
+                .insert(Space::Sparse, self.vector(state, Space::Sparse));
+        }
+        row
+    }
+    fn live(&mut self, state: &State) -> Id {
+        *state
+            .rows
+            .keys()
+            .nth(self.0.random_range(0..state.rows.len()))
+            .unwrap()
+    }
+    fn space(&mut self, state: &State) -> Space {
+        if state.layout == Layout::Hybrid && self.coin() {
+            Space::Sparse
+        } else if state.aux && (!state.active(Space::Main) || self.coin()) {
+            Space::Aux
+        } else {
+            Space::Main
+        }
+    }
+    fn leaf(&mut self, state: &State) -> Predicate {
+        let mut tag = self.tag();
+        if self.coin()
+            && !state.rows.is_empty()
+            && let Some(t) = &state.rows[&self.live(state)].payload.tag
+        {
+            tag = t.clone();
+        }
+        let n = self.0.random_range(-3..=4);
+        match self.0.random_range(0..9) {
+            0 if state.active(Space::Main) || state.aux => Predicate::Has(self.space(state)),
+            1 => Predicate::AtLeast(n),
+            2 => Predicate::Both(tag, n),
+            3 => Predicate::MissingTag,
+            5 => Predicate::Offer(self.tag(), n),
+            4 => Predicate::Prefix("r".into()),
+            6 => Predicate::Except(vec![tag]),
+            7 => Predicate::Ids(vec![self.live(state), 255]),
+            _ => Predicate::Tag(tag),
+        }
+    }
+
+    fn predicate(&mut self, state: &State) -> Predicate {
+        match self.0.random_range(0..5) {
+            0 => Predicate::Not(Box::new(self.leaf(state))),
+            1 => Predicate::MinShould {
+                minimum: 2,
+                conditions: vec![
+                    self.leaf(state),
+                    self.leaf(state),
+                    Predicate::Not(Box::new(self.leaf(state))),
+                ],
+            },
+            _ => self.leaf(state),
+        }
+    }
+
+    fn search(&mut self, state: &State, metric: Metric) -> Search {
+        let space = self.space(state);
+        let candidates: Vec<_> = state
+            .rows
+            .values()
+            .filter(|r| r.vectors.contains_key(&space))
+            .collect();
+        let query = if !candidates.is_empty() && self.coin() {
+            Input::ById {
+                id: candidates[self.0.random_range(0..candidates.len())].id,
+            }
+        } else {
+            Input::Vector(self.vector(state, space))
+        };
+        // Cosine equality at zero can depend on rounding in normalization.
+        let threshold = (metric != Metric::Cosine && self.0.random_ratio(1, 3)).then(|| {
+            if metric.higher_is_better() {
+                self.0.random_range(-2..=2)
+            } else {
+                self.0.random_range(1..=12)
+            }
+        });
+        Search {
+            space,
+            query,
+            threshold,
+            offset: if self.0.random_ratio(1, 3) {
+                self.0.random_range(1..=3)
+            } else {
+                0
+            },
+            filter: self.coin().then(|| self.predicate(state)),
+            limit: self.0.random_range(1..=8),
+            with_data: self.coin(),
+        }
+    }
+
+    fn order(&mut self, state: &State) -> Op {
+        Op::Order(Order {
+            direction: if self.coin() {
+                Direction::Asc
+            } else {
+                Direction::Desc
+            },
+            start: self.coin().then(|| self.0.random_range(-3..=4)),
+            filter: (!state.rows.is_empty() && self.coin()).then(|| self.predicate(state)),
+            page: self.0.random_range(2..=5),
+        })
+    }
+
+    fn next(&mut self, state: &State, metric: Metric) -> Op {
+        let live = !state.rows.is_empty();
+        let id = if live && self.coin() {
+            self.live(state)
+        } else {
+            self.0.random_range(0..16)
+        };
+        // As the model empties, raise the chance of repopulation.
+        let choice = if !live { 0 } else { self.0.random_range(0..31) };
+        // When the last vector name is absent, keep exercising payload
+        // changes, filters and schema transitions without inventing a space.
+        let choice = match choice {
+            17 if !state.active(Space::Main) => 6,
+            12 | 14 | 21..=23 | 26..=27 | 29..=30 if !state.active(Space::Main) && !state.aux => 18,
+            _ => choice,
+        };
+        match choice {
+            0..=6 => {
+                let mode = match choice {
+                    4 => Mode::Insert,
+                    5 => Mode::Update,
+                    6 if self.coin() => Mode::UpdateIf(self.predicate(state)),
+                    6 => Mode::If(self.predicate(state)),
+                    _ => Mode::Upsert,
+                };
+                let mut rows = vec![self.row(id, state)];
+                if self.coin() {
+                    rows.push(self.row((id + 1) % 16, state));
+                }
+                Op::Write { mode, rows }
+            }
+            24 => Op::Batch {
+                row: self.row(id, state),
+                rank: self.0.random_range(-4..=5),
+            },
+            7..=13 => {
+                let target = if self.coin() {
+                    Target::Id(id)
+                } else {
+                    Target::Filter(self.predicate(state))
+                };
+                let change = match choice {
+                    7 | 8 => Change::Merge(self.payload()),
+                    9 => Change::Replace(self.payload()),
+                    10 => Change::RemoveTag,
+                    11 => Change::Clear,
+                    12 => Change::DropVector(self.space(state)),
+                    _ => Change::Delete,
+                };
+                Op::Modify { target, change }
+            }
+            25 => Op::Modify {
+                target: Target::Id(self.live(state)),
+                change: Change::SetOffers(
+                    (0..2)
+                        .map(|_| Offer {
+                            shop: self.tag(),
+                            price: self.0.random_range(-3..=4),
+                        })
+                        .collect(),
+                ),
+            },
+            26..=27 => Op::Get {
+                id: self.live(state),
+                missing: 255,
+                space: self.space(state),
+            },
+            14 => {
+                let space = self.space(state);
+                Op::Vector {
+                    id: self.live(state),
+                    space,
+                    value: self.vector(state, space),
+                }
+            }
+            15 => Op::Index {
+                enabled: !state.indexed,
+            },
+            16 => Op::Aux {
+                enabled: !state.aux,
+            },
+            17 => Op::Reject {
+                first: self.row(id, state),
+                last: (id + 1) % 16,
+            },
+            18..=20 => Op::Select {
+                filter: self.predicate(state),
+                page: self.0.random_range(1..=4),
+            },
+            28 if !state.indexed => Op::Index { enabled: true },
+            28 => Op::Facet {
+                filter: self.coin().then(|| self.predicate(state)),
+                limit: self.0.random_range(1..=4),
+            },
+            29..=30 => {
+                let searches = vec![self.search(state, metric), self.search(state, metric)];
+                Op::QueryBatch { searches }
+            }
+            _ => Op::Search(self.search(state, metric)),
+        }
+    }
+}
+
+// Do not consume any random draws to construct the checkpoint. Each probe
+// is serialized so reduction keeps the original query even if a row changes.
+fn checkpoint(state: &State) -> Op {
+    let mut probes = vec![Op::Select {
+        filter: Predicate::Prefix("r".into()),
+        page: 3,
+    }];
+    if state.rank_index {
+        probes.push(Op::Order(Order {
+            direction: Direction::Desc,
+            start: None,
+            filter: None,
+            page: 5,
+        }));
+    }
+    if state.indexed {
+        probes.push(Op::Facet {
+            filter: None,
+            limit: 4,
+        });
+    }
+    for space in [Space::Main, Space::Sparse, Space::Aux] {
+        if let Some(&v) = state.rows.values().find_map(|r| r.vectors.get(&space)) {
+            probes.push(Op::Search(Search {
+                space,
+                query: Input::Vector(v),
+                filter: None,
+                limit: 40,
+                offset: 0,
+                threshold: None,
+                with_data: true,
+            }));
+        }
+    }
+    Op::Rebuild { probes }
+}
+
+pub fn trace(seed: u64, steps: u32) -> Trace {
+    let (layout, metric) = match seed % 7 {
+        0 => (Layout::Dense, Metric::Dot),
+        1 => (Layout::Dense, Metric::Manhattan),
+        2 => (Layout::Dense, Metric::Euclid),
+        3 => (Layout::Dense, Metric::Cosine),
+        4 => (Layout::Hybrid, Metric::Dot),
+        5 => (Layout::Multi, Metric::Dot),
+        _ => (Layout::Vectorless, Metric::Dot),
+    };
+    let mut g = Generator(ChaCha8Rng::seed_from_u64(seed));
+    // Independent draws keep extra observations from perturbing later mutations.
+    let mut reads = Generator(ChaCha8Rng::seed_from_u64(!seed));
+    let mut state = State {
+        layout,
+        ..State::default()
+    };
+    let mut ops = Vec::new();
+    // Alternate small histories with a wider initial population. Include
+    // cold IDs outside the hot pool and cross the post-write page boundary.
+    let mut follow_up = seed.is_multiple_of(2).then(|| Op::Write {
+        mode: Mode::Upsert,
+        rows: (0..16)
+            .chain(200..224)
+            .map(|id| g.row(id, &state))
+            .collect(),
+    });
+    for step in 0..steps {
+        let scheduled = match step % 128 {
+            8 | 96 => Some(Op::RankIndex { enabled: true }),
+            84 | 127 => Some(Op::RankIndex { enabled: false }),
+            9 | 37 | 72 | 85 | 97 | 118 => Some(reads.order(&state)),
+            64 if step == 64 => Some(checkpoint(&state)),
+            _ => None,
+        };
+        if let Some(op) = scheduled {
+            debug_assert!(state.valid(&op));
+            state.apply(&op);
+            ops.push(op);
+            continue;
+        }
+        let op = follow_up.take().unwrap_or_else(|| g.next(&state, metric));
+        debug_assert!(state.valid(&op));
+        // Observe an affected key immediately. Store the observation in the
+        // trace so a reduced replay never depends on generator state.
+        follow_up = match &op {
+            Op::Index { enabled: true } => Some(Op::Facet {
+                filter: None,
+                limit: 4,
+            }),
+            Op::Modify {
+                target: Target::Filter(filter),
+                ..
+            } if g.coin() => Some(Op::Select {
+                filter: filter.clone(),
+                page: 2,
+            }),
+            Op::Vector { id, space, value } => {
+                let old = state.rows[id].vectors.get(space).copied();
+                Some(Op::Search(Search {
+                    space: *space,
+                    query: Input::Vector(old.unwrap_or(*value)),
+                    limit: 40,
+                    offset: 0,
+                    threshold: None,
+                    filter: None,
+                    with_data: true,
+                }))
+            }
+            Op::Write { .. }
+            | Op::Order(_)
+            | Op::RankIndex { .. }
+            | Op::Batch { .. }
+            | Op::Modify { .. }
+            | Op::Reject { .. }
+            | Op::RejectBatch { .. }
+            | Op::Get { .. }
+            | Op::Index { enabled: false }
+            | Op::Aux { .. }
+            | Op::Select { .. }
+            | Op::Search(_)
+            | Op::QueryBatch { .. }
+            | Op::Rebuild { .. }
+            | Op::Facet { .. } => None,
+        };
+        state.apply(&op);
+        ops.push(op);
+    }
+    let mut trace = Trace {
+        version: 1,
+        seed,
+        metric,
+        layout,
+        capacity: 256,
+        ops,
+    };
+    // Deleted IDs can leave physical tombstones. Keep the reservation fixed
+    // even after reduction drops writes or shrinks a batch.
+    trace.capacity = trace.capacity.max(trace.write_rows());
+    trace
+}

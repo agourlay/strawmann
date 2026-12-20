@@ -1,0 +1,12 @@
+{
+  "version": 1, "capacity": 256, "seed": 7, "metric": "dot", "layout":"multi",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":0,"payload":{},"vectors":{"main":[[3,0,0],[0,2,0]]}},
+      {"id":1,"payload":{},"vectors":{"main":[[4,0,0],[0,-1,0]]}}
+    ]},
+    {"op":"search","space":"main","query":[[1,0,0],[0,1,0]],"limit":1},
+    {"op":"vector","id":0,"space":"main","value":[[-1,-1,0],[-2,-2,0]]},
+    {"op":"search","space":"main","query":[[1,0,0],[0,1,0]],"limit":2}
+  ]
+}

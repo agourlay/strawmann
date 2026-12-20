@@ -251,6 +251,26 @@ jobs:
         with:
           workspaces: conformance
 
+      - name: Install Zig for the model tests
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+
+      # gate: model-test
+      - name: Replay model corpus and seeded campaigns
+        run: scripts/check.py --only '^model-test$'
+
+      - name: Preserve failing histories
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: model-failures-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            conformance/target/model-failures/*/*.json
+            conformance/target/model-failures/*/error.txt
+
       # The fp64 oracle, the T0–T4 differ tiers, ε calibration and the relevance
       # metrics. These are the checks that decide whether a performance number
       # is allowed to exist at all (§8), so they are not optional.

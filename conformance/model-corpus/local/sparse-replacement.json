@@ -1,0 +1,11 @@
+{
+  "version": 1, "capacity": 256, "seed": 34, "metric": "dot", "layout": "hybrid",
+  "ops": [
+    {"op":"batch","row":{"id":15,"vectors":{"main":[3,2,4],"sparse":{"indices":[0,101],"values":[1,1]}},"payload":{"rank":4}},"rank":-3},
+    {"op":"modify","target":{"id":15},"change":{"drop_vector":"sparse"}},
+    {"op":"write","mode":"upsert","rows":[
+      {"id":15,"vectors":{"sparse":{"indices":[3,102],"values":[1,-2]}},"payload":{"tag":"rose"}}
+    ]},
+    {"op":"search","space":"sparse","query":{"indices":[0,102],"values":[-2,1]},"limit":6}
+  ]
+}

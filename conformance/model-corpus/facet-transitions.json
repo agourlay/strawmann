@@ -1,0 +1,24 @@
+{
+  "version": 1, "capacity": 256, "seed": 9, "metric": "dot",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":0,"payload":{"tag":"red","rank":1},"vectors":{"main":[1,2,3]}},
+      {"id":1,"payload":{"tag":"red","rank":2},"vectors":{}},
+      {"id":2,"payload":{"tag":"绿","rank":3},"vectors":{}},
+      {"id":3,"payload":{"rank":3},"vectors":{"main":[1,0,0]}}
+    ]},
+    {"op":"index","enabled":true},
+    {"op":"facet","limit":1},
+    {"op":"select","filter":{"except":["red"]},"page":1},
+    {"op":"modify","target":{"filter":{"min_should":{"minimum":2,"conditions":[
+      {"ids":[0,1,3]},{"at_least":2},{"not":{"tag":"red"}}
+    ]}}},"change":{"merge":{"tag":"blue"}}},
+    {"op":"facet","filter":{"not":{"has":"main"}},"limit":2},
+    {"op":"facet","limit":1},
+    {"op":"index","enabled":false},
+    {"op":"select","filter":{"not":{"except":["red"]}},"page":1},
+    {"op":"modify","target":{"filter":{"ids":[1,3]}},"change":"remove_tag"},
+    {"op":"index","enabled":true},
+    {"op":"facet","limit":4}
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "version": 1, "capacity": 256, "seed": 124, "metric": "dot", "layout": "hybrid",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":15,"vectors":{"sparse":{"indices":[2,100],"values":[-2,-2]}},"payload":{"rank":4}}
+    ]},
+    {"op":"modify","target":{"filter":"missing_tag"},"change":{"drop_vector":"sparse"}},
+    {"op":"write","mode":"upsert","rows":[
+      {"id":15,"vectors":{"main":[4,-1,4],"sparse":{"indices":[1,101],"values":[1,-2]}},"payload":{"tag":"rose"}}
+    ]},
+    {"op":"search","space":"sparse","query":{"indices":[2,100],"values":[1,1]},"limit":8}
+  ]
+}

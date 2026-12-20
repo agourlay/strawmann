@@ -16,9 +16,8 @@
 //!   holding a sparse vector and `df` those whose current vector holds the
 //!   dimension (`fancy_idf`, segment/src/data_types/query_context.rs at dev
 //!   4f4580b8c).
-//! - **Results** are the points whose vector shares a dimension with the
-//!   query, as Qdrant's inverted index returns them, best score first, ties by
-//!   the lower offset (`heap.Candidate`).
+//! - **Results** share a dimension with the query. An unfiltered inverted
+//!   search omits zero scores, including cancellation across dimensions.
 
 const std = @import("std");
 const heap = @import("../heap.zig");
@@ -278,6 +277,9 @@ pub const Space = struct {
                 const p: u32 = @intCast(wi * 64 + @ctz(left));
                 const score = scratch.scores[p];
                 scratch.scores[p] = 0;
+                // Qdrant's publish_scores skips zero accumulators. A small
+                // filtered scan instead keeps overlapping vectors scoring zero.
+                if (admit == null and score == 0) continue;
                 if (admit) |a| if (!a.pred(a.ctx, p)) continue;
                 out.push(.{ .id = p, .score = score });
             }
@@ -345,6 +347,23 @@ test "a first vector registers the frequency of every dimension" {
     try setForTest(&s, 0, &dims, &vals);
     try testing.expectEqual(@as(u32, 64), s.dimensions.count());
     for (dims) |d| try testing.expectEqual(@as(u32, 1), s.dimensions.get(d).?.df);
+}
+
+test "sparse search drops cancellation without dropping negative scores" {
+    var s = try Space.init(testing.allocator, "sp", .none, 3);
+    defer s.deinit();
+    try setForTest(&s, 0, &.{ 1, 101 }, &.{ 1, -1 });
+    try setForTest(&s, 1, &.{1}, &.{-2});
+    try setForTest(&s, 2, &.{2}, &.{3});
+    var sc = try Space.Scratch.init(testing.allocator, 3);
+    defer sc.deinit(testing.allocator);
+    var buf: [3]heap.Candidate = undefined;
+    var out = heap.TopK.init(&buf, 3);
+    try s.search(&.{ 1, 101 }, &.{ 1, 1 }, null, &sc, &out);
+    const got = out.finish();
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(1, got[0].id);
+    try testing.expectEqual(-2, got[0].score);
 }
 
 test "an overwrite retires the old postings, a clear drops the point" {

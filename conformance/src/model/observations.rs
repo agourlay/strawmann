@@ -1,0 +1,73 @@
+//! Independent full scans of the reference rows. No gRPC types or index state.
+use super::state::{Id, Input, Metric, Predicate, Row, Search, Space, State};
+use std::collections::BTreeMap;
+
+impl State {
+    pub fn selected<'a>(&'a self, pred: Option<&Predicate>) -> Vec<&'a Row> {
+        self.rows
+            .values()
+            .filter(|r| pred.is_none_or(|f| f.matches(r)))
+            .collect()
+    }
+
+    pub fn facets(&self, pred: Option<&Predicate>) -> BTreeMap<&str, u64> {
+        let mut counts = BTreeMap::new();
+        for row in self.selected(pred) {
+            if let Some(tag) = &row.payload.tag {
+                *counts.entry(tag.as_str()).or_default() += 1;
+            }
+        }
+        counts
+    }
+}
+
+impl Metric {
+    pub fn higher_is_better(self) -> bool {
+        match self {
+            Self::Dot | Self::Cosine => true,
+            Self::Euclid | Self::Manhattan => false,
+        }
+    }
+}
+
+impl Search {
+    // Keep every eligible ID until verification. A tie can straddle either
+    // boundary of a page and the server may choose any of the tied rows.
+    pub fn scores(&self, state: &State, metric: Metric) -> Vec<(Id, f32)> {
+        let (query, source) = match self.query {
+            Input::Vector(v) => (v, None),
+            Input::ById { id } => (state.rows[&id].vectors[&self.space], Some(id)),
+        };
+        state
+            .selected(self.filter.as_ref())
+            .into_iter()
+            .filter_map(|row| {
+                if Some(row.id) == source {
+                    return None;
+                }
+                let score = query.score(*row.vectors.get(&self.space)?, metric)?;
+                // The inverted path drops zero totals. A filtered scan on this
+                // small pool keeps cancelling products with shared dimensions.
+                if self.space == Space::Sparse
+                    && self.filter.is_none()
+                    && source.is_none()
+                    && score == 0.0
+                {
+                    return None;
+                }
+                if let Some(bound) = self.threshold {
+                    let bound = f32::from(bound);
+                    let passes = if metric.higher_is_better() {
+                        score > bound
+                    } else {
+                        score < bound
+                    };
+                    if !passes {
+                        return None;
+                    }
+                }
+                Some((row.id, score))
+            })
+            .collect()
+    }
+}
