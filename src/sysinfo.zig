@@ -96,6 +96,39 @@ fn readChunk(chunk: []const u64, iters: usize, sink: *u64) void {
     sink.* = s;
 }
 
+/// Only the simulator executable and unit tests can substitute virtual time.
+/// Server and benchmark builds compile out the thread-local lookup.
+pub const simulation = @hasDecl(@import("root"), "deterministic_simulation") and @import("root").deterministic_simulation;
+pub const VirtualTime = struct {
+    threadlocal var current: ?u64 = null;
+
+    pub fn start() void {
+        if (!simulation and !@import("builtin").is_test) @compileError("virtual time requires a simulation build");
+        std.debug.assert(current == null);
+        // Zero denotes an unstamped request and an unused rate limiter.
+        current = 1;
+    }
+
+    pub fn advance(delta_ns: u64) !void {
+        current = try std.math.add(u64, current.?, delta_ns);
+    }
+
+    pub fn stop() void {
+        std.debug.assert(current != null);
+        current = null;
+    }
+};
+
+test "simulation clock advances explicitly and rejects overflow" {
+    VirtualTime.start();
+    defer VirtualTime.stop();
+    try std.testing.expectEqual(1, monotonicNs());
+    try VirtualTime.advance(9);
+    try std.testing.expectEqual(10, monotonicNs());
+    try std.testing.expectError(error.Overflow, VirtualTime.advance(std.math.maxInt(u64)));
+    try std.testing.expectEqual(10, monotonicNs());
+}
+
 /// Monotonic nanoseconds: the one clock every timer in the tree reads
 /// (`server.zig`, `collection.zig`, `bench/micro/perfctr.zig`,
 /// `bench/graphdiff`), so a startup figure and a `zig build bench` figure are
@@ -103,6 +136,9 @@ fn readChunk(chunk: []const u64, iters: usize, sink: *u64) void {
 /// interface in Zig 0.16 and none of those callers has an `Io` to thread
 /// through.
 pub fn monotonicNs() u64 {
+    if (simulation or @import("builtin").is_test) {
+        if (VirtualTime.current) |now| return now;
+    }
     // SAFETY: clock_gettime writes it before it is read.
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
