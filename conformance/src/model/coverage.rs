@@ -1,11 +1,15 @@
 //! Count exercised semantics, without consuming any random draws or touching
 //! the server. An operation that selected no rows does not count as a hit.
 use super::Trace;
+use super::state::Delivery;
 use super::state::{Input, Op, Predicate, Search, State, Target};
 use std::collections::BTreeSet;
 
 #[derive(Default, Debug)]
 pub struct Coverage {
+    pub dropped_requests: usize,
+    pub lost_replies: usize,
+    pub retries: usize,
     pub filter_hits: usize,
     pub skipped_rows: usize,
     pub resurrected: usize,
@@ -56,7 +60,17 @@ pub fn summarize(trace: &Trace) -> Coverage {
     let mut seen = BTreeSet::new();
     let mut stats = Coverage::default();
     for op in &trace.ops {
+        if let Op::Dispatch(event) = op {
+            match event.delivery {
+                Delivery::DropRequest => stats.dropped_requests += 1,
+                Delivery::LoseReply => stats.lost_replies += 1,
+                Delivery::Retry => stats.retries += 1,
+                Delivery::Deliver => {}
+            }
+        }
+        let Some(op) = op.delivered() else { continue };
         match op {
+            Op::Dispatch(_) => unreachable!(),
             Op::Write { mode, rows } => {
                 for row in rows {
                     let old = state.rows.get(&row.id);

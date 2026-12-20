@@ -1,7 +1,6 @@
 use super::{Fixture, dense, num, q, query, ranked, records, status, write};
 use anyhow::{Context, Result, ensure};
-use qdrant_client::{Qdrant, config::QdrantConfig};
-use std::time::Duration;
+use qdrant_client::Qdrant;
 
 pub(super) async fn capacity(env: &mut Fixture<'_>) -> Result<()> {
     let name = env.dense().await?;
@@ -195,14 +194,11 @@ fn schedules_reject_lost_writes_and_stale_barrier_reads() {
 
 pub(super) async fn concurrency(env: &mut Fixture<'_>) -> Result<()> {
     let name = env.dense().await?;
-    let client = || {
-        let mut config = QdrantConfig::from_url(&env.session.url)
-            .skip_compatibility_check()
-            .timeout(Duration::from_secs(5));
-        config.set_pool_size(1);
-        Qdrant::new(config)
-    };
-    let (a, b, reader) = (client()?, client()?, env.client());
+    let (a, b, reader) = (
+        env.session.connection()?,
+        env.session.connection()?,
+        env.client(),
+    );
     for same in [false, true] {
         for schedule in [
             Schedule::LeftFirst,

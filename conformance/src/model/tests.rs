@@ -544,3 +544,135 @@ fn longer_histories_keep_rebuilding_through_index_transitions() {
         );
     }
 }
+
+#[test]
+fn schedules_round_trip_and_explore_distinct_interleavings() {
+    use super::simulation;
+    let mut orders = std::collections::BTreeSet::new();
+    let mut outcomes = std::collections::BTreeSet::new();
+    for seed in 0..64 {
+        let trace = simulation::trace(seed);
+        assert!(trace.valid());
+        let json = serde_json::to_vec(&trace).unwrap();
+        assert_eq!(json, serde_json::to_vec(&simulation::trace(seed)).unwrap());
+        let loaded: Trace = serde_json::from_slice(&json).unwrap();
+        assert_eq!(loaded, trace);
+        let mut state = loaded.initial();
+        let mut order = Vec::new();
+        for op in &loaded.ops {
+            if let Op::Dispatch(event) = op {
+                order.push(event.client);
+            }
+            state.apply(op);
+        }
+        orders.insert(order);
+        outcomes.insert(
+            state
+                .rows
+                .values()
+                .map(|r| (r.id, r.payload.rank))
+                .collect::<Vec<_>>(),
+        );
+        let counts = super::coverage::summarize(&loaded);
+        assert_eq!(
+            (counts.dropped_requests, counts.lost_replies, counts.retries),
+            (2, 2, 4)
+        );
+    }
+    assert!(orders.len() >= 16);
+    assert!(outcomes.len() >= 3);
+}
+
+#[test]
+fn retry_rechecks_filtered_delete_after_a_peer_insert() {
+    let trace = corpus("retry-delete.json");
+    let mut state = trace.initial();
+    let mut observed = vec![];
+    for op in &trace.ops {
+        state.apply(op);
+        observed.push(state.rows.get(&1).map(|row| row.vectors[&Space::Main]));
+    }
+    use super::state::Vector::Dense;
+    assert_eq!(
+        observed,
+        [
+            None,
+            None,
+            Some(Dense([2, 0, 0])),
+            None,
+            Some(Dense([1, 0, 0])),
+            None,
+            None
+        ]
+    );
+    let counts = super::coverage::summarize(&trace);
+    assert_eq!(counts.filter_hits, 2);
+    assert_eq!(counts.resurrected, 1);
+    assert_eq!(trace.write_rows(), 2);
+}
+
+#[test]
+fn reject_invalid_schedules_but_allow_incomplete_failure_prefixes() {
+    use super::state::{Client, Delivery, Dispatch};
+    let original = corpus("retry-delete.json");
+    for len in 1..=original.ops.len() {
+        let mut prefix = original.clone();
+        prefix.ops.truncate(len);
+        assert!(prefix.valid());
+    }
+    let reject = |i: usize, edit: fn(&mut Dispatch)| {
+        let mut trace = original.clone();
+        let Op::Dispatch(event) = &mut trace.ops[i] else {
+            panic!()
+        };
+        edit(event);
+        assert!(!trace.valid(), "accepted invalid event at {i}");
+    };
+    reject(2, |e| e.tick = 0);
+    reject(3, |e| e.request = 1);
+    reject(4, |e| e.client = Client::Right);
+    reject(4, |e| e.request = 2);
+    reject(4, |e| e.delivery = Delivery::Deliver);
+    reject(4, |e| {
+        *e.action = Op::Modify {
+            target: Target::Id(1),
+            change: Change::Delete,
+        }
+    });
+    reject(2, |e| *e.action = Op::Index { enabled: false });
+    reject(2, |e| *e.action = Op::Dispatch(e.clone()));
+    let mut orphan = original;
+    orphan.ops.remove(1);
+    assert!(!orphan.valid());
+}
+
+#[tokio::test]
+async fn reduction_keeps_the_timeout_that_caused_a_retry() {
+    let mut trace = corpus("retry-delete.json");
+    trace.ops.truncate(6);
+    let reduced = reduce::shrink(&trace, 64, async |trial: &Trace| {
+        assert!(trial.valid());
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert_eq!(reduced.ops, [trace.ops[3].clone(), trace.ops[5].clone()]);
+}
+
+#[test]
+fn offline_schedule_requires_a_seed_and_excludes_live_modes() {
+    use clap::Parser;
+    let parse = |args: &[&str]| {
+        crate::Cli::try_parse_from(
+            ["conformance", "model"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    assert!(parse(&["--simulate", "0", "--print-trace"]).is_ok());
+    assert!(parse(&["--print-trace"]).is_err());
+    for flag in ["--seed", "--steps", "--seeds", "--replay", "--qdrant"] {
+        assert!(parse(&["--simulate", "0", "--print-trace", flag, "1"]).is_err());
+    }
+    assert!(parse(&["--simulate", "0", "--scenario", "all"]).is_err());
+}

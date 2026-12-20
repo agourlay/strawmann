@@ -1638,6 +1638,52 @@ fn sleepMs(ms: u64) void {
     _ = linux.nanosleep(&ts, null);
 }
 
+test "virtual time across the preface, active streams and final flush" {
+    const ms = std.time.ns_per_ms;
+    const config: Config = .{
+        .addr = Address.init(Address.loopback, 0),
+        .preface_timeout_ms = 10,
+        .idle_timeout_ms = 5,
+    };
+    var scratch: [2]StreamScratch = @splat(.{});
+    var buffers = [_][]u8{ &.{}, &.{} };
+    var output: [16]u8 = @splat(0);
+    var c: Connection = .{
+        .state = .open,
+        .accepted_ns = 100 * ms,
+        .last_active_ns = 100 * ms,
+        .h2c = h2.Connection.init(&buffers),
+        .out = h2.OutBuf.init(&output),
+        .scratch = &scratch,
+    };
+
+    // Magic without SETTINGS stays on the accept deadline, even after input.
+    c.h2c.preface_seen = true;
+    c.last_active_ns = 109 * ms;
+    try testing.expect(!idleExpired(&c, 110 * ms - 1, config));
+    try testing.expect(idleExpired(&c, 110 * ms, config));
+
+    // Alternative at the same tick: SETTINGS wins the race with the timer.
+    c.h2c.settings_seen = true;
+    c.last_active_ns = 110 * ms;
+    try testing.expect(!idleExpired(&c, 110 * ms, config));
+    const first = try c.h2c.openStream(1);
+    const second = try c.h2c.openStream(3);
+    c.h2c.closeStream(first);
+    try testing.expect(!idleExpired(&c, 120 * ms, config));
+    c.h2c.closeStream(second);
+    c.last_active_ns = 120 * ms;
+
+    // The loop can sample time before a completion updates last_active_ns.
+    try testing.expect(!idleExpired(&c, 120 * ms - 1, config));
+    try testing.expect(!idleExpired(&c, 125 * ms - 1, config));
+    c.out.len = 2;
+    c.out_sent = 1;
+    try testing.expect(!idleExpired(&c, 125 * ms, config));
+    c.out_sent = 2;
+    try testing.expect(idleExpired(&c, 125 * ms, config));
+}
+
 test "a connection that never sends the preface is closed after the preface timeout" {
     const s = try startTestServerTimeouts(emptyOkDispatch, 100, 0);
     defer {

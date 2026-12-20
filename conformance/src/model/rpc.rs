@@ -452,6 +452,7 @@ impl Collection<'_> {
                 })
                 .await?
             }
+            Op::Dispatch(_) => unreachable!("dispatch handled by runner"),
             Op::Order(_)
             | Op::Rerank { .. }
             | Op::Get { .. }

@@ -421,6 +421,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             | Op::Batch { .. }
             | Op::Modify { .. }
             | Op::Reject { .. }
+            | Op::Dispatch(_)
             | Op::RejectBatch { .. }
             | Op::Get { .. }
             | Op::Index { enabled: false }

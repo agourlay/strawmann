@@ -10,6 +10,7 @@ mod rerank;
 mod rpc;
 mod runner;
 mod scenarios;
+mod simulation;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -55,6 +56,12 @@ pub struct Args {
     /// Run one deterministic scenario or the whole directed suite.
     #[arg(long, conflicts_with_all = ["seed", "steps", "seeds", "replay"])]
     scenario: Option<scenarios::Case>,
+    /// Run a two-client schedule generated from this seed.
+    #[arg(long, conflicts_with_all = ["seed", "steps", "seeds", "replay", "scenario"])]
+    simulate: Option<u64>,
+    /// Print the simulated history as JSON without starting any servers.
+    #[arg(long, requires = "simulate", conflicts_with = "qdrant")]
+    print_trace: bool,
     /// Run one saved JSON trace, bypassing generation and corpus cases.
     #[arg(long)]
     replay: Option<PathBuf>,
@@ -75,7 +82,9 @@ impl Trace {
     fn write_rows(&self) -> usize {
         self.ops
             .iter()
+            .filter_map(Op::delivered)
             .map(|op| match op {
+                Op::Dispatch(_) => unreachable!(),
                 Op::Write { rows, .. } => rows.len(),
                 Op::Batch { .. } => 1,
                 Op::Reject { .. }
@@ -104,12 +113,16 @@ impl Trace {
     }
     fn valid(&self) -> bool {
         let mut state = self.initial();
+        let mut timeline = simulation::Timeline::default();
         self.version == 1
             && (self.layout == Layout::Dense || self.metric == Metric::Dot)
             && self.capacity > 0
             && !self.ops.is_empty()
             && self.ops.iter().all(|op| {
-                if !state.valid(op) || !op.unambiguous(&state, self.metric) {
+                if !state.valid(op)
+                    || !op.unambiguous(&state, self.metric)
+                    || matches!(op, Op::Dispatch(event) if !timeline.accept(event))
+                {
                     return false;
                 }
                 state.apply(op);
@@ -296,6 +309,15 @@ async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 pub async fn run(args: Args) -> Result<()> {
+    if let Some(seed) = args.simulate {
+        let trace = simulation::trace(seed);
+        ensure!(trace.valid(), "invalid simulated history");
+        if args.print_trace {
+            println!("{}", serde_json::to_string_pretty(&trace)?);
+            return Ok(());
+        }
+        return run_trace(&args, &trace).await;
+    }
     if let Some(case) = args.scenario {
         return scenarios::run(&args, case).await;
     }
@@ -320,13 +342,20 @@ pub async fn run(args: Args) -> Result<()> {
     }
     let mut failures = Vec::new();
     for i in 0..args.seeds {
-        let trace = generate::trace(args.seed + u64::from(i), args.steps);
-        if let Err(error) = run_trace(&args, &trace).await {
-            if !error.is::<Mismatch>() {
-                return Err(error);
+        let seed = args.seed + u64::from(i);
+        for (kind, trace) in [
+            ("simulation", simulation::trace(seed)),
+            ("history", generate::trace(seed, args.steps)),
+        ] {
+            ensure!(trace.valid(), "invalid {kind} at seed {seed}");
+            println!("{kind} seed {seed}");
+            if let Err(error) = run_trace(&args, &trace).await {
+                if !error.is::<Mismatch>() {
+                    return Err(error);
+                }
+                eprintln!("{error}");
+                failures.push((kind, seed));
             }
-            eprintln!("{error}");
-            failures.push(trace.seed);
         }
     }
     ensure!(

@@ -346,9 +346,36 @@ pub enum MissingKind {
     Vector,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Client {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    Deliver,
+    DropRequest,
+    LoseReply,
+    Retry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dispatch {
+    pub tick: u32,
+    pub client: Client,
+    pub request: u32,
+    pub delivery: Delivery,
+    pub action: Box<Op>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
+    Dispatch(Dispatch),
     Write {
         mode: Mode,
         rows: Vec<Row>,
@@ -424,6 +451,14 @@ pub struct State {
 }
 
 impl Op {
+    pub fn delivered(&self) -> Option<&Self> {
+        if let Self::Dispatch(event) = self {
+            (event.delivery != Delivery::DropRequest).then_some(&event.action)
+        } else {
+            Some(self)
+        }
+    }
+
     // Removing writes during reduction can move a tie across the cutoff.
     pub fn unambiguous(&self, state: &State, metric: Metric) -> bool {
         if let Op::Rerank { prefetch, .. } = self {
@@ -455,6 +490,12 @@ impl State {
         };
         let valid_filter = |f: &Predicate| f.valid(self, 0);
         match op {
+            Op::Dispatch(event) => {
+                matches!(
+                    *event.action,
+                    Op::Write { .. } | Op::Modify { .. } | Op::Batch { .. } | Op::Vector { .. }
+                ) && self.valid(&event.action)
+            }
             Op::Write { mode, rows } => {
                 !rows.is_empty()
                     && rows.iter().all(valid_row)
@@ -545,6 +586,11 @@ impl State {
 
     pub fn apply(&mut self, op: &Op) {
         match op {
+            Op::Dispatch(_) => {
+                if let Some(action) = op.delivered() {
+                    self.apply(action);
+                }
+            }
             Op::Write { mode, rows } => {
                 for row in rows {
                     let old = self.rows.get(&row.id);

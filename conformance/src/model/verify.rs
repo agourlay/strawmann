@@ -404,8 +404,49 @@ impl Collection<'_> {
         check_row(&expected, records.pop().unwrap(), self.metric)
     }
 
+    pub(super) async fn check_mutation(&self, state: &State, op: &Op) -> Result<()> {
+        // A delete of a missing point succeeds. Payload and vector edits
+        // by ID require an existing point, even when the edit is empty.
+        let expected_error = if matches!(op, Op::Reject { .. } | Op::RejectBatch { .. }) {
+            Some(3) // INVALID_ARGUMENT
+        } else if let Op::Modify {
+            target: Target::Id(key),
+            change,
+        } = op
+            && !matches!(change, Change::Delete)
+            && !state.rows.contains_key(key)
+        {
+            Some(5) // NOT_FOUND
+        } else {
+            None
+        };
+        let result = self.mutate(op).await;
+        if let Some(code) = expected_error {
+            let actual = result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<qdrant_client::QdrantError>())
+                .and_then(crate::engine::grpc_status_code);
+            if actual != Some(code) {
+                return Err(
+                    anyhow::anyhow!("expected gRPC {code} got {actual:?}: {result:?}")
+                        .context(super::runner::StatusMismatch(code, actual))
+                        .context(Phase::Mutation),
+                );
+            }
+        } else {
+            result.context(Phase::Mutation)?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn post_write(&self, state: &State) -> Result<()> {
+        self.scroll(state, None, 32).await.context(Phase::PostWrite)
+    }
+
     pub async fn check(&self, state: &State, op: &Op) -> Result<()> {
         match op {
+            Op::Dispatch(_) => unreachable!("dispatch handled by runner"),
             Op::Order(order) => self.check_order(state, order).await,
             Op::Rerank { prefetch, rescore } => self
                 .check_rerank(state, prefetch, rescore)
@@ -454,41 +495,8 @@ impl Collection<'_> {
             | Op::RankIndex { .. }
             | Op::Index { .. }
             | Op::Aux { .. } => {
-                // A delete of a missing point succeeds. Payload and vector edits
-                // by ID require an existing point, even when the edit is empty.
-                let expected_error = if matches!(op, Op::Reject { .. } | Op::RejectBatch { .. }) {
-                    Some(3) // INVALID_ARGUMENT
-                } else if let Op::Modify {
-                    target: Target::Id(key),
-                    change,
-                } = op
-                    && !matches!(change, Change::Delete)
-                    && !state.rows.contains_key(key)
-                {
-                    Some(5) // NOT_FOUND
-                } else {
-                    None
-                };
-                let result = self.mutate(op).await;
-                if let Some(code) = expected_error {
-                    let actual = result
-                        .as_ref()
-                        .err()
-                        .and_then(|e| e.downcast_ref::<qdrant_client::QdrantError>())
-                        .and_then(crate::engine::grpc_status_code);
-                    if actual != Some(code) {
-                        return Err(anyhow::anyhow!(
-                            "expected gRPC {code} got {actual:?}: {result:?}"
-                        )
-                        .context(super::runner::StatusMismatch(code, actual))
-                        .context(Phase::Mutation));
-                    }
-                } else {
-                    result.context(Phase::Mutation)?;
-                }
-                self.scroll(state, None, 32)
-                    .await
-                    .context(Phase::PostWrite)?;
+                self.check_mutation(state, op).await?;
+                self.post_write(state).await?;
                 if matches!(op, Op::RankIndex { .. } | Op::Index { .. } | Op::Aux { .. }) {
                     self.count(state, None).await.context(Phase::Count)?;
                     self.schema(state).await.context(Phase::Schema)?;

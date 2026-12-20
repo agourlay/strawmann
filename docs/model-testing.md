@@ -1,6 +1,6 @@
 # Strawmann model testing
 
-Run the local CI check from the repository root. It builds the debug server and Rust client, replays the [regression corpus](../conformance/model-corpus/), runs the thirteen scenarios below and exercises seven seeds of 150 operations each.
+Run the local CI check from the repository root. It builds the debug server and Rust client, replays the [regression corpus](../conformance/model-corpus/), runs the thirteen scenarios below and exercises seven seeds. Each seed runs a 14-step two-client simulation and a separate 150-operation history.
 
 ```sh
 scripts/check.py --only '^model-test$'
@@ -35,6 +35,33 @@ Each [scenario](../conformance/src/model/scenarios/) has a fixed workload and ch
 | `concurrency` | Two writers lose updates, expose torn vectors or violate completion order. Run both orders and a race for shared and disjoint IDs. |
 
 The ordered concurrency cases wait for each write and take a snapshot between them. The race starts two writes and a read through separate clients. Its intermediate and final snapshots must fit a single legal serialization. Repeating the scenario reproduces the schedule and inputs. The operating system controls which racing request finishes first.
+
+## Deterministic client simulation
+
+To inspect a schedule offline, run these commands from the repository root. The first command prints a complete JSON history without starting a server. The second runs that exact history locally. The third generates the same schedule and checks both engines using the pinned Qdrant build.
+
+```sh
+conformance/target/debug/conformance model --simulate 42 --print-trace > conformance/target/schedule.json
+conformance/target/debug/conformance model --binary zig-out/model/bin/strawmann --replay conformance/target/schedule.json
+python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/release/qdrant --simulate 42
+```
+
+The [scheduler](../conformance/src/model/simulation.rs) gives each writer four requests against the same two IDs. Each writer loses one request and one reply. Independent random streams choose fault placement and timing. Virtual ticks order attempts without sleeps. Equal ticks across writers run in recorded array order. A timeout blocks only the affected writer.
+
+| Recorded delivery | What the harness does |
+| --- | --- |
+| `deliver` | Send the mutation and verify completion. |
+| `drop_request` | Skip the RPC. The collection must be unchanged. |
+| `lose_reply` | Send and verify the RPC, then discard the caller's connection. The mutation must already be visible. |
+| `retry` | Resend the same request over a new connection. Evaluate its conditions against the current rows, including intervening writes. |
+
+A separate observer scrolls the collection after every attempt. A final rebuild checks filtered reads and vector scores. The [retry regression](../conformance/model-corpus/retry-delete.json) shows how a repeated filtered delete can remove a newly inserted row. The summary counts dropped requests, lost replies and retries separately.
+
+Replay uses the recorded events directly. Replay and reduction require increasing per-client request numbers, a nondecreasing clock and an exact match between each retry and its earlier timed-out request. A failing prefix may end with a retry still pending.
+
+The harness simulates delivery at RPC boundaries. It waits for real server completion and reports unexpected errors even on a lost reply. Network packets, server clocks and worker scheduling remain outside its control. Use `--scenario concurrency` to exercise real overlap.
+
+The [server timeout test](../src/net/server.zig) passes explicit nanosecond timestamps into the connection expiry check. It tests SETTINGS arriving at the preface deadline, a second open stream, a clock sample taken before completion, and the final byte of a partial flush. Run it with `zig build test -Dtest-filter='virtual time across'`.
 
 ## Generated histories and replay
 

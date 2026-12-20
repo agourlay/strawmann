@@ -1,12 +1,17 @@
 use anyhow::{Context, Result, ensure};
 use qdrant_client::{Qdrant, QdrantError, config::QdrantConfig, qdrant::DeleteCollectionBuilder};
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::{Trace, rpc::Collection};
+use super::{
+    Op, State, Trace,
+    rpc::Collection,
+    state::{Client, Delivery, Dispatch},
+};
 
 // Each attempt owns its process. This also lets a crash participate in shrinking.
 struct Server(Child);
@@ -194,6 +199,42 @@ pub(super) struct Session {
     pub url: String,
 }
 
+impl Session {
+    pub(super) fn connection(&self) -> Result<Qdrant> {
+        let mut config = QdrantConfig::from_url(&self.url)
+            .skip_compatibility_check()
+            .timeout(Duration::from_secs(5));
+        config.set_pool_size(1);
+        Ok(Qdrant::new(config)?)
+    }
+
+    async fn dispatch(
+        &self,
+        clients: &mut BTreeMap<Client, Qdrant>,
+        observer: &Collection<'_>,
+        state: &State,
+        event: &Dispatch,
+    ) -> Result<()> {
+        if event.delivery != Delivery::DropRequest {
+            let client = match clients.entry(event.client) {
+                Entry::Vacant(slot) => slot.insert(self.connection()?),
+                Entry::Occupied(slot) => slot.into_mut(),
+            };
+            let writer = Collection {
+                client,
+                ..*observer
+            };
+            // The harness checks completion even if the simulated caller
+            // never sees the response. A timeout cannot mask a server error.
+            writer.check_mutation(state, &event.action).await?;
+        }
+        if matches!(event.delivery, Delivery::DropRequest | Delivery::LoseReply) {
+            clients.remove(&event.client);
+        }
+        observer.post_write(state).await
+    }
+}
+
 impl Target<'_> {
     pub fn label(&self) -> &'static str {
         match self {
@@ -238,6 +279,7 @@ impl Target<'_> {
             .create()
             .await
             .with_context(|| format!("{} create {name}", self.label()))?;
+        let mut clients = BTreeMap::new();
         let mut state = trace.initial();
         let mut failure = None;
         for (at, op) in trace.ops.iter().enumerate() {
@@ -251,7 +293,14 @@ impl Target<'_> {
                 break;
             }
             state.apply(op);
-            if let Err(e) = collection.check(&state, op).await {
+            let result = if let Op::Dispatch(event) = op {
+                session
+                    .dispatch(&mut clients, &collection, &state, event)
+                    .await
+            } else {
+                collection.check(&state, op).await
+            };
+            if let Err(e) = result {
                 failure = Some(Failure::new(self.label(), at, op, &e));
                 break;
             }

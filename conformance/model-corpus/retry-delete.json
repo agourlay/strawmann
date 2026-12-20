@@ -1,0 +1,17 @@
+{
+  "version":1,"capacity":16,"seed":0,"metric":"dot",
+  "ops":[
+    {"op":"index","enabled":true},
+    {"op":"dispatch","tick":1,"client":"left","request":1,"delivery":"drop_request",
+      "action":{"op":"write","mode":"insert","rows":[{"id":1,"vectors":{"main":[1,0,0]},"payload":{"tag":"red"}}]}},
+    {"op":"dispatch","tick":1,"client":"right","request":1,"delivery":"deliver",
+      "action":{"op":"write","mode":"insert","rows":[{"id":1,"vectors":{"main":[2,0,0]},"payload":{"tag":"red"}}]}},
+    {"op":"dispatch","tick":2,"client":"right","request":2,"delivery":"lose_reply",
+      "action":{"op":"modify","target":{"filter":{"tag":"red"}},"change":"delete"}},
+    {"op":"dispatch","tick":3,"client":"left","request":1,"delivery":"retry",
+      "action":{"op":"write","mode":"insert","rows":[{"id":1,"vectors":{"main":[1,0,0]},"payload":{"tag":"red"}}]}},
+    {"op":"dispatch","tick":4,"client":"right","request":2,"delivery":"retry",
+      "action":{"op":"modify","target":{"filter":{"tag":"red"}},"change":"delete"}},
+    {"op":"select","filter":{"tag":"red"},"page":1}
+  ]
+}

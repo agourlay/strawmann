@@ -92,6 +92,7 @@ def main():
     parser.add_argument("--qdrant-binary", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--seed", type=int)
+    mode.add_argument("--simulate", type=int, help="Run one simulated schedule seed")
     mode.add_argument("--replay", type=Path)
     mode.add_argument("--scenario", help="One named directed scenario, or all")
     args = parser.parse_args()
@@ -99,6 +100,8 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     if args.replay:
         campaign = ["--replay", str(args.replay.resolve())]
+    elif args.simulate is not None:
+        campaign = ["--simulate", str(args.simulate)]
     elif args.scenario:
         campaign = ["--scenario", args.scenario]
     else:
