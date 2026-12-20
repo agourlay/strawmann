@@ -377,7 +377,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             8 | 96 => Some(Op::RankIndex { enabled: true }),
             84 | 127 => Some(Op::RankIndex { enabled: false }),
             9 | 37 | 72 | 85 | 97 | 118 => Some(reads.order(&state)),
-            64 if step == 64 => Some(checkpoint(&state)),
+            64 => Some(checkpoint(&state)),
             n if n % 16 == 14 => reads.rerank(&state, metric),
             _ => None,
         };

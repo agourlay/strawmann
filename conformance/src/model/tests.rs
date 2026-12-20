@@ -419,3 +419,19 @@ fn rebuild_replay_only_accepts_bounded_valid_reads() {
     }])));
     assert!(!state.valid(&checkpoint(vec![checkpoint(vec![read])])));
 }
+
+#[test]
+fn longer_histories_keep_rebuilding_through_index_transitions() {
+    for seed in 0..14 {
+        let trace = generate::trace(seed, 350);
+        assert!(trace.valid());
+        assert_eq!(
+            trace
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::Rebuild { .. }))
+                .count(),
+            3
+        );
+    }
+}
