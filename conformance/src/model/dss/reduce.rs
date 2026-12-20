@@ -1,6 +1,6 @@
 //! Simplify failing schedules under a shared budget. Preferences are used
 //! only during search. Saved events must replay without any fallback.
-use super::{Args, Fault, History, Value};
+use super::{Args, Fault, History, Request, Value};
 use anyhow::Result;
 use std::{fmt, fs, path::Path};
 
@@ -37,12 +37,14 @@ fn minimize(
         return original.clone();
     }
     let mut remaining = budget - 2;
+    let schedule_reserve = remaining / 4;
+    let workload_reserve = remaining / 2;
     // Keep creation and the failing round. Remove entire earlier rounds,
     // repairing only choices disabled by the shorter history.
     let mut width = best.rounds.len().saturating_sub(2);
-    while width > 0 && remaining > 0 {
+    while width > 0 && remaining > workload_reserve {
         let mut i = 1;
-        while i + width < best.rounds.len() && remaining > 0 {
+        while i + width < best.rounds.len() && remaining > workload_reserve {
             let mut candidate = best.clone();
             candidate.rounds.drain(i..i + width);
             remaining -= 1;
@@ -54,22 +56,67 @@ fn minimize(
         }
         width /= 2;
     }
-    for i in 1..best.rounds.len() {
+    // Keep the failing RPC but simplify its inputs first. Every proposed
+    // change also rematerializes the schedule from enabled actions, so a
+    // shorter protobuf can remove receive steps and change queue timing.
+    for i in (1..best.rounds.len()).rev() {
+        for j in 0..best.rounds[i].calls.len() {
+            let Request::Upsert(rows) = &best.rounds[i].calls[j].request else {
+                continue;
+            };
+            let mut width = rows.len().div_ceil(2);
+            while width > 0 && remaining > schedule_reserve {
+                let mut start = 0;
+                loop {
+                    let mut candidate = best.clone();
+                    let Request::Upsert(rows) = &mut candidate.rounds[i].calls[j].request else {
+                        unreachable!()
+                    };
+                    if rows.len() <= width
+                        || start + width > rows.len()
+                        || remaining <= schedule_reserve
+                    {
+                        break;
+                    }
+                    rows.drain(start..start + width);
+                    remaining -= 1;
+                    if reproduces(&mut candidate, true) {
+                        best = candidate;
+                    } else {
+                        start += width;
+                    }
+                }
+                width /= 2;
+            }
+        }
+        if remaining > schedule_reserve && best.rounds[i].options.fragment.is_some() {
+            let mut candidate = best.clone();
+            candidate.rounds[i].options.fragment = None;
+            remaining -= 1;
+            if reproduces(&mut candidate, true) {
+                best = candidate;
+            }
+        }
         for j in (0..best.rounds[i].calls.len()).rev() {
-            if remaining == 0 {
+            if remaining <= schedule_reserve {
                 break;
             }
             let mut candidate = best.clone();
+            let shared = candidate.rounds[i].shared;
             let call = &mut candidate.rounds[i].calls[j];
-            if call.fault != Fault::None || call.stall {
+            if call.fault != Fault::None || (!shared && call.stall) {
                 call.fault = Fault::None;
-                call.stall = false;
+                call.stall = shared;
                 remaining -= 1;
                 if reproduces(&mut candidate, true) {
                     best = candidate;
                 }
             }
-            if remaining > 0 && i + 1 < best.rounds.len() && best.rounds[i].calls.len() > 1 {
+            if remaining > schedule_reserve
+                && !shared
+                && i + 1 < best.rounds.len()
+                && best.rounds[i].calls.len() > 1
+            {
                 let mut candidate = best.clone();
                 candidate.rounds[i].calls.remove(j);
                 remaining -= 1;
@@ -204,6 +251,35 @@ mod tests {
         assert_eq!(best.rounds.len(), 2);
         assert_eq!(best.deviations, 0);
         assert_eq!(best.rounds[1].calls, original.rounds[3].calls);
+    }
+
+    #[test]
+    fn reduction_rewrites_rows_and_schedule_under_one_bound() {
+        let mut original = failing();
+        original.rounds.truncate(2);
+        let mut attempts = 0;
+        let best = minimize(&original, 64, |candidate, prefer| {
+            attempts += 1;
+            let Request::Upsert(rows) = &candidate.rounds[1].calls[0].request else {
+                return false;
+            };
+            if !rows.contains(&(7, 7)) {
+                return false;
+            }
+            if prefer {
+                for round in &mut candidate.rounds {
+                    round.replay = Some(vec![json!({"receive":0})]);
+                }
+                candidate.deviations = 0;
+            }
+            true
+        });
+        assert!(attempts <= 64);
+        assert_eq!(
+            best.rounds[1].calls[0].request,
+            Request::Upsert(vec![(7, 7)])
+        );
+        assert_eq!(best.deviations, 0);
     }
 
     #[test]

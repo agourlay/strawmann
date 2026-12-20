@@ -1,0 +1,68 @@
+name: Deterministic server simulation
+
+on:
+  schedule:
+    - cron: '45 2 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: First schedule seed (defaults to a rotating block)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  simulation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read Rust pin
+        id: pins
+        run: |
+          channel=$(sed -n 's/^ *channel *= *"\(.*\)" *$/\1/p' conformance/rust-toolchain.toml)
+          test -n "$channel"
+          echo "rust=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: conformance
+      - name: Build simulator and runner
+        run: |
+          zig build simulator --prefix zig-out/model
+          cd conformance
+          cargo build --locked --bin conformance
+      - name: Exercise rotating seeds and explore competing events
+        working-directory: conformance
+        timeout-minutes: 20
+        env:
+          FIRST_SEED: ${{ inputs.seed }}
+        run: |
+          seed=${FIRST_SEED:-$((GITHUB_RUN_NUMBER * 256))}
+          runner=target/debug/conformance
+          sim=../zig-out/model/bin/strawmann-sim
+          export MODEL_EXECUTABLES=$(printf '{"runner":"%s","simulator":"%s"}' \
+            "$(sha256sum "$runner" | cut -d' ' -f1)" "$(sha256sum "$sim" | cut -d' ' -f1)")
+          echo "First seed $seed, binaries $MODEL_EXECUTABLES"
+          "$runner" model --dss "$sim" --schedule-seed "$seed" --seeds 256 --dss-coverage
+          "$runner" model --dss "$sim" --schedule-seed "$seed" --seeds 32 \
+            --workload-seed "$seed" --fault-seed 27 --explore 8
+      - name: Preserve failures
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dst-failures-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            conformance/target/model-failures/*/*.json
+            conformance/target/model-failures/*/error.txt

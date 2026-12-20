@@ -81,7 +81,7 @@ pub const Workers = struct {
                     events.add(.{ .dequeue = id });
                 },
                 .running => events.add(.{ .execute = id }),
-                .finished => if (self.server.io[0].completions.count < server.complete_capacity) {
+                .finished => if (self.server.io[0].completions.count < self.server.io[0].completions.limit()) {
                     events.add(.{ .publish = id });
                 },
             }

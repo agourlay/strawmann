@@ -2,6 +2,7 @@
 
 const std = @import("std");
 
+pub const checkpoint = @import("checkpoint.zig");
 pub const handlers = @import("handlers.zig");
 pub const collections = @import("collections.zig");
 pub const engine = @import("engine.zig");

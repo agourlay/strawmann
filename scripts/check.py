@@ -646,12 +646,28 @@ def check_model() -> int:
     )}
     env = {**os.environ, "MODEL_EXECUTABLES": json.dumps(hashes)}
     dss = [runner, "model", "--dss", simulator]
-    # Check exact replay on a recorded history as well as the coverage of
-    # the campaign. Each trial also has an internal event budget.
+    # Replay forces every choice, so it cannot detect accidental entropy
+    # in the scheduler. Also generate the same seed in two fresh processes.
     with tempfile.TemporaryDirectory(prefix="model-dss-") as directory:
-        path = Path(directory) / "schedule.json"
-        for args in (["--seed", "0", "--save-dss", path], ["--replay", path],
-                     ["--seed", "0", "--seeds", "32", "--dss-coverage"]):
+        paths = [Path(directory) / name for name in ("first.json", "second.json")]
+        for path in paths:
+            trial = subprocess.run([*dss, "--seed", "0", "--save-dss", path], cwd=conf, env=env, timeout=180)
+            if trial.returncode:
+                return trial.returncode
+        if paths[0].read_bytes() != paths[1].read_bytes():
+            failures = conf / "target/model-failures"
+            failures.mkdir(parents=True, exist_ok=True)
+            saved = Path(tempfile.mkdtemp(prefix="dss-repeat-", dir=failures))
+            for path in paths:
+                shutil.copyfile(path, saved / path.name)
+            print(f"DSS seed 0 generated different schedules. Saved both in {saved}", file=sys.stderr)
+            return 1
+        for args in (
+            ["--replay", paths[0]],
+            ["--seed", "0", "--seeds", "32", "--dss-coverage"],
+            ["--workload-seed", "9", "--fault-seed", "27", "--schedule-seed", "4",
+             "--seeds", "1", "--explore", "6"],
+        ):
             trial = subprocess.run([*dss, *args], cwd=conf, env=env, timeout=180)
             if trial.returncode:
                 return trial.returncode

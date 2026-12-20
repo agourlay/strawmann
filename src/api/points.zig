@@ -38,6 +38,7 @@ pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: 
 
     const held = ctx.engine.acquire(up.collection_name) orelse return notFound(req);
     defer held.release();
+    @import("checkpoint.zig").pause(.write_acquired);
     return writePoints(ctx, req, held.coll, out, up, vectors_only, false);
 }
 
@@ -83,6 +84,7 @@ pub fn writePoints(ctx: *Context, req: *const server.Request, coll: *core.Collec
     core.collection.invalidateIndex(coll);
     if (coll.index_state.load(.acquire) == .ready) ctx.engine.ensureTailDraining(coll);
 
+    @import("checkpoint.zig").pause(.write_committed);
     // §2: "**`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour
     // it as 'visible to subsequent reads', not as 'fsynced'." Writes land in
     // the arena synchronously here, so they are already visible; the flag

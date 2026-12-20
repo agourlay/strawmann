@@ -19,17 +19,25 @@ const wake_all = lock.wake_all;
 pub fn Queue(comptime T: type, comptime capacity: usize) type {
     return struct {
         const Self = @This();
+        const simulated = @import("../sysinfo.zig").simulation;
 
         // SAFETY: only slots between `head` and `tail` are read, each written first.
         items: [capacity]T = undefined,
         head: usize = 0,
         tail: usize = 0,
         count: usize = 0,
+        // A simulated worker pool can exercise saturation with two clients.
+        simulation_limit: if (simulated) usize else void = if (simulated) capacity else {},
+
         mutex: Mutex = .{},
         /// Bumped on every push and on close. Consumers park on this value, so
         /// a signal can never be lost between the predicate check and the wait.
         seq: std.atomic.Value(u32) = .init(0),
         closed: std.atomic.Value(bool) = .init(false),
+
+        pub fn limit(self: *const Self) usize {
+            return if (simulated) self.simulation_limit else capacity;
+        }
 
         /// Fails when full or closed. `closed` is checked under the mutex
         /// and set under it in `close`, so a push can never land after the
@@ -37,7 +45,7 @@ pub fn Queue(comptime T: type, comptime capacity: usize) type {
         /// before `close` is visible to `pop`, one after is refused.
         pub fn push(self: *Self, item: T) bool {
             self.mutex.lock();
-            if (self.count == capacity or self.closed.load(.acquire)) {
+            if (self.count == self.limit() or self.closed.load(.acquire)) {
                 self.mutex.unlock();
                 return false;
             }

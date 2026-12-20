@@ -66,6 +66,18 @@ pub struct Args {
     /// Run in-process server schedules with the supplied strawmann-sim binary.
     #[arg(long, conflicts_with_all = ["simulate", "scenario", "steps", "binary", "qdrant"])]
     dss: Option<PathBuf>,
+    /// Keep the generated operations fixed across schedule seeds.
+    #[arg(long, requires = "dss", conflicts_with = "replay")]
+    workload_seed: Option<u64>,
+    /// Keep delivery faults and network fragmentation fixed across schedule seeds.
+    #[arg(long, requires = "dss", conflicts_with = "replay")]
+    fault_seed: Option<u64>,
+    /// First schedule seed, advanced once per history.
+    #[arg(long, requires = "dss", conflicts_with_all = ["seed","replay"])]
+    schedule_seed: Option<u64>,
+    /// Additional systematic and coverage-guided schedules per seed.
+    #[arg(long, requires="dss", conflicts_with_all=["replay","save_dss"], value_parser=clap::value_parser!(u32).range(1..=64))]
+    explore: Option<u32>,
     /// Require the standard server interleavings across a campaign.
     #[arg(long, requires = "dss", conflicts_with_all = ["replay", "save_dss"])]
     dss_coverage: bool,

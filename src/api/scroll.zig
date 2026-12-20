@@ -43,6 +43,7 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
 
     const held = ctx.engine.acquire(sp.collection_name) orelse return notFound(req);
     defer held.release();
+    @import("checkpoint.zig").pause(.read_acquired);
     const coll = held.coll;
     if (coll.config.strict_enabled == true) {
         const f = sp.filter() catch |e| return decodeErr(req, e);
@@ -99,6 +100,7 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     if (reply_mod.queryExpired(req, sp.timeout)) |failure| return failure;
     var completion = ok(req, out.commit(w.pos));
     completion.result.success.time_field = 3;
+    @import("checkpoint.zig").pause(.read_encoded);
     return completion;
 }
 
