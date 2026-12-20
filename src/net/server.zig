@@ -1085,34 +1085,37 @@ fn dispatch(server: *Server, t: *IoThread, c: *Connection, stream_idx: usize) vo
 }
 
 fn drainCompletions(t: *IoThread) void {
-    while (t.completions.tryPop()) |cm| {
-        const c = cm.conn;
-        const remaining = c.inflight.fetchSub(1, .acq_rel) - 1;
+    while (t.completions.tryPop()) |cm| applyCompletion(cm);
+}
 
-        // A close that was deferred because this request was outstanding can
-        // now complete. Nothing else revisits that decision, so if this is
-        // skipped the slot is never reclaimed.
-        if (c.state == .closing) {
-            if (remaining == 0) finishClose(c);
-            continue;
-        }
-        if (c.state == .free) continue;
+/// The I/O owner consumes exactly one published completion.
+pub fn applyCompletion(cm: Completion) void {
+    const c = cm.conn;
+    const remaining = c.inflight.fetchSub(1, .acq_rel) - 1;
 
-        // The slot was held for this completion, so it still names this
-        // stream, whether or not the peer reset it in the meantime.
-        const s = &c.h2c.streams[cm.stream_idx];
-        std.debug.assert(s.state.ownedByWorker() and s.id == cm.stream_id);
-        if (s.state == .orphaned) {
-            // Reset by the peer while the worker ran: the response is
-            // dropped and the slot, kept out of reuse until now, is freed.
-            c.h2c.closeStream(cm.stream_idx);
-            continue;
-        }
-        switch (cm.result) {
-            .detached => unreachable,
-            .success => |ok| queueResponse(c, cm.stream_idx, .ok, "", ok.body),
-            .failure => |f| queueResponse(c, cm.stream_idx, f.status, f.message, ""),
-        }
+    // A close that was deferred because this request was outstanding can
+    // now complete. Nothing else revisits that decision, so if this is
+    // skipped the slot is never reclaimed.
+    if (c.state == .closing) {
+        if (remaining == 0) finishClose(c);
+        return;
+    }
+    if (c.state == .free) return;
+
+    // The slot was held for this completion, so it still names this
+    // stream, whether or not the peer reset it in the meantime.
+    const s = &c.h2c.streams[cm.stream_idx];
+    std.debug.assert(s.state.ownedByWorker() and s.id == cm.stream_id);
+    if (s.state == .orphaned) {
+        // Reset by the peer while the worker ran: the response is
+        // dropped and the slot, kept out of reuse until now, is freed.
+        c.h2c.closeStream(cm.stream_idx);
+        return;
+    }
+    switch (cm.result) {
+        .detached => unreachable,
+        .success => |ok| queueResponse(c, cm.stream_idx, .ok, "", ok.body),
+        .failure => |f| queueResponse(c, cm.stream_idx, f.status, f.message, ""),
     }
 }
 
