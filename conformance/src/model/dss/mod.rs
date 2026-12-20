@@ -39,7 +39,7 @@ struct Report {
     order: Vec<usize>,
     steps: Vec<Value>,
     #[serde(default)]
-    replies: Vec<Option<Reply>>,
+    replies: Vec<Reply>,
 }
 
 impl History {
@@ -102,6 +102,7 @@ impl History {
             && self.rounds.iter().enumerate().all(|(i, r)| {
                 (1..=2).contains(&r.calls.len())
                     && r.replay.as_ref().is_none_or(|s| s.len() <= 4096)
+                    && r.calls.iter().all(|c| !c.stall || c.fault == Fault::None)
                     && r.calls.iter().all(|c| match &c.request {
                         Request::Create => i == 0,
                         Request::Upsert(rows) => {
@@ -132,7 +133,12 @@ impl History {
         json!({"seed": self.seed, "rounds":rounds})
     }
 
-    fn check(&mut self, reports: Vec<Report>, reduce: bool) -> Result<()> {
+    fn check(
+        &mut self,
+        reports: Vec<Report>,
+        reduce: bool,
+        coverage: &mut audit::Coverage,
+    ) -> Result<()> {
         self.deviations = 0;
         let mut state = State::default();
         let count = reports.len();
@@ -140,7 +146,8 @@ impl History {
             let round = self.rounds.get_mut(i).context("extra round")?;
             if !reduce && let Some(replay) = &round.replay {
                 ensure!(
-                    *replay == report.steps,
+                    *replay == report.steps
+                        || (report.failure.is_some() && replay.starts_with(&report.steps)),
                     "schedule diverged at round {i}: {:?}",
                     report.failure
                 );
@@ -157,13 +164,20 @@ impl History {
                 );
                 return Err(reduce::Mismatch {
                     round: i,
-                    reason: format!("server {reason}"),
+                    reason: format!(
+                        "server {reason} after {}",
+                        round
+                            .replay
+                            .as_ref()
+                            .and_then(|s| s.last())
+                            .unwrap_or(&Value::Null)
+                    ),
                 }
                 .into());
             }
-            let order = audit::order(round).with_context(|| reduce::Mismatch {
+            let order = coverage.audit(round).with_context(|| reduce::Mismatch {
                 round: i,
-                reason: "invalid FIFO execution history".into(),
+                reason: "invalid server event history".into(),
             })?;
             if order != report.order || report.replies.len() != order.len() {
                 return Err(reduce::Mismatch {
@@ -174,7 +188,7 @@ impl History {
             }
             for slot in order {
                 let call = &round.calls[slot];
-                if let Err(error) = call.check(&mut state, report.replies[slot].as_ref()) {
+                if let Err(error) = call.check(&mut state, &report.replies[slot]) {
                     let cause = error
                         .downcast_ref::<super::runner::Violation>()
                         .map_or_else(|| error.root_cause().to_string(), |v| v.0.into());
@@ -189,7 +203,7 @@ impl History {
         Ok(())
     }
 
-    fn trial(&mut self, binary: &Path, reduce: bool) -> Result<()> {
+    fn trial(&mut self, binary: &Path, reduce: bool, coverage: &mut audit::Coverage) -> Result<()> {
         ensure!(self.valid(), "invalid server simulation history");
         let plan = serde_json::to_vec(&self.plan(reduce))?;
         ensure!(
@@ -219,7 +233,7 @@ impl History {
             );
         }
         sent?;
-        self.check(reports, reduce)
+        self.check(reports, reduce, coverage)
     }
 }
 
@@ -245,7 +259,7 @@ pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
             History::new(args.seed + u64::from(index))
         };
         let seed = history.seed;
-        if let Err(error) = history.trial(binary, false) {
+        if let Err(error) = history.trial(binary, false, &mut coverage) {
             if let Some(failure) = error.downcast_ref::<reduce::Mismatch>() {
                 history.rounds.truncate(failure.round + 1);
                 reduce::save(args, binary, &history, failure, &error)?;
@@ -258,7 +272,11 @@ pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
         println!(
             "DSS seed {} passed {} events",
             history.seed,
-            coverage.observe(&history)
+            history
+                .rounds
+                .iter()
+                .map(|r| r.replay.as_ref().map_or(0, Vec::len))
+                .sum::<usize>()
         );
     }
     println!("DSS {coverage:?}");
@@ -287,6 +305,36 @@ mod tests {
         assert!(!history.valid());
         history.rounds[1].calls[0].request = Request::Create;
         assert!(!history.valid());
+    }
+
+    #[test]
+    fn replay_keeps_a_new_invariant_failure_on_an_exact_prefix() {
+        let run = |reason: &str, peer: usize| {
+            let mut history = History::new(0);
+            history.rounds[0].replay = Some(vec![json!({"receive":0}), json!({"flush":0})]);
+            let report = Report {
+                failure: Some(reason.into()),
+                steps: vec![json!({"receive":peer})],
+                deviations: 0,
+                order: vec![],
+                replies: vec![],
+            };
+            history
+                .check(vec![report], false, &mut audit::Coverage::default())
+                .unwrap_err()
+        };
+        let failure = run("DuplicateOwner", 0);
+        assert!(failure.downcast_ref::<reduce::Mismatch>().is_some());
+        assert!(
+            run("DisabledEvent", 0)
+                .downcast_ref::<reduce::Mismatch>()
+                .is_none()
+        );
+        assert!(
+            run("DuplicateOwner", 1)
+                .downcast_ref::<reduce::Mismatch>()
+                .is_none()
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ const net = @import("strawmann").net;
 const h2 = net.h2;
 
 pub const Call = struct {
-    method: enum { create, upsert, delete, scroll, query, health },
+    method: enum { create, upsert, delete, scroll, query },
     body: []const u8,
     fault: enum { none, reset, disconnect } = .none,
     stall: bool = false,
@@ -17,12 +17,12 @@ pub const Call = struct {
             .delete => "/qdrant.Points/Delete",
             .scroll => "/qdrant.Points/Scroll",
             .query => "/qdrant.Points/Query",
-            .health => "/qdrant.Qdrant/HealthCheck",
         };
     }
 };
 
 pub const Reply = struct {
+    delivered: bool = true,
     status: u32,
     body: []const u8,
 };
@@ -34,6 +34,7 @@ pub const Peer = struct {
     received: usize = 0,
     faulted: bool = false,
     credited: bool = false,
+    suppressed: ?Reply = null,
     input: []const u8,
     output: []u8,
 
@@ -82,14 +83,34 @@ pub const Peer = struct {
             if (self.call.fault == .disconnect) return self.socket.close();
             try out.frame(.rst_stream, 0, 1, &.{ 0, 0, 0, 8 });
         } else {
+            const c = self.socket.connection();
+            const pending = &c.scratch[0].resp;
+            if (pending.stage != .data or pending.off != 0 or c.h2c.streams[0].window != 0)
+                return error.ExpectedBlockedData;
             self.credited = true;
             try out.frame(.window_update, 0, 1, &.{ 0, 0, 255, 255 });
         }
         try self.socket.receive(out.written());
     }
 
-    pub fn reply(self: *Peer, alloc: std.mem.Allocator) !?Reply {
-        if (self.faulted and self.call.fault == .disconnect) return null;
+    // Keep an independent copy before cancellation frees the stream arena.
+    // Even when another write masks its effect, the handler must succeed.
+    pub fn record(self: *Peer, alloc: std.mem.Allocator, completion: net.Completion) !void {
+        if (self.call.fault == .none) return;
+        self.suppressed = switch (completion.result) {
+            .success => |ok| .{ .delivered = false, .status = 0, .body = try alloc.dupe(u8, ok.body) },
+            .failure => |err| .{ .delivered = false, .status = @backingInt(err.status), .body = "" },
+            .detached => unreachable,
+        };
+    }
+
+    pub fn reply(self: *Peer, alloc: std.mem.Allocator) !Reply {
+        if (self.faulted != (self.call.fault != .none) or self.credited != self.call.stall)
+            return error.MissingControl;
+        if (self.call.fault == .disconnect) {
+            if (self.socket.connection().state != .free) return error.StrandedDisconnect;
+            return self.suppressed orelse error.MissingCompletion;
+        }
         var bytes: []const u8 = self.output[0..self.received];
         var decoder = net.hpack.Decoder.init();
         var body: std.ArrayList(u8) = .empty;
@@ -125,7 +146,7 @@ pub const Peer = struct {
                 else => return error.UnexpectedFrame,
             }
         }
-        if (self.faulted) return null;
+        if (self.faulted) return self.suppressed orelse error.MissingCompletion;
         if (!headers or status == null) return error.MissingReply;
         return .{ .status = status.?, .body = if (status.? == 0) try net.grpc.decodeMessage(body.items) else "" };
     }

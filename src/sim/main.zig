@@ -44,6 +44,7 @@ fn emit(alloc: std.mem.Allocator, result: anytype) !void {
 }
 
 const Machine = struct {
+    alloc: std.mem.Allocator,
     workers: schedule.Workers,
     engine: *api.Engine,
     scheduler: Scheduler,
@@ -122,12 +123,15 @@ const Machine = struct {
     fn step(self: *Machine, action: Action) !void {
         switch (action) {
             .work => |event| {
+                try self.workers.step(event);
                 if (event == .execute) {
                     if (self.executed == self.peers.len) return error.DuplicateExecution;
-                    self.order[self.executed] = self.slot(self.workers.slots[event.execute].running.conn);
+                    const completion = self.workers.slots[event.execute].finished;
+                    const slot_id = self.slot(completion.conn);
+                    try self.peers[slot_id].record(self.alloc, completion);
+                    self.order[self.executed] = slot_id;
                     self.executed += 1;
                 }
-                try self.workers.step(event);
             },
             .resume_index => unreachable,
             .build => try straw.core.collection.buildIndex(self.engine.find("dss").?, .serial, 1),
@@ -156,6 +160,7 @@ fn runRound(alloc: std.mem.Allocator, srv: *net.Server, engine: *api.Engine, rou
         peer.* = try wire.Peer.init(alloc, .{ .server = srv, .slot = i }, call);
     }
     var machine: Machine = .{
+        .alloc = alloc,
         .workers = .{ .server = srv },
         .engine = engine,
         .peers = peers,
@@ -174,7 +179,8 @@ fn runRound(alloc: std.mem.Allocator, srv: *net.Server, engine: *api.Engine, rou
 fn drive(alloc: std.mem.Allocator, machine: *Machine) !void {
     while (machine.ready()) try machine.step(try machine.scheduler.next());
     const steps = try machine.scheduler.finish();
-    var replies: [2]?wire.Reply = @splat(null);
+    // SAFETY: emit only the prefix initialized in the loop below.
+    var replies: [2]wire.Reply = undefined;
     for (machine.peers, 0..) |*peer, i| {
         replies[i] = try peer.reply(alloc);
         peer.socket.close();

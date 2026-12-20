@@ -41,6 +41,7 @@ pub(super) struct Call {
 
 #[derive(Deserialize)]
 pub(super) struct Reply {
+    pub delivered: bool,
     pub status: u32,
     pub body: Vec<u8>,
 }
@@ -141,23 +142,11 @@ impl Call {
         json!({"method":method, "body":body,"fault":self.fault,"stall":self.stall})
     }
 
-    pub fn check(&self, state: &mut State, reply: Option<&Reply>) -> Result<()> {
-        match &self.request {
-            Request::Upsert(points) => state.apply(&Op::Write {
-                mode: Mode::Upsert,
-                rows: rows(points),
-            }),
-            Request::Delete(key) => state.apply(&Op::Modify {
-                target: Target::Id(*key),
-                change: Change::Delete,
-            }),
-            Request::Create | Request::Scroll | Request::Query => {}
-        }
+    pub fn check(&self, state: &mut State, reply: &Reply) -> Result<()> {
         ensure!(
-            reply.is_some() == (self.fault == Fault::None),
+            reply.delivered == (self.fault == Fault::None),
             "unexpected reply delivery"
         );
-        let Some(reply) = reply else { return Ok(()) };
         ensure!(reply.status == 0, "unexpected gRPC status {}", reply.status);
         let body = reply.body.as_slice();
         match self.request {
@@ -198,6 +187,48 @@ impl Call {
                 )?;
             }
         }
+        match &self.request {
+            Request::Upsert(points) => state.apply(&Op::Write {
+                mode: Mode::Upsert,
+                rows: rows(points),
+            }),
+            Request::Delete(key) => state.apply(&Op::Modify {
+                target: Target::Id(*key),
+                change: Change::Delete,
+            }),
+            Request::Create | Request::Scroll | Request::Query => {}
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_cannot_hide_a_failed_or_incomplete_write() {
+        let mut state = State::default();
+        let mut call = Call::new(Request::Upsert(vec![(1, 2)]));
+        call.fault = Fault::Reset;
+        let mut reply = Reply {
+            delivered: false,
+            status: 13,
+            body: vec![],
+        };
+        assert!(call.check(&mut state, &reply).is_err());
+        reply.status = 0;
+        assert!(call.check(&mut state, &reply).is_err());
+        assert!(state.rows.is_empty());
+        reply.body = q::PointsOperationResponse {
+            result: Some(q::UpdateResult {
+                status: q::UpdateStatus::Completed.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        call.check(&mut state, &reply).unwrap();
+        assert_eq!(state.rows.len(), 1);
     }
 }

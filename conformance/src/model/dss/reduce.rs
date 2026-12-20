@@ -18,11 +18,13 @@ impl fmt::Display for Mismatch {
 impl std::error::Error for Mismatch {}
 
 fn same_failure(binary: &Path, trace: &mut History, reason: &str, prefer: bool) -> bool {
-    trace.trial(binary, prefer).is_err_and(|e| {
-        e.downcast_ref::<Mismatch>().is_some_and(|failure| {
-            failure.round + 1 == trace.rounds.len() && failure.reason == reason
+    trace
+        .trial(binary, prefer, &mut super::audit::Coverage::default())
+        .is_err_and(|e| {
+            e.downcast_ref::<Mismatch>().is_some_and(|failure| {
+                failure.round + 1 == trace.rounds.len() && failure.reason == reason
+            })
         })
-    })
 }
 
 fn minimize(
