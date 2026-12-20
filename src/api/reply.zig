@@ -117,3 +117,24 @@ test "a decode failure takes its detail once" {
     try std.testing.expectEqualStrings("x", decodeFailure(msg.DecodeError.InvalidArgument, "x", "y").message);
     try std.testing.expectEqualStrings("y", decodeFailure(msg.DecodeError.InvalidVarint, "x", "y").message);
 }
+
+test "simulation query deadline includes the worker queue and expires exactly at the limit" {
+    const time = @import("../sysinfo.zig");
+    time.VirtualTime.start();
+    defer time.VirtualTime.stop();
+    var conn: server.Connection = .{};
+    const req: server.Request = .{
+        .conn = &conn,
+        .stream_idx = 0,
+        .stream_id = 1,
+        .path = "/qdrant.Points/Query",
+        .body = "",
+        .started_ns = time.monotonicNs(),
+    };
+    try time.VirtualTime.advance(std.time.ns_per_s - 1);
+    try std.testing.expect(queryExpired(&req, 1) == null);
+    try time.VirtualTime.advance(1);
+    try std.testing.expectEqual(Status.deadline_exceeded, queryExpired(&req, 1).?.result.failure.status);
+    try std.testing.expect(queryExpired(&req, null) == null);
+    try std.testing.expect(queryExpired(&req, std.math.maxInt(u64)) == null);
+}

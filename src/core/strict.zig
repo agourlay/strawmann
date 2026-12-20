@@ -143,3 +143,20 @@ pub const Rate = struct {
         return true;
     }
 };
+
+test "simulation rate credit refills at exact boundaries and caps at one minute" {
+    const clock = @import("../sysinfo.zig").VirtualTime;
+    clock.start();
+    defer clock.stop();
+    var rate: Rate = .{};
+    try std.testing.expect(rate.admit(2, 2));
+    try std.testing.expect(!rate.admit(2, 1));
+    try clock.advance(30 * std.time.ns_per_s - 1);
+    try std.testing.expect(!rate.admit(2, 1));
+    try clock.advance(1);
+    try std.testing.expect(rate.admit(2, 1));
+    try clock.advance(10 * std.time.ns_per_min);
+    try std.testing.expect(!rate.admit(2, 3));
+    try std.testing.expect(rate.admit(2, 2));
+    try std.testing.expect(!rate.admit(2, 1));
+}
