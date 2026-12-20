@@ -59,6 +59,7 @@ pub const Workspace = struct {
     /// and the generator behind both.
     sample_out: []u32 = &.{},
     sample_seen: []u32 = &.{},
+    sample_seed: ?u64 = null,
     sample_prng: std.Random.DefaultPrng = .init(0),
     /// A `QueryGroups` request's state, and its round filter while it runs,
     /// which every search of the round ANDs in (`requestPredicate`).
@@ -81,6 +82,14 @@ pub const Workspace = struct {
         errdefer alloc.free(results);
         const scroll_ids = try alloc.alloc(core.ExternalId, max_limit);
         return .{ .query = query, .results = results, .scroll_ids = scroll_ids };
+    }
+
+    /// Derive an independent stream for each logical worker. Lazy scratch
+    /// allocation must not change the seed or consume scheduling decisions.
+    pub fn initSeeded(alloc: std.mem.Allocator, max_dim: usize, seed: u64, worker: usize) !Workspace {
+        var workspace = try init(alloc, max_dim);
+        workspace.sample_seed = seed +% (0x9e3779b97f4a7c15 *% (@as(u64, worker) +% 1));
+        return workspace;
     }
 
     /// Allocate the HNSW scratch once the collection capacity is known.
@@ -164,7 +173,7 @@ pub const Workspace = struct {
         @memset(seen, core.scroll.sample_empty);
         self.sample_out = picks;
         self.sample_seen = seen;
-        self.sample_prng = std.Random.DefaultPrng.init(sysinfo.monotonicNs() ^ @intFromPtr(self));
+        self.sample_prng = std.Random.DefaultPrng.init(self.sample_seed orelse (sysinfo.monotonicNs() ^ @intFromPtr(self)));
     }
 
     /// The order value of each of `results`, for an `order_by` query.
@@ -278,4 +287,20 @@ test "pageWant refuses limit + offset over max_limit, and cannot overflow" {
     try std.testing.expectEqual(@as(?usize, null), pageWant(m, 1));
     try std.testing.expectEqual(@as(?usize, null), pageWant(1, std.math.maxInt(u64)));
     try std.testing.expectEqual(@as(?usize, null), pageWant(std.math.maxInt(u64), std.math.maxInt(u64)));
+}
+
+test "simulation sampling depends only on seed and logical worker" {
+    const alloc = std.testing.allocator;
+    var a = try Workspace.initSeeded(alloc, 3, 42, 0);
+    defer a.deinit(alloc);
+    var b = try Workspace.initSeeded(alloc, 3, 42, 0);
+    defer b.deinit(alloc);
+    var other = try Workspace.initSeeded(alloc, 3, 42, 1);
+    defer other.deinit(alloc);
+    try a.ensureSample(alloc);
+    try other.ensureSample(alloc);
+    try b.ensureSample(alloc);
+    const first = a.sample_prng.random().int(u64);
+    try std.testing.expectEqual(first, b.sample_prng.random().int(u64));
+    try std.testing.expect(first != other.sample_prng.random().int(u64));
 }
