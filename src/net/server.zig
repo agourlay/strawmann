@@ -577,25 +577,22 @@ fn workerMain(server: *Server, index: usize) void {
         if (index < cpus.len) pinToCpu(cpus[index]);
     }
     while (server.submit.pop()) |req| {
-        const conn = req.conn;
-        const scratch = conn.scratch[req.stream_idx];
-        var rb = ResponseBuf{ .buf = scratch.response };
-
-        var r = req;
-        // Stamped by `dispatch` at enqueue. A request that arrives without a
-        // stamp (a test constructing one by hand) is timed from here rather
-        // than from the epoch.
-        if (r.started_ns == 0) r.started_ns = nowNs();
-        var completion = server.handler(server.ctx, index, &r, &rb);
-        // The handler will complete the stream itself, from the worker that
-        // finishes its last piece (`completeDetached`); nothing to append or
-        // push here, and the response arena is still theirs.
-        if (completion.result == .detached) continue;
-        completion.conn = conn;
-        completion.stream_idx = req.stream_idx;
-        completion.stream_id = req.stream_id;
-        finishCompletion(conn, &rb, completion, r.started_ns);
+        if (executeRequest(server, index, req)) |completion| publish(completion);
     }
+}
+
+/// One dequeued request. All returned slices belong to this stream, so the
+/// worker can safely yield before publishing. Detached jobs publish later.
+pub fn executeRequest(server: *Server, index: usize, req: Request) ?Completion {
+    var rb = responseArena(&req);
+    var r = req;
+    if (r.started_ns == 0) r.started_ns = nowNs();
+    var completion = server.handler(server.ctx, index, &r, &rb);
+    if (completion.result == .detached) return null;
+    completion.conn = req.conn;
+    completion.stream_idx = req.stream_idx;
+    completion.stream_id = req.stream_id;
+    return prepareCompletion(&rb, completion, r.started_ns);
 }
 
 /// Complete a stream from a handler that returned `detached`: the same
@@ -609,7 +606,7 @@ pub fn completeDetached(req: *const Request, rb: *ResponseBuf, completion_in: Co
     completion.stream_idx = req.stream_idx;
     completion.stream_id = req.stream_id;
     std.debug.assert(completion.result != .detached);
-    finishCompletion(req.conn, rb, completion, req.started_ns);
+    publish(prepareCompletion(rb, completion, req.started_ns));
 }
 
 /// The stream's response arena, for a handler completing a stream later than
@@ -647,7 +644,7 @@ pub fn submitSub(req: *const Request, sub: Request) bool {
 
 /// Time, `time` field, hand-off. Shared by the worker loop and
 /// `completeDetached`; see the comments inline for why each part is here.
-fn finishCompletion(conn: *Connection, rb: *ResponseBuf, completion_in: Completion, started_ns: u64) void {
+fn prepareCompletion(rb: *ResponseBuf, completion_in: Completion, started_ns: u64) Completion {
     var completion = completion_in;
     // §2: `time` must be "measured honestly at the RPC boundary". From
     // arrival on the I/O thread to the end of the handler: queueing plus
@@ -673,6 +670,11 @@ fn finishCompletion(conn: *Connection, rb: *ResponseBuf, completion_in: Completi
             }
         },
     }
+    return completion;
+}
+
+fn publish(completion: Completion) void {
+    const conn = completion.conn;
     while (!conn.owner.completions.push(completion)) {
         std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
     }
@@ -698,7 +700,7 @@ test "a refusal's message is the stream's own, not the worker's scratch it was b
     var arena: [64]u8 = undefined;
     var rb = ResponseBuf{ .buf = &arena };
     var scratch = "Invalid json path: 'a['".*;
-    finishCompletion(&conn, &rb, .{ .conn = &conn, .stream_idx = 0, .stream_id = 1, .result = .{ .failure = .{ .status = .invalid_argument, .message = &scratch } } }, nowNs());
+    publish(prepareCompletion(&rb, .{ .conn = &conn, .stream_idx = 0, .stream_id = 1, .result = .{ .failure = .{ .status = .invalid_argument, .message = &scratch } } }, nowNs()));
     // The worker's next request reuses its scratch before the I/O thread
     // writes the trailers.
     @memset(&scratch, 'x');
