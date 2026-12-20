@@ -1,0 +1,24 @@
+{
+  "version":1,"capacity":32,"seed":0,"metric":"dot",
+  "ops":[
+    {"op":"write","mode":"upsert","rows":[
+      {"id":1,"vectors":{},"payload":{"rank":-1,"tag":"blue"}},
+      {"id":2,"vectors":{},"payload":{"rank":-1,"tag":"red"}},
+      {"id":3,"vectors":{},"payload":{"rank":-1,"tag":"green"}},
+      {"id":4,"vectors":{},"payload":{"rank":3,"tag":"blue"}}
+    ]},
+    {"op":"rank_index","enabled":true},
+    {"op":"index","enabled":true},
+    {"op":"order","direction":"asc","page":1,"start":-1},
+    {"op":"batch","row":{"id":1,"vectors":{},"payload":{"rank":-2}},"rank":2,"mark":"red"},
+    {"op":"order","direction":"desc","page":2,"start":0},
+    {"op":"facet","limit":1},
+    {"op":"rank_index","enabled":false},
+    {"op":"order","direction":"desc","page":1},
+    {"op":"rank_index","enabled":true},
+    {"op":"rebuild","probes":[
+      {"op":"order","direction":"asc","page":1},
+      {"op":"select","filter":{"tag":"red"},"page":2}
+    ]}
+  ]
+}

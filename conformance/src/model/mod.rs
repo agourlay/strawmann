@@ -147,6 +147,11 @@ fn write_manifest(dir: &Path, mut manifest: serde_json::Value) -> Result<()> {
     ] {
         manifest[field] = std::env::var(key).ok().into();
     }
+    if let Ok(json) = std::env::var("MODEL_EXECUTABLES")
+        && let Ok(hashes) = serde_json::from_str(&json)
+    {
+        manifest["executable_sha256"] = hashes;
+    }
     fs::write(
         dir.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,

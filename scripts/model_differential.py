@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import secrets
@@ -16,6 +17,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONF = ROOT / "conformance"
 PIN = (CONF / "qdrant-revision").read_text().strip()
+
+
+def digest(binary):
+    checksum = hashlib.sha256()
+    with binary.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
 
 
 def ports():
@@ -97,7 +106,18 @@ def main():
     print(f"Qdrant {PIN} | {' '.join(campaign)}", flush=True)
     runner = CONF / "target/debug/conformance"
     server = ROOT / "zig-out/model/bin/strawmann"
-    env = {**os.environ, "MODEL_QDRANT_REVISION": PIN}
+    # Local changes to either engine or the generator can share a Git revision.
+    hashes = {
+        "qdrant": digest(args.qdrant_binary),
+        "strawmann": digest(server),
+        "runner": digest(runner),
+    }
+    print("Executable SHA-256", json.dumps(hashes), flush=True)
+    env = {
+        **os.environ,
+        "MODEL_QDRANT_REVISION": PIN,
+        "MODEL_EXECUTABLES": json.dumps(hashes),
+    }
     with reference(args.qdrant_binary) as url:
         command = [
             str(runner),

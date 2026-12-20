@@ -1,0 +1,26 @@
+{
+  "version":1,"capacity":32,"seed":3,"metric":"cosine",
+  "ops":[
+    {"op":"aux","enabled":true},
+    {"op":"rank_index","enabled":true},
+    {"op":"write","mode":"upsert","rows":[
+      {"id":0,"vectors":{"main":[0,1,1],"aux":[3,0,0]},"payload":{"rank":1}},
+      {"id":1,"vectors":{"main":[1,0,0],"aux":[0,4,0]},"payload":{"rank":1}},
+      {"id":2,"vectors":{"main":[1,1,0],"aux":[1,2,0]},"payload":{"rank":2}}
+    ]},
+    {"op":"rerank","prefetch":{"space":"aux","query":[1,0,0],"limit":2},
+     "rescore":{"space":"main","query":[1,0,0],"limit":2,"with_data":true}},
+    {"op":"aux","enabled":false},
+    {"op":"aux","enabled":true},
+    {"op":"vector","space":"aux","id":1,"value":[0,0,1]},
+    {"op":"rebuild","probes":[
+      {"op":"order","direction":"desc","filter":{"has":"aux"},"page":1},
+      {"op":"rerank","prefetch":{"space":"aux","query":[1,0,0],"limit":2},
+       "rescore":{"space":"main","query":[1,0,0],"limit":2,"with_data":true}},
+      {"op":"query_batch","missing":{"kind":"vector","slot":0,"id":2,"space":"aux"},"searches":[
+        {"space":"aux","query":{"id":1},"limit":2},
+        {"space":"main","query":{"id":2},"limit":3,"with_data":true}
+      ]}
+    ]}
+  ]
+}

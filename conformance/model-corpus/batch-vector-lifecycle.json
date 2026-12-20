@@ -1,0 +1,25 @@
+{
+  "version":1,"capacity":32,"seed":0,"metric":"dot",
+  "ops":[
+    {"op":"write","mode":"upsert","rows":[
+      {"id":1,"vectors":{"main":[1,2,3]},"payload":{"tag":"red"}},
+      {"id":2,"vectors":{"main":[0,3,1]},"payload":{"tag":"blue"}}
+    ]},
+    {"op":"modify","target":{"id":1},"change":{"drop_vector":"main"}},
+    {"op":"query_batch","missing":{"kind":"vector","slot":1,"space":"main","id":1},"searches":[
+      {"space":"main","query":[0,1,0],"limit":4,"with_data":true},
+      {"space":"main","query":{"id":2},"limit":2}
+    ]},
+    {"op":"vector","space":"main","id":1,"value":[4,0,2]},
+    {"op":"query_batch","searches":[
+      {"space":"main","query":[0,1,0],"limit":4,"with_data":true},
+      {"space":"main","query":{"id":1},"limit":2},
+      {"space":"main","query":{"id":2},"limit":2}
+    ]},
+    {"op":"modify","target":{"id":1},"change":"delete"},
+    {"op":"query_batch","missing":{"kind":"point","slot":2,"space":"main","id":1},"searches":[
+      {"space":"main","query":[0,1,0],"limit":4,"with_data":true},
+      {"space":"main","query":{"id":2},"limit":2}
+    ]}
+  ]
+}

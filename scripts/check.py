@@ -203,7 +203,7 @@ def steps() -> list[Step]:
         Step("datasets-self-test", "the fetcher's checksum scaffolding reads the final hop only",
              [str(ROOT / "conformance/datasets/datasets.py"), "self-test"]),
 
-        Step("scripts-unit", "the snowball translator keeps its rules and refuses what it cannot translate",
+        Step("scripts-unit", "check model runner isolation, import cycles and the snowball translator",
              [sys.executable, "-m", "unittest", "discover", "-q", "-s", str(ROOT / "scripts"),
               "-p", "test_*.py"]),
 

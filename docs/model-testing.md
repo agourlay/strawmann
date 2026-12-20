@@ -40,6 +40,23 @@ The ordered concurrency cases wait for each write and take a snapshot between th
 
 The [generator](../conformance/src/model/generate.rs) records a rebuild at operation 65 and every 128 operations thereafter. A fresh collection receives the current vector configuration, live rows and active keyword and integer indexes. Both copies must satisfy the same recorded reads. The reference comes from the row model, so a bug shared by both copies still fails. The coverage summary counts these reads in `rebuild_probes`.
 
+Longer histories repeat schema changes and probe the resulting state. To exercise each profile through six rebuilds from the `conformance` directory, run
+
+```sh
+target/debug/conformance model --binary ../zig-out/model/bin/strawmann --seed 56 --seeds 7 --steps 800
+```
+
+| Generated check | What the model predicts | Regression |
+| --- | --- | --- |
+| Ordered reads | Query and Scroll agree with the ranked rows. Scroll resumes inclusively at the last value with prior IDs excluded. Equal ranks can arrive in either order. Dropping the range index must disable ordering. | [Ties across pages](../conformance/model-corpus/ordered-batch.json) |
+| Dependent writes | One batch upserts a row, sets its rank, marks rows selected by rank, then removes the rank from marked rows. The model evaluates each filter on the result of earlier operations. | [Overlapping filters](../conformance/model-corpus/ordered-batch.json) |
+| Reranking | The first stage chooses candidates before the second vector scores them. A candidate missing the second vector consumes a first-stage place. Generation extends the cutoff to include tied scores. Reduction rejects changes that split a tie there. | [Sparse to dense](../conformance/model-corpus/rerank.json) |
+| Query errors | The default policy rejects the whole batch. Per-query mode preserves all successful slots. A missing point reports its ID. A missing named vector on a live point produces a distinct error without an ID. | [Delete, restore and delete again](../conformance/model-corpus/batch-vector-lifecycle.json) |
+
+The [named vector recreation history](../conformance/model-corpus/aux-recreation.json) combines all three reads in a rebuild after deleting and recreating an auxiliary vector. It checks that old values stay absent even when the name is reused.
+
+The coverage summary counts rows returned by ordered scroll, page boundaries splitting a tie, dependent write batches and expected error slots. `reranked_hits` counts returned hits and `excluded_candidates` counts rows eligible for the second score that did not survive the first stage. These counters cover top-level operations. The default campaign has unit tests that guard against losing these branches.
+
 A trace stores the actual reads. Replay accepts one to eight valid read operations per checkpoint and rejects nested rebuilds or mutations. Shrinking can remove earlier operations while keeping the failing probe and its position fixed. See [the replay and reduction rules](spec.md#stateful-grpc-model-testing).
 
 The CI run saves diagnostics in `conformance/target/model-failures/`. For a directed failure use the scenario and revision in its manifest to rerun the case. Only trace failures have a JSON history and automatic reduction.
@@ -53,7 +70,7 @@ python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/release/q
 python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/debug/qdrant --scenario rebuild
 ```
 
-The unpatched release can return obsolete facet buckets and shifted sparse pages. The [four-operation rebuild regression](../conformance/model-corpus/local/facet-clear-rebuild.json) isolates a stale keyword after clearing a payload.
+The unpatched release can return obsolete facet buckets and shifted sparse pages. The [four-operation rebuild regression](../conformance/model-corpus/local/facet-clear-rebuild.json) isolates a stale keyword after clearing a payload. Locally patched builds can share the same Git revision. The wrapper prints SHA-256 checksums of the Qdrant, Strawmann and runner executables and records them in failure manifests.
 
 The wrapper uses private loopback ports and temporary storage. Trials create randomly named collections and only delete collections whose creation they confirmed. Keep small synthetic histories in the corpus and leave server data out of version control.
 

@@ -1,0 +1,19 @@
+{
+  "version":1,"capacity":32,"seed":4,"metric":"dot","layout":"hybrid",
+  "ops":[
+    {"op":"write","mode":"upsert","rows":[
+      {"id":1,"vectors":{"main":[1,0,0],"sparse":{"indices":[1,2],"values":[4,1]}},"payload":{}},
+      {"id":2,"vectors":{"main":[5,0,0],"sparse":{"indices":[1,2],"values":[3,1]}},"payload":{}},
+      {"id":3,"vectors":{"main":[9,0,0],"sparse":{"indices":[1,2],"values":[2,1]}},"payload":{}},
+      {"id":4,"vectors":{"sparse":{"indices":[1,2],"values":[1,1]}},"payload":{}}
+    ]},
+    {"op":"rerank","prefetch":{"space":"sparse","query":{"indices":[1,2],"values":[1,1]},"limit":2},
+     "rescore":{"space":"main","query":[1,0,0],"limit":3,"with_data":true}},
+    {"op":"vector","space":"sparse","id":4,"value":{"indices":[1,2],"values":[8,1]}},
+    {"op":"rerank","prefetch":{"space":"sparse","query":{"indices":[1,2],"values":[1,1]},"limit":2},
+     "rescore":{"space":"main","query":[1,0,0],"limit":3,"with_data":true}},
+    {"op":"modify","target":{"id":4},"change":"delete"},
+    {"op":"rerank","prefetch":{"space":"sparse","filter":{"not":{"ids":[1]}},"query":{"indices":[1,2],"values":[1,1]},"limit":2},
+     "rescore":{"space":"main","query":[1,0,0],"limit":2,"threshold":5}}
+  ]
+}

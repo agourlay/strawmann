@@ -153,6 +153,9 @@ fn fixed_histories_reach_the_intended_branches() {
         "facet-transitions.json",
         "mixed-query-batch.json",
         "vectorless-transition.json",
+        "batch-vector-lifecycle.json",
+        "ordered-batch.json",
+        "rerank.json",
         "local/facet-clear-rebuild.json",
         "local/facet-last-value.json",
         "local/sparse-page.json",
@@ -418,6 +421,85 @@ fn rebuild_replay_only_accepts_bounded_valid_reads() {
         page: 0
     }])));
     assert!(!state.valid(&checkpoint(vec![checkpoint(vec![read])])));
+}
+
+#[test]
+fn filters_inside_a_batch_see_prior_writes_and_preexisting_matches() {
+    let trace = corpus("ordered-batch.json");
+    let mut state = trace.initial();
+    for op in &trace.ops[..5] {
+        state.apply(op);
+    }
+    // Slot 1 was written then marked, slot 4 matched the rank filter and
+    // slot 2 already had the marker before the batch.
+    for id in [1, 2, 4] {
+        assert_eq!(state.rows[&id].payload.tag.as_deref(), Some("red"));
+        assert_eq!(state.rows[&id].payload.rank, None);
+    }
+    let Op::Order(order) = &trace.ops[5] else {
+        panic!()
+    };
+    assert_eq!(order.expected(&state), [(3, -1)]);
+    let stats = super::coverage::summarize(&trace);
+    assert_eq!(stats.split_ties, 2);
+    assert_eq!(stats.ordered_rows, 5);
+}
+
+#[test]
+fn reranking_loses_ineligible_hits_and_refuses_ambiguous_cutoffs() {
+    use super::state::{Space, Vector};
+    let mut trace = corpus("rerank.json");
+    let mut state = trace.initial();
+    state.apply(&trace.ops[0]);
+    let Op::Rerank { prefetch, rescore } = &trace.ops[1] else {
+        panic!()
+    };
+    assert_eq!(
+        prefetch.reranked(&state, trace.metric, rescore),
+        [(1, 1.), (2, 5.)]
+    );
+    state.apply(&trace.ops[2]);
+    assert_eq!(prefetch.reranked(&state, trace.metric, rescore), [(1, 1.)]);
+    let Op::Write { rows, .. } = &mut trace.ops[0] else {
+        panic!()
+    };
+    rows[2].vectors.insert(
+        Space::Sparse,
+        Vector::Sparse {
+            indices: [1, 2],
+            values: [3, 1],
+        },
+    );
+    assert!(
+        !trace.valid(),
+        "a tie spanning the cutoff has no unique candidate set"
+    );
+}
+
+#[test]
+fn batch_reduction_preserves_the_error_category_and_slot() {
+    let mut trace = corpus("batch-vector-lifecycle.json");
+    trace.ops.truncate(3);
+    let Op::QueryBatch {
+        missing: Some(m), ..
+    } = &mut trace.ops[2]
+    else {
+        panic!()
+    };
+    m.slot = 3;
+    assert!(!trace.valid());
+    let mut trace = corpus("batch-vector-lifecycle.json");
+    trace.ops.truncate(3);
+    trace.ops.remove(1);
+    assert!(!trace.valid(), "the vector exists");
+    let Op::Write { rows, .. } = &mut trace.ops[0] else {
+        panic!()
+    };
+    rows.remove(0);
+    assert!(
+        !trace.valid(),
+        "a missing point cannot stand in for a missing vector"
+    );
 }
 
 #[test]
