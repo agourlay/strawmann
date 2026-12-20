@@ -1,29 +1,12 @@
 //! Ordered scroll has no ID cursor. Resume inclusively at the last value
 //! and exclude all rows already returned, including earlier pages of a tie.
 use super::rpc::{Collection, filter, id};
-use super::runner::{Phase, Violation};
-use super::state::{Id, Metric, Predicate, State};
-use super::verify::{check_row, status};
-use anyhow::{Context, Result, ensure};
+use super::runner::{Phase, Violation, status};
+use super::state::{Direction, Id, Metric, Order, State};
+use super::verify::{check_row, invariant};
+use anyhow::{Context, Result};
 use qdrant_client::qdrant as q;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    Asc,
-    Desc,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Order {
-    pub direction: Direction,
-    pub start: Option<i16>,
-    pub filter: Option<Predicate>,
-    pub page: u8,
-}
 
 impl Order {
     pub fn expected(&self, state: &State) -> Vec<(Id, i16)> {
@@ -69,7 +52,8 @@ struct OrderedRows<'a> {
 impl OrderedRows<'_> {
     fn page(&mut self, got: Vec<q::RetrievedPoint>, limit: usize) -> Result<()> {
         let count = (self.expected.len() - self.seen.len()).min(limit);
-        ensure!(
+        invariant!(
+            "ordered page length",
             got.len() == count,
             "expected {count} ordered rows, got {}",
             got.len()
@@ -80,9 +64,15 @@ impl OrderedRows<'_> {
                 .expected
                 .iter()
                 .find(|(k, _)| p.id == Some(id(*k)))
-                .with_context(|| format!("ineligible ordered ID {:?}", p.id))?;
-            ensure!(self.seen.insert(key), "repeated ordered ID {key}");
-            ensure!(
+                .with_context(|| format!("ineligible ordered ID {:?}", p.id))
+                .context(Violation("ineligible ordered ID"))?;
+            invariant!(
+                "duplicate ordered ID",
+                self.seen.insert(key),
+                "repeated ordered ID {key}"
+            );
+            invariant!(
+                "order value",
                 rank == own
                     && p.order_value.and_then(|v| v.variant)
                         == Some(q::order_value::Variant::Int(rank.into())),
@@ -126,9 +116,7 @@ impl Collection<'_> {
                     ..Default::default()
                 })
                 .collect();
-            rows.page(points, limit)
-                .context(Violation("ordered query page"))
-                .context(Phase::OrderQuery)?;
+            rows.page(points, limit).context(Phase::OrderQuery)?;
         } else {
             status(result, 3).context(Phase::OrderQuery)?;
         }
@@ -154,14 +142,15 @@ impl Collection<'_> {
                 return status(page, 3).context(Phase::OrderScroll);
             }
             let page = page.context(Phase::OrderScroll)?;
-            ensure!(
-                page.next_page_offset.is_none(),
-                "unexpected ID cursor in ordered scroll"
-            );
+            if let Some(cursor) = page.next_page_offset {
+                return Err(
+                    anyhow::anyhow!("unexpected ID cursor {cursor:?} in ordered scroll")
+                        .context(Violation("ordered cursor"))
+                        .context(Phase::OrderScroll),
+                );
+            }
             let last = page.result.len() < limit;
-            rows.page(page.result, limit)
-                .context(Violation("ordered scroll page"))
-                .context(Phase::OrderScroll)?;
+            rows.page(page.result, limit).context(Phase::OrderScroll)?;
             if last {
                 return Ok(());
             }
@@ -195,11 +184,14 @@ fn tied_rows_can_swap_but_cannot_repeat_or_forge_their_order_value() {
         }),
         ..Default::default()
     };
-    for (second, valid) in [
-        (point(1, 3), true),
-        (point(2, 3), false),
-        (point(1, 4), false),
-        (point(3, 3), false),
+    let mut bad_payload = point(1, 3);
+    bad_payload.payload.clear();
+    for (second, violation) in [
+        (point(1, 3), None),
+        (point(2, 3), Some("duplicate ordered ID")),
+        (point(1, 4), Some("order value")),
+        (point(3, 3), Some("ineligible ordered ID")),
+        (bad_payload, Some("rank")),
     ] {
         let mut rows = OrderedRows {
             state: &state,
@@ -208,6 +200,10 @@ fn tied_rows_can_swap_but_cannot_repeat_or_forge_their_order_value() {
             seen: BTreeSet::new(),
         };
         rows.page(vec![point(2, 3)], 1).unwrap();
-        assert_eq!(rows.page(vec![second], 1).is_ok(), valid);
+        let failure = rows.page(vec![second], 1).err();
+        assert_eq!(
+            failure.map(|e| *e.downcast_ref::<Violation>().unwrap()),
+            violation.map(Violation)
+        );
     }
 }

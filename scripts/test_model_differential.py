@@ -45,19 +45,21 @@ class ComparisonTests(unittest.TestCase):
         ):
             process = start.return_value.__enter__.return_value
             process.wait.side_effect = [subprocess.TimeoutExpired("qdrant", 10), 0]
-            with self.assertRaisesRegex(RuntimeError, "trial failed"):
-                with model.reference(Path("qdrant")) as url:
-                    self.assertEqual(url, "http://127.0.0.1:1235")
-                    args = start.call_args.kwargs
-                    root = Path(args["cwd"])
-                    env = args["env"]
-                    self.assertNotIn("QDRANT__CLUSTER__ENABLED", env)
-                    self.assertEqual(env["QDRANT__SERVICE__HOST"], "127.0.0.1")
-                    for key in ["STORAGE_PATH", "SNAPSHOTS_PATH"]:
-                        directory = (root / env[f"QDRANT__STORAGE__{key}"]).resolve()
-                        self.assertEqual(directory.parent, root.resolve())
-                        directory.mkdir()
-                    raise RuntimeError("trial failed")
+            with (
+                self.assertRaisesRegex(RuntimeError, "trial failed"),
+                model.reference(Path("qdrant")) as url,
+            ):
+                self.assertEqual(url, "http://127.0.0.1:1235")
+                args = start.call_args.kwargs
+                root = Path(args["cwd"])
+                env = args["env"]
+                self.assertNotIn("QDRANT__CLUSTER__ENABLED", env)
+                self.assertEqual(env["QDRANT__SERVICE__HOST"], "127.0.0.1")
+                for key in ["STORAGE_PATH", "SNAPSHOTS_PATH"]:
+                    directory = (root / env[f"QDRANT__STORAGE__{key}"]).resolve()
+                    self.assertEqual(directory.parent, root.resolve())
+                    directory.mkdir()
+                raise RuntimeError("trial failed")
             process.terminate.assert_called_once_with()
             process.kill.assert_called_once_with()
             self.assertFalse(root.exists())

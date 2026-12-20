@@ -6,17 +6,8 @@ use super::state::{
     Change, Id, Layout, Metric, MissingQuery, Op, Predicate, Row, Search, Space, State, Target,
     Vector,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use qdrant_client::qdrant as q;
-
-pub(super) fn status<T: std::fmt::Debug>(
-    r: Result<T, qdrant_client::QdrantError>,
-    code: i32,
-) -> Result<()> {
-    let got = r.as_ref().err().and_then(crate::engine::grpc_status_code);
-    ensure!(got == Some(code), "expected gRPC {code}, got {r:?}");
-    Ok(())
-}
 
 macro_rules! invariant {
     ($name:literal,$condition:expr,$($msg:tt)*) => {
@@ -25,6 +16,8 @@ macro_rules! invariant {
         }
     };
 }
+
+pub(super) use invariant;
 
 // Integer dot products and sparse values are exact. Allow rounding only
 // where the metric requires normalization or a square root.

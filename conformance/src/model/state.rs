@@ -315,6 +315,22 @@ impl Search {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Order {
+    pub direction: Direction,
+    pub start: Option<i16>,
+    pub filter: Option<Predicate>,
+    pub page: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MissingQuery {
     pub slot: u8,
@@ -368,7 +384,7 @@ pub enum Op {
     RankIndex {
         enabled: bool,
     },
-    Order(super::order::Order),
+    Order(Order),
     Rerank {
         prefetch: Search,
         rescore: Search,

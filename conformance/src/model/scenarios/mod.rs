@@ -8,7 +8,7 @@ mod queries;
 mod vectors;
 
 use super::Args;
-use super::runner::{Session, Target};
+use super::runner::{Session, Target, status};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use qdrant_client::{Qdrant, qdrant as q};
@@ -220,8 +220,6 @@ async fn records(
     }
     anyhow::bail!("unexpectedly long scroll")
 }
-
-use super::verify::status;
 
 // Compare the full result, with a tolerance only for computed real scores.
 // Equal scores may reorder but never substitute an unrelated ID.

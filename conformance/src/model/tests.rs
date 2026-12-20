@@ -239,6 +239,33 @@ fn reduction_distinguishes_target_operation_phase_and_invariant() {
     );
 }
 
+#[test]
+fn reduction_preserves_checkpoint_side_probe_and_nested_phase() {
+    use super::runner::{Checkpoint, Failure, Phase, Violation};
+    let trace = corpus("aux-recreation.json");
+    let op = trace.ops.last().unwrap();
+    let classify = |checkpoint, phase, field| {
+        let e = anyhow::anyhow!("bad response")
+            .context(Violation(field))
+            .context(phase)
+            .context(checkpoint);
+        Failure::new("local", 0, op, &e).class
+    };
+    let side = Checkpoint::Rebuilt(2);
+    let slot = Phase::BatchItem(1);
+    let original = classify(side, slot, "query score");
+    assert_ne!(original, classify(side, Phase::BatchItem(2), "query score"));
+    assert_ne!(
+        original,
+        classify(Checkpoint::Incremental(2), slot, "query score")
+    );
+    assert_ne!(
+        original,
+        classify(Checkpoint::Rebuilt(1), slot, "query score")
+    );
+    assert_ne!(original, classify(side, slot, "query length"));
+}
+
 #[tokio::test]
 async fn reduced_failure_must_repeat_before_promotion() {
     let trace = corpus("rejected-write.json");

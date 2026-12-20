@@ -92,7 +92,7 @@ def steps() -> list[Step]:
                             "a silent change in vectorisation is a regression",
              [sys.executable, str(Path(__file__).resolve()), "--check-asm"]),
 
-        Step("model-test", "check saved histories, directed scenarios and generated histories against a debug server",
+        Step("model-test", "check saved and generated histories and directed scenarios on a debug server",
              [sys.executable, str(Path(__file__).resolve()), "--check-model"]),
 
         Step("rust-test", "conformance harness: oracle, differ tiers, relevance metrics",

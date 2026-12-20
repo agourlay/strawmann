@@ -1,8 +1,8 @@
 //! The pinned Rust client does not yet expose BatchErrorMode or BatchResult.error.
 //! Use its existing prost types for all fields except the two missing extensions.
+use super::runner::status;
 use super::runner::{Phase, Violation};
 use super::state::MissingKind;
-use super::verify::status;
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use qdrant_client::{Qdrant, qdrant as q};
@@ -82,7 +82,8 @@ pub(super) async fn with_missing(
             tonic::codegen::http::uri::PathAndQuery::from_static("/qdrant.Points/QueryBatch"),
             tonic_prost::ProstCodec::<Request, Reply>::default(),
         )
-        .await?
+        .await
+        .context(Phase::QueryBatch)?
         .into_inner();
     let expected = match kind {
         MissingKind::Point => QueryError {

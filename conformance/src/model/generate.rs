@@ -1,10 +1,9 @@
 //! A small, hot ID pool exercises overwrites, deletes and resurrection.
 //! Bias selectors towards live rows without excluding misses.
 use super::Trace;
-use super::order::{Direction, Order};
 use super::state::{
-    Change, Id, Input, Layout, Metric, MissingKind, MissingQuery, Mode, Offer, Op, Payload,
-    Predicate, Row, Search, Space, State, Target, Vector,
+    Change, Direction, Id, Input, Layout, Metric, MissingKind, MissingQuery, Mode, Offer, Op,
+    Order, Payload, Predicate, Row, Search, Space, State, Target, Vector,
 };
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;

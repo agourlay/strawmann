@@ -2,7 +2,7 @@
 //! history. Both collections must independently satisfy every recorded read.
 use super::{
     rpc::Collection,
-    runner::Phase,
+    runner::Checkpoint,
     state::{Mode, Op, State},
 };
 use anyhow::{Context, Result, ensure};
@@ -43,10 +43,10 @@ impl Collection<'_> {
             for (slot, probe) in probes.iter().enumerate() {
                 Box::pin(fresh.check(state, probe))
                     .await
-                    .context(Phase::Rebuilt(slot))?;
+                    .context(Checkpoint::Rebuilt(slot))?;
                 Box::pin(self.check(state, probe))
                     .await
-                    .context(Phase::Incremental(slot))?;
+                    .context(Checkpoint::Incremental(slot))?;
             }
             Ok(())
         }
@@ -55,8 +55,13 @@ impl Collection<'_> {
         let deleted = self
             .client
             .delete_collection(DeleteCollectionBuilder::new(&name))
-            .await?;
-        ensure!(deleted.result, "failed to remove rebuilt collection {name}");
+            .await;
+        if !matches!(&deleted,Ok(r) if r.result) {
+            let msg = format!("failed to remove rebuilt collection {name}: {deleted:?}");
+            // Preserve a probe failure if the server also failed during cleanup.
+            result.context(msg.clone())?;
+            anyhow::bail!(msg);
+        }
         result
     }
 }

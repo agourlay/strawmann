@@ -74,11 +74,23 @@ pub enum Target<'a> {
 // A reduction has to fail at the same observation on the same target.
 // Human-readable errors can contain IDs, ports or values that change as
 // unrelated operations are removed.
+// A probe has its own phase (including any batch slot). Keep the
+// checkpoint separate so adding context never masks that phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checkpoint {
+    Rebuilt(usize),
+    Incremental(usize),
+}
+
+impl std::fmt::Display for Checkpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     InitialSchema,
-    Rebuilt(usize),
-    Incremental(usize),
     Mutation,
     PostWrite,
     Schema,
@@ -128,6 +140,7 @@ enum Cause {
 pub struct Class {
     target: &'static str,
     operation: std::mem::Discriminant<super::Op>,
+    checkpoint: Option<Checkpoint>,
     phase: Option<Phase>,
     cause: Cause,
 }
@@ -153,6 +166,7 @@ impl Failure {
         let class = Class {
             target,
             operation: std::mem::discriminant(op),
+            checkpoint: e.downcast_ref::<Checkpoint>().copied(),
             phase,
             cause,
         };
@@ -162,6 +176,16 @@ impl Failure {
             detail: format!("{e:#}"),
         }
     }
+}
+
+pub(super) fn status<T: std::fmt::Debug>(r: Result<T, QdrantError>, code: i32) -> Result<()> {
+    let got = r.as_ref().err().and_then(crate::engine::grpc_status_code);
+    if got != Some(code) {
+        return Err(
+            anyhow::anyhow!("expected gRPC {code}, got {r:?}").context(StatusMismatch(code, got))
+        );
+    }
+    Ok(())
 }
 
 pub(super) struct Session {
