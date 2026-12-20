@@ -10,6 +10,7 @@ const std = @import("std");
 pub const hpack = @import("hpack.zig");
 pub const h2 = @import("h2.zig");
 pub const grpc = @import("grpc.zig");
+pub const schedule = @import("schedule.zig");
 pub const server = @import("server.zig");
 
 pub const Server = server.Server;
