@@ -3,6 +3,7 @@ const std = @import("std");
 const straw = @import("strawmann");
 const net = straw.net;
 const api = straw.api;
+const Interleave = straw.core.collection.Interleave;
 const schedule = net.schedule;
 const wire = @import("peer.zig");
 const sys = net.server.sys;
@@ -15,6 +16,7 @@ const Action = union(enum) {
     flush: u8,
     cancel: u8,
     credit: u8,
+    resume_index: Interleave.Point,
     build: void,
     drain_tail: void,
 };
@@ -47,6 +49,28 @@ const Machine = struct {
     peers: []wire.Peer,
     order: [2]u8 = undefined,
     executed: usize = 0,
+    paused: ?Interleave.Point = null,
+    failure: ?anyerror = null,
+
+    // The index writer is still held on the suspended stack. Exclude all
+    // other background jobs until it resumes. Foreground RPCs stay runnable.
+    fn pause(ptr: *anyopaque, point: Interleave.Point) void {
+        const self: *Machine = @ptrCast(@alignCast(ptr));
+        if (self.failure != null) return;
+        self.paused = point;
+        defer self.paused = null;
+        while (self.ready()) {
+            const action = self.scheduler.next() catch |err| {
+                self.failure = err;
+                return;
+            };
+            if (action == .resume_index) return;
+            self.step(action) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
+    }
 
     fn slot(self: *Machine, c: *net.server.Connection) u8 {
         for (self.peers, 0..) |peer, i| {
@@ -68,7 +92,9 @@ const Machine = struct {
 
     fn ready(self: *Machine) bool {
         self.workers.enabled(self);
-        if (self.engine.find("dss")) |coll| {
+        if (self.paused) |point| {
+            self.scheduler.add(.{ .resume_index = point });
+        } else if (self.engine.find("dss")) |coll| {
             if (coll.index_state.load(.acquire) == .building) self.scheduler.add(.{ .build = {} });
             if (coll.lifecycle.drain_running.load(.acquire)) self.scheduler.add(.{ .drain_tail = {} });
         }
@@ -102,6 +128,7 @@ const Machine = struct {
                 }
                 try self.workers.step(event);
             },
+            .resume_index => unreachable,
             .build => try straw.core.collection.buildIndex(self.engine.find("dss").?, .serial, 1),
             .drain_tail => straw.core.collection.drainTail(self.engine.find("dss").?, 1),
             .receive => |i| try self.peers[i].receive(),
@@ -109,6 +136,7 @@ const Machine = struct {
             .cancel => |i| try self.peers[i].control(true),
             .credit => |i| try self.peers[i].control(false),
         }
+        if (self.failure) |err| return err;
         try self.workers.verify();
         if (self.engine.find("dss")) |coll| {
             const count = coll.graph_count.load(.acquire);
@@ -133,6 +161,8 @@ fn runRound(alloc: std.mem.Allocator, srv: *net.Server, engine: *api.Engine, rou
         .scheduler = Scheduler.init(seed, round.replay),
     };
     errdefer emit(alloc, .{ .failure = true, .steps = machine.scheduler.log[0..machine.scheduler.count] }) catch {};
+    Interleave.current = .{ .context = &machine, .callback = Machine.pause };
+    defer Interleave.current = null;
     while (machine.ready()) try machine.step(try machine.scheduler.next());
     const steps = try machine.scheduler.finish();
     var replies: [2]?wire.Reply = @splat(null);

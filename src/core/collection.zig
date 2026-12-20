@@ -35,6 +35,7 @@ pub const scorerFor = Scoring.scorerFor;
 pub const reclaimRetired = index_build.reclaimRetired;
 pub const mapGraph = index_build.mapGraph;
 pub const BuildMode = index_build.BuildMode;
+pub const Interleave = index_build.Interleave;
 pub const buildIndex = index_build.buildIndex;
 pub const fullScanThresholdPoints = index_build.fullScanThresholdPoints;
 pub const invalidateIndex = index_build.invalidateIndex;

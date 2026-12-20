@@ -99,6 +99,22 @@ const MappedLinks = struct {
     }
 };
 
+/// Simulator-only cooperative boundaries. The index writer stays held at
+/// each point. Neither a collection write lock nor a reader guard may be
+/// held here, as the scheduler can run a foreground request to completion.
+pub const Interleave = struct {
+    pub const Point = enum { graph_publish, drain_link, drain_publish };
+    context: *anyopaque,
+    callback: *const fn (*anyopaque, Point) void,
+    pub threadlocal var current: ?Interleave = null;
+
+    inline fn pause(point: Point) void {
+        if (@import("../sysinfo.zig").simulation) {
+            if (current) |hook| hook.callback(hook.context, point);
+        }
+    }
+};
+
 pub const BuildMode = enum {
     /// §8.7 option (c): deterministic, single-threaded. What conformance uses.
     serial,
@@ -306,6 +322,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         if (coll.build_hook) |hook| hook(coll);
     }
 
+    Interleave.pause(.graph_publish);
     // Replay into the private store before readers can see it. Writers
     // racing the build recorded every overwrite under this same lock.
     coll.write_lock.lock();
@@ -664,6 +681,7 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     coll.drain_to.store(to, .release);
     coll.write_lock.unlock();
 
+    Interleave.pause(.drain_link);
     build_hnsw.drainLive(coll.alloc, g, scorerFor(coll), from, to, threads) catch {
         // Nothing was published, so the chunk is tail again: an overwrite in
         // it must not count against the graph (`noteOverwrite`).
@@ -673,6 +691,7 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
         return false;
     };
 
+    Interleave.pause(.drain_publish);
     // Published as `insertLive` publishes one node: the graph's count last,
     // with release, so a reader that loads it finds every node below it
     // linked, and one that loaded the old count scans the chunk in its tail.

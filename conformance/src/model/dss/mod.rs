@@ -43,8 +43,9 @@ impl History {
             vec![Call::new(Upsert(initial))],
             // The first query starts the graph. One append then stays
             // below the rebuild threshold and must be drained into it.
-            vec![Call::new(Query)],
+            vec![Call::new(Query), Call::new(Scroll)],
             vec![Call::new(Upsert(vec![(17, 17)])), Call::new(Query)],
+            vec![Call::new(Query), Call::new(Upsert(vec![(17, 18)]))],
             vec![Call::new(Scroll), Call::new(Query)],
             vec![
                 Call {
@@ -61,6 +62,9 @@ impl History {
                 },
                 Call::new(Upsert(vec![(2, 25)])),
             ],
+            // Force a rebuild and race a fresh overwrite against publication.
+            vec![Call::new(Upsert(vec![(4, 22), (5, 23)]))],
+            vec![Call::new(Query), Call::new(Upsert(vec![(3, 26)]))],
             vec![
                 Call {
                     stall: true,
