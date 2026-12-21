@@ -154,9 +154,15 @@ pub struct Failure {
     pub at: usize,
     pub class: Class,
     pub detail: String,
+    /// The failing operation's JSON tag, such as `rank_index`.
+    pub op: String,
 }
 
 impl Failure {
+    pub(super) fn target(&self) -> &'static str {
+        self.class.target
+    }
+
     /// The named model invariant this failure broke, if it broke one.
     pub(super) fn violation(&self) -> Option<&'static str> {
         match self.class.cause {
@@ -183,10 +189,14 @@ impl Failure {
             phase,
             cause,
         };
+        let tag = serde_json::to_value(op)
+            .ok()
+            .and_then(|v| Some(v.get("op")?.as_str()?.to_owned()));
         Self {
             at,
             class,
             detail: format!("{e:#}"),
+            op: tag.unwrap_or_default(),
         }
     }
 }

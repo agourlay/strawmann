@@ -207,4 +207,12 @@ The [divergence ledger](../conformance/model-divergences.json) lists corpus hist
 [{"history": "facet-last-value.json", "violation": "facet length", "qdrant": "https://github.com/qdrant/qdrant/pull/12267"}]
 ```
 
-A listed history must still pass on Strawmann and must still break that invariant on Qdrant. When a pin bump carries the fix, the comparison fails with `no longer diverges` until the entry is removed, and the history then guards both engines. A different failure on Qdrant fails too. To record a new divergence, commit its reduced history to the corpus and add an entry. Generated seeds are not matched against the ledger: they fail on any divergence.
+A listed history must still pass on Strawmann and must still break that invariant on Qdrant. When a pin bump carries the fix, the comparison fails with `no longer diverges` until the entry is removed, and the history then guards both engines. A different failure on Qdrant fails too. To record a new divergence, commit its reduced history to the corpus and add an entry.
+
+A divergence that no fixed history reproduces, such as a race with Qdrant's optimizer, gets a class entry instead: `ops` (operation tags as written in a trace) and `violation`, with no `history`:
+
+```json
+[{"ops": ["rank_index", "index"], "violation": "index schema", "qdrant": "https://github.com/qdrant/qdrant/pull/12283"}]
+```
+
+In a campaign, a Qdrant failure of a listed class prints `known Qdrant divergence` and does not fail the run or start a reduction. Strawmann must still pass the whole history, and the summary line counts these failures. Nothing proves a class fixed, so remove its entry by hand when a pin bump carries the fix. Explicit `--replay` and `--scenario` runs ignore the ledger and compare strictly.

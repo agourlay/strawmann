@@ -1,1 +1,7 @@
-[]
+[
+  {
+    "ops": ["rank_index", "index"],
+    "violation": "index schema",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/12283"
+  }
+]

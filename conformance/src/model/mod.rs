@@ -208,6 +208,17 @@ async fn check(args: &Args, trace: &Trace, target: &Target<'_>) -> Result<()> {
     let Some(failure) = target.trial(trace).await? else {
         return Ok(());
     };
+    if let Some(entry) = LEDGER.get().and_then(|ledger| ledger.known(&failure)) {
+        KNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        println!(
+            "seed {} step {}: known Qdrant divergence ({}): {}",
+            trace.seed,
+            failure.at + 1,
+            entry.qdrant,
+            failure.detail
+        );
+        return Ok(());
+    }
     let label = target.label();
     let mut prefix = trace.clone();
     prefix.ops.truncate(failure.at + 1);
@@ -325,7 +336,12 @@ async fn run_trace(args: &Args, trace: &Trace) -> Result<()> {
     Ok(())
 }
 
-async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
+/// Known Qdrant divergences, loaded once per campaign. Explicit replays and
+/// directed scenarios run without it, so they compare strictly.
+static LEDGER: std::sync::OnceLock<divergence::Ledger> = std::sync::OnceLock::new();
+static KNOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn corpus_names(root: &Path) -> Result<BTreeSet<String>> {
     let mut cases = BTreeSet::new();
     for entry in fs::read_dir(root)? {
         let path = entry?.path();
@@ -335,7 +351,12 @@ async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
             cases.insert(name.to_owned());
         }
     }
-    let ledger = divergence::Ledger::load(&root.with_file_name("model-divergences.json"), &cases)?;
+    Ok(cases)
+}
+
+async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
+    let cases = corpus_names(root)?;
+    let ledger = LEDGER.get_or_init(divergence::Ledger::default);
     let mut stale = Vec::new();
     for name in &cases {
         let file = root.join(name);
@@ -389,6 +410,11 @@ pub async fn run(args: Args) -> Result<()> {
         .context("seed range overflows u64")?;
     let started = std::time::Instant::now();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("model-corpus");
+    let ledger = divergence::Ledger::load(
+        &root.with_file_name("model-divergences.json"),
+        &corpus_names(&root)?,
+    )?;
+    ensure!(LEDGER.set(ledger).is_ok(), "ledger loaded twice");
     run_corpus(&args, &root).await?;
     let directed = scenarios::run(&args, scenarios::Case::All).await;
     if let Err(e) = &directed {
@@ -425,9 +451,10 @@ pub async fn run(args: Args) -> Result<()> {
         }
     }
     println!(
-        "ran seeds {}..={seed} ({ran} seeds) in {:.0?}",
+        "ran seeds {}..={seed} ({ran} seeds) in {:.0?}, {} known Qdrant divergences",
         args.seed,
-        started.elapsed()
+        started.elapsed(),
+        KNOWN.load(std::sync::atomic::Ordering::Relaxed)
     );
     ensure!(
         failures.is_empty(),

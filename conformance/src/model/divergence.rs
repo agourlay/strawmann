@@ -1,9 +1,17 @@
 //! Known divergences of the pinned Qdrant from the row model.
 //!
-//! A corpus history listed in the ledger must still pass on Strawmann and
-//! must still break the named invariant on Qdrant. Once the pin carries the
-//! fix, the history passes on Qdrant and the comparison asks for the entry to
-//! be removed, which makes the history an ordinary regression on both engines.
+//! An entry names either a corpus history or a failure class.
+//!
+//! A listed corpus history must still pass on Strawmann and must still break
+//! the named invariant on Qdrant. Once the pin carries the fix, the history
+//! passes on Qdrant and the comparison asks for the entry to be removed, which
+//! makes the history an ordinary regression on both engines.
+//!
+//! A failure class (`ops` and `violation`) covers divergences that no fixed
+//! history reproduces, such as races with Qdrant's optimizer. A Qdrant failure
+//! of that class in any other history is reported as known instead of failing
+//! the run, and Strawmann must still pass the whole history. Nothing proves a
+//! class fixed, so remove its entry by hand once the pin carries the fix.
 
 use super::runner::Failure;
 use anyhow::{Context, Result, ensure};
@@ -16,15 +24,31 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     /// File name of the history in the corpus directory.
-    pub history: String,
-    /// Model invariant the history breaks on the pinned Qdrant.
+    #[serde(default)]
+    pub history: Option<String>,
+    /// Operation tags (as in a trace, such as `rank_index`) at which a
+    /// Qdrant failure of this class can surface.
+    #[serde(default)]
+    pub ops: Vec<String>,
+    /// Model invariant the divergence breaks on the pinned Qdrant.
     pub violation: String,
     /// Upstream issue or pull request that tracks the fix.
     pub qdrant: String,
 }
 
+impl Entry {
+    fn name(&self) -> String {
+        self.history
+            .clone()
+            .unwrap_or_else(|| format!("{} at {}", self.violation, self.ops.join("|")))
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct Ledger(BTreeMap<String, Entry>);
+pub struct Ledger {
+    corpus: BTreeMap<String, Entry>,
+    classes: Vec<Entry>,
+}
 
 impl Ledger {
     pub fn load(file: &Path, corpus: &BTreeSet<String>) -> Result<Self> {
@@ -34,45 +58,62 @@ impl Ledger {
 
     fn parse(text: &str, corpus: &BTreeSet<String>) -> Result<Self> {
         let entries: Vec<Entry> = serde_json::from_str(text)?;
-        let mut ledger = BTreeMap::new();
+        let mut ledger = Self::default();
         for entry in entries {
-            ensure!(
-                corpus.contains(&entry.history),
-                "{} is not in the corpus",
-                entry.history
-            );
+            let name = entry.name();
             ensure!(
                 !entry.violation.is_empty() && !entry.qdrant.is_empty(),
-                "{} needs a violation and a Qdrant reference",
-                entry.history
+                "{name} needs a violation and a Qdrant reference"
             );
-            let name = entry.history.clone();
-            ensure!(
-                ledger.insert(name.clone(), entry).is_none(),
-                "{name} is listed twice"
-            );
+            match &entry.history {
+                Some(history) => {
+                    ensure!(entry.ops.is_empty(), "{name} names a history and ops");
+                    ensure!(corpus.contains(history), "{history} is not in the corpus");
+                    ensure!(
+                        ledger.corpus.insert(history.clone(), entry).is_none(),
+                        "{name} is listed twice"
+                    );
+                }
+                None => {
+                    ensure!(!entry.ops.is_empty(), "{name} needs a history or ops");
+                    ensure!(
+                        ledger.classes.iter().all(|e| e.name() != name),
+                        "{name} is listed twice"
+                    );
+                    ledger.classes.push(entry);
+                }
+            }
         }
-        Ok(Self(ledger))
+        Ok(ledger)
     }
 
     pub fn get(&self, history: &str) -> Option<&Entry> {
-        self.0.get(history)
+        self.corpus.get(history)
+    }
+
+    /// The failure class entry that excuses this Qdrant failure, if any.
+    pub fn known(&self, failure: &Failure) -> Option<&Entry> {
+        if failure.target() != "qdrant" {
+            return None;
+        }
+        self.classes.iter().find(|entry| {
+            failure.violation() == Some(entry.violation.as_str()) && entry.ops.contains(&failure.op)
+        })
     }
 }
 
 /// Checks Qdrant's outcome on a listed history against its entry.
 pub fn confirm(entry: &Entry, qdrant: Option<&Failure>) -> Result<()> {
+    let name = entry.name();
     let Some(failure) = qdrant else {
         anyhow::bail!(
-            "{} no longer diverges on Qdrant ({}): remove it from the ledger",
-            entry.history,
+            "{name} no longer diverges on Qdrant ({}): remove it from the ledger",
             entry.qdrant
         );
     };
     ensure!(
         failure.violation() == Some(entry.violation.as_str()),
-        "{} diverges on Qdrant at step {} with {:?}, not {:?}: {}",
-        entry.history,
+        "{name} diverges on Qdrant at step {} with {:?}, not {:?}: {}",
         failure.at + 1,
         failure.violation(),
         entry.violation,
@@ -93,21 +134,25 @@ mod tests {
 
     fn entry(violation: &str) -> Entry {
         Entry {
-            history: "a.json".into(),
+            history: Some("a.json".into()),
+            ops: Vec::new(),
             violation: violation.into(),
             qdrant: "qdrant/qdrant#1".into(),
         }
     }
 
-    fn failure(e: anyhow::Error) -> Failure {
-        Failure::new(
+    fn failure(target: &'static str, op: &Op, e: anyhow::Error) -> Failure {
+        Failure::new(target, 3, op, &e)
+    }
+
+    fn facet(e: anyhow::Error) -> Failure {
+        failure(
             "qdrant",
-            3,
             &Op::Facet {
                 filter: None,
                 limit: 4,
             },
-            &e,
+            e,
         )
     }
 
@@ -135,8 +180,36 @@ mod tests {
     }
 
     #[test]
+    fn ledger_classes_need_ops_and_not_a_history() {
+        let class =
+            r##"[{"ops":["rank_index","index"],"violation":"index schema","qdrant":"#2"}]"##;
+        assert!(Ledger::parse(class, &corpus()).is_ok());
+        let both =
+            r##"[{"history":"a.json","ops":["index"],"violation":"index schema","qdrant":"#2"}]"##;
+        assert!(Ledger::parse(both, &corpus()).is_err());
+        let neither = r##"[{"violation":"index schema","qdrant":"#2"}]"##;
+        assert!(Ledger::parse(neither, &corpus()).is_err());
+        let twice = format!("[{0},{0}]", &class[1..class.len() - 1]);
+        assert!(Ledger::parse(&twice, &corpus()).is_err());
+    }
+
+    #[test]
+    fn a_class_excuses_only_qdrant_failures_of_its_op_and_violation() {
+        let class = r##"[{"ops":["rank_index"],"violation":"index schema","qdrant":"#2"}]"##;
+        let ledger = Ledger::parse(class, &corpus()).unwrap();
+        let drop = Op::RankIndex { enabled: false };
+        let schema = || anyhow::anyhow!("still listed").context(Violation("index schema"));
+        assert!(ledger.known(&failure("qdrant", &drop, schema())).is_some());
+        assert!(ledger.known(&failure("local", &drop, schema())).is_none());
+        let index = Op::Index { enabled: false };
+        assert!(ledger.known(&failure("qdrant", &index, schema())).is_none());
+        let other = anyhow::anyhow!("x").context(Violation("facet length"));
+        assert!(ledger.known(&failure("qdrant", &drop, other)).is_none());
+    }
+
+    #[test]
     fn confirm_wants_the_listed_violation_and_flags_fixed_divergences() {
-        let hit = failure(anyhow::anyhow!("expected [1]").context(Violation("facet length")));
+        let hit = facet(anyhow::anyhow!("expected [1]").context(Violation("facet length")));
         assert!(confirm(&entry("facet length"), Some(&hit)).is_ok());
 
         let fixed = confirm(&entry("facet length"), None).unwrap_err();
@@ -144,7 +217,7 @@ mod tests {
 
         let other = confirm(&entry("facet count"), Some(&hit)).unwrap_err();
         assert!(other.to_string().contains("step 4"));
-        let unnamed = failure(anyhow::anyhow!("connection reset"));
+        let unnamed = facet(anyhow::anyhow!("connection reset"));
         assert!(confirm(&entry("facet length"), Some(&unnamed)).is_err());
     }
 }
