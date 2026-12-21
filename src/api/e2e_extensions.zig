@@ -5,6 +5,7 @@ const wire = @import("../wire.zig");
 const client = @import("e2e_client.zig");
 const helpers = @import("e2e.zig");
 const Status = @import("../net/grpc.zig").Status;
+const core = @import("../core/core.zig");
 
 fn call(c: *client.Client, path: []const u8, body: []const u8, status: Status) !void {
     var out: [8192]u8 = undefined;
@@ -186,6 +187,52 @@ test "e2e: strict budgets charge point counts and reject unindexed filtering aft
     try call(&c, "/qdrant.Points/DeleteFieldIndex", "\x0a\x01x\x1a\x01a", .ok);
     try call(&c, "/qdrant.Points/Count", count ++ "\x18\x00", .invalid_argument);
     try testing.expect(h.engine.find("x").?.payload.get(0).len > 0);
+}
+
+test "e2e: update accepts segment tuning, applies vacuum settings and refuses other optimizer fields" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    // optimizers_config = 2 { deleted_threshold = 1: 0.0, vacuum_min_vector_number = 2: 100,
+    //   default_segment_number = 3: 1, indexing_threshold = 6: 1 }
+    const tuning = "\x0a\x01x\x12\x0f\x09\x00\x00\x00\x00\x00\x00\x00\x00\x10\x64\x18\x01\x30\x01";
+    try call(&c, "/qdrant.Collections/Update", tuning, .ok);
+    const coll = h.engine.find("x").?;
+    try testing.expectEqual(0.0, coll.config.deleted_threshold);
+    try testing.expectEqual(100, coll.config.vacuum_min_vector_number);
+    // max_segment_size = 4 stays refused.
+    try call(&c, "/qdrant.Collections/Update", "\x0a\x01x\x12\x02\x20\x01", .unimplemented);
+}
+
+test "e2e: an update that makes a vacuum due rebuilds without waiting for a write" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    const coll = h.engine.find("x").?;
+    // 101 points, indexed, then one deleted: under the default 0.2.
+    for (0..101) |i| {
+        var v = [_]f32{ @floatFromInt(i), 1 };
+        _ = try coll.upsert(.{ .num = i }, &v);
+    }
+    try core.collection.buildIndex(coll, .serial, 1);
+    try testing.expect(coll.delete(.{ .num = 7 }));
+    try testing.expectEqual(core.collection.Status.green, coll.status());
+    // deleted_threshold 0, vacuum_min_vector_number 100: the vacuum is due.
+    try call(&c, "/qdrant.Collections/Update", "\x0a\x01x\x12\x0b\x09\x00\x00\x00\x00\x00\x00\x00\x00\x10\x64", .ok);
+    var spins: usize = 0;
+    while (coll.status() != .green) : (spins += 1) {
+        if (spins > 10_000) return error.VacuumNeverRan;
+        try call(&c, "/qdrant.Collections/Get", "\x0a\x01x", .ok);
+        const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+        _ = std.os.linux.nanosleep(&ts, null);
+    }
+    try testing.expectEqual(@as(usize, 0), coll.deleted_since_build.load(.acquire));
 }
 
 test "e2e: strict unindexed writes allow point conditions but reject collection selectors" {

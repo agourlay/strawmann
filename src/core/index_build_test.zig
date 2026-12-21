@@ -256,8 +256,11 @@ test "a vacuum leaves the deleted points out of the graph, at Qdrant's threshold
     for (0..n / 10) |i| _ = c.delete(.{ .num = i * 10 });
     try testing.expect(!vacuumDue(&c));
     try testing.expectEqual(Status.green, c.status());
-    // A fifth: due, and the collection is Yellow until it has run.
+    // Exactly a fifth: Qdrant compares strictly, so not yet.
     for (0..n / 10) |i| _ = c.delete(.{ .num = i * 10 + 1 });
+    try testing.expect(!vacuumDue(&c));
+    // One more: due, and the collection is Yellow until it has run.
+    _ = c.delete(.{ .num = 2 });
     try testing.expect(vacuumDue(&c));
     try testing.expectEqual(Status.yellow, c.status());
     try buildIndex(&c, .parallel, 2);
@@ -294,6 +297,23 @@ test "a vacuum leaves the deleted points out of the graph, at Qdrant's threshold
         if (got.len == 1 and got.items[0].id == i) hits += 1;
     }
     try testing.expect(hits * 100 >= live * 99);
+}
+
+test "a zero deleted threshold vacuums after the first deletion, not before" {
+    var c = try makeCollection(8, .euclid, 4096);
+    defer c.deinit();
+    c.config.deleted_threshold = 0;
+    c.config.vacuum_min_vector_number = 100;
+    var prng = std.Random.DefaultPrng.init(0x7ae);
+    try tu.upsertRandom(&c, prng.random(), 8, 0, 112);
+    try buildIndex(&c, .parallel, 2);
+    try testing.expect(!vacuumDue(&c));
+    try testing.expectEqual(Status.green, c.status());
+    _ = c.delete(.{ .num = 5 });
+    try testing.expect(vacuumDue(&c));
+    try buildIndex(&c, .parallel, 2);
+    try testing.expect(!vacuumDue(&c));
+    try testing.expectEqual(Status.green, c.status());
 }
 
 test "a point the vacuum left out comes back at the tail; one deleted since, in place" {

@@ -189,6 +189,12 @@ const Patch = struct {
                             self.cfg.deleted_threshold = threshold;
                         },
                         2 => self.cfg.vacuum_min_vector_number = std.math.cast(usize, try opt.varint()) orelse return invalid("vacuum_min_vector_number too large"),
+                        // `default_segment_number = 3` and `indexing_threshold = 6`
+                        // tune Qdrant's segment optimiser. Strawmann has one
+                        // segment, and neither changes what a read returns, so
+                        // Update accepts them as Create does (the model tester's
+                        // Optimize sends both).
+                        3, 6 => _ = try opt.varint(),
                         else => return unsupported("unsupported optimizer setting"),
                     };
                 },
@@ -348,6 +354,10 @@ pub fn update(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     c.config = cfg.*;
     if (c.sparse) |*sp| sp.modifier = cfg.sparse_modifier;
     if (patch.rebuild) c.resetIndex();
+    // A lower vacuum threshold can make a rebuild due with no write to
+    // notice it: step aside here as a write would, so the next status poll
+    // starts the build instead of reporting Yellow until the next write.
+    core.collection.invalidateIndex(c);
     if (patch.quant) |q| {
         c.quant_mode = q.mode;
         c.quant_quantile = q.quantile;

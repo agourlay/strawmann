@@ -1247,15 +1247,18 @@ pub fn needsRebuild(coll: *const Collection) bool {
     return pending / covered >= rebuild_ratio;
 }
 
-/// Qdrant's vacuum condition: at least `deleted_threshold` of a graph of at
-/// least `vacuum_min_vector_number` points deleted since it was built. The
+/// Qdrant's vacuum condition: more than `deleted_threshold` of a graph of at
+/// least `vacuum_min_vector_number` points deleted since it was built. Strictly
+/// more, as Qdrant's `littered_ratio > deleted_threshold`: with a threshold of
+/// 0, `>=` held for a graph with no deletions at all, so the collection stayed
+/// Yellow and every rebuild left the vacuum due again. The
 /// rebuild it triggers leaves every tombstone out (`buildIndex`), so a query
 /// no longer walks through them.
 pub fn vacuumDue(coll: *const Collection) bool {
     const covered = coll.graph_count.load(.acquire);
     if (covered == 0 or covered < coll.config.vacuum_min_vector_number) return false;
     const dead: f64 = @floatFromInt(coll.deleted_since_build.load(.acquire));
-    return dead >= coll.config.deleted_threshold * @as(f64, @floatFromInt(covered));
+    return dead > coll.config.deleted_threshold * @as(f64, @floatFromInt(covered));
 }
 
 pub fn destroyStore(alloc: std.mem.Allocator, store: *Collection.QuantizedIndex) void {
