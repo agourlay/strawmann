@@ -790,8 +790,10 @@ test "e2e: §6.7 quantization is configured on the collection and used for searc
     // search below is the two-stage path (`coll.quant != null and !exact`
     // in `search.searchOne`) and not the fp32 one.
     {
+        // Sent in the vector's params, so read back there, as Qdrant does.
         const info = try getInfo(&c, "q", &req_buf, &out);
-        try testing.expectEqual(@as(u64, 1), info.quant_kind);
+        try testing.expectEqual(@as(u64, 1), info.vector_quant_kind);
+        try testing.expectEqual(@as(u64, 0), info.quant_kind);
         const coll = h.engine.find("q").?;
         try testing.expectEqual(@import("../quant/quant.zig").Mode.scalar, coll.quant_mode);
         try testing.expect(coll.quant.load(.acquire) != null);

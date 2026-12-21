@@ -107,6 +107,71 @@ test "e2e: top-level hnsw_config and quantization_config take effect, and read b
     try testing.expectEqual(@as(usize, 32), coll.graph.?.params.m);
 }
 
+test "e2e: a quantization set on the vector reads back on the vector, and moves with the update that sets it" {
+    // Qdrant answers a quantization from `VectorParams.quantization_config`
+    // (or a `VectorParamsDiff`) in that vector's params, and one from the
+    // collection-level field in `CollectionConfig.quantization_config`.
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+
+    var req_buf: [1 << 16]u8 = undefined;
+    var out: [1 << 16]u8 = undefined;
+    {
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, "v");
+        const vc = try w.beginNested(10, 2);
+        const p = try w.beginNested(1, 2);
+        try w.writeVarintField(1, 4); // size
+        try w.writeVarintField(2, 3); // Dot
+        const qc = try w.beginNested(4, 2); // VectorParams.quantization_config
+        const sq = try w.beginNested(1, 2); // scalar
+        try w.writeVarintField(1, 1); // Int8
+        try w.endNested(sq);
+        try w.endNested(qc);
+        try w.endNested(p);
+        try w.endNested(vc);
+        const resp = try c.call("/qdrant.Collections/Create", w.written(), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+    }
+    var info = try getInfo(&c, "v", &req_buf, &out);
+    try testing.expectEqual(@as(u64, 1), info.vector_quant_kind);
+    try testing.expectEqual(@as(u64, 0), info.quant_kind);
+
+    // `QuantizationConfigDiff` oneof: scalar 1, product 2, disabled 3, binary 4.
+    const Level = enum { vector, collection };
+    const steps = [_]struct { level: Level, diff: u32, vector: u64, collection: u64 }{
+        .{ .level = .vector, .diff = 4, .vector = 3, .collection = 0 },
+        .{ .level = .collection, .diff = 1, .vector = 0, .collection = 1 },
+        .{ .level = .vector, .diff = 3, .vector = 0, .collection = 0 },
+    };
+    for (steps) |step| {
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, "v");
+        // UpdateCollection: vectors_config = 6 (VectorsConfigDiff.params = 1,
+        // VectorParamsDiff.quantization_config = 2), quantization_config = 7.
+        const vc = if (step.level == .vector) try w.beginNested(6, 2) else null;
+        const vp = if (step.level == .vector) try w.beginNested(1, 2) else null;
+        const qc = try w.beginNested(if (step.level == .vector) 2 else 7, 2);
+        if (step.diff == 3) {
+            try w.writeVarintFieldAlways(3, 0); // Disabled
+        } else {
+            const v = try w.beginNested(step.diff, 2);
+            if (step.diff == 1) try w.writeVarintField(1, 1); // Int8
+            try w.endNested(v);
+        }
+        try w.endNested(qc);
+        if (vp) |n| try w.endNested(n);
+        if (vc) |n| try w.endNested(n);
+        const resp = try c.call("/qdrant.Collections/Update", w.written(), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        info = try getInfo(&c, "v", &req_buf, &out);
+        try testing.expectEqual(step.vector, info.vector_quant_kind);
+        try testing.expectEqual(step.collection, info.quant_kind);
+    }
+}
+
 test "e2e: a nested VectorParams.hnsw_config overrides the top-level one" {
     // Qdrant's precedence: per-vector over collection.
     var h = try Harness.start(testing.allocator);

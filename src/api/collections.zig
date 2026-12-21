@@ -173,6 +173,7 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         .placement = placement,
         .graph_placement = placements.graph,
         .codes_placement = codes_placement,
+        .quant_on_vector = p.quantization_on_vector,
         .dir = ctx.engine.data_dir,
         .hnsw_m = if (p.hnsw_m) |m| @intCast(m) else 16,
         .deleted_threshold = cc.deleted_threshold,
@@ -649,44 +650,7 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
     // rather than `quant`: Qdrant reports config, not build state, and a
     // collection that asked for scalar and has not been indexed yet is still
     // a scalar collection.
-    switch (coll.quant_mode) {
-        .none => {},
-        .scalar => {
-            const qc = try w.beginNested(5, 2);
-            const sq = try w.beginNested(1, 2);
-            try w.writeVarintField(1, 1); // QuantizationType::Int8
-            try w.writeFloatField(2, coll.quant_quantile);
-            try writeCodesPlacement(w, coll, 3, 4);
-            try w.endNested(sq);
-            try w.endNested(qc);
-        },
-        .product => |cr| {
-            const qc = try w.beginNested(5, 2);
-            const pq = try w.beginNested(2, 2);
-            try w.writeVarintField(1, cr.toProto());
-            try writeCodesPlacement(w, coll, 2, 3);
-            try w.endNested(pq);
-            try w.endNested(qc);
-        },
-        .binary => |enc| {
-            const qc = try w.beginNested(5, 2);
-            const bq = try w.beginNested(3, 2);
-            try writeCodesPlacement(w, coll, 1, 4);
-            try w.writeVarintField(2, enc.toProto());
-            try w.endNested(bq);
-            try w.endNested(qc);
-        },
-        .turbo => |bits| {
-            const qc = try w.beginNested(5, 2);
-            // `TurboQuantization { always_ram = 1; bits = 2; memory = 3; }`
-            // at oneof field 4.
-            const tq = try w.beginNested(4, 2);
-            try writeCodesPlacement(w, coll, 1, 3);
-            try w.writeVarintFieldAlways(2, bits.toProto());
-            try w.endNested(tq);
-            try w.endNested(qc);
-        },
-    }
+    if (!coll.config.quant_on_vector) try writeQuantization(w, coll, 5);
     if (coll.config.strict_enabled != null or coll.config.max_query_limit != null or !coll.config.limits.empty()) {
         const strict = try w.beginNested(6, 3);
         try coll.config.limits.write(w);
@@ -697,6 +661,49 @@ fn writeCollectionConfig(w: *wire.Writer, coll: *const core.Collection) wire.Wri
     try msg.writePayloadEntries(w, 7, coll.config.metadata);
     try w.writeVarintField(8, @backingInt(coll.config.rescoring));
     try w.endNested(cfg);
+}
+
+/// The configured quantization as a `QuantizationConfig` at `field`:
+/// `CollectionConfig` 5, or `VectorParams` 4 when it was set on the vector.
+fn writeQuantization(w: *wire.Writer, coll: *const core.Collection, field: u32) wire.Writer.Error!void {
+    switch (coll.quant_mode) {
+        .none => {},
+        .scalar => {
+            const qc = try w.beginNested(field, 2);
+            const sq = try w.beginNested(1, 2);
+            try w.writeVarintField(1, 1); // QuantizationType::Int8
+            try w.writeFloatField(2, coll.quant_quantile);
+            try writeCodesPlacement(w, coll, 3, 4);
+            try w.endNested(sq);
+            try w.endNested(qc);
+        },
+        .product => |cr| {
+            const qc = try w.beginNested(field, 2);
+            const pq = try w.beginNested(2, 2);
+            try w.writeVarintField(1, cr.toProto());
+            try writeCodesPlacement(w, coll, 2, 3);
+            try w.endNested(pq);
+            try w.endNested(qc);
+        },
+        .binary => |enc| {
+            const qc = try w.beginNested(field, 2);
+            const bq = try w.beginNested(3, 2);
+            try writeCodesPlacement(w, coll, 1, 4);
+            try w.writeVarintField(2, enc.toProto());
+            try w.endNested(bq);
+            try w.endNested(qc);
+        },
+        .turbo => |bits| {
+            const qc = try w.beginNested(field, 2);
+            // `TurboQuantization { always_ram = 1; bits = 2; memory = 3; }`
+            // at oneof field 4.
+            const tq = try w.beginNested(4, 2);
+            try writeCodesPlacement(w, coll, 1, 3);
+            try w.writeVarintFieldAlways(2, bits.toProto());
+            try w.endNested(tq);
+            try w.endNested(qc);
+        },
+    }
 }
 
 /// The dense space's `VectorParams` at `field`.
@@ -715,6 +722,7 @@ fn writeVectorParams(w: *wire.Writer, coll: *const core.Collection, field: u32) 
     // ask for it (`Memory memory = 8`; the deprecated `on_disk` is not
     // echoed).
     try w.writeVarintField(8, @intCast(coll.config.placement.toProto()));
+    if (coll.config.quant_on_vector) try writeQuantization(w, coll, 4);
     try w.endNested(vp);
 }
 

@@ -115,16 +115,45 @@ async fn reduction_preserves_trigger_and_dependencies() {
 }
 
 #[tokio::test]
+async fn reduction_of_a_race_retries_each_candidate() {
+    // The cause (the vector edit) reproduces two times in three, as a race
+    // with Qdrant's optimizer does. One trial per candidate would drop it.
+    let trace = corpus("vector-reuse.json");
+    let mut calls = 0u32;
+    let reduced = reduce::shrink(&trace, 64, async |trial: &Trace| {
+        calls += 1;
+        Ok(!calls.is_multiple_of(3) && trial.ops.iter().any(|op| matches!(op, Op::Vector { .. })))
+    })
+    .await
+    .unwrap();
+    assert!(calls <= 64);
+    assert!(matches!(
+        reduced.ops.as_slice(),
+        [
+            Op::Aux { enabled: true },
+            Op::Batch { .. },
+            Op::Vector { .. },
+            Op::Search(_)
+        ]
+    ));
+    assert_eq!(
+        (reduce::retries(3), reduce::retries(2), reduce::retries(1)),
+        (1, 3, 6)
+    );
+}
+
+#[tokio::test]
 async fn reduction_respects_budget_and_refuses_a_flaky_failure() {
     let trace = corpus("rejected-write.json");
     let mut runs = 0;
-    let result = reduce::shrink(&trace, 3, async |_: &Trace| {
+    // Three trials measure the failure, one tries a candidate, one confirms.
+    let result = reduce::shrink(&trace, 5, async |_: &Trace| {
         runs += 1;
         Ok(true)
     })
     .await
     .unwrap();
-    assert_eq!(runs, 3);
+    assert_eq!(runs, 5);
     assert_eq!(result.ops.len(), 1);
     let flaky = reduce::shrink(&trace, 12, async |_: &Trace| Ok(false))
         .await
@@ -271,13 +300,13 @@ fn reduction_preserves_checkpoint_side_probe_and_nested_phase() {
 async fn reduced_failure_must_repeat_before_promotion() {
     let trace = corpus("rejected-write.json");
     let mut attempts = 0;
-    let result = reduce::shrink(&trace, 3, async |_: &Trace| {
+    let result = reduce::shrink(&trace, 5, async |_: &Trace| {
         attempts += 1;
-        Ok(attempts < 3)
+        Ok(attempts <= 4)
     })
     .await
     .unwrap();
-    assert_eq!(attempts, 3);
+    assert_eq!(attempts, 5);
     assert_eq!(result, trace);
 }
 
@@ -835,4 +864,52 @@ fn no_restart_after_deleting_a_vector_name_that_held_data() {
         })
         .count();
     assert!(restarting >= 25, "{restarting} of 35 histories restart");
+}
+
+#[test]
+fn reported_storage_must_match_the_model() {
+    use super::state::Storage;
+    use super::verify::reports_storage;
+    use q::quantization_config::Quantization;
+    use qdrant_client::qdrant as q;
+    let params =
+        |datatype: Option<q::Datatype>, quantization: Option<Quantization>| q::VectorParams {
+            datatype: datatype.map(|d| d as i32),
+            quantization_config: quantization.map(|q| q::QuantizationConfig {
+                quantization: Some(q),
+            }),
+            ..Default::default()
+        };
+    let scalar = Quantization::Scalar(q::ScalarQuantization::default());
+    let binary = Quantization::Binary(q::BinaryQuantization::default());
+    for plain in [None, Some(q::Datatype::Default), Some(q::Datatype::Float32)] {
+        assert!(reports_storage(&params(plain, None), Storage::Float32));
+        assert!(reports_storage(
+            &params(plain, Some(scalar)),
+            Storage::Scalar
+        ));
+    }
+    assert!(reports_storage(
+        &params(None, Some(binary)),
+        Storage::Binary
+    ));
+    assert!(reports_storage(
+        &params(Some(q::Datatype::Float16), None),
+        Storage::Float16
+    ));
+    assert!(reports_storage(
+        &params(Some(q::Datatype::Uint8), None),
+        Storage::Uint8
+    ));
+    // A Quantize that was ignored, or a Disabled that left the config behind.
+    assert!(!reports_storage(&params(None, None), Storage::Scalar));
+    assert!(!reports_storage(
+        &params(None, Some(scalar)),
+        Storage::Float32
+    ));
+    assert!(!reports_storage(
+        &params(None, Some(scalar)),
+        Storage::Binary
+    ));
+    assert!(!reports_storage(&params(None, None), Storage::Float16));
 }

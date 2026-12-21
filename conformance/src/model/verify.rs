@@ -664,9 +664,44 @@ pub(super) fn check_schema(metric: Metric, state: &State, info: q::CollectionInf
                         == multi.then_some(q::MultiVectorComparator::MaxSim as i32),
                 "unexpected {s:?} config {c:?}"
             );
+            let storage = if s == Space::Main {
+                state.storage
+            } else {
+                Storage::Float32
+            };
+            invariant!(
+                "vector storage",
+                reports_storage(c, storage),
+                "{s:?} expected {storage:?}, got datatype {:?} quantization {:?}",
+                c.datatype,
+                c.quantization_config
+            );
         }
     }
     Ok(())
+}
+
+/// Whether a vector's reported datatype and quantization are `storage`:
+/// float32 may be reported as absent or default, and a runtime `Quantize`
+/// to float32 must remove the quantization config.
+pub(super) fn reports_storage(params: &q::VectorParams, storage: Storage) -> bool {
+    use q::quantization_config::Quantization;
+    let datatype = params
+        .datatype
+        .and_then(|d| q::Datatype::try_from(d).ok())
+        .unwrap_or(q::Datatype::Default);
+    let quantization = params
+        .quantization_config
+        .as_ref()
+        .and_then(|c| c.quantization.as_ref());
+    let float32 = matches!(datatype, q::Datatype::Default | q::Datatype::Float32);
+    match storage {
+        Storage::Float32 => float32 && quantization.is_none(),
+        Storage::Float16 => datatype == q::Datatype::Float16 && quantization.is_none(),
+        Storage::Uint8 => datatype == q::Datatype::Uint8 && quantization.is_none(),
+        Storage::Scalar => float32 && matches!(quantization, Some(Quantization::Scalar(_))),
+        Storage::Binary => float32 && matches!(quantization, Some(Quantization::Binary(_))),
+    }
 }
 
 pub(super) fn check_hits(

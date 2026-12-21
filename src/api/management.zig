@@ -215,7 +215,10 @@ const Patch = struct {
                 },
                 5 => try self.graph(try r.nested()),
                 6 => vectors = try r.bytes(),
-                7 => self.quant = try config.decodeQuantization(try r.bytes(), true),
+                7 => {
+                    self.quant = try config.decodeQuantization(try r.bytes(), true);
+                    self.cfg.quant_on_vector = false;
+                },
                 8 => {
                     var map = try r.nested();
                     while (!map.atEnd()) {
@@ -307,7 +310,10 @@ const Patch = struct {
         var memory: i32 = 0;
         while (!diff.atEnd()) switch ((try diff.tag()).field) {
             1 => try self.graph(try diff.nested()),
-            2 => self.quant = try config.decodeQuantization(try diff.bytes(), true),
+            2 => {
+                self.quant = try config.decodeQuantization(try diff.bytes(), true);
+                self.cfg.quant_on_vector = true;
+            },
             3 => disk = try diff.boolean(),
             4 => memory = @bitCast(try diff.varint32()),
             else => return unsupported("unknown vector update"),

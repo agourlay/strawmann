@@ -72,24 +72,61 @@ impl Region {
     }
 }
 
+/// Trials of the original failure that estimate how reliably it repeats.
+const ESTIMATE: u32 = 3;
+
+/// Trials a candidate gets when the original repeated `hits` of `ESTIMATE`
+/// times: enough that a candidate keeping the cause is dropped by bad luck
+/// less than one time in ten.
+pub fn retries(hits: u32) -> u32 {
+    match hits {
+        ESTIMATE.. => 1,
+        2 => 3,
+        _ => 6,
+    }
+}
+
 /// Delta debugging over contiguous chunks of history. Keep the final triggering
 /// operation, re-check preconditions, and require the same failure on that step.
+/// A failure that does not repeat every time (a race) is first measured, and
+/// each candidate then gets several trials: one that misses by chance would
+/// otherwise be taken for one that lost the cause. Every trial counts toward
+/// `budget`.
 pub async fn shrink(
     original: &Trace,
     mut budget: u32,
     mut reproduces: impl AsyncFnMut(&Trace) -> Result<bool>,
 ) -> Result<Trace> {
     let mut best = original.clone();
-    if budget < 3 || best.ops.len() == 1 {
+    if budget < ESTIMATE + 1 || best.ops.len() == 1 {
         return Ok(best);
     }
-    if !reproduces(&best).await? {
+    let mut hits = 0;
+    for _ in 0..ESTIMATE {
+        hits += u32::from(reproduces(&best).await?);
+    }
+    budget -= ESTIMATE;
+    if hits == 0 {
         eprintln!("failure did not repeat, preserving the original trace");
         return Ok(best);
     }
-    // Reserve one fresh trial to confirm the final candidate. The search
-    // itself already reproduced it once. Both runs count toward the cap.
-    budget -= 2;
+    let tries = retries(hits);
+    if tries > 1 {
+        eprintln!(
+            "failure repeated {hits} of {ESTIMATE} times, trying each candidate up to {tries} times"
+        );
+    }
+    // From here `budget` counts candidates, each worth `tries` trials, with
+    // one candidate's worth reserved to confirm the result.
+    budget = budget.saturating_sub(tries) / tries;
+    let mut reproduces = async |candidate: &Trace| -> Result<bool> {
+        for _ in 0..tries {
+            if reproduces(candidate).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     // Earlier observations pin unrelated IDs, indexes and vector names.
     // Drop them together only if the same failure still occurs.
     let mut candidate = best.clone();

@@ -180,6 +180,8 @@ pub const Info = struct {
     /// 0 none, 1 scalar, 2 product, 3 binary: the `QuantizationConfig` oneof.
     quant_kind: u64 = 0,
     quantile: f32 = 0,
+    /// The same oneof, read from the dense `VectorParams.quantization_config`.
+    vector_quant_kind: u64 = 0,
 };
 
 pub fn getInfo(c: *Client, name: []const u8, rb: []u8, ob: []u8) !Info {
@@ -222,6 +224,14 @@ pub fn getInfo(c: *Client, name: []const u8, rb: []u8, ob: []u8) !Info {
                                         switch (ft.field) {
                                             1 => info.size = try vp.varint(),
                                             2 => info.distance = try vp.varint(),
+                                            4 => {
+                                                var qc = try vp.nested();
+                                                while (!qc.atEnd()) {
+                                                    const qt = try qc.tag();
+                                                    info.vector_quant_kind = qt.field;
+                                                    try qc.skip(qt.wire_type);
+                                                }
+                                            },
                                             6 => info.datatype = try vp.varint(),
                                             else => try vp.skip(ft.wire_type),
                                         }

@@ -68,6 +68,9 @@ pub const VectorParams = struct {
     hnsw_on_disk: ?bool = null,
     hnsw_memory: i32 = 0,
     quantization_raw: ?[]const u8 = null,
+    /// Set by `CreateCollection.vectorParams`: the quantization came from
+    /// these params, not from the collection-level config merged under them.
+    quantization_on_vector: bool = false,
     /// `MultiVectorConfig { MultiVectorComparator comparator = 1; }`, the
     /// comparator as received (MaxSim is 0), when the field was sent.
     multivector_comparator: ?i32 = null,
@@ -486,6 +489,7 @@ pub const CreateCollection = struct {
                 if (h.on_disk orelse false) p.hnsw_on_disk = true;
             }
         }
+        p.quantization_on_vector = p.quantization_raw != null;
         if (p.quantization_raw == null) p.quantization_raw = self.quantization_raw;
         return p;
     }

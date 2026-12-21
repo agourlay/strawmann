@@ -129,6 +129,10 @@ pub const Config = struct {
     /// Where quantized codes live (`quantized.codesPlacement`): Qdrant's
     /// quantization `memory`. A mapped placement maps an unnamed file in `dir`.
     codes_placement: storage.Placement = .pinned,
+    /// Whether the quantization was set on the dense vector's own
+    /// `VectorParams` (or its update diff) rather than the collection's:
+    /// collection info reports it back where it was set, as Qdrant does.
+    quant_on_vector: bool = false,
     /// Where a mapped arena's file goes, as `<dir>/<name>.vectors.bin`.
     /// Ignored when `placement` is `pinned`.
     ///
