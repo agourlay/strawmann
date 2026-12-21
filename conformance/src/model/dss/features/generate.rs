@@ -37,6 +37,7 @@ pub(super) fn label(op: &Op) -> &'static str {
         Op::Facet { .. } => "facet",
         Op::Optimize => "optimize",
         Op::Quantize { .. } => "quantize",
+        Op::Restart => "restart",
         Op::Vector { .. } => "vector",
         Op::Index { enabled: true } => "index",
         Op::Index { enabled: false } => "drop_index",

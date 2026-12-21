@@ -1,13 +1,9 @@
 """Exercise the comparison launcher without binding ports or starting servers."""
 
 import hashlib
-import io
-import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
 
 import model_differential as model
 
@@ -33,43 +29,12 @@ class ComparisonTests(unittest.TestCase):
         self.assertNotIn("--budget", plan("--budget", "0"))
         self.assertEqual(plan("--scenario", "all"), ["--scenario", "all"])
 
-    def test_wrong_revision_aborts_before_trials(self):
-        process = Mock()
-        process.poll.return_value = None
-        with patch.object(model.urllib.request, "build_opener") as opener:
-            opener.return_value.open.return_value = io.BytesIO(b'{"commit":"wrong"}')
-            with self.assertRaisesRegex(RuntimeError, "Expected Qdrant"):
-                model.ready(process, 1234)
-
-    def test_failed_campaign_is_disposable_even_if_shutdown_times_out(self):
-        overrides = {
-            "QDRANT__CLUSTER__ENABLED": "true",
-            "QDRANT__STORAGE__STORAGE_PATH": "/persistent",
-            "QDRANT__SERVICE__HOST": "0.0.0.0",
-        }
-        with (
-            patch.dict(os.environ, overrides),
-            patch.object(model, "ports", return_value=(1234, 1235)),
-            patch.object(model, "ready"),
-            patch.object(model.subprocess, "Popen") as start,
-        ):
-            process = start.return_value.__enter__.return_value
-            process.wait.side_effect = [subprocess.TimeoutExpired("qdrant", 10), 0]
-            with (
-                self.assertRaisesRegex(RuntimeError, "trial failed"),
-                model.reference(Path("qdrant")) as url,
-            ):
-                self.assertEqual(url, "http://127.0.0.1:1235")
-                args = start.call_args.kwargs
-                root = Path(args["cwd"])
-                env = args["env"]
-                self.assertNotIn("QDRANT__CLUSTER__ENABLED", env)
-                self.assertEqual(env["QDRANT__SERVICE__HOST"], "127.0.0.1")
-                for key in ["STORAGE_PATH", "SNAPSHOTS_PATH"]:
-                    directory = (root / env[f"QDRANT__STORAGE__{key}"]).resolve()
-                    self.assertEqual(directory.parent, root.resolve())
-                    directory.mkdir()
-                raise RuntimeError("trial failed")
-            process.terminate.assert_called_once_with()
-            process.kill.assert_called_once_with()
-            self.assertFalse(root.exists())
+    def test_runner_owns_a_pinned_qdrant(self):
+        command = model.runner_command(
+            Path("runner"), Path("server"), Path("qdrant"), ["--seed", "5"]
+        )
+        qdrant = command.index("--qdrant-binary")
+        self.assertTrue(Path(command[qdrant + 1]).is_absolute())
+        self.assertEqual(command[command.index("--qdrant-commit") + 1], model.PIN)
+        self.assertNotIn("--qdrant", command)
+        self.assertEqual(command[-2:], ["--seed", "5"])

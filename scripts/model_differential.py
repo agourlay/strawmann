@@ -1,4 +1,8 @@
-"""Run a bounded model campaign against a private, pinned Qdrant process."""
+"""Run a bounded model campaign against a private, pinned Qdrant process.
+
+The runner starts Qdrant itself (`--qdrant-binary`) so that histories can
+kill and restart it; it refuses a build other than the pin.
+"""
 
 import argparse
 import contextlib
@@ -7,11 +11,7 @@ import json
 import os
 import secrets
 import signal
-import socket
 import subprocess
-import tempfile
-import time
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,62 +25,6 @@ def digest(binary):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             checksum.update(chunk)
     return checksum.hexdigest()
-
-
-def ports():
-    with socket.socket() as http, socket.socket() as grpc:
-        for sock in (http, grpc):
-            sock.bind(("127.0.0.1", 0))
-        return http.getsockname()[1], grpc.getsockname()[1]
-
-
-def ready(process, http):
-    deadline = time.monotonic() + 30
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"Qdrant exited during startup ({process.returncode})")
-        try:
-            with opener.open(f"http://127.0.0.1:{http}/", timeout=1) as response:
-                commit = json.load(response)["commit"]
-        except OSError:
-            time.sleep(0.1)
-            continue
-        if commit != PIN:
-            raise RuntimeError(f"Expected Qdrant {PIN}, got {commit}")
-        return
-    raise TimeoutError("Qdrant did not start within 30 seconds")
-
-
-@contextlib.contextmanager
-def reference(binary):
-    # No inherited storage, cluster, service or config overrides.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("QDRANT_")}
-    http, grpc = ports()
-    env.update(
-        RUN_MODE="production",
-        QDRANT__TELEMETRY_DISABLED="true",
-        QDRANT__SERVICE__HOST="127.0.0.1",
-        QDRANT__SERVICE__HTTP_PORT=str(http),
-        QDRANT__SERVICE__GRPC_PORT=str(grpc),
-        QDRANT__LOG_LEVEL="WARN",
-        QDRANT__STORAGE__STORAGE_PATH="./storage",
-        QDRANT__STORAGE__SNAPSHOTS_PATH="./snapshots",
-    )
-    with (
-        tempfile.TemporaryDirectory(prefix="model-qdrant-") as directory,
-        subprocess.Popen([binary.resolve()], cwd=directory, env=env) as process,
-    ):
-        try:
-            ready(process, http)
-            yield f"http://127.0.0.1:{grpc}"
-        finally:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
 
 
 def interrupted(_signum, _frame):
@@ -104,6 +48,20 @@ def plan(args, seed):
     if args.budget:
         campaign += ["--budget", str(args.budget)]
     return campaign
+
+
+def runner_command(runner, server, qdrant, campaign):
+    return [
+        str(runner),
+        "model",
+        "--binary",
+        str(server),
+        "--qdrant-binary",
+        str(qdrant.resolve()),
+        "--qdrant-commit",
+        PIN,
+        *campaign,
+    ]
 
 
 def arguments():
@@ -143,26 +101,16 @@ def main():
         "MODEL_QDRANT_REVISION": PIN,
         "MODEL_EXECUTABLES": json.dumps(hashes),
     }
-    with reference(args.qdrant_binary) as url:
-        command = [
-            str(runner),
-            "model",
-            "--binary",
-            str(server),
-            "--qdrant",
-            url,
-            *campaign,
-        ]
-        # Include the runner's children in timeout cleanup, even during reduction.
-        with subprocess.Popen(
-            command, cwd=CONF, start_new_session=True, env=env
-        ) as process:
-            try:
-                return process.wait(timeout=RUNNER_TIMEOUT)
-            finally:
-                if process.poll() is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
+    command = runner_command(runner, server, args.qdrant_binary, campaign)
+    # Include the runner's children (Qdrant among them) in timeout cleanup,
+    # even during reduction.
+    with subprocess.Popen(command, cwd=CONF, start_new_session=True, env=env) as process:
+        try:
+            return process.wait(timeout=RUNNER_TIMEOUT)
+        finally:
+            if process.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
 
 
 if __name__ == "__main__":

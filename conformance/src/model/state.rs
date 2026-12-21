@@ -551,6 +551,11 @@ pub enum Op {
     Quantize {
         storage: Storage,
     },
+    /// Kill Qdrant without warning and start it again on the same storage,
+    /// when the runner owns it. Strawmann does not persist across restarts,
+    /// so there, as against a `--qdrant` URL, nothing happens; the reads that
+    /// follow check the same model either way.
+    Restart,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -609,7 +614,7 @@ impl State {
                     Op::Write { .. } | Op::Modify { .. } | Op::Batch { .. } | Op::Vector { .. }
                 ) && self.valid(&event.action)
             }
-            Op::Optimize => true,
+            Op::Optimize | Op::Restart => true,
             Op::Quantize { storage } => {
                 self.storage.requantizable()
                     && storage.requantizable()
@@ -803,6 +808,7 @@ impl State {
             | Op::Search(_)
             | Op::Approximate(_)
             | Op::Optimize
+            | Op::Restart
             | Op::Reject { .. } => {}
             Op::Quantize { storage } => self.storage = *storage,
         }

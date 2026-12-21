@@ -30,6 +30,7 @@ pub struct Coverage {
     pub excluded_candidates: usize,
     pub optimizations: usize,
     pub quantizations: usize,
+    pub restarts: usize,
 }
 
 impl Coverage {
@@ -129,6 +130,7 @@ pub fn summarize(trace: &Trace) -> Coverage {
             Op::Reject { .. } | Op::RejectBatch { .. } => stats.rejection_checks += 1,
             Op::Optimize => stats.optimizations += 1,
             Op::Quantize { .. } => stats.quantizations += 1,
+            Op::Restart => stats.restarts += 1,
             Op::Modify { .. }
             | Op::Vector { .. }
             | Op::Get { .. }

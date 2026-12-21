@@ -98,6 +98,7 @@ pub enum Phase {
     InitialSchema,
     Mutation,
     PostWrite,
+    Restart,
     Schema,
     Count,
     Scroll,
@@ -163,11 +164,13 @@ impl Failure {
         self.class.target
     }
 
-    /// The named model invariant this failure broke, if it broke one.
-    pub(super) fn violation(&self) -> Option<&'static str> {
+    /// The named model invariant this failure broke, or `rpc <Code>` for a
+    /// request the model expected to succeed, as the ledger names them.
+    pub(super) fn violation(&self) -> Option<String> {
         match self.class.cause {
-            Cause::Invariant(Violation(name)) => Some(name),
-            Cause::Rpc(_) | Cause::Status(_) | Cause::Other(_) => None,
+            Cause::Invariant(Violation(name)) => Some(name.to_owned()),
+            Cause::Rpc(Some(code)) => Some(format!("rpc {:?}", tonic::Code::from(code))),
+            Cause::Rpc(None) | Cause::Status(_) | Cause::Other(_) => None,
         }
     }
 
@@ -281,6 +284,25 @@ impl Target<'_> {
         })
     }
 
+    /// Only a Qdrant this runner started can be restarted. Afterwards the
+    /// trial's own client must reach the collection again.
+    async fn restart(&self, collection: &Collection<'_>) -> Result<()> {
+        let (Self::Reference(_), Some(server)) = (self, super::reference::Reference::get()) else {
+            return Ok(());
+        };
+        server.restart().await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match collection.client.collection_info(collection.name).await {
+                Ok(_) => return Ok(()),
+                Err(e) if std::time::Instant::now() > deadline => {
+                    return Err(e).context("collection unreachable 30 s after restart");
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    }
+
     pub async fn trial(&self, trace: &Trace) -> Result<Option<Failure>> {
         let session = self.session(trace.capacity)?;
         let client = &session.client;
@@ -312,6 +334,15 @@ impl Target<'_> {
                 break;
             }
             state.apply(op);
+            let result = if matches!(op, Op::Restart) {
+                self.restart(&collection).await.context(Phase::Restart)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = result {
+                failure = Some(Failure::new(self.label(), at, op, &e));
+                break;
+            }
             let result = if let Op::Dispatch(event) = op {
                 session
                     .dispatch(&mut clients, &collection, &state, event)

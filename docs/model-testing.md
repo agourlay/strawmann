@@ -199,7 +199,7 @@ python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/debug/qdr
 
 The pin is `dev` at `f9574ae5e`, ahead of the 2026-12-19 benchmark pin (`636e53de6`), so that it carries #12267 and #12266. Older builds, that benchmark pin included, can return obsolete facet buckets (exact facet keeps values whose count fell to 0) and shifted sparse pages. The [four-operation rebuild regression](../conformance/model-corpus/facet-clear-rebuild.json) isolates a stale keyword after clearing a payload. Locally patched builds can share the same Git revision. The wrapper prints SHA-256 checksums of the Qdrant, Strawmann and runner executables and records them in failure manifests.
 
-The wrapper uses private loopback ports and temporary storage. Trials create randomly named collections and only delete collections whose creation they confirmed. Keep small synthetic histories in the corpus and leave server data out of version control.
+The runner starts Qdrant itself (`--qdrant-binary`, with `--qdrant-commit` to refuse another build) on private loopback ports and temporary storage, so that a history can restart it. Generated histories restart it at steps 26 (two steps after a runtime quantization change, while re-quantization may still run) and 48 of every 128: `restart` kills Qdrant with SIGKILL, as a crash would, starts it on the same storage, and then reads back every row, the count and the schema. Strawmann does not persist across restarts, and a server given as `--qdrant <URL>` belongs to someone else, so there the op does nothing and the same reads check the unchanged model. Trials create randomly named collections and only delete collections whose creation they confirmed. Keep small synthetic histories in the corpus and leave server data out of version control.
 
 Capacity and preflight across separate write operations are Strawmann-specific. Every other corpus history and directed scenario runs on both engines.
 
@@ -216,5 +216,7 @@ A divergence that no fixed history reproduces, such as a race with Qdrant's opti
 ```json
 [{"ops": ["rank_index", "index"], "violation": "index schema", "qdrant": "https://github.com/qdrant/qdrant/pull/12283"}]
 ```
+
+A request the model expects to succeed but Qdrant refuses matches a class as `rpc <Code>`, for example `rpc InvalidArgument`.
 
 In a campaign, a Qdrant failure of a listed class prints `known Qdrant divergence` and does not fail the run or start a reduction. Strawmann must still pass the whole history, and the summary line counts these failures. Nothing proves a class fixed, so remove its entry by hand when a pin bump carries the fix. Explicit `--replay` and `--scenario` runs ignore the ledger and compare strictly.

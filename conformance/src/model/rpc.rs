@@ -467,6 +467,7 @@ impl Requests<'_> {
             | Op::Approximate(_)
             | Op::Rebuild { .. }
             | Op::Facet { .. }
+            | Op::Restart
             | Op::QueryBatch { .. } => {
                 unreachable!("read on mutation path")
             }

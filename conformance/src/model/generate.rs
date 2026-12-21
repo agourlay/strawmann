@@ -402,6 +402,8 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             40 | 104 => Some(Op::Optimize),
             // Rotate float32, scalar, binary: every eligible history switches
             // quantization on or changes it, and later removes it.
+            // Crash during re-quantization, and after optimizing and writing.
+            26 | 48 => Some(Op::Restart),
             24 | 88 => Some(Op::Quantize {
                 storage: state.storage.requantized(),
             })
@@ -479,6 +481,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             | Op::Rebuild { .. }
             | Op::Optimize
             | Op::Quantize { .. }
+            | Op::Restart
             | Op::Facet { .. } => None,
         };
         state.apply(&op);

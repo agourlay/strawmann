@@ -1,7 +1,25 @@
 [
   {
-    "ops": ["rank_index", "index"],
+    "ops": [
+      "rank_index",
+      "index"
+    ],
     "violation": "index schema",
     "qdrant": "https://github.com/qdrant/qdrant/pull/12283"
+  },
+  {
+    "ops": [
+      "facet",
+      "order"
+    ],
+    "violation": "rpc InvalidArgument",
+    "qdrant": "proxy segments keep an index created during optimization pending, so facet and order_by on it are refused until the optimization ends (no Qdrant PR yet)"
+  },
+  {
+    "ops": [
+      "restart"
+    ],
+    "violation": "vector value",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/11079"
   }
 ]

@@ -120,11 +120,12 @@ pub(super) fn check_row(
             .remove(space.name())
             .with_context(|| format!("slot {key} {space:?}"))
             .context(Violation("missing vector"))?;
+        let got = v.into_vector();
         invariant!(
             "vector value",
             check_vector(
                 *value,
-                v.into_vector(),
+                got.clone(),
                 metric,
                 if *space == Space::Main {
                     storage
@@ -132,7 +133,7 @@ pub(super) fn check_row(
                     Storage::Float32
                 }
             ),
-            "slot {key} {space:?} expected {value:?}"
+            "slot {key} {space:?} expected {value:?}, got {got:?}"
         );
     }
     invariant!(
@@ -488,6 +489,12 @@ impl Collection<'_> {
                 .await
                 .context(Phase::Rerank),
             Op::Rebuild { probes } => self.check_rebuild(state, probes).await,
+            // Everything acknowledged before the crash is read back.
+            Op::Restart => {
+                self.post_write(state).await?;
+                self.count(state, None).await.context(Phase::Count)?;
+                self.schema(state).await.context(Phase::Schema)
+            }
             Op::Search(search) => {
                 let hits = self
                     .client

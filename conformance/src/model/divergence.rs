@@ -97,7 +97,8 @@ impl Ledger {
             return None;
         }
         self.classes.iter().find(|entry| {
-            failure.violation() == Some(entry.violation.as_str()) && entry.ops.contains(&failure.op)
+            failure.violation().as_deref() == Some(entry.violation.as_str())
+                && entry.ops.contains(&failure.op)
         })
     }
 }
@@ -112,7 +113,7 @@ pub fn confirm(entry: &Entry, qdrant: Option<&Failure>) -> Result<()> {
         );
     };
     ensure!(
-        failure.violation() == Some(entry.violation.as_str()),
+        failure.violation().as_deref() == Some(entry.violation.as_str()),
         "{name} diverges on Qdrant at step {} with {:?}, not {:?}: {}",
         failure.at + 1,
         failure.violation(),
@@ -205,6 +206,25 @@ mod tests {
         assert!(ledger.known(&failure("qdrant", &index, schema())).is_none());
         let other = anyhow::anyhow!("x").context(Violation("facet length"));
         assert!(ledger.known(&failure("qdrant", &drop, other)).is_none());
+    }
+
+    #[test]
+    fn a_class_can_excuse_a_request_qdrant_refuses() {
+        let class = r##"[{"ops":["facet"],"violation":"rpc InvalidArgument","qdrant":"#3"}]"##;
+        let ledger = Ledger::parse(class, &corpus()).unwrap();
+        let refused = |status| {
+            facet(anyhow::Error::new(
+                qdrant_client::QdrantError::ResponseError { status },
+            ))
+        };
+        let invalid = refused(tonic::Status::invalid_argument("No appropriate index"));
+        assert_eq!(invalid.violation().as_deref(), Some("rpc InvalidArgument"));
+        assert!(ledger.known(&invalid).is_some());
+        assert!(
+            ledger
+                .known(&refused(tonic::Status::internal("x")))
+                .is_none()
+        );
     }
 
     #[test]

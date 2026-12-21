@@ -8,6 +8,7 @@ mod observations;
 mod order;
 mod rebuild;
 mod reduce;
+mod reference;
 mod rerank;
 mod rpc;
 mod runner;
@@ -48,8 +49,16 @@ pub struct Args {
     #[arg(long, default_value = "../zig-out/bin/strawmann")]
     binary: PathBuf,
     /// Also compare against a Qdrant gRPC URL using disposable collections.
-    #[arg(long)]
+    /// A server someone else owns cannot be restarted: Restart is a no-op.
+    #[arg(long, conflicts_with = "qdrant_binary")]
     qdrant: Option<String>,
+    /// Also compare against a private Qdrant this runner starts, on a fresh
+    /// storage directory, and kills and restarts for Restart.
+    #[arg(long)]
+    qdrant_binary: Option<PathBuf>,
+    /// Refuse a `--qdrant-binary` built from another commit.
+    #[arg(long, requires = "qdrant_binary")]
+    qdrant_commit: Option<String>,
     /// First seed. Subsequent seeds increment by one.
     #[arg(long, default_value_t = 0, conflicts_with = "replay")]
     seed: u64,
@@ -138,6 +147,7 @@ impl Trace {
                 | Op::Rebuild { .. }
                 | Op::Optimize
                 | Op::Quantize { .. }
+                | Op::Restart
                 | Op::Facet { .. } => 0,
             })
             .sum()
@@ -391,7 +401,16 @@ async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-pub async fn run(args: Args) -> Result<()> {
+pub async fn run(mut args: Args) -> Result<()> {
+    let _stop = reference::Stop;
+    if let Some(binary) = &args.qdrant_binary {
+        let started = reference::Reference::start(binary, args.qdrant_commit.clone()).await?;
+        args.qdrant = Some(started.url.clone());
+    }
+    campaign(args).await
+}
+
+async fn campaign(args: Args) -> Result<()> {
     if let Some(binary) = &args.dss {
         return dss::run(&args, binary);
     }
