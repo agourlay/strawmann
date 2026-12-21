@@ -1,6 +1,7 @@
 //! Stateful model testing through the public gRPC interface (§8.8).
 mod batch;
 mod coverage;
+mod divergence;
 mod dss;
 mod generate;
 mod observations;
@@ -20,6 +21,7 @@ use anyhow::{Context, Result, ensure};
 use runner::Target;
 use serde::{Deserialize, Serialize};
 use state::{Layout, Metric, Op, State};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -319,16 +321,41 @@ async fn run_trace(args: &Args, trace: &Trace) -> Result<()> {
 }
 
 async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
-    let mut cases = fs::read_dir(root)?
-        .map(|e| e.map(|entry| entry.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    cases.sort();
-    for file in cases {
-        if file.extension().is_some_and(|ext| ext == "json") {
-            println!("corpus {}", file.display());
-            run_trace(args, &Trace::load(&file)?).await?;
+    let mut cases = BTreeSet::new();
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json")
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            cases.insert(name.to_owned());
         }
     }
+    let ledger = divergence::Ledger::load(&root.with_file_name("model-divergences.json"), &cases)?;
+    let mut stale = Vec::new();
+    for name in &cases {
+        let file = root.join(name);
+        println!("corpus {}", file.display());
+        let trace = Trace::load(&file)?;
+        let Some(entry) = ledger.get(name) else {
+            run_trace(args, &trace).await?;
+            continue;
+        };
+        check(args, &trace, &Target::Local(&args.binary)).await?;
+        if trace.portable()
+            && let Some(url) = &args.qdrant
+        {
+            let failure = Target::Reference(url).trial(&trace).await?;
+            match divergence::confirm(entry, failure.as_ref()) {
+                Ok(()) => println!("{name}: known Qdrant divergence ({})", entry.qdrant),
+                Err(e) => stale.push(format!("{e:#}")),
+            }
+        }
+    }
+    ensure!(
+        stale.is_empty(),
+        "divergence ledger out of date:\n{}",
+        stale.join("\n")
+    );
     Ok(())
 }
 
@@ -357,13 +384,6 @@ pub async fn run(args: Args) -> Result<()> {
         .context("seed range overflows u64")?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("model-corpus");
     run_corpus(&args, &root).await?;
-    // The pinned reference has known divergences here. Explicit --replay
-    // still compares these files on both targets when given --qdrant.
-    let local = Args {
-        qdrant: None,
-        ..args.clone()
-    };
-    run_corpus(&local, &root.join("local")).await?;
     let directed = scenarios::run(&args, scenarios::Case::All).await;
     if let Err(e) = &directed {
         eprintln!("Directed scenarios failed: {e:#}");

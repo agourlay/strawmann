@@ -11,7 +11,7 @@ To isolate a failure, run a scenario by name, substitute `all` for the whole sui
 ```sh
 cd conformance
 target/debug/conformance model --binary ../zig-out/model/bin/strawmann --scenario sparse-idf
-target/debug/conformance model --binary ../zig-out/model/bin/strawmann --replay model-corpus/local/sparse-page.json
+target/debug/conformance model --binary ../zig-out/model/bin/strawmann --replay model-corpus/sparse-page.json
 ```
 
 ## Directed scenarios
@@ -194,8 +194,16 @@ python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/release/q
 python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/debug/qdrant --scenario rebuild
 ```
 
-The pin is `dev` at `f9574ae5e`, ahead of the 2026-12-19 benchmark pin (`636e53de6`), so that it carries #12267 and #12266. Older builds, that benchmark pin included, can return obsolete facet buckets (exact facet keeps values whose count fell to 0) and shifted sparse pages. The [four-operation rebuild regression](../conformance/model-corpus/local/facet-clear-rebuild.json) isolates a stale keyword after clearing a payload. Locally patched builds can share the same Git revision. The wrapper prints SHA-256 checksums of the Qdrant, Strawmann and runner executables and records them in failure manifests.
+The pin is `dev` at `f9574ae5e`, ahead of the 2026-12-19 benchmark pin (`636e53de6`), so that it carries #12267 and #12266. Older builds, that benchmark pin included, can return obsolete facet buckets (exact facet keeps values whose count fell to 0) and shifted sparse pages. The [four-operation rebuild regression](../conformance/model-corpus/facet-clear-rebuild.json) isolates a stale keyword after clearing a payload. Locally patched builds can share the same Git revision. The wrapper prints SHA-256 checksums of the Qdrant, Strawmann and runner executables and records them in failure manifests.
 
 The wrapper uses private loopback ports and temporary storage. Trials create randomly named collections and only delete collections whose creation they confirmed. Keep small synthetic histories in the corpus and leave server data out of version control.
 
-Capacity and preflight across separate write operations are Strawmann-specific. The default comparison also runs the known [local regressions](../conformance/model-corpus/local/) and their directed rebuilds on Strawmann alone. Explicit `--scenario rebuild`, `--scenario all` or `--replay` of those regressions exercises the reference too. This lets a patched build demonstrate the fixes. Generated checkpoints always run on both engines in a comparison.
+Capacity and preflight across separate write operations are Strawmann-specific. Every other corpus history and directed scenario runs on both engines.
+
+The [divergence ledger](../conformance/model-divergences.json) lists corpus histories that the pinned Qdrant still gets wrong. Each entry names the history, the model invariant it breaks on Qdrant (as the failure prints it, for example `facet length`) and the upstream issue or pull request:
+
+```json
+[{"history": "facet-last-value.json", "violation": "facet length", "qdrant": "https://github.com/qdrant/qdrant/pull/12267"}]
+```
+
+A listed history must still pass on Strawmann and must still break that invariant on Qdrant. When a pin bump carries the fix, the comparison fails with `no longer diverges` until the entry is removed, and the history then guards both engines. A different failure on Qdrant fails too. To record a new divergence, commit its reduced history to the corpus and add an entry. Generated seeds are not matched against the ledger: they fail on any divergence.

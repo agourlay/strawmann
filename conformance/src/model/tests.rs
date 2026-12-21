@@ -156,11 +156,11 @@ fn fixed_histories_reach_the_intended_branches() {
         "batch-vector-lifecycle.json",
         "ordered-batch.json",
         "rerank.json",
-        "local/facet-clear-rebuild.json",
-        "local/facet-last-value.json",
-        "local/sparse-page.json",
-        "local/sparse-replacement.json",
-        "local/sparse-filtered-replacement.json",
+        "facet-clear-rebuild.json",
+        "facet-last-value.json",
+        "sparse-page.json",
+        "sparse-replacement.json",
+        "sparse-filtered-replacement.json",
     ] {
         let t = corpus(name);
         assert!(t.ops.len() <= 12);
@@ -388,7 +388,7 @@ fn score_windows_exclude_source_and_apply_strict_metric_thresholds() {
         panic!()
     };
     assert_eq!(search.scores(&state, Metric::Euclid), [(2, 3.0), (3, 3.0)]);
-    let trace = corpus("local/sparse-page.json");
+    let trace = corpus("sparse-page.json");
     let mut state = trace.initial();
     for op in &trace.ops[..3] {
         state.apply(op);

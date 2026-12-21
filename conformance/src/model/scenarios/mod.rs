@@ -44,9 +44,6 @@ pub(super) async fn run(args: &Args, selected: Case) -> Result<()> {
         let mut targets = vec![Target::Local(&args.binary)];
         if let Some(url) = &args.qdrant
             && case != Case::Capacity
-            // The directed rebuild reuses local-only regressions. As for
-            // --replay, compare them on both engines when explicitly selected.
-            && (case != Case::Rebuild || args.scenario.is_some())
         {
             targets.push(Target::Reference(url));
         }

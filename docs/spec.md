@@ -780,7 +780,7 @@ conformance/target/debug/conformance model --binary zig-out/model/bin/strawmann 
 python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/release/qdrant --replay original.json
 ```
 
-Keep fixed cases small and synthetic. Check a minimized portable history into `conformance/model-corpus/`. A malformed trailing batch operation tests Strawmann's preflight guarantee and runs locally only. The [local cases](../conformance/model-corpus/local/) preserve divergences seen at the pin. They include sparse vector replacement by ID and by filter, an incorrect sparse page after replacement, and an obsolete facet bucket with count zero. Explicit `--replay` compares these files on both engines. Newly generated divergences still fail the scheduled comparison. Never commit storage directories, snapshots or WAL files.
+Keep fixed cases small and synthetic. Check a minimized portable history into `conformance/model-corpus/`. A malformed trailing batch operation tests Strawmann's preflight guarantee and runs locally only. A history that the pinned Qdrant gets wrong stays in the corpus with an entry in the [divergence ledger](../conformance/model-divergences.json), which names the invariant it must still break on Qdrant (see [model testing](model-testing.md#qdrant-comparison)). Newly generated divergences still fail the scheduled comparison. Never commit storage directories, snapshots or WAL files.
 
 ### 8.9 The report
 

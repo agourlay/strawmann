@@ -157,6 +157,14 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// The named model invariant this failure broke, if it broke one.
+    pub(super) fn violation(&self) -> Option<&'static str> {
+        match self.class.cause {
+            Cause::Invariant(Violation(name)) => Some(name),
+            Cause::Rpc(_) | Cause::Status(_) | Cause::Other(_) => None,
+        }
+    }
+
     pub(super) fn new(target: &'static str, at: usize, op: &super::Op, e: &anyhow::Error) -> Self {
         let cause = if let Some(mismatch) = e.downcast_ref::<StatusMismatch>() {
             Cause::Status(*mismatch)

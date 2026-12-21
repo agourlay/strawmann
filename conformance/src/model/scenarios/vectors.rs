@@ -11,7 +11,7 @@ use std::path::Path;
 pub(super) async fn rebuild(env: &mut Fixture<'_>) -> Result<()> {
     for case in ["facet-last-value", "sparse-page"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("model-corpus/local")
+            .join("model-corpus")
             .join(format!("{case}.json"));
         let trace = Trace::load(&path)?;
         let params = q::VectorParamsBuilder::new(3, trace.metric.distance()).build();
