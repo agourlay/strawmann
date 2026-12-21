@@ -3347,3 +3347,26 @@ Cosine preprocessing now retries an overflowing squared length in fp64
 (#12099). For example, the new binary stores `[3e37, 4e37]` as
 `[0.6, 0.8]`. The engine and the Rust oracle now use the same fallback
 and retain the existing SIMD accumulation and scaling for ordinary inputs.
+
+## Qdrant release pin, 2026-12-21
+
+The native benchmark, wire reference and differential model tester move to
+`534611115fc4e775a1fa167c6755d520fe2d0ec1` on `dev`, 13 commits past
+`636e53de6`. The supplied Cargo release build from
+`../qdrant/target/release/qdrant` reports `1.21.1-dev` and that full commit
+at startup. The copy at `~/.cache/strawmann/qdrant-ab/bin/qdrant-dev-534611115`
+has SHA-256
+`d4c9ff5c8d9518110fbd16f2522b81371a4eaac6b06ba22b21631c7cdb036bb4`, and the
+adjacent JSON records the release profile, build time and provenance. The
+previous binary and its sidecar remain available. bfb stays at `1498125`.
+
+The range carries the exact facet fix (#12267), sparse postings removed with
+a deleted vector (#12266) and an HNSW healer fix (#12237). Distance code is
+unchanged. `RescoringAuto` changes meaning (#12180): the shard keeps the best
+`oversampling * limit` candidates of all segments by quantized score and
+rescores only those, and a segment whose original vectors are in RAM rescores
+its own share when the search is sampled over several segments. Quantized
+rows (W6, W14) need fresh measurements. The proto drops the shard history
+from `LocalShardInfo`, which neither strawmANN nor bfb reads. No corpus is
+licensed on this pin yet.
+

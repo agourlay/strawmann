@@ -81,7 +81,7 @@ impl Metric {
 /// each other and with an exact cosine: T1 failed on the oracle's error.
 ///
 /// The scaling follows the path too: from d=32 the pinned Qdrant (dev
-/// 636e53de6, after PR #8650) multiplies by `1.0 / length.sqrt()`; the SSE
+/// 534611115, after PR #8650) multiplies by `1.0 / length.sqrt()`; the SSE
 /// and scalar paths still divide. `src/dist/norm.zig`'s `scaleFor` is the
 /// engine's copy of this choice.
 pub fn cosine_preprocess(v: &[f32]) -> Vec<f32> {
