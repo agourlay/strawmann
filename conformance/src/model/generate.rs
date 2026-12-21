@@ -364,12 +364,12 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
     let mut ops = Vec::new();
     // Alternate small histories with a wider initial population. Include
     // cold IDs outside the hot pool and cross the post-write page boundary.
+    // Every fourth seed holds over 1 KB of vectors, so Optimize gives Qdrant
+    // an immutable indexed segment.
+    let cold = if seed % 4 == 2 { 100..196 } else { 200..224 };
     let mut follow_up = seed.is_multiple_of(2).then(|| Op::Write {
         mode: Mode::Upsert,
-        rows: (0..16)
-            .chain(200..224)
-            .map(|id| g.row(id, &state))
-            .collect(),
+        rows: (0..16).chain(cold).map(|id| g.row(id, &state)).collect(),
     });
     for step in 0..steps {
         let scheduled = match step % 128 {
@@ -377,11 +377,19 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             84 | 127 => Some(Op::RankIndex { enabled: false }),
             9 | 37 | 72 | 85 | 97 | 118 => Some(reads.order(&state)),
             64 => Some(checkpoint(&state)),
+            40 | 104 => Some(Op::Optimize),
             n if n % 16 == 14 => reads.rerank(&state, metric),
             _ => None,
         };
         if let Some(op) = scheduled {
             debug_assert!(state.valid(&op) && op.unambiguous(&state, metric));
+            // Outdated copies left in the optimized segment feed exact facet.
+            if matches!(op, Op::Optimize) && state.indexed && follow_up.is_none() {
+                follow_up = Some(Op::Facet {
+                    filter: None,
+                    limit: 4,
+                });
+            }
             state.apply(&op);
             ops.push(op);
             continue;
@@ -430,6 +438,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             | Op::Search(_)
             | Op::QueryBatch { .. }
             | Op::Rebuild { .. }
+            | Op::Optimize
             | Op::Facet { .. } => None,
         };
         state.apply(&op);

@@ -3,7 +3,7 @@ use super::state::{
     Change, Id, Input, Layout, Metric, Mode, Op, Payload, Predicate, Row, Search, Space, Target,
     Vector,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use qdrant_client::{Qdrant, qdrant as q};
 use std::collections::HashMap;
 
@@ -168,6 +168,7 @@ pub(super) enum Mutation {
     DropIndex(q::DeleteFieldIndexCollection),
     CreateVector(q::CreateVectorNameRequest),
     DropVector(q::DeleteVectorNameRequest),
+    Optimize(Box<q::UpdateCollection>),
 }
 
 impl Requests<'_> {
@@ -430,6 +431,7 @@ impl Requests<'_> {
                 vector_name,
                 ..Default::default()
             }),
+            Op::Optimize => Mutation::Optimize(Box::new(optimize(self.name))),
             Op::Dispatch(_) => unreachable!("dispatch handled by runner"),
             Op::Order(_)
             | Op::Rerank { .. }
@@ -466,6 +468,36 @@ impl Collection<'_> {
         );
         Ok(())
     }
+    /// Waits for the optimizers that the last update scheduled. Qdrant may
+    /// report green for a moment before it starts them, so the first look
+    /// comes after a short pause. Reads must hold whatever the layout, so a
+    /// missed optimization weakens coverage and not the check.
+    async fn green(&self) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let info = self
+                .client
+                .collection_info(self.name)
+                .await?
+                .result
+                .context("missing collection info")?;
+            let idle = info
+                .optimizer_status
+                .as_ref()
+                .is_none_or(|s| s.ok && s.error.is_empty());
+            if info.status() == q::CollectionStatus::Green && idle {
+                return Ok(());
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "collection not green 30 s after optimize: {:?} {:?}",
+                info.status(),
+                info.optimizer_status
+            );
+        }
+    }
+
     pub async fn mutate(&self, op: &Op) -> Result<()> {
         let c = self.client;
         let response = match self.requests().mutation(op) {
@@ -480,6 +512,11 @@ impl Collection<'_> {
                     "batch completion: expected {count} completed operations, got {result:?}"
                 );
                 return Ok(());
+            }
+            Mutation::Optimize(r) => {
+                let done = c.update_collection(*r).await?.result;
+                ensure!(done, "collection update not acknowledged");
+                return self.green().await;
             }
             Mutation::Upsert(r) => c.upsert_points(r).await?,
             Mutation::UpdateVectors(r) => c.update_vectors(r).await?,
@@ -504,4 +541,21 @@ impl Collection<'_> {
         );
         Ok(())
     }
+}
+
+/// Merge into one segment and index it whatever its size, and vacuum any
+/// deletion once a segment holds 100 vectors (Qdrant's smallest allowed).
+/// Qdrant then holds an immutable indexed segment, and later writes leave
+/// outdated copies there. Strawmann applies the vacuum settings and accepts
+/// the segment settings, which do not change what a read returns.
+pub(super) fn optimize(name: &str) -> q::UpdateCollection {
+    q::UpdateCollectionBuilder::new(name)
+        .optimizers_config(
+            q::OptimizersConfigDiffBuilder::default()
+                .default_segment_number(1)
+                .indexing_threshold(1)
+                .deleted_threshold(0.0)
+                .vacuum_min_vector_number(100),
+        )
+        .build()
 }

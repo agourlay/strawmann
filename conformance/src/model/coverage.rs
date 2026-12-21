@@ -28,6 +28,7 @@ pub struct Coverage {
     pub dependent_batches: usize,
     pub reranked_hits: usize,
     pub excluded_candidates: usize,
+    pub optimizations: usize,
 }
 
 impl Coverage {
@@ -125,6 +126,7 @@ pub fn summarize(trace: &Trace) -> Coverage {
                 }
             }
             Op::Reject { .. } | Op::RejectBatch { .. } => stats.rejection_checks += 1,
+            Op::Optimize => stats.optimizations += 1,
             Op::Modify { .. }
             | Op::Vector { .. }
             | Op::Get { .. }

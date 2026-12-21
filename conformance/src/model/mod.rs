@@ -132,6 +132,7 @@ impl Trace {
                 | Op::Search(_)
                 | Op::QueryBatch { .. }
                 | Op::Rebuild { .. }
+                | Op::Optimize
                 | Op::Facet { .. } => 0,
             })
             .sum()

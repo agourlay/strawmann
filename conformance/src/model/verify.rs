@@ -468,10 +468,14 @@ impl Collection<'_> {
             | Op::Reject { .. }
             | Op::RankIndex { .. }
             | Op::Index { .. }
+            | Op::Optimize
             | Op::Aux { .. } => {
                 self.check_mutation(state, op).await?;
                 self.post_write(state).await?;
-                if matches!(op, Op::RankIndex { .. } | Op::Index { .. } | Op::Aux { .. }) {
+                if matches!(
+                    op,
+                    Op::RankIndex { .. } | Op::Index { .. } | Op::Aux { .. } | Op::Optimize
+                ) {
                     self.count(state, None).await.context(Phase::Count)?;
                     self.schema(state).await.context(Phase::Schema)?;
                 }

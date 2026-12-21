@@ -439,6 +439,10 @@ pub enum Op {
         filter: Option<Predicate>,
         limit: u8,
     },
+    /// Ask both engines to compact into one optimized segment and vacuum
+    /// deletions, then wait until the collection is green. Rows are
+    /// unchanged; later reads must not depend on the segment layout.
+    Optimize,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -496,6 +500,7 @@ impl State {
                     Op::Write { .. } | Op::Modify { .. } | Op::Batch { .. } | Op::Vector { .. }
                 ) && self.valid(&event.action)
             }
+            Op::Optimize => true,
             Op::Write { mode, rows } => {
                 !rows.is_empty()
                     && rows.iter().all(valid_row)
@@ -668,6 +673,7 @@ impl State {
             | Op::Facet { .. }
             | Op::QueryBatch { .. }
             | Op::Search(_)
+            | Op::Optimize
             | Op::Reject { .. } => {}
         }
     }
