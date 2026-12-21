@@ -87,7 +87,26 @@ def interrupted(_signum, _frame):
     raise KeyboardInterrupt
 
 
-def main():
+# The runner is killed after RUNNER_TIMEOUT. Seeds stop starting at BUDGET,
+# which leaves time for the last seed and the reduction of a mismatch.
+RUNNER_TIMEOUT = 14 * 60
+BUDGET = 9 * 60
+
+
+def plan(args, seed):
+    if args.replay:
+        return ["--replay", str(args.replay.resolve())]
+    if args.simulate is not None:
+        return ["--simulate", str(args.simulate)]
+    if args.scenario:
+        return ["--scenario", args.scenario]
+    campaign = ["--seed", str(seed), "--seeds", "7", "--steps", "250"]
+    if args.budget:
+        campaign += ["--budget", str(args.budget)]
+    return campaign
+
+
+def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qdrant-binary", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
@@ -95,17 +114,20 @@ def main():
     mode.add_argument("--simulate", type=int, help="Run one simulated schedule seed")
     mode.add_argument("--replay", type=Path)
     mode.add_argument("--scenario", help="One named directed scenario, or all")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--budget",
+        type=int,
+        default=BUDGET,
+        help="Seconds to keep starting seeds after the first seven (0: only those)",
+    )
+    return parser
+
+
+def main():
+    args = arguments().parse_args()
     seed = args.seed if args.seed is not None else secrets.randbits(63)
     signal.signal(signal.SIGTERM, interrupted)
-    if args.replay:
-        campaign = ["--replay", str(args.replay.resolve())]
-    elif args.simulate is not None:
-        campaign = ["--simulate", str(args.simulate)]
-    elif args.scenario:
-        campaign = ["--scenario", args.scenario]
-    else:
-        campaign = ["--seed", str(seed), "--seeds", "7", "--steps", "250"]
+    campaign = plan(args, seed)
     print(f"Qdrant {PIN} | {' '.join(campaign)}", flush=True)
     runner = CONF / "target/debug/conformance"
     server = ROOT / "zig-out/model/bin/strawmann"
@@ -136,7 +158,7 @@ def main():
             command, cwd=CONF, start_new_session=True, env=env
         ) as process:
             try:
-                return process.wait(timeout=14 * 60)
+                return process.wait(timeout=RUNNER_TIMEOUT)
             finally:
                 if process.poll() is None:
                     with contextlib.suppress(ProcessLookupError):

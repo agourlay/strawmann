@@ -23,6 +23,16 @@ class ComparisonTests(unittest.TestCase):
             binary.write_bytes(contents[:-1] + b"c")
             self.assertNotEqual(before, model.digest(binary))
 
+    def test_seed_campaign_runs_for_a_budget_under_the_runner_timeout(self):
+        def plan(*argv):
+            args = model.arguments().parse_args(["--qdrant-binary", "q", *argv])
+            return model.plan(args, 5)
+
+        self.assertEqual(plan()[-2:], ["--budget", str(model.BUDGET)])
+        self.assertLess(model.BUDGET + 3 * 60, model.RUNNER_TIMEOUT)
+        self.assertNotIn("--budget", plan("--budget", "0"))
+        self.assertEqual(plan("--scenario", "all"), ["--scenario", "all"])
+
     def test_wrong_revision_aborts_before_trials(self):
         process = Mock()
         process.poll.return_value = None

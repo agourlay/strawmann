@@ -89,6 +89,10 @@ pub struct Args {
     /// Save a single complete server schedule for exact replay.
     #[arg(long, requires = "dss", conflicts_with = "seeds")]
     save_dss: Option<PathBuf>,
+    /// After the fixed seeds, keep starting further seeds until this many
+    /// seconds have passed since start, unless one has already failed.
+    #[arg(long, conflicts_with_all = ["replay", "scenario", "simulate", "dss"])]
+    budget: Option<u64>,
     /// Run one saved JSON trace, bypassing generation and corpus cases.
     #[arg(long)]
     replay: Option<PathBuf>,
@@ -382,6 +386,7 @@ pub async fn run(args: Args) -> Result<()> {
     args.seed
         .checked_add(u64::from(args.seeds - 1))
         .context("seed range overflows u64")?;
+    let started = std::time::Instant::now();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("model-corpus");
     run_corpus(&args, &root).await?;
     let directed = scenarios::run(&args, scenarios::Case::All).await;
@@ -389,8 +394,20 @@ pub async fn run(args: Args) -> Result<()> {
         eprintln!("Directed scenarios failed: {e:#}");
     }
     let mut failures = Vec::new();
-    for i in 0..args.seeds {
-        let seed = args.seed + u64::from(i);
+    let mut seed = args.seed;
+    let mut ran = 0;
+    while another_seed(
+        ran,
+        args.seeds,
+        started.elapsed(),
+        args.budget,
+        !failures.is_empty(),
+    ) {
+        let Some(next) = args.seed.checked_add(ran) else {
+            break;
+        };
+        seed = next;
+        ran += 1;
         for (kind, trace) in [
             ("simulation", simulation::trace(seed)),
             ("history", generate::trace(seed, args.steps)),
@@ -406,9 +423,27 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
     }
+    println!(
+        "ran seeds {}..={seed} ({ran} seeds) in {:.0?}",
+        args.seed,
+        started.elapsed()
+    );
     ensure!(
         failures.is_empty(),
         "model mismatches at seeds {failures:?}"
     );
     directed
+}
+
+/// The fixed seeds always run. A budget extends the campaign until its
+/// deadline, but not past a mismatch: each one costs a reduction, and
+/// further seeds mostly find the same bug again.
+fn another_seed(
+    ran: u64,
+    seeds: u32,
+    elapsed: std::time::Duration,
+    budget: Option<u64>,
+    failed: bool,
+) -> bool {
+    ran < u64::from(seeds) || budget.is_some_and(|secs| !failed && elapsed.as_secs() < secs)
 }

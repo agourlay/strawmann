@@ -676,3 +676,16 @@ fn offline_schedule_requires_a_seed_and_excludes_live_modes() {
     }
     assert!(parse(&["--simulate", "0", "--scenario", "all"]).is_err());
 }
+
+#[test]
+fn budget_extends_fixed_seeds_until_deadline_or_first_mismatch() {
+    use super::another_seed;
+    use std::time::Duration;
+    let at = Duration::from_secs;
+    assert!(another_seed(6, 7, at(999), None, true));
+    assert!(!another_seed(7, 7, at(0), None, false));
+    assert!(another_seed(7, 7, at(539), Some(540), false));
+    assert!(!another_seed(7, 7, at(540), Some(540), false));
+    assert!(!another_seed(7, 7, at(10), Some(540), true));
+    assert!(another_seed(3, 7, at(600), Some(540), true));
+}

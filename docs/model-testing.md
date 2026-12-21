@@ -187,7 +187,7 @@ The CI run saves diagnostics in `conformance/target/model-failures/`. For a dire
 
 ## Qdrant comparison
 
-The [scheduled job](../.github/workflows/model-differential.yml) uses seven seeds of 250 operations each. To run it locally after the local check, use a binary built at the [pinned revision](../conformance/qdrant-revision). Run these commands from the repository root.
+The [scheduled job](../.github/workflows/model-differential.yml) runs seven consecutive seeds of 250 operations each, then keeps starting seeds until nine minutes after the runner started (`--budget`, 0 to stop at seven). It stops extending at the first mismatch, so a bug costs one reduction rather than one per seed. The summary line gives the seed range that ran. To run it locally after the local check, use a binary built at the [pinned revision](../conformance/qdrant-revision). Run these commands from the repository root.
 
 ```sh
 python3 scripts/model_differential.py --qdrant-binary ../qdrant/target/release/qdrant --seed 0
