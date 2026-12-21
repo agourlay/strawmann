@@ -913,3 +913,30 @@ fn reported_storage_must_match_the_model() {
     ));
     assert!(!reports_storage(&params(None, None), Storage::Float16));
 }
+
+#[test]
+fn a_restart_follows_each_quantization_change_on_indexed_segments() {
+    // Quantize returns before the segments are rebuilt, so a restart at the
+    // next step crashes Qdrant mid-optimization.
+    let mut crashed = 0;
+    for seed in 0..70 {
+        let ops = generate::trace(seed, 128).ops;
+        let quantized = matches!(ops.get(88), Some(Op::Quantize { .. }));
+        if quantized {
+            assert!(
+                matches!(ops.get(89), Some(Op::Restart)) || !restartable_before(&ops, 89),
+                "seed {seed}"
+            );
+            crashed += usize::from(matches!(ops.get(89), Some(Op::Restart)));
+        } else {
+            assert!(!matches!(ops.get(89), Some(Op::Restart)), "seed {seed}");
+        }
+    }
+    assert!(crashed >= 10, "only {crashed} mid-optimization restarts");
+}
+
+fn restartable_before(ops: &[Op], at: usize) -> bool {
+    let mut wal = super::generate::Wal::default();
+    ops[..at].iter().for_each(|op| wal.observe(op));
+    wal.restartable()
+}

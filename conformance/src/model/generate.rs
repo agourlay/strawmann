@@ -433,8 +433,14 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             9 | 37 | 72 | 85 | 97 | 118 => Some(reads.order(&state)),
             64 => Some(checkpoint(&state)),
             40 | 104 => Some(Op::Optimize),
-            // Crash during re-quantization, and after optimizing and writing.
-            26 | 48 => wal.restartable().then_some(Op::Restart),
+            // Crash right after a quantization change, which returns before
+            // the segments are rebuilt: at 89 they are indexed (Optimize at
+            // 40), so the crash lands mid-optimization, with proxies and
+            // pending index changes on disk. And after optimizing and writing.
+            25 | 48 => wal.restartable().then_some(Op::Restart),
+            89 if wal.restartable() && matches!(ops.last(), Some(Op::Quantize { .. })) => {
+                Some(Op::Restart)
+            }
             // Rotate float32, scalar, binary: every eligible history switches
             // quantization on or changes it, and later removes it.
             24 | 88 => Some(Op::Quantize {
