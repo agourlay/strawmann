@@ -501,30 +501,21 @@ impl Collection<'_> {
     /// report green for a moment before it starts them, so the first look
     /// comes after a short pause. Reads must hold whatever the layout, so a
     /// missed optimization weakens coverage and not the check.
-    async fn green(&self) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let info = self
-                .client
-                .collection_info(self.name)
-                .await?
-                .result
-                .context("missing collection info")?;
-            let idle = info
-                .optimizer_status
-                .as_ref()
-                .is_none_or(|s| s.ok && s.error.is_empty());
-            if info.status() == q::CollectionStatus::Green && idle {
-                return Ok(());
-            }
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "collection not green 30 s after optimize: {:?} {:?}",
-                info.status(),
-                info.optimizer_status
-            );
-        }
+    /// `None` once the collection is green with an idle, healthy optimizer,
+    /// else what it reports instead.
+    pub(super) async fn busy(&self) -> Result<Option<String>> {
+        let info = self
+            .client
+            .collection_info(self.name)
+            .await?
+            .result
+            .context("missing collection info")?;
+        let idle = info
+            .optimizer_status
+            .as_ref()
+            .is_none_or(|s| s.ok && s.error.is_empty());
+        Ok((info.status() != q::CollectionStatus::Green || !idle)
+            .then(|| format!("{:?} {:?}", info.status(), info.optimizer_status)))
     }
 
     pub async fn mutate(&self, op: &Op) -> Result<()> {
@@ -545,7 +536,7 @@ impl Collection<'_> {
             Mutation::Optimize(r) => {
                 let done = c.update_collection(*r).await?.result;
                 ensure!(done, "collection update not acknowledged");
-                return self.green().await;
+                return Ok(());
             }
             Mutation::Quantize(r) => {
                 let done = c.update_collection(*r).await?.result;

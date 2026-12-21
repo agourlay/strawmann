@@ -6,7 +6,7 @@ use super::state::{
     Change, Id, Layout, Metric, MissingQuery, Op, Predicate, Row, Search, Space, State, Storage,
     Target, Vector,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use qdrant_client::qdrant as q;
 
 macro_rules! invariant {
@@ -557,6 +557,9 @@ impl Collection<'_> {
             | Op::Quantize { .. }
             | Op::Aux { .. } => {
                 self.check_mutation(state, op).await?;
+                if matches!(op, Op::Optimize) {
+                    self.settle(state).await?;
+                }
                 self.post_write(state).await?;
                 if matches!(
                     op,
@@ -571,6 +574,25 @@ impl Collection<'_> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Wait for the optimizations Optimize starts to finish, reading every
+    /// row and the count on each poll: those reads overlap the optimizer
+    /// swapping segments, where an engine is most likely to misreport.
+    async fn settle(&self, state: &State) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let Some(status) = self.busy().await? else {
+                return Ok(());
+            };
+            self.post_write(state).await?;
+            self.count(state, None).await.context(Phase::Count)?;
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "collection not green 30 s after optimize: {status}"
+            );
         }
     }
 

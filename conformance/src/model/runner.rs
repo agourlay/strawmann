@@ -351,7 +351,23 @@ impl Target<'_> {
                 collection.check(&state, op).await
             };
             if let Err(e) = result {
-                failure = Some(Failure::new(self.label(), at, op, &e));
+                let found = Failure::new(self.label(), at, op, &e);
+                // A known Qdrant divergence does not end the history: the
+                // listed ones only misreport a read, and one that left Qdrant
+                // out of step with the model would fail a later, unlisted
+                // check anyway. Campaigns only; replays load no ledger.
+                if let Some(entry) = super::LEDGER.get().and_then(|l| l.known(&found)) {
+                    super::KNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    println!(
+                        "seed {} step {}: known Qdrant divergence ({}): {}",
+                        trace.seed,
+                        at + 1,
+                        entry.qdrant,
+                        found.detail
+                    );
+                    continue;
+                }
+                failure = Some(found);
                 break;
             }
         }

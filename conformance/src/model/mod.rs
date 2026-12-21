@@ -223,17 +223,6 @@ async fn check(args: &Args, trace: &Trace, target: &Target<'_>) -> Result<()> {
     let Some(failure) = target.trial(trace).await? else {
         return Ok(());
     };
-    if let Some(entry) = LEDGER.get().and_then(|ledger| ledger.known(&failure)) {
-        KNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        println!(
-            "seed {} step {}: known Qdrant divergence ({}): {}",
-            trace.seed,
-            failure.at + 1,
-            entry.qdrant,
-            failure.detail
-        );
-        return Ok(());
-    }
     let label = target.label();
     let mut prefix = trace.clone();
     prefix.ops.truncate(failure.at + 1);
