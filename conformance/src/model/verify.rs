@@ -545,12 +545,17 @@ impl Collection<'_> {
             | Op::RankIndex { .. }
             | Op::Index { .. }
             | Op::Optimize
+            | Op::Quantize { .. }
             | Op::Aux { .. } => {
                 self.check_mutation(state, op).await?;
                 self.post_write(state).await?;
                 if matches!(
                     op,
-                    Op::RankIndex { .. } | Op::Index { .. } | Op::Aux { .. } | Op::Optimize
+                    Op::RankIndex { .. }
+                        | Op::Index { .. }
+                        | Op::Aux { .. }
+                        | Op::Optimize
+                        | Op::Quantize { .. }
                 ) {
                     self.count(state, None).await.context(Phase::Count)?;
                     self.schema(state).await.context(Phase::Schema)?;

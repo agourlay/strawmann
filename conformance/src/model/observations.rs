@@ -48,7 +48,9 @@ impl Search {
                 }
                 let stored = *row.vectors.get(&self.space)?;
                 let score = if self.space == Space::Main {
-                    state.storage.score(query, stored, metric)?
+                    state
+                        .storage
+                        .score(query, source.is_some(), stored, metric)?
                 } else {
                     query.score(stored, metric)?
                 };

@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "seed": 115,
+  "metric": "cosine",
+  "layout": "dense",
+  "storage": "float16",
+  "capacity": 256,
+  "ops": [
+    {
+      "op": "write",
+      "mode": "upsert",
+      "rows": [
+        {
+          "id": 7,
+          "vectors": {
+            "main": [
+              -4,
+              -4,
+              -4
+            ]
+          },
+          "payload": {
+            "tag": null,
+            "rank": 2
+          }
+        }
+      ]
+    },
+    {
+      "op": "write",
+      "mode": "insert",
+      "rows": [
+        {
+          "id": 9,
+          "vectors": {},
+          "payload": {
+            "tag": null,
+            "rank": -3
+          }
+        }
+      ]
+    },
+    {
+      "op": "write",
+      "mode": "upsert",
+      "rows": [
+        {
+          "id": 11,
+          "vectors": {
+            "main": [
+              -1,
+              -3,
+              -3
+            ]
+          },
+          "payload": {
+            "tag": "绿",
+            "rank": -3
+          }
+        }
+      ]
+    },
+    {
+      "op": "query_batch",
+      "searches": [
+        {
+          "space": "main",
+          "query": {
+            "id": 11
+          },
+          "filter": null,
+          "limit": 1,
+          "offset": 0,
+          "threshold": null,
+          "with_data": true
+        },
+        {
+          "space": "main",
+          "query": {
+            "id": 7
+          },
+          "filter": null,
+          "limit": 5,
+          "offset": 1,
+          "threshold": null,
+          "with_data": true
+        }
+      ],
+      "missing": {
+        "slot": 0,
+        "kind": "vector",
+        "id": 9,
+        "space": "main"
+      }
+    }
+  ]
+}

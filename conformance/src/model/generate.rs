@@ -400,9 +400,15 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             9 | 37 | 72 | 85 | 97 | 118 => Some(reads.order(&state)),
             64 => Some(checkpoint(&state)),
             40 | 104 => Some(Op::Optimize),
+            // Rotate float32, scalar, binary: every eligible history switches
+            // quantization on or changes it, and later removes it.
+            24 | 88 => Some(Op::Quantize {
+                storage: state.storage.requantized(),
+            })
+            .filter(|op| state.valid(op)),
             // Search filters may name a live row, so the collection must not be empty.
             n if n % 16 == 6
-                && storage.quantized()
+                && state.storage.quantized()
                 && state.layout != Layout::Vectorless
                 && !state.rows.is_empty() =>
             {
@@ -472,6 +478,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             | Op::QueryBatch { .. }
             | Op::Rebuild { .. }
             | Op::Optimize
+            | Op::Quantize { .. }
             | Op::Facet { .. } => None,
         };
         state.apply(&op);

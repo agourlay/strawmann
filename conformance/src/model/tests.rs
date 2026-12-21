@@ -161,6 +161,7 @@ fn fixed_histories_reach_the_intended_branches() {
         "sparse-page.json",
         "sparse-replacement.json",
         "sparse-filtered-replacement.json",
+        "float16-by-id-cosine.json",
     ] {
         let t = corpus(name);
         assert!(t.ops.len() <= 12);
@@ -713,10 +714,24 @@ fn storage_keeps_what_the_datatype_holds_and_scores_it() {
     assert_ne!(third[0], 1.0 / 3.0);
     // Small integers are exact, so only cosine changes the score.
     let (a, b) = (Vector::Dense([1, 2, 2]), Vector::Dense([2, 1, 2]));
-    assert_eq!(Storage::Float16.score(a, b, Metric::Dot), Some(8.0));
-    let cosine = Storage::Float16.score(a, b, Metric::Cosine).unwrap();
+    assert_eq!(Storage::Float16.score(a, false, b, Metric::Dot), Some(8.0));
+    let cosine = Storage::Float16.score(a, false, b, Metric::Cosine).unwrap();
     assert!((cosine - 8.0 / 9.0).abs() < 1e-3);
-    assert_ne!(Some(cosine), Storage::Float32.score(a, b, Metric::Cosine));
+    assert_ne!(
+        Some(cosine),
+        Storage::Float32.score(a, false, b, Metric::Cosine)
+    );
+    // A by-id query is the stored float16 row, normalised and rounded again
+    // (seed 115: both engines return 0.9270165 for this pair).
+    let (stored, query) = (Vector::Dense([-4, -4, -4]), Vector::Dense([-1, -3, -3]));
+    assert_eq!(
+        Storage::Float16.score(query, true, stored, Metric::Cosine),
+        Some(0.9270165)
+    );
+    assert_eq!(
+        Storage::Float16.score(query, false, stored, Metric::Cosine),
+        Some(0.92708695)
+    );
 
     // Every profile appears among 35 seeds; none breaks the stated exclusions.
     let mut seen = std::collections::BTreeSet::new();
@@ -737,4 +752,42 @@ fn generation_never_samples_an_empty_collection() {
     for seed in 0..400 {
         generate::trace(seed, 250);
     }
+}
+
+#[test]
+fn quantize_rotates_float32_vectors_and_is_scheduled() {
+    use super::state::{Layout, Op, State, Storage};
+    let mut state = State {
+        layout: Layout::Dense,
+        ..State::default()
+    };
+    for expected in [Storage::Scalar, Storage::Binary, Storage::Float32] {
+        let op = Op::Quantize {
+            storage: state.storage.requantized(),
+        };
+        assert!(state.valid(&op));
+        state.apply(&op);
+        assert_eq!(state.storage, expected);
+    }
+    let to_scalar = Op::Quantize {
+        storage: Storage::Scalar,
+    };
+    for (layout, storage) in [
+        (Layout::Multi, Storage::Float32),
+        (Layout::Vectorless, Storage::Float32),
+        (Layout::Dense, Storage::Float16),
+        (Layout::Dense, Storage::Uint8),
+    ] {
+        let state = State {
+            layout,
+            storage,
+            ..State::default()
+        };
+        assert!(!state.valid(&to_scalar), "{layout:?} {storage:?}");
+    }
+    let quantized = (0..35)
+        .map(|seed| generate::trace(seed, 128))
+        .filter(|t| t.ops.iter().any(|op| matches!(op, Op::Quantize { .. })))
+        .count();
+    assert!(quantized >= 10, "{quantized} of 35 histories quantize");
 }

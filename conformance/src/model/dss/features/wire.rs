@@ -24,6 +24,7 @@ fn encode(m: Mutation) -> Rpc {
         Mutation::CreateVector(r) => ("create_vector", r.encode_to_vec()),
         Mutation::DropVector(r) => ("drop_vector", r.encode_to_vec()),
         Mutation::Optimize(_) => unreachable!("simulator workloads never optimize"),
+        Mutation::Quantize(_) => unreachable!("simulator workloads never quantize"),
     }
 }
 

@@ -101,6 +101,21 @@ impl Storage {
         *self == Self::Float32
     }
 
+    /// The storages a runtime quantization change moves between: the
+    /// datatype is fixed at create, so only float32 vectors qualify.
+    pub fn requantizable(self) -> bool {
+        matches!(self, Self::Float32 | Self::Scalar | Self::Binary)
+    }
+
+    /// The next storage in the float32, scalar, binary rotation.
+    pub fn requantized(self) -> Self {
+        match self {
+            Self::Scalar => Self::Binary,
+            Self::Binary => Self::Float32,
+            Self::Float32 | Self::Float16 | Self::Uint8 => Self::Scalar,
+        }
+    }
+
     /// Exact search reads the original vectors, so quantization only shows in
     /// approximate searches.
     pub fn quantized(self) -> bool {
@@ -133,18 +148,38 @@ impl Storage {
     /// Score of a main vector against a stored one. Float16 cosine rounds both
     /// the stored unit vector and the normalised query to float16 and sums the
     /// products in float32. Every other case is exact on the model's integers.
-    pub fn score(self, query: Vector, stored: Vector, metric: Metric) -> Option<f32> {
+    ///
+    /// A query `by_id` is the stored float16 unit vector, whose squared length
+    /// misses 1 by more than Qdrant's 1e-6 (`is_length_zero_or_normalized`), so
+    /// both engines normalise it again in float32 and round it once more.
+    pub fn score(self, query: Vector, by_id: bool, stored: Vector, metric: Metric) -> Option<f32> {
         match (self, metric, query, stored) {
-            (Self::Float16, Metric::Cosine, Vector::Dense(a), Vector::Dense(b)) => Some(
-                self.components(metric, a)
-                    .into_iter()
-                    .zip(self.components(metric, b))
-                    .map(|(x, y)| x * y)
-                    .sum(),
-            ),
+            (Self::Float16, Metric::Cosine, Vector::Dense(a), Vector::Dense(b)) => {
+                let mut q = self.components(metric, a);
+                if by_id {
+                    q = cosine_preprocess(q).map(|x| half::f16::from_f32(x).to_f32());
+                }
+                Some(
+                    q.into_iter()
+                        .zip(self.components(metric, b))
+                        .map(|(x, y)| x * y)
+                        .sum(),
+                )
+            }
             _ => query.score(stored, metric),
         }
     }
+}
+
+/// Qdrant's `cosine_preprocess`: in float32, and a vector already of unit
+/// length (or zero) within 1e-6 of its squared length is left alone.
+fn cosine_preprocess(v: [f32; 3]) -> [f32; 3] {
+    let length: f32 = v.iter().map(|x| x * x).sum();
+    if length < f32::EPSILON || (length - 1.0).abs() <= 1.0e-6 {
+        return v;
+    }
+    let length = length.sqrt();
+    v.map(|x| x / length)
 }
 
 impl Metric {
@@ -510,6 +545,12 @@ pub enum Op {
     /// deletions, then wait until the collection is green. Rows are
     /// unchanged; later reads must not depend on the segment layout.
     Optimize,
+    /// Change the main vector's quantization at runtime: switch it on,
+    /// change it or remove it (`float32`). Engines re-quantize in the
+    /// background, so the op does not wait for green.
+    Quantize {
+        storage: Storage,
+    },
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -569,6 +610,11 @@ impl State {
                 ) && self.valid(&event.action)
             }
             Op::Optimize => true,
+            Op::Quantize { storage } => {
+                self.storage.requantizable()
+                    && storage.requantizable()
+                    && matches!(self.layout, Layout::Dense | Layout::Hybrid)
+            }
             Op::Write { mode, rows } => {
                 !rows.is_empty()
                     && rows.iter().all(valid_row)
@@ -758,6 +804,7 @@ impl State {
             | Op::Approximate(_)
             | Op::Optimize
             | Op::Reject { .. } => {}
+            Op::Quantize { storage } => self.storage = *storage,
         }
     }
 }

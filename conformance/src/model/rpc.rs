@@ -171,6 +171,7 @@ pub(super) enum Mutation {
     CreateVector(q::CreateVectorNameRequest),
     DropVector(q::DeleteVectorNameRequest),
     Optimize(Box<q::UpdateCollection>),
+    Quantize(Box<q::UpdateCollection>),
 }
 
 impl Requests<'_> {
@@ -456,6 +457,7 @@ impl Requests<'_> {
                 ..Default::default()
             }),
             Op::Optimize => Mutation::Optimize(Box::new(optimize(self.name))),
+            Op::Quantize { storage } => Mutation::Quantize(Box::new(quantize(self.name, *storage))),
             Op::Dispatch(_) => unreachable!("dispatch handled by runner"),
             Op::Order(_)
             | Op::Rerank { .. }
@@ -544,6 +546,11 @@ impl Collection<'_> {
                 ensure!(done, "collection update not acknowledged");
                 return self.green().await;
             }
+            Mutation::Quantize(r) => {
+                let done = c.update_collection(*r).await?.result;
+                ensure!(done, "collection update not acknowledged");
+                return Ok(());
+            }
             Mutation::Upsert(r) => c.upsert_points(r).await?,
             Mutation::UpdateVectors(r) => c.update_vectors(r).await?,
             Mutation::DeleteVectors(r) => c.delete_vectors(r).await?,
@@ -574,6 +581,38 @@ impl Collection<'_> {
 /// Qdrant then holds an immutable indexed segment, and later writes leave
 /// outdated copies there. Strawmann applies the vacuum settings and accepts
 /// the segment settings, which do not change what a read returns.
+fn quantization(storage: Storage) -> q::quantization_config_diff::Quantization {
+    use q::quantization_config_diff::Quantization;
+    match storage {
+        Storage::Scalar => q::ScalarQuantizationBuilder::default()
+            .r#type(q::QuantizationType::Int8.into())
+            .into(),
+        Storage::Binary => q::BinaryQuantizationBuilder::default().into(),
+        Storage::Float32 | Storage::Float16 | Storage::Uint8 => {
+            Quantization::Disabled(q::Disabled {})
+        }
+    }
+}
+
+/// A runtime quantization change on the main vector, as a per-vector diff.
+pub(super) fn quantize(name: &str, storage: Storage) -> q::UpdateCollection {
+    let main = q::VectorParamsDiff {
+        quantization_config: Some(q::QuantizationConfigDiff {
+            quantization: Some(quantization(storage)),
+        }),
+        ..Default::default()
+    };
+    q::UpdateCollectionBuilder::new(name)
+        .vectors_config(q::VectorsConfigDiff {
+            config: Some(q::vectors_config_diff::Config::ParamsMap(
+                q::VectorParamsDiffMap {
+                    map: [(Space::Main.name().to_owned(), main)].into(),
+                },
+            )),
+        })
+        .build()
+}
+
 pub(super) fn optimize(name: &str) -> q::UpdateCollection {
     q::UpdateCollectionBuilder::new(name)
         .optimizers_config(
