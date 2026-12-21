@@ -47,6 +47,7 @@ fn requests(corpus: bool) -> Requests<'static> {
         name: if corpus { "corpus" } else { "hybrid" },
         metric: Metric::Dot,
         layout: Layout::Hybrid,
+        storage: crate::model::state::Storage::Float32,
     }
 }
 fn dense() -> Search {

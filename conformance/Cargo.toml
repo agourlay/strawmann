@@ -40,6 +40,7 @@ rayon = "1"
 rust-stemmers = { package = "qdrant-rust-stemmers", version = "=1.2.2" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
+half = "2"
 serde_json = "1"
 parquet = { version = "60.0.0", default-features = false, features = ["arrow", "snap", "zstd", "brotli", "flate2", "flate2-zlib-rs","lz4"] }
 arrow-array = "60.0.0"

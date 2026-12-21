@@ -117,7 +117,7 @@ pub fn summarize(trace: &Trace) -> Coverage {
                 }
                 stats.nonempty_facets += usize::from(!state.facets(filter.as_ref()).is_empty());
             }
-            Op::Search(search) => stats.search(&state, search, trace),
+            Op::Search(search) | Op::Approximate(search) => stats.search(&state, search, trace),
             Op::QueryBatch { searches, missing } => {
                 stats.batch_errors += usize::from(missing.is_some());
                 stats.batched_queries += searches.len();

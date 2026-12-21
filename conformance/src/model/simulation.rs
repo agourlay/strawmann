@@ -3,7 +3,7 @@
 use super::Trace;
 use super::state::{
     Change, Client, Delivery, Dispatch, Input, Layout, Metric, Mode, Op, Payload, Predicate, Row,
-    Search, Space, Target, Vector,
+    Search, Space, Storage, Target, Vector,
 };
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
@@ -142,6 +142,7 @@ pub fn trace(seed: u64) -> Trace {
         seed,
         metric: Metric::Dot,
         layout: Layout::Dense,
+        storage: Storage::Float32,
         capacity: 16,
         ops,
     }

@@ -689,3 +689,45 @@ fn budget_extends_fixed_seeds_until_deadline_or_first_mismatch() {
     assert!(!another_seed(7, 7, at(10), Some(540), true));
     assert!(another_seed(3, 7, at(600), Some(540), true));
 }
+
+#[test]
+fn storage_keeps_what_the_datatype_holds_and_scores_it() {
+    use super::state::{Layout, Metric, Storage, Vector};
+    let v = Vector::Dense([-3, 0, 4]);
+    assert_eq!(Storage::Uint8.kept(v), Vector::Dense([0, 0, 4]));
+    assert_eq!(
+        Storage::Uint8.kept(Vector::Multi([[-1, 2, 3], [4, -4, 0]])),
+        Vector::Multi([[0, 2, 3], [4, 0, 0]])
+    );
+    for storage in [
+        Storage::Float32,
+        Storage::Float16,
+        Storage::Scalar,
+        Storage::Binary,
+    ] {
+        assert_eq!(storage.kept(v), v);
+    }
+    // Float16 rounds the cosine unit vector: 1/3 is not a float16.
+    let third = Storage::Float16.components(Metric::Cosine, [1, 2, 2]);
+    assert_eq!(third[0], half::f16::from_f32(1.0 / 3.0).to_f32());
+    assert_ne!(third[0], 1.0 / 3.0);
+    // Small integers are exact, so only cosine changes the score.
+    let (a, b) = (Vector::Dense([1, 2, 2]), Vector::Dense([2, 1, 2]));
+    assert_eq!(Storage::Float16.score(a, b, Metric::Dot), Some(8.0));
+    let cosine = Storage::Float16.score(a, b, Metric::Cosine).unwrap();
+    assert!((cosine - 8.0 / 9.0).abs() < 1e-3);
+    assert_ne!(Some(cosine), Storage::Float32.score(a, b, Metric::Cosine));
+
+    // Every profile appears among 35 seeds; none breaks the stated exclusions.
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..35 {
+        let trace = generate::trace(seed, 1);
+        let storage = generate::storage(seed, trace.layout, trace.metric);
+        assert_eq!(trace.storage, storage);
+        assert!(trace.layout != Layout::Vectorless || storage == Storage::Float32);
+        assert!(trace.metric != Metric::Cosine || storage != Storage::Uint8);
+        assert!(trace.layout != Layout::Multi || !storage.quantized());
+        seen.insert(format!("{storage:?}"));
+    }
+    assert_eq!(seen.len(), 5, "{seen:?}");
+}

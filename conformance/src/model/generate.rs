@@ -3,7 +3,7 @@
 use super::Trace;
 use super::state::{
     Change, Direction, Id, Input, Layout, Metric, MissingKind, MissingQuery, Mode, Offer, Op,
-    Order, Payload, Predicate, Row, Search, Space, State, Target, Vector,
+    Order, Payload, Predicate, Row, Search, Space, State, Storage, Target, Vector,
 };
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -344,6 +344,26 @@ fn checkpoint(state: &State) -> Op {
     Op::Rebuild { probes }
 }
 
+/// Every layout and metric meets every storage over 35 consecutive seeds.
+/// Uint8 skips cosine: clamping can leave a zero vector, whose cosine neither
+/// engine defines. The vectorless layout has no main vector to store, and
+/// Strawmann does not quantize multivectors.
+pub fn storage(seed: u64, layout: Layout, metric: Metric) -> Storage {
+    let storage = match (seed / 7) % 5 {
+        0 => Storage::Float32,
+        1 => Storage::Float16,
+        2 => Storage::Uint8,
+        3 => Storage::Scalar,
+        _ => Storage::Binary,
+    };
+    match (layout, metric, storage) {
+        (Layout::Vectorless, _, _)
+        | (_, Metric::Cosine, Storage::Uint8)
+        | (Layout::Multi, _, Storage::Scalar | Storage::Binary) => Storage::Float32,
+        _ => storage,
+    }
+}
+
 pub fn trace(seed: u64, steps: u32) -> Trace {
     let (layout, metric) = match seed % 7 {
         0 => (Layout::Dense, Metric::Dot),
@@ -354,11 +374,13 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
         5 => (Layout::Multi, Metric::Dot),
         _ => (Layout::Vectorless, Metric::Dot),
     };
+    let storage = storage(seed, layout, metric);
     let mut g = Generator(ChaCha8Rng::seed_from_u64(seed));
     // Independent draws keep extra observations from perturbing later mutations.
     let mut reads = Generator(ChaCha8Rng::seed_from_u64(!seed));
     let mut state = State {
         layout,
+        storage,
         ..State::default()
     };
     let mut ops = Vec::new();
@@ -378,6 +400,11 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             9 | 37 | 72 | 85 | 97 | 118 => Some(reads.order(&state)),
             64 => Some(checkpoint(&state)),
             40 | 104 => Some(Op::Optimize),
+            n if n % 16 == 6 && storage.quantized() && state.layout != Layout::Vectorless => {
+                let mut search = reads.search(&state, metric);
+                search.offset = 0;
+                Some(Op::Approximate(search))
+            }
             n if n % 16 == 14 => reads.rerank(&state, metric),
             _ => None,
         };
@@ -436,6 +463,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             | Op::Aux { .. }
             | Op::Select { .. }
             | Op::Search(_)
+            | Op::Approximate(_)
             | Op::QueryBatch { .. }
             | Op::Rebuild { .. }
             | Op::Optimize
@@ -449,6 +477,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
         seed,
         metric,
         layout,
+        storage,
         capacity: 256,
         ops,
     };

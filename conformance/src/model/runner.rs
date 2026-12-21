@@ -290,6 +290,7 @@ impl Target<'_> {
             name: &name,
             layout: trace.layout,
             metric: trace.metric,
+            storage: trace.storage,
         };
         // Only clean up a collection after an acknowledged create. Never reuse
         // a caller's name, including on a failed or timed-out create.

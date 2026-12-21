@@ -35,6 +35,7 @@ impl Search {
     // boundary of a page and the server may choose any of the tied rows.
     pub fn scores(&self, state: &State, metric: Metric) -> Vec<(Id, f32)> {
         let (query, source) = match self.query {
+            Input::Vector(v) if self.space == Space::Main => (state.storage.kept(v), None),
             Input::Vector(v) => (v, None),
             Input::ById { id } => (state.rows[&id].vectors[&self.space], Some(id)),
         };
@@ -45,7 +46,12 @@ impl Search {
                 if Some(row.id) == source {
                     return None;
                 }
-                let score = query.score(*row.vectors.get(&self.space)?, metric)?;
+                let stored = *row.vectors.get(&self.space)?;
+                let score = if self.space == Space::Main {
+                    state.storage.score(query, stored, metric)?
+                } else {
+                    query.score(stored, metric)?
+                };
                 // The inverted path drops zero totals. A filtered scan on this
                 // small pool keeps cancelling products with shared dimensions.
                 if self.space == Space::Sparse

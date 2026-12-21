@@ -20,7 +20,7 @@ mod verify;
 use anyhow::{Context, Result, ensure};
 use runner::Target;
 use serde::{Deserialize, Serialize};
-use state::{Layout, Metric, Op, State};
+use state::{Layout, Metric, Op, State, Storage};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,8 @@ struct Trace {
     metric: Metric,
     #[serde(default)]
     layout: Layout,
+    #[serde(default, skip_serializing_if = "Storage::is_float32")]
+    storage: Storage,
     capacity: usize,
     ops: Vec<Op>,
 }
@@ -107,6 +109,7 @@ impl Trace {
     fn initial(&self) -> State {
         State {
             layout: self.layout,
+            storage: self.storage,
             ..State::default()
         }
     }
@@ -130,6 +133,7 @@ impl Trace {
                 | Op::Aux { .. }
                 | Op::Select { .. }
                 | Op::Search(_)
+                | Op::Approximate(_)
                 | Op::QueryBatch { .. }
                 | Op::Rebuild { .. }
                 | Op::Optimize

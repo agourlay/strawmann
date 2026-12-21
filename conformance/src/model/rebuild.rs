@@ -16,11 +16,13 @@ impl Collection<'_> {
             name: &name,
             metric: self.metric,
             layout: self.layout,
+            storage: self.storage,
         };
         fresh.create().await.context("create rebuilt collection")?;
         let result = async {
             let mut copy = State {
                 layout: state.layout,
+                storage: state.storage,
                 ..Default::default()
             };
             let setup = [

@@ -1,7 +1,7 @@
 //! One gRPC encoding for both targets. All mutations wait for completion.
 use super::state::{
-    Change, Id, Input, Layout, Metric, Mode, Op, Payload, Predicate, Row, Search, Space, Target,
-    Vector,
+    Change, Id, Input, Layout, Metric, Mode, Op, Payload, Predicate, Row, Search, Space, Storage,
+    Target, Vector,
 };
 use anyhow::{Context, Result, ensure};
 use qdrant_client::{Qdrant, qdrant as q};
@@ -12,6 +12,7 @@ pub struct Collection<'a> {
     pub name: &'a str,
     pub metric: Metric,
     pub layout: Layout,
+    pub storage: Storage,
 }
 
 pub fn id(key: Id) -> q::PointId {
@@ -152,6 +153,7 @@ pub(super) struct Requests<'a> {
     pub name: &'a str,
     pub metric: Metric,
     pub layout: Layout,
+    pub storage: Storage,
 }
 
 pub(super) enum Mutation {
@@ -194,6 +196,19 @@ impl Requests<'_> {
         req.build()
     }
 
+    /// The same search through the approximate path: quantized candidates,
+    /// then rescoring with the original vectors.
+    pub fn approximate(&self, search: &Search) -> q::QueryPoints {
+        let mut req = self.query(search);
+        req.params = Some(
+            q::SearchParamsBuilder::default()
+                .exact(false)
+                .quantization(q::QuantizationSearchParamsBuilder::default().rescore(true))
+                .build(),
+        );
+        req
+    }
+
     pub fn create(&self) -> q::CreateCollection {
         let mut vectors = q::VectorsConfigBuilder::default();
         let mut main = q::VectorParamsBuilder::new(3, self.metric.distance());
@@ -202,6 +217,15 @@ impl Requests<'_> {
                 comparator: q::MultiVectorComparator::MaxSim as i32,
             });
         }
+        main = match self.storage {
+            Storage::Float32 => main,
+            Storage::Float16 => main.datatype(q::Datatype::Float16),
+            Storage::Uint8 => main.datatype(q::Datatype::Uint8),
+            Storage::Scalar => main.quantization_config(
+                q::ScalarQuantizationBuilder::default().r#type(q::QuantizationType::Int8.into()),
+            ),
+            Storage::Binary => main.quantization_config(q::BinaryQuantizationBuilder::default()),
+        };
         if self.layout != Layout::Vectorless {
             vectors.add_named_vector_params(Space::Main.name(), main);
         }
@@ -438,6 +462,7 @@ impl Requests<'_> {
             | Op::Get { .. }
             | Op::Select { .. }
             | Op::Search(_)
+            | Op::Approximate(_)
             | Op::Rebuild { .. }
             | Op::Facet { .. }
             | Op::QueryBatch { .. } => {
@@ -448,11 +473,12 @@ impl Requests<'_> {
 }
 
 impl Collection<'_> {
-    fn requests(&self) -> Requests<'_> {
+    pub(super) fn requests(&self) -> Requests<'_> {
         Requests {
             name: self.name,
             metric: self.metric,
             layout: self.layout,
+            storage: self.storage,
         }
     }
     pub fn query(&self, search: &Search) -> q::QueryPoints {

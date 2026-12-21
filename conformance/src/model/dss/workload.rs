@@ -221,7 +221,7 @@ impl Call {
                 expected.sort_by_key(|r| (r.id % 2, r.id));
                 for (row, got) in expected.into_iter().zip(page.result) {
                     ensure!(got.id == Some(id(row.id)), "scroll ID");
-                    check_row(row, got, Metric::Dot)?;
+                    check_row(row, got, Metric::Dot, crate::model::state::Storage::Float32)?;
                 }
                 page.time
             }

@@ -79,7 +79,7 @@ impl OrderedRows<'_> {
                 "slot {key} expected rank {rank}, stored {own}, returned {:?}",
                 p.order_value
             );
-            check_row(&self.state.rows[&key], p, self.metric)?;
+            check_row(&self.state.rows[&key], p, self.metric, self.state.storage)?;
         }
         Ok(())
     }

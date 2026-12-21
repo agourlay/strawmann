@@ -170,6 +170,8 @@ Longer histories repeat schema changes and probe the resulting state. To exercis
 target/debug/conformance model --binary ../zig-out/model/bin/strawmann --seed 56 --seeds 7 --steps 800
 ```
 
+Each generated history also picks a storage for the main vector, cycling every seven seeds so that 35 consecutive seeds pair every layout and metric with every storage: `float32`, `float16`, `uint8`, scalar quantization and binary quantization. The trace records it as `storage` (absent for `float32`). The model keeps what the datatype holds: `uint8` saturates negative components to 0 as Rust's `as u8` does, and `float16` rounds the cosine unit vector, so cosine scores are the float16 products summed in float32. Exact search reads original vectors in both engines, so quantized profiles also run an approximate search every 16 steps (`exact: false`, rescoring on). Its recall is not checked: every hit must be eligible, carry the model's score, appear once and come in order. `uint8` skips cosine (a clamped vector can be zero), the vectorless layout has no main vector, and Strawmann does not quantize multivectors, so those combinations fall back to `float32`.
+
 | Generated check | What the model predicts | Regression |
 | --- | --- | --- |
 | Ordered reads | Query and Scroll agree with the ranked rows. Scroll resumes inclusively at the last value with prior IDs excluded. Equal ranks can arrive in either order. Dropping the range index must disable ordering. | [Ties across pages](../conformance/model-corpus/ordered-batch.json) |

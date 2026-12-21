@@ -33,6 +33,7 @@ pub(super) fn label(op: &Op) -> &'static str {
         Op::Search(s) if matches!(s.query, Input::ById { .. }) => "by_id",
         Op::Search(s) if s.space == Space::Sparse => "sparse",
         Op::Search(_) => "search",
+        Op::Approximate(_) => "approximate",
         Op::Facet { .. } => "facet",
         Op::Optimize => "optimize",
         Op::Vector { .. } => "vector",

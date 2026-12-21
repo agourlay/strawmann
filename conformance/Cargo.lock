@@ -1961,6 +1961,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "clap",
+ "half",
  "parquet",
  "prost",
  "qdrant-client",

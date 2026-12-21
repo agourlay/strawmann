@@ -118,7 +118,7 @@ impl Models {
                 ensure!(page.result.len() == len.min(rows.len()), "page length");
                 for (got, r) in page.result.into_iter().zip(rows) {
                     ensure!(got.id == Some(id(r.id)), "wrong row");
-                    check_row(r, got, Metric::Dot)?;
+                    check_row(r, got, Metric::Dot, crate::model::state::Storage::Float32)?;
                 }
             }
             Probe::Count(f) => ensure!(
@@ -237,7 +237,12 @@ impl Models {
                 );
                 let mut expected = state.rows[key].clone();
                 expected.vectors.retain(|s, _| s == space);
-                check_row(&expected, rows.pop().unwrap(), Metric::Dot)?;
+                check_row(
+                    &expected,
+                    rows.pop().unwrap(),
+                    Metric::Dot,
+                    crate::model::state::Storage::Float32,
+                )?;
             }
             Probe::Live(Op::Facet { filter, limit }) => check_facets(
                 state,

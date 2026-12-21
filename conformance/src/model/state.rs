@@ -84,6 +84,69 @@ pub enum Metric {
     Cosine,
 }
 
+/// How the main vector is stored. Aux stays float32 and sparse is unaffected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Storage {
+    #[default]
+    Float32,
+    Float16,
+    Uint8,
+    Scalar,
+    Binary,
+}
+
+impl Storage {
+    pub fn is_float32(&self) -> bool {
+        *self == Self::Float32
+    }
+
+    /// Exact search reads the original vectors, so quantization only shows in
+    /// approximate searches.
+    pub fn quantized(self) -> bool {
+        matches!(self, Self::Scalar | Self::Binary)
+    }
+
+    /// What storage keeps of a main vector: uint8 saturates as Rust's `as u8`
+    /// does, so negative components become 0. The other storages keep the
+    /// model's small integers exactly.
+    pub fn kept(self, v: Vector) -> Vector {
+        let clamp = |d: Dense| d.map(|x| x.max(0));
+        match (self, v) {
+            (Self::Uint8, Vector::Dense(d)) => Vector::Dense(clamp(d)),
+            (Self::Uint8, Vector::Multi(rows)) => Vector::Multi(rows.map(clamp)),
+            _ => v,
+        }
+    }
+
+    /// The stored components of a main dense vector, as an engine returns them.
+    /// Cosine normalises at ingest, and float16 then rounds the unit vector.
+    pub fn components(self, metric: Metric, v: Dense) -> [f32; 3] {
+        let unit = metric.normalized(v);
+        if self == Self::Float16 {
+            unit.map(|x| half::f16::from_f32(x).to_f32())
+        } else {
+            unit
+        }
+    }
+
+    /// Score of a main vector against a stored one. Float16 cosine rounds both
+    /// the stored unit vector and the normalised query to float16 and sums the
+    /// products in float32. Every other case is exact on the model's integers.
+    pub fn score(self, query: Vector, stored: Vector, metric: Metric) -> Option<f32> {
+        match (self, metric, query, stored) {
+            (Self::Float16, Metric::Cosine, Vector::Dense(a), Vector::Dense(b)) => Some(
+                self.components(metric, a)
+                    .into_iter()
+                    .zip(self.components(metric, b))
+                    .map(|(x, y)| x * y)
+                    .sum(),
+            ),
+            _ => query.score(stored, metric),
+        }
+    }
+}
+
 impl Metric {
     pub fn normalized(self, v: Dense) -> [f32; 3] {
         let v = v.map(f32::from);
@@ -427,6 +490,10 @@ pub enum Op {
         page: u8,
     },
     Search(Search),
+    /// A search with `exact: false` and rescoring, the path that reads
+    /// quantized vectors. Its recall is not guaranteed, so the check is that
+    /// every hit is eligible, scored and ordered as the model scores it.
+    Approximate(Search),
     QueryBatch {
         searches: Vec<Search>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -448,6 +515,7 @@ pub enum Op {
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct State {
     pub layout: Layout,
+    pub storage: Storage,
     pub rows: BTreeMap<Id, Row>,
     pub indexed: bool,
     pub rank_index: bool,
@@ -570,6 +638,7 @@ impl State {
                 self.indexed && *limit > 0 && filter.as_ref().is_none_or(valid_filter)
             }
             Op::Search(search) => search.valid(self),
+            Op::Approximate(search) => search.offset == 0 && search.valid(self),
             Op::QueryBatch { searches, missing } => {
                 let valid_error = missing.is_none_or(|m| {
                     usize::from(m.slot) <= searches.len()
@@ -589,6 +658,22 @@ impl State {
         }
     }
 
+    fn kept_vector(&self, space: Space, v: Vector) -> Vector {
+        if space == Space::Main {
+            self.storage.kept(v)
+        } else {
+            v
+        }
+    }
+
+    fn kept(&self, row: &Row) -> Row {
+        let mut row = row.clone();
+        for (space, v) in &mut row.vectors {
+            *v = self.kept_vector(*space, *v);
+        }
+        row
+    }
+
     pub fn apply(&mut self, op: &Op) {
         match op {
             Op::Dispatch(_) => {
@@ -600,12 +685,12 @@ impl State {
                 for row in rows {
                     let old = self.rows.get(&row.id);
                     if mode.accepts(old) {
-                        self.rows.insert(row.id, row.clone());
+                        self.rows.insert(row.id, self.kept(row));
                     }
                 }
             }
             Op::Batch { row, rank, mark } => {
-                let mut new = row.clone();
+                let mut new = self.kept(row);
                 new.payload.rank = Some(*rank);
                 self.rows.insert(new.id, new);
                 // Each filter observes the results of all previous operations.
@@ -648,11 +733,8 @@ impl State {
                 true
             }),
             Op::Vector { id, space, value } => {
-                self.rows
-                    .get_mut(id)
-                    .unwrap()
-                    .vectors
-                    .insert(*space, *value);
+                let kept = self.kept_vector(*space, *value);
+                self.rows.get_mut(id).unwrap().vectors.insert(*space, kept);
             }
             Op::RankIndex { enabled } => self.rank_index = *enabled,
             Op::Index { enabled } => self.indexed = *enabled,
@@ -673,6 +755,7 @@ impl State {
             | Op::Facet { .. }
             | Op::QueryBatch { .. }
             | Op::Search(_)
+            | Op::Approximate(_)
             | Op::Optimize
             | Op::Reject { .. } => {}
         }

@@ -3,8 +3,8 @@
 use super::rpc::{Collection, filter, id};
 use super::runner::{Phase, Violation};
 use super::state::{
-    Change, Id, Layout, Metric, MissingQuery, Op, Predicate, Row, Search, Space, State, Target,
-    Vector,
+    Change, Id, Layout, Metric, MissingQuery, Op, Predicate, Row, Search, Space, State, Storage,
+    Target, Vector,
 };
 use anyhow::{Context, Result};
 use qdrant_client::qdrant as q;
@@ -30,12 +30,17 @@ fn close(metric: Metric, a: f32, b: f32) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= tolerance * a.abs().max(1.0)
 }
 
-fn check_vector(expected: Vector, got: q::vector_output::Vector, metric: Metric) -> bool {
+fn check_vector(
+    expected: Vector,
+    got: q::vector_output::Vector,
+    metric: Metric,
+    storage: Storage,
+) -> bool {
     use q::vector_output::Vector as Output;
     let dense = |v, data: &[f32]| {
         data.len() == 3
-            && metric
-                .normalized(v)
+            && storage
+                .components(metric, v)
                 .into_iter()
                 .zip(data)
                 .all(|(e, a)| close(metric, e, *a))
@@ -57,7 +62,12 @@ fn check_vector(expected: Vector, got: q::vector_output::Vector, metric: Metric)
 }
 
 // Decode responses without calling the write-side point or payload encoders.
-pub(super) fn check_row(row: &Row, got: q::RetrievedPoint, metric: Metric) -> Result<()> {
+pub(super) fn check_row(
+    row: &Row,
+    got: q::RetrievedPoint,
+    metric: Metric,
+    storage: Storage,
+) -> Result<()> {
     let key = row.id;
     let mut fields = got.payload;
     let take = |v: Option<q::Value>| v.map(|v| v.kind);
@@ -112,7 +122,16 @@ pub(super) fn check_row(row: &Row, got: q::RetrievedPoint, metric: Metric) -> Re
             .context(Violation("missing vector"))?;
         invariant!(
             "vector value",
-            check_vector(*value, v.into_vector(), metric),
+            check_vector(
+                *value,
+                v.into_vector(),
+                metric,
+                if *space == Space::Main {
+                    storage
+                } else {
+                    Storage::Float32
+                }
+            ),
             "slot {key} {space:?} expected {value:?}"
         );
     }
@@ -172,6 +191,48 @@ pub(super) fn check_top(
         );
     }
     Ok(keys)
+}
+
+/// Approximate results may miss eligible rows, but whatever they return must
+/// be eligible (live, matching filter and threshold), carry the model's score,
+/// appear once, come in score order, and fit the page.
+pub(super) fn check_approximate(
+    metric: Metric,
+    scores: Vec<(Id, f32)>,
+    search: &Search,
+    got: &[q::ScoredPoint],
+) -> Result<()> {
+    invariant!(
+        "query length",
+        got.len() <= usize::from(search.limit),
+        "limit {}, got {}",
+        search.limit,
+        got.len()
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for (rank, hit) in got.iter().enumerate() {
+        let (key, score) = scores
+            .iter()
+            .find(|(k, _)| Some(id(*k)) == hit.id)
+            .with_context(|| format!("rank {rank} got {:?}", hit.id))
+            .context(Violation("ineligible hit"))?;
+        invariant!("duplicate hit", seen.insert(*key), "slot {key}");
+        invariant!(
+            "query score",
+            close(metric, *score, hit.score),
+            "slot {key} expected {score}, got {}",
+            hit.score
+        );
+    }
+    let ordered = got.windows(2).all(|w| {
+        if metric.higher_is_better() {
+            w[0].score >= w[1].score
+        } else {
+            w[0].score <= w[1].score
+        }
+    });
+    invariant!("query rank", ordered, "scores out of order: {got:?}");
+    Ok(())
 }
 
 pub(super) fn check_facets(
@@ -238,7 +299,7 @@ impl Collection<'_> {
                     r.id,
                     p.id
                 );
-                check_row(r, p, self.metric)?;
+                check_row(r, p, self.metric, self.storage)?;
             }
             let next = tail.first().map(|r| id(r.id));
             invariant!(
@@ -375,7 +436,7 @@ impl Collection<'_> {
         expected.payload.rank = None;
         expected.payload.offers = None;
         expected.vectors.retain(|s, _| *s == space);
-        check_row(&expected, records.pop().unwrap(), self.metric)
+        check_row(&expected, records.pop().unwrap(), self.metric, self.storage)
     }
 
     pub(super) async fn check_mutation(&self, state: &State, op: &Op) -> Result<()> {
@@ -436,6 +497,21 @@ impl Collection<'_> {
                     .result;
                 self.check_search(state, search, hits)
                     .context(Phase::Search)
+            }
+            Op::Approximate(search) => {
+                let hits = self
+                    .client
+                    .query(self.requests().approximate(search))
+                    .await
+                    .context(Phase::Search)?
+                    .result;
+                check_approximate(
+                    self.metric,
+                    search.scores(state, self.metric),
+                    search,
+                    &hits,
+                )
+                .context(Phase::Search)
             }
             Op::QueryBatch { searches, missing } => {
                 self.query_batch(state, searches, *missing).await
@@ -581,6 +657,7 @@ pub(super) fn check_hits(
                     ..Default::default()
                 },
                 metric,
+                state.storage,
             )?;
         } else {
             invariant!(
@@ -608,11 +685,11 @@ mod tests {
         };
         let mut reply = q::RetrievedPoint::default();
         reply.payload.insert("rank".into(), 1.0_f64.into());
-        assert!(check_row(&row, reply.clone(), Metric::Dot).is_err());
+        assert!(check_row(&row, reply.clone(), Metric::Dot, Storage::Float32).is_err());
         reply.payload.insert("rank".into(), 1_i64.into());
-        assert!(check_row(&row, reply.clone(), Metric::Dot).is_ok());
+        assert!(check_row(&row, reply.clone(), Metric::Dot, Storage::Float32).is_ok());
         reply.payload.insert("extra".into(), true.into());
-        assert!(check_row(&row, reply, Metric::Dot).is_err());
+        assert!(check_row(&row, reply, Metric::Dot, Storage::Float32).is_err());
         let dense = Vector::Dense([3, 4, 0]);
         for (data, ok) in [
             (vec![0.6, 0.8, 0.0], true),
@@ -620,7 +697,10 @@ mod tests {
             (vec![3., 4., 0.], false),
         ] {
             let got = q::vector_output::Vector::Dense(q::DenseVector { data });
-            assert_eq!(check_vector(dense, got, Metric::Cosine), ok);
+            assert_eq!(
+                check_vector(dense, got, Metric::Cosine, Storage::Float32),
+                ok
+            );
         }
     }
     fn hit(key: Id, score: f32) -> q::ScoredPoint {
