@@ -791,3 +791,48 @@ fn quantize_rotates_float32_vectors_and_is_scheduled() {
         .count();
     assert!(quantized >= 10, "{quantized} of 35 histories quantize");
 }
+
+#[test]
+fn no_restart_after_deleting_a_vector_name_that_held_data() {
+    use super::generate::Wal;
+    use super::state::{Op, Space};
+    let mut wal = Wal::default();
+    wal.observe(&Op::Aux { enabled: true });
+    wal.observe(&Op::Aux { enabled: false });
+    assert!(wal.restartable(), "an empty vector name is safe to delete");
+    let written = corpus("aux-recreation.json")
+        .ops
+        .into_iter()
+        .find(|op| {
+            matches!(op, Op::Write { rows, .. }
+                if rows.iter().any(|r| r.vectors.contains_key(&Space::Aux)))
+        })
+        .expect("corpus writes aux");
+    wal.observe(&written);
+    assert!(wal.restartable());
+    wal.observe(&Op::Aux { enabled: false });
+    assert!(!wal.restartable());
+
+    // Seeds 101 and 112 crashed on qdrant#11079; neither restarts after the
+    // deletion now, while most histories still restart.
+    for seed in [101, 112] {
+        let ops = generate::trace(seed, 250).ops;
+        let mut wal = Wal::default();
+        for op in &ops {
+            assert!(
+                wal.restartable() || !matches!(op, Op::Restart),
+                "seed {seed}"
+            );
+            wal.observe(op);
+        }
+    }
+    let restarting = (0..35)
+        .filter(|&seed| {
+            generate::trace(seed, 250)
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Restart))
+        })
+        .count();
+    assert!(restarting >= 25, "{restarting} of 35 histories restart");
+}

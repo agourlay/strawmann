@@ -344,6 +344,38 @@ fn checkpoint(state: &State) -> Op {
     Op::Rebuild { probes }
 }
 
+/// qdrant#11079: Qdrant replays its WAL against the current vector names, so
+/// a write that set `aux` is rejected after `aux` is deleted and the whole
+/// write is lost on restart. Qdrant's own model tester keeps vector-name
+/// deletion off for this reason. Once a history has deleted `aux` after
+/// writing it, it no longer restarts. Remove this when the pin has the fix.
+#[derive(Default)]
+pub(super) struct Wal {
+    aux_written: bool,
+    unsafe_replay: bool,
+}
+
+impl Wal {
+    pub(super) fn observe(&mut self, op: &Op) {
+        let sets_aux = |row: &Row| row.vectors.contains_key(&Space::Aux);
+        if let Op::Dispatch(event) = op {
+            self.observe(&event.action);
+        } else if let Op::Write { rows, .. } = op {
+            self.aux_written |= rows.iter().any(sets_aux);
+        } else if let Op::Batch { row, .. } = op {
+            self.aux_written |= sets_aux(row);
+        } else if let Op::Vector { space, .. } = op {
+            self.aux_written |= *space == Space::Aux;
+        } else if let Op::Aux { enabled: false } = op {
+            self.unsafe_replay |= self.aux_written;
+        }
+    }
+
+    pub(super) fn restartable(&self) -> bool {
+        !self.unsafe_replay
+    }
+}
+
 /// Every layout and metric meets every storage over 35 consecutive seeds.
 /// Uint8 skips cosine: clamping can leave a zero vector, whose cosine neither
 /// engine defines. The vectorless layout has no main vector to store, and
@@ -393,6 +425,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
         mode: Mode::Upsert,
         rows: (0..16).chain(cold).map(|id| g.row(id, &state)).collect(),
     });
+    let mut wal = Wal::default();
     for step in 0..steps {
         let scheduled = match step % 128 {
             8 | 96 => Some(Op::RankIndex { enabled: true }),
@@ -400,10 +433,10 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             9 | 37 | 72 | 85 | 97 | 118 => Some(reads.order(&state)),
             64 => Some(checkpoint(&state)),
             40 | 104 => Some(Op::Optimize),
+            // Crash during re-quantization, and after optimizing and writing.
+            26 | 48 => wal.restartable().then_some(Op::Restart),
             // Rotate float32, scalar, binary: every eligible history switches
             // quantization on or changes it, and later removes it.
-            // Crash during re-quantization, and after optimizing and writing.
-            26 | 48 => Some(Op::Restart),
             24 | 88 => Some(Op::Quantize {
                 storage: state.storage.requantized(),
             })
@@ -430,12 +463,14 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
                     limit: 4,
                 });
             }
+            wal.observe(&op);
             state.apply(&op);
             ops.push(op);
             continue;
         }
         let op = follow_up.take().unwrap_or_else(|| g.next(&state, metric));
         debug_assert!(state.valid(&op));
+        wal.observe(&op);
         // Observe an affected key immediately. Store the observation in the
         // trace so a reduced replay never depends on generator state.
         follow_up = match &op {
