@@ -2,7 +2,10 @@
   {
     "ops": [
       "rank_index",
-      "index"
+      "index",
+      "optimize",
+      "quantize",
+      "aux"
     ],
     "violation": "index schema",
     "qdrant": "https://github.com/qdrant/qdrant/pull/12283"
