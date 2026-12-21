@@ -21,5 +21,40 @@
     ],
     "violation": "vector value",
     "qdrant": "https://github.com/qdrant/qdrant/pull/11079"
+  },
+  {
+    "ops": [
+      "restart"
+    ],
+    "violation": "missing vector",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/11079"
+  },
+  {
+    "ops": [
+      "restart"
+    ],
+    "violation": "extra vector",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/11079"
+  },
+  {
+    "ops": [
+      "restart"
+    ],
+    "violation": "tag",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/11079"
+  },
+  {
+    "ops": [
+      "restart"
+    ],
+    "violation": "rank",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/11079"
+  },
+  {
+    "ops": [
+      "restart"
+    ],
+    "violation": "offers",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/11079"
   }
 ]

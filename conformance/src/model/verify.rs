@@ -71,24 +71,26 @@ pub(super) fn check_row(
     let key = row.id;
     let mut fields = got.payload;
     let take = |v: Option<q::Value>| v.map(|v| v.kind);
+    let tag = take(fields.remove("tag"));
     invariant!(
         "tag",
-        take(fields.remove("tag"))
-            == row
-                .payload
-                .tag
-                .as_ref()
-                .map(|t| Some(q::value::Kind::StringValue(t.clone()))),
-        "payload tag: slot {key}"
+        tag == row
+            .payload
+            .tag
+            .as_ref()
+            .map(|t| Some(q::value::Kind::StringValue(t.clone()))),
+        "payload tag: slot {key} expected {:?}, got {tag:?}",
+        row.payload.tag
     );
+    let rank = take(fields.remove("rank"));
     invariant!(
         "rank",
-        take(fields.remove("rank"))
-            == row
-                .payload
-                .rank
-                .map(|n| Some(q::value::Kind::IntegerValue(n.into()))),
-        "payload rank: slot {key}"
+        rank == row
+            .payload
+            .rank
+            .map(|n| Some(q::value::Kind::IntegerValue(n.into()))),
+        "payload rank: slot {key} expected {:?}, got {rank:?}",
+        row.payload.rank
     );
     let meta = fields.remove("meta").map(q::Value::into_json);
     invariant!(

@@ -320,7 +320,7 @@ async fn check(args: &Args, trace: &Trace, target: &Target<'_>) -> Result<()> {
         "{label} mismatch. Replay with cargo run --locked -- model --binary {:?} {}--replay {:?}",
         args.binary,
         match target {
-            Target::Reference(_) => "--qdrant <URL> ",
+            Target::Reference(_) => "--qdrant-binary <PATH> ",
             Target::Local(_) => "",
         },
         file
