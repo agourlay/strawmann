@@ -731,3 +731,10 @@ fn storage_keeps_what_the_datatype_holds_and_scores_it() {
     }
     assert_eq!(seen.len(), 5, "{seen:?}");
 }
+
+#[test]
+fn generation_never_samples_an_empty_collection() {
+    for seed in 0..400 {
+        generate::trace(seed, 250);
+    }
+}
