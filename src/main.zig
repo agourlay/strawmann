@@ -192,6 +192,14 @@ test "the banner's build mode keeps the pre-0.17 names" {
     try std.testing.expectEqualStrings(want, build_options.optimize_mode);
 }
 
+/// Say why the command line cannot be served, on `w`, and fail with the error
+/// `main` turns into exit code 2 without a stack trace.
+fn refuse(w: *Io.Writer, comptime fmt: []const u8, args: anytype) (Io.Writer.Error || error{BadArgument}) {
+    try w.print(fmt, args);
+    try w.flush();
+    return error.BadArgument;
+}
+
 /// A flag's value, or an error naming the flag when there is none.
 fn flagValue(flag: Flag, value: ?[]const u8, w: *Io.Writer) ![]const u8 {
     return value orelse {
@@ -206,9 +214,7 @@ fn flagValue(flag: Flag, value: ?[]const u8, w: *Io.Writer) ![]const u8 {
 fn parse(comptime T: type, flag: Flag, value: ?[]const u8, w: *Io.Writer) !T {
     const v = try flagValue(flag, value, w);
     return std.fmt.parseInt(T, v, 10) catch {
-        try w.print("error: {s} expects a whole number from 0 to {d}, got '{s}'\n", .{ flag.text(), std.math.maxInt(T), v });
-        try w.flush();
-        return error.BadArgument;
+        return refuse(w, "error: {s} expects a whole number from 0 to {d}, got '{s}'\n", .{ flag.text(), std.math.maxInt(T), v });
     };
 }
 
@@ -226,9 +232,7 @@ fn enumChoices(comptime E: type) []const u8 {
 fn parseEnum(comptime E: type, flag: Flag, value: ?[]const u8, w: *Io.Writer) !E {
     const v = try flagValue(flag, value, w);
     return std.meta.stringToEnum(E, v) orelse {
-        try w.print("error: {s} must be one of {s}, got '{s}'\n", .{ flag.text(), comptime enumChoices(E), v });
-        try w.flush();
-        return error.BadArgument;
+        return refuse(w, "error: {s} must be one of {s}, got '{s}'\n", .{ flag.text(), comptime enumChoices(E), v });
     };
 }
 
@@ -484,7 +488,9 @@ test "--io-threads, --workers, --streams and --connections refuse the values tha
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), spelled) != null);
 }
 
-fn parseOptions(args: []const [:0]const u8, w: *Io.Writer) !?Options {
+/// The options `args` ask for, or null when `--help`, written to `out`, was
+/// all they asked. A refusal is explained on `w`.
+fn parseOptions(args: []const [:0]const u8, out: *Io.Writer, w: *Io.Writer) !?Options {
     var opts: Options = .{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -498,16 +504,13 @@ fn parseOptions(args: []const [:0]const u8, w: *Io.Writer) !?Options {
         }.get;
 
         const flag = Flag.parse(a) orelse {
-            try w.print("unknown argument: {s}\n\n", .{a});
-            try usage(w);
-            try w.flush();
-            return error.BadArgument;
+            return refuse(w, "error: unknown argument '{s}' (--help lists them)\n", .{a});
         };
 
         switch (flag) {
             .help => {
-                try usage(w);
-                try w.flush();
+                try usage(out);
+                try out.flush();
                 return null;
             },
             .pin => opts.pin = true,
@@ -526,9 +529,7 @@ fn parseOptions(args: []const [:0]const u8, w: *Io.Writer) !?Options {
             .max_dim => {
                 opts.max_dim = try parse(usize, .max_dim, next(args, &i), w);
                 validateMaxDim(opts.max_dim) catch {
-                    try w.print("error: --max-dim must be between 1 and {d}, got {d}\n", .{ max_dim_limit, opts.max_dim });
-                    try w.flush();
-                    return error.BadArgument;
+                    return refuse(w, "error: --max-dim must be between 1 and {d}, got {d}\n", .{ max_dim_limit, opts.max_dim });
                 };
             },
             .streams => opts.streams_per_conn = try parse(usize, .streams, next(args, &i), w),
@@ -557,20 +558,45 @@ fn parseOptions(args: []const [:0]const u8, w: *Io.Writer) !?Options {
         return error.BadArgument;
     };
 
+    if (opts.default_placement.isMapped() and opts.data_dir == null) {
+        return refuse(w, "error: --default-placement {s} needs --data-dir <path>\n", .{opts.default_placement.name()});
+    }
+    if (net.server.Address.parseIp4(opts.host, opts.port) == null) {
+        return refuse(w, "error: --host must be a dotted-quad IPv4 address, got '{s}'\n", .{opts.host});
+    }
     if (opts.cpus != null and !opts.pin) {
-        try w.print("error: --cpus names the CPUs --pin may use; pass --pin with it\n", .{});
-        try w.flush();
-        return error.BadArgument;
+        return refuse(w, "error: --cpus names the CPUs --pin may use; pass --pin with it\n", .{});
     }
 
     return opts;
 }
 
+test "a command line that cannot be served is refused while parsing, naming the flag" {
+    const Case = struct { args: []const [:0]const u8, says: []const u8 };
+    for ([_]Case{
+        .{ .args = &.{ "strawmann", "--host", "localhost" }, .says = "error: --host must be a dotted-quad IPv4 address, got 'localhost'\n" },
+        .{ .args = &.{ "strawmann", "--default-placement", "cold" }, .says = "error: --default-placement cold needs --data-dir <path>\n" },
+        .{ .args = &.{ "strawmann", "--bogus" }, .says = "error: unknown argument '--bogus' (--help lists them)\n" },
+    }) |c| {
+        var out_buf: [16]u8 = undefined;
+        var out = std.Io.Writer.fixed(&out_buf);
+        var buf: [256]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try std.testing.expectError(error.BadArgument, parseOptions(c.args, &out, &w));
+        try std.testing.expectEqualStrings(c.says, w.buffered());
+        try std.testing.expectEqual(@as(usize, 0), out.buffered().len);
+    }
+}
+
+test "a taken port is explained, not named by its error" {
+    try std.testing.expectEqualStrings("another process already listens there", listenFailure(error.AddressInUse));
+}
+
 test "--cpus without --pin is refused, since it would pin nothing" {
     var buf: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    try std.testing.expectError(error.BadArgument, parseOptions(&.{ "strawmann", "--cpus", "0-3" }, &w));
-    try std.testing.expect((try parseOptions(&.{ "strawmann", "--cpus", "0-3", "--pin" }, &w)).?.pin);
+    try std.testing.expectError(error.BadArgument, parseOptions(&.{ "strawmann", "--cpus", "0-3" }, &w, &w));
+    try std.testing.expect((try parseOptions(&.{ "strawmann", "--cpus", "0-3", "--pin" }, &w, &w)).?.pin);
 }
 
 fn printProbe(w: *Io.Writer, gpa: std.mem.Allocator, bandwidth: bool) !void {
@@ -601,6 +627,25 @@ fn printProbe(w: *Io.Writer, gpa: std.mem.Allocator, bandwidth: bool) !void {
     try w.flush();
 }
 
+/// Leave with 2 for a command line already explained on stderr.
+fn exitRefused(e: anyerror) noreturn {
+    switch (e) {
+        error.BadArgument, error.MissingValue => {},
+        else => std.log.err("{t}", .{e}),
+    }
+    std.process.exit(2);
+}
+
+/// Why the server cannot listen, for an operator rather than as an error name.
+fn listenFailure(e: anyerror) []const u8 {
+    return switch (e) {
+        error.AddressInUse => "another process already listens there",
+        error.AddressUnavailable => "no interface of this host has that address",
+        error.AccessDenied => "permission denied (ports below 1024 need privileges)",
+        else => @errorName(e),
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -609,10 +654,13 @@ pub fn main(init: std.process.Init) !void {
     var fw: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
     const w = &fw.interface;
 
-    const opts = (parseOptions(args, w) catch |e| switch (e) {
-        error.BadArgument, error.MissingValue => std.process.exit(2),
-        else => return e,
-    }) orelse return;
+    // Streaming: a harness sends both streams to one log, and a positional
+    // write would land on what the other had already written.
+    var stderr_buffer: [1024]u8 = undefined;
+    var ew: Io.File.Writer = .initStreaming(.stderr(), init.io, &stderr_buffer);
+    const err = &ew.interface;
+
+    const opts = (parseOptions(args, w, err) catch |e| exitRefused(e)) orelse return;
     const gpa = init.gpa;
 
     var engine = api.Engine.init(gpa);
@@ -629,11 +677,6 @@ pub fn main(init: std.process.Init) !void {
     engine.build_prefetch = opts.build_prefetch;
     engine.filtered_plan = opts.filtered_plan;
     engine.rescore_prefetch = opts.rescore_prefetch;
-    if (opts.default_placement.isMapped() and opts.data_dir == null) {
-        try w.print("error: --default-placement {s} needs --data-dir <path>\n", .{opts.default_placement.name()});
-        try w.flush();
-        return error.BadArgument;
-    }
     // Must match the per-worker scratch below, or a collection could be created
     // that no worker can serve.
     engine.max_dim = opts.max_dim;
@@ -647,20 +690,13 @@ pub fn main(init: std.process.Init) !void {
     // One cleanup, covering however many were built. An `errdefer` for the
     // partial case *plus* a `defer` for the complete one would both fire on any
     // later error return, the defers unwind in reverse and free the same
-    // workspaces twice. `--host` failing to parse, or `bind()` hitting
-    // EADDRINUSE, both reach that path.
+    // workspaces twice.
     var made: usize = 0;
     defer for (contexts[0..made]) |*c| c.workspace.deinit(gpa);
     for (contexts) |*c| {
         c.* = .{ .engine = &engine, .workspace = try api.Workspace.init(gpa, opts.max_dim) };
         made += 1;
     }
-
-    const addr = net.server.Address.parseIp4(opts.host, opts.port) orelse {
-        try w.print("error: --host must be a dotted-quad IPv4 address\n", .{});
-        try w.flush();
-        return error.BadArgument;
-    };
 
     // `--probe` answers "what is this host, and what can it do?" without
     // binding a port or allocating a collection, so `scripts/doctor.py` can ask
@@ -693,7 +729,7 @@ pub fn main(init: std.process.Init) !void {
     var allowed_buf: [strawmann.threads.max_cpus]usize = undefined;
     var cpus_buf: [strawmann.threads.max_cpus]usize = undefined;
     const cpus = if (opts.pin)
-        try cpuPool(opts, strawmann.threads.allowedCpus(&allowed_buf), &cpus_buf, w)
+        cpuPool(opts, strawmann.threads.allowedCpus(&allowed_buf), &cpus_buf, err) catch |e| exitRefused(e)
     else
         &.{};
 
@@ -710,7 +746,7 @@ pub fn main(init: std.process.Init) !void {
     if (opts.pin) engine.build_cpus = cpus;
 
     var srv = try net.server.Server.init(gpa, .{
-        .addr = addr,
+        .addr = net.server.Address.parseIp4(opts.host, opts.port).?, // checked by `parseOptions`
         .io_threads = opts.io_threads,
         .worker_threads = opts.workers,
         .streams_per_conn = opts.streams_per_conn,
@@ -738,7 +774,12 @@ pub fn main(init: std.process.Init) !void {
         w.flush() catch |e| std.log.debug("flush stats line: {t}", .{e});
     }
 
-    const port = try srv.bind();
+    const port = srv.bind() catch |e| {
+        // Before any stats or teardown: nothing has been served.
+        err.print("error: cannot listen on {s}:{d}: {s}\n", .{ opts.host, opts.port, listenFailure(e) }) catch {};
+        err.flush() catch {};
+        std.process.exit(1);
+    };
 
     try w.print("strawmann listening on {s}:{d}\n", .{ opts.host, port });
     try w.print("  reports qdrant version : {s}\n", .{build_options.qdrant_version});
@@ -866,26 +907,18 @@ fn dispatchToWorker(ctx: *anyopaque, worker: usize, req: *const net.server.Reque
 fn cpuPool(opts: Options, allowed: []const usize, out: []usize, w: *Io.Writer) ![]const usize {
     const spec = opts.cpus orelse {
         if (allowed.len < opts.workers) {
-            try w.print("error: --pin gives each worker a CPU, but this process may run on {d} and --workers is {d}\n", .{ allowed.len, opts.workers });
-            try w.flush();
-            return error.BadArgument;
+            return refuse(w, "error: --pin gives each worker a CPU, but this process may run on {d} and --workers is {d}\n", .{ allowed.len, opts.workers });
         }
         return allowed[0..@min(allowed.len, opts.io_threads +| opts.workers)];
     };
     const n = parseCpuList(spec, out) catch {
-        try w.print("error: --cpus must be a list like 4-11 or 0,2,4-6, of at most {d} CPUs, got '{s}'\n", .{ out.len, spec });
-        try w.flush();
-        return error.BadArgument;
+        return refuse(w, "error: --cpus must be a list like 4-11 or 0,2,4-6, of at most {d} CPUs, got '{s}'\n", .{ out.len, spec });
     };
     for (out[0..n]) |cpu| if (cpu >= strawmann.threads.max_cpus) {
-        try w.print("error: --cpus names CPU {d}, past the last one a thread can be pinned to ({d})\n", .{ cpu, strawmann.threads.max_cpus - 1 });
-        try w.flush();
-        return error.BadArgument;
+        return refuse(w, "error: --cpus names CPU {d}, past the last one a thread can be pinned to ({d})\n", .{ cpu, strawmann.threads.max_cpus - 1 });
     };
     if (n < opts.workers) {
-        try w.print("error: --cpus lists {d} cpu(s) but --workers {d} needs one each\n", .{ n, opts.workers });
-        try w.flush();
-        return error.BadArgument;
+        return refuse(w, "error: --cpus lists {d} cpu(s) but --workers {d} needs one each\n", .{ n, opts.workers });
     }
     return out[0..n];
 }

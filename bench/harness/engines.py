@@ -272,9 +272,8 @@ def ports_in_use(ports: Sequence[int], container: str | None = None) -> list[str
     """Which of `ports` something already holds, and what holds them.
 
     strawmANN binds and exits on failure, which the harness reports as `strawmann
-    exited immediately` over a log saying `error: SyscallFailed`. Neither says
-    "another process owns 6334": a container left by an interrupted run cost
-    two full runs their first arm before anyone read a log.
+    exited immediately`, and why only in its log: a container left by an
+    interrupted run cost two full runs their first arm before anyone read one.
 
     Our own leftover `container` is named and removed rather than reported,
     unless the driver that started it still runs; anything else is somebody's.
