@@ -450,7 +450,7 @@ pub const Collection = struct {
     /// Points the published graph links that have been deleted since: what
     /// a vacuum would drop (`vacuumDue`). Written under `write_lock`.
     deleted_since_build: std.atomic.Value(usize) = .init(0),
-    /// Offsets a build left out of its graph (`hnsw.Graph.left_out`): every
+    /// Offsets a build left out of its graph (`build.BuildOptions.left_out`): every
     /// one is a tombstone, and nothing links to it. An upsert of the point
     /// moves it to a fresh offset at the tail instead of reviving the old one
     /// in place, where no search would reach it (`revived_unlinked` when there

@@ -46,38 +46,6 @@ pub const Graph = struct {
     /// Highest level each node participates in. 0 means level 0 only.
     node_levels: []u8,
 
-    /// Optional stable key per node for the level draw (`assignLevelKey`).
-    ///
-    /// Null keeps the node id as the key, which is what every graph built
-    /// before this existed used. Set, it makes the level assignment a property
-    /// of the *point* rather than of the offset it happened to be given, which
-    /// is what stops two uploads of one corpus producing two different graphs.
-    /// Borrowed, not owned: it has to outlive the build, and nothing reads it
-    /// afterwards.
-    level_keys: ?[]const u64 = null,
-    /// Set while a build fills this graph, so the collection it is for can
-    /// stop it: a dropped collection's build is work nothing will read, and
-    /// the drop waits for it. Borrowed; null for every graph built elsewhere.
-    cancel: ?*const std.atomic.Value(bool) = null,
-
-    /// Optional order to *insert* nodes in, as node ids: `insert_order[k]` is
-    /// the node the build links k-th. Null inserts 0, 1, 2, ...
-    ///
-    /// Which is arrival order, because `ids.IdSpace.reserve` hands out offsets
-    /// as points arrive. `decisions.md` measures what that costs: eight
-    /// concurrent upload streams link the corpus in a different sequence every
-    /// pass, which is the whole of findings 34's per-build recall draw, and it
-    /// is the *sequence* rather than the level assignment that does it. An
-    /// order derived from something stable (the external id) is what puts
-    /// every pass back in one regime.
-    ///
-    /// Borrowed, not owned, and covers `[from, count)` at its own indices.
-    insert_order: ?[]const u32 = null,
-    /// Nodes the build leaves unlinked: the collection's tombstones when the
-    /// build started, which is Qdrant's vacuum (a segment rebuilt without
-    /// its deleted points). Borrowed for the build and cleared after it.
-    left_out: ?*const std.bit_set.Dynamic = null,
-
     /// Where a descent starts and from which level. A graph a reader can
     /// reach is promoted only through `publishEntry` and read only through
     /// `loadEntry`, which order the two stores and the two loads so that a
@@ -122,18 +90,6 @@ pub const Graph = struct {
             .level0 = capacity * params.m0,
             .upper = @max(params.m * 4, (capacity / 4 + 1) * params.m * 2),
         };
-    }
-
-    /// Whether the build filling this graph has been asked to stop.
-    pub fn cancelled(self: *const Graph) bool {
-        return if (self.cancel) |c| c.load(.acquire) else false;
-    }
-
-    /// Whether a build leaves `node` out: no edges from it, none to it, and
-    /// never the entry point, so no search reaches it (`left_out`).
-    pub fn leavesOut(self: *const Graph, node: u32) bool {
-        const s = self.left_out orelse return false;
-        return node < s.bit_length and s.isSet(node);
     }
 
     /// Take `other`'s nodes, edges and entry point as this graph's starting
@@ -338,7 +294,7 @@ pub fn assignLevel(params: Params, node: u32) u8 {
 /// from the slot left the recall spread at 0.00023 against 0.00024 and the
 /// mean at 0.99883 against 0.99884. The level draw is not what makes two
 /// uploads of one corpus two different graphs; the order the points were
-/// linked in is. Nothing in the engine sets `Graph.level_keys`, and keying it
+/// linked in is. Nothing in the engine sets `BuildOptions.level_keys`, and keying it
 /// on the external id would buy nothing on this evidence.
 ///
 /// Kept because the question recurs: anything that changes the insertion

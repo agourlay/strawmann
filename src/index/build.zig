@@ -37,6 +37,7 @@ pub const repair = @import("repair.zig");
 
 pub const Scorer = builder.Scorer;
 pub const Builder = builder.Builder;
+pub const BuildOptions = builder.BuildOptions;
 pub const insertLive = builder.insertLive;
 pub const ParallelStats = parallel_build.ParallelStats;
 pub const buildParallel = parallel_build.buildParallel;

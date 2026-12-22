@@ -4,6 +4,7 @@ const std = @import("std");
 const hnsw = @import("hnsw.zig");
 
 const Graph = hnsw.Graph;
+const BuildOptions = @import("builder.zig").BuildOptions;
 const empty_neighbour = hnsw.empty_neighbour;
 
 /// Breadth-first over `level`'s out-edges from the nodes already in `queue`:
@@ -104,7 +105,7 @@ fn descentSeeds(alloc: std.mem.Allocator, g: *const Graph, seen: []bool, queue: 
 /// it removes the consequence that made the nondeterminism matter.
 ///
 /// Returns how many nodes it linked.
-pub fn repairUnreachable(alloc: std.mem.Allocator, g: *Graph) !usize {
+pub fn repairUnreachable(alloc: std.mem.Allocator, g: *Graph, opts: BuildOptions) !usize {
     const n = g.count;
     if (n == 0 or g.entry_point == empty_neighbour) return 0;
 
@@ -151,7 +152,7 @@ pub fn repairUnreachable(alloc: std.mem.Allocator, g: *Graph) !usize {
         for (0..n) |i| {
             const orphan: u32 = @intCast(i);
             // Unreachable on purpose: the vacuum left it out.
-            if (seen[orphan] or g.leavesOut(orphan)) continue;
+            if (seen[orphan] or opts.leavesOut(orphan)) continue;
 
             // Candidate donors, nearest first: the orphan's own out-neighbours
             // are close to it by construction, so the edge added is a short

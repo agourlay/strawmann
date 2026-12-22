@@ -62,13 +62,13 @@ pub const Collector = struct {
         // both draw a high level overflow a two-point arena (`CsrOverflow`).
         var bg = try hnsw.Graph.init(alloc, params, blockCapacity(points.len));
         defer bg.deinit();
-        bg.cancel = cancel;
+        const opts: build.BuildOptions = .{ .cancel = cancel };
         if (points.len < serial_below) {
             var b = try build.Builder.init(alloc, &bg, remap.scorer());
             defer b.deinit(alloc);
-            try b.buildSerial(points.len);
+            try b.buildSerial(points.len, opts);
         } else {
-            _ = try build.buildParallel(alloc, &bg, remap.scorer(), points.len, threads);
+            _ = try build.buildParallel(alloc, &bg, remap.scorer(), points.len, threads, opts);
         }
         try self.pairs.ensureUnusedCapacity(alloc, points.len * params.m0);
         for (points, 0..) |p, i| {
@@ -170,7 +170,7 @@ test "a block links its points to each other only, past what the main graph has"
     defer g.deinit();
     var b = try build.Builder.init(testing.allocator, &g, scorer);
     defer b.deinit(testing.allocator);
-    try b.buildSerial(n);
+    try b.buildSerial(n, .{});
 
     // Every tenth point: on the line, the main graph links each to its
     // nearest neighbours, none of which is in the block.

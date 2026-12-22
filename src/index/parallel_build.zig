@@ -10,6 +10,7 @@ const empty_neighbour = hnsw.empty_neighbour;
 const builder = @import("builder.zig");
 const Builder = builder.Builder;
 const Scorer = builder.Scorer;
+const BuildOptions = builder.BuildOptions;
 const layoutUpperLevels = builder.layoutUpperLevels;
 const NodeLocks = builder.NodeLocks;
 const repairUnreachable = @import("repair.zig").repairUnreachable;
@@ -44,8 +45,9 @@ pub fn buildParallel(
     scorer: Scorer,
     count: usize,
     threads: usize,
+    opts: BuildOptions,
 ) !ParallelStats {
-    return extendParallel(alloc, graph, scorer, 0, count, threads);
+    return extendParallel(alloc, graph, scorer, 0, count, threads, opts);
 }
 
 /// Insert `[from, count)` into a graph that already holds `[0, from)`.
@@ -75,6 +77,7 @@ pub fn extendParallel(
     from: usize,
     count: usize,
     threads: usize,
+    opts: BuildOptions,
 ) !ParallelStats {
     std.debug.assert(from <= count);
     if (from == 0) {
@@ -88,7 +91,7 @@ pub fn extendParallel(
     // Levels are a pure function of the node id (`assignLevel`), so the ones
     // already assigned are the ones this would compute; only the new range
     // needs doing, and the CSR cursor picks up where the copy left it.
-    try layoutUpperLevels(graph, from, count);
+    try layoutUpperLevels(graph, from, count, opts.level_keys);
 
     if (count == 0) return .{ .threads = threads, .nodes = 0 };
     if (from >= count) {
@@ -114,12 +117,12 @@ pub fn extendParallel(
         // The first one the build links: a node it leaves out has no edges
         // to descend from.
         const first: u32 = for (0..count) |k| {
-            const node: u32 = if (graph.insert_order) |o| o[k] else @intCast(k);
-            if (!graph.leavesOut(node)) break node;
+            const node: u32 = opts.nodeAt(k);
+            if (!opts.leavesOut(node)) break node;
         } else {
             // Every node left out: a graph of no edges, entered at a node
             // every search rejects, so it finds nothing.
-            const any: u32 = if (graph.insert_order) |o| o[0] else 0;
+            const any: u32 = opts.nodeAt(0);
             graph.entry_point = any;
             graph.max_level = graph.node_levels[any];
             graph.count = count;
@@ -133,6 +136,7 @@ pub fn extendParallel(
 
     const Shared = struct {
         graph: *Graph,
+        opts: BuildOptions,
         scorer: Scorer,
         locks: *NodeLocks,
         seed: u32,
@@ -151,6 +155,7 @@ pub fn extendParallel(
 
     var shared = Shared{
         .graph = graph,
+        .opts = opts,
         .scorer = scorer,
         .locks = &locks,
         // A bulk build walks the whole order and skips the seed, which is
@@ -182,11 +187,11 @@ pub fn extendParallel(
             b.entry = &sh.entry;
 
             while (true) {
-                if (sh.graph.cancelled()) break;
+                if (sh.opts.cancelled()) break;
                 const i = sh.next.fetchAdd(1, .monotonic);
                 if (i >= sh.count) break;
-                const node: u32 = if (sh.graph.insert_order) |o| o[i] else @intCast(i);
-                if (node == sh.seed or sh.graph.leavesOut(node)) continue;
+                const node: u32 = sh.opts.nodeAt(i);
+                if (node == sh.seed or sh.opts.leavesOut(node)) continue;
                 insert(sh, &b, node);
             }
             _ = sh.contention.fetchAdd(b.contention, .monotonic);
@@ -229,12 +234,12 @@ pub fn extendParallel(
                 b.contention = 0;
             }
             var pending: [2]?u32 = @splat(null);
-            while (!sh.graph.cancelled()) {
+            while (!sh.opts.cancelled()) {
                 for (&pending) |*slot| {
                     while (slot.* == null and sh.next.load(.monotonic) < sh.count) {
                         const i = sh.next.fetchAdd(1, .monotonic);
-                        const node: u32 = if (sh.graph.insert_order) |o| o[i] else @intCast(i);
-                        if (node != sh.seed and !sh.graph.leavesOut(node)) slot.* = node;
+                        const node: u32 = sh.opts.nodeAt(i);
+                        if (node != sh.seed and !sh.opts.leavesOut(node)) slot.* = node;
                     }
                 }
                 if (pending[0] == null and pending[1] == null) break;
@@ -256,7 +261,7 @@ pub fn extendParallel(
     if (shared.err.load(.acquire) and shared.next.load(.acquire) < count) return error.OutOfMemory;
     // Stopped part-way: the graph is not a graph of `count` nodes, and the
     // caller must not publish it.
-    if (graph.cancelled()) return error.Cancelled;
+    if (opts.cancelled()) return error.Cancelled;
 
     // Before anything can search it. `linkBack` evicts back-edges as it prunes
     // and the eviction order follows the threads', so a build can leave nodes
@@ -264,7 +269,7 @@ pub fn extendParallel(
     // (findings 34). One walk and a handful of edges; see `repairUnreachable`.
     // Out of memory fails the build, like the workers' own: it can stop on an
     // eviction it has not yet checked.
-    const repaired = try repairUnreachable(alloc, graph);
+    const repaired = try repairUnreachable(alloc, graph, opts);
 
     return .{
         .threads = spawned,
@@ -308,17 +313,20 @@ pub fn drainLive(
     from: usize,
     to: usize,
     threads: usize,
+    cancel: ?*const std.atomic.Value(bool),
 ) !void {
+    const opts: BuildOptions = .{ .cancel = cancel };
     std.debug.assert(from == graph.count and from > 0 and from <= to);
     if (from == to) return;
     if (graph.entry_point == empty_neighbour) return error.NoEntryPoint;
-    try layoutUpperLevels(graph, from, to);
+    try layoutUpperLevels(graph, from, to, null);
 
     var locks = try NodeLocks.init(alloc, to);
     defer locks.deinit(alloc);
 
     const Shared = struct {
         graph: *Graph,
+        opts: BuildOptions,
         scorer: Scorer,
         locks: *NodeLocks,
         next: std.atomic.Value(usize),
@@ -329,6 +337,7 @@ pub fn drainLive(
     };
     var shared = Shared{
         .graph = graph,
+        .opts = opts,
         .scorer = scorer,
         .locks = &locks,
         .next = .init(from),
@@ -351,7 +360,7 @@ pub fn drainLive(
             b.locks = sh.locks;
             b.entry = &sh.entry;
             while (true) {
-                if (sh.graph.cancelled()) break;
+                if (sh.opts.cancelled()) break;
                 const i = sh.next.fetchAdd(1, .monotonic);
                 if (i >= sh.to) break;
                 b.insertOne(@intCast(i));
@@ -364,5 +373,5 @@ pub fn drainLive(
     // A worker that could not allocate leaves its share to the others; only
     // when none ran is a node left unlinked, and `next` is what says so.
     if (shared.err.load(.acquire) and shared.next.load(.acquire) < to) return error.OutOfMemory;
-    if (graph.cancelled()) return error.Cancelled;
+    if (opts.cancelled()) return error.Cancelled;
 }

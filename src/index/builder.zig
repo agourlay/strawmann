@@ -65,6 +65,57 @@ const InsertScore = struct {
 
 const InsertWalk = hnsw.Walk(InsertScore, visited.Generation);
 
+/// What a build does beyond inserting nodes 0, 1, 2, ... Everything here is
+/// borrowed for the build and read by nothing after it.
+pub const BuildOptions = struct {
+    /// Optional stable key per node for the level draw (`assignLevelKey`).
+    ///
+    /// Null keeps the node id as the key, which is what every graph built
+    /// before this existed used. Set, it makes the level assignment a property
+    /// of the *point* rather than of the offset it happened to be given, which
+    /// is what stops two uploads of one corpus producing two different graphs.
+    level_keys: ?[]const u64 = null,
+    /// Set while a build fills its graph, so the collection it is for can
+    /// stop it: a dropped collection's build is work nothing will read, and
+    /// the drop waits for it. Null for every graph built elsewhere.
+    cancel: ?*const std.atomic.Value(bool) = null,
+
+    /// Optional order to *insert* nodes in, as node ids: `insert_order[k]` is
+    /// the node the build links k-th. Null inserts 0, 1, 2, ...
+    ///
+    /// Which is arrival order, because `ids.IdSpace.reserve` hands out offsets
+    /// as points arrive. `decisions.md` measures what that costs: eight
+    /// concurrent upload streams link the corpus in a different sequence every
+    /// pass, which is the whole of findings 34's per-build recall draw, and it
+    /// is the *sequence* rather than the level assignment that does it. An
+    /// order derived from something stable (the external id) is what puts
+    /// every pass back in one regime.
+    ///
+    /// Covers `[from, count)` at its own indices. The parallel build's only.
+    insert_order: ?[]const u32 = null,
+    /// Nodes the build leaves unlinked: the collection's tombstones when the
+    /// build started, which is Qdrant's vacuum (a segment rebuilt without
+    /// its deleted points).
+    left_out: ?*const std.bit_set.Dynamic = null,
+
+    /// Whether the build has been asked to stop.
+    pub fn cancelled(self: BuildOptions) bool {
+        return if (self.cancel) |c| c.load(.acquire) else false;
+    }
+
+    /// Whether the build leaves `node` out: no edges from it, none to it, and
+    /// never the entry point, so no search reaches it (`left_out`).
+    pub fn leavesOut(self: BuildOptions, node: u32) bool {
+        const s = self.left_out orelse return false;
+        return node < s.bit_length and s.isSet(node);
+    }
+
+    /// The node the build links `i`-th (`insert_order`).
+    pub fn nodeAt(self: BuildOptions, i: usize) u32 {
+        return if (self.insert_order) |o| o[i] else @intCast(i);
+    }
+};
+
 /// Assign levels to `from..count` and lay out their upper-level CSR offsets.
 ///
 /// `Graph.init` sizes `upper_neighbours` from an *expected* level distribution
@@ -85,11 +136,11 @@ const InsertWalk = hnsw.Walk(InsertScore, visited.Generation);
 /// `cursor` is a `usize` while the offsets it writes are `u32`: the running
 /// total is bounded by the check below, but computing it in the narrower type
 /// would let it wrap past the comparison that catches it.
-pub fn layoutUpperLevels(g: *Graph, from: usize, count: usize) error{CsrOverflow}!void {
+pub fn layoutUpperLevels(g: *Graph, from: usize, count: usize, level_keys: ?[]const u64) error{CsrOverflow}!void {
     var cursor: usize = if (from == 0) 0 else g.upper_offsets[from];
     for (from..count) |i| {
         const node: u32 = @intCast(i);
-        const lvl = if (g.level_keys) |k|
+        const lvl = if (level_keys) |k|
             hnsw.assignLevelKey(g.params, k[node])
         else
             hnsw.assignLevel(g.params, node);
@@ -135,7 +186,7 @@ pub fn insertLive(b: *Builder, node: u32) error{CsrOverflow}!void {
     // a pending tail, and filling the gap out of order would leave nodes that
     // neither region covers.
     std.debug.assert(@atomicLoad(usize, &g.count, .acquire) == node);
-    try layoutUpperLevels(g, node, node + 1);
+    try layoutUpperLevels(g, node, node + 1, null);
     b.insertOne(node);
     b.promoteEntry(node);
     // Last, and with release: a reader that sees this count finds the node
@@ -217,7 +268,8 @@ pub const Builder = struct {
     /// §8.7 option (c). Deterministic for a given (seed, dataset): the
     /// insertion order is fixed, the level assignment is a pure function of the
     /// node id, and every tie is broken by the total order of §8.7.
-    pub fn buildSerial(self: *Builder, count: usize) error{ CsrOverflow, Cancelled }!void {
+    /// `opts.insert_order` is not read here.
+    pub fn buildSerial(self: *Builder, count: usize, opts: BuildOptions) error{ CsrOverflow, Cancelled }!void {
         const g = self.graph;
         g.count = 0;
         g.entry_point = empty_neighbour;
@@ -227,11 +279,11 @@ pub const Builder = struct {
 
         // Assign levels and lay out the CSR offsets first, so an insertion can
         // write into any node's upper lists without a second allocation pass.
-        try layoutUpperLevels(g, 0, count);
+        try layoutUpperLevels(g, 0, count, opts.level_keys);
 
         for (0..count) |i| {
-            if (g.cancelled()) return error.Cancelled;
-            if (!g.leavesOut(@intCast(i))) {
+            if (opts.cancelled()) return error.Cancelled;
+            if (!opts.leavesOut(@intCast(i))) {
                 self.insertOne(@intCast(i));
                 self.promoteEntry(@intCast(i));
             }

@@ -29,24 +29,21 @@ test "both builders stop when the graph's build is cancelled" {
     {
         var g = try Graph.init(testing.allocator, Params.fromM(8, 32, 1), 500);
         defer g.deinit();
-        g.cancel = &stop;
-        try testing.expectError(error.Cancelled, extendParallel(testing.allocator, &g, corpus.scorer(), 0, 500, 4));
+        try testing.expectError(error.Cancelled, extendParallel(testing.allocator, &g, corpus.scorer(), 0, 500, 4, .{ .cancel = &stop }));
     }
     {
         var g = try Graph.init(testing.allocator, Params.fromM(8, 32, 1), 500);
         defer g.deinit();
-        g.cancel = &stop;
         var b = try Builder.init(testing.allocator, &g, corpus.scorer());
         defer b.deinit(testing.allocator);
-        try testing.expectError(error.Cancelled, b.buildSerial(500));
+        try testing.expectError(error.Cancelled, b.buildSerial(500, .{ .cancel = &stop }));
         try testing.expectEqual(@as(usize, 0), g.count);
     }
     // Not cancelled, the same build completes.
     stop.store(false, .release);
     var g = try Graph.init(testing.allocator, Params.fromM(8, 32, 1), 500);
     defer g.deinit();
-    g.cancel = &stop;
-    const st = try extendParallel(testing.allocator, &g, corpus.scorer(), 0, 500, 4);
+    const st = try extendParallel(testing.allocator, &g, corpus.scorer(), 0, 500, 4, .{ .cancel = &stop });
     try testing.expectEqual(@as(usize, 500), st.nodes);
 }
 
@@ -67,12 +64,12 @@ test "a CSR layout that outruns the arena is an error, not an assert that vanish
     // The real budget lays all of them out, and they need more than one slot,
     // so the shrunken arena below is genuinely too small rather than trivially
     // sufficient.
-    try layoutUpperLevels(&g, 0, n);
+    try layoutUpperLevels(&g, 0, n, null);
     try testing.expect(g.upper_offsets[n] > 1);
 
     const full = g.upper_neighbours;
     g.upper_neighbours = full[0..1];
-    try testing.expectError(error.CsrOverflow, layoutUpperLevels(&g, 0, n));
+    try testing.expectError(error.CsrOverflow, layoutUpperLevels(&g, 0, n, null));
     g.upper_neighbours = full; // `deinit` frees what `init` allocated
 }
 
@@ -169,7 +166,7 @@ test "serial build produces a connected, searchable graph" {
 
     var b = try Builder.init(testing.allocator, &g, corpus.scorer());
     defer b.deinit(testing.allocator);
-    try b.buildSerial(n);
+    try b.buildSerial(n, .{});
 
     try testing.expectEqual(@as(usize, n), g.count);
     try testing.expect(g.entry_point != empty_neighbour);
@@ -193,7 +190,7 @@ test "search recall against brute force is high at a reasonable ef" {
     defer g.deinit();
     var b = try Builder.init(testing.allocator, &g, corpus.scorer());
     defer b.deinit(testing.allocator);
-    try b.buildSerial(n);
+    try b.buildSerial(n, .{});
 
     // The index is rebound per query, because the query lives in the context
     // now: one line where it used to be an argument.
@@ -251,7 +248,7 @@ test "§8.7: the serial build is bit-reproducible for a given seed" {
         defer g.deinit();
         var b = try Builder.init(testing.allocator, &g, corpus.scorer());
         defer b.deinit(testing.allocator);
-        try b.buildSerial(n);
+        try b.buildSerial(n, .{});
 
         const sum = g.checksum();
         if (run == 0) first = sum else try testing.expectEqual(first, sum);
@@ -272,7 +269,7 @@ test "§8.7: a different seed produces a different graph" {
         defer g.deinit();
         var b = try Builder.init(testing.allocator, &g, corpus.scorer());
         defer b.deinit(testing.allocator);
-        try b.buildSerial(n);
+        try b.buildSerial(n, .{});
         sums[i] = g.checksum();
     }
     try testing.expect(sums[0] != sums[1]);
@@ -288,7 +285,7 @@ test "search returns results in the §8.7 total order" {
     defer g.deinit();
     var b = try Builder.init(testing.allocator, &g, corpus.scorer());
     defer b.deinit(testing.allocator);
-    try b.buildSerial(n);
+    try b.buildSerial(n, .{});
 
     var probe = corpus.probe(corpus.row(7));
     const idx = hnsw.Index{ .graph = &g, .scorer = .of(&probe) };
@@ -319,7 +316,7 @@ test "§8.6 metamorphic: an indexed vector finds itself" {
     defer g.deinit();
     var b = try Builder.init(testing.allocator, &g, corpus.scorer());
     defer b.deinit(testing.allocator);
-    try b.buildSerial(n);
+    try b.buildSerial(n, .{});
 
     var probe = corpus.probe(corpus.row(7));
     const idx = hnsw.Index{ .graph = &g, .scorer = .of(&probe) };
@@ -362,7 +359,7 @@ test "empty and single-point graphs behave" {
     try testing.expectEqual(@as(usize, 0), out.finish().len);
 
     // One point: it is the entry point and the only result.
-    try b.buildSerial(1);
+    try b.buildSerial(1, .{});
     var out2 = heap.TopK.init(&buf, 5);
     idx.search(16, &scratch, &out2);
     const got = out2.finish();
@@ -383,7 +380,7 @@ test "recall improves monotonically with ef" {
     defer g.deinit();
     var b = try Builder.init(testing.allocator, &g, corpus.scorer());
     defer b.deinit(testing.allocator);
-    try b.buildSerial(n);
+    try b.buildSerial(n, .{});
 
     var probe = corpus.probe(corpus.row(7));
     const idx = hnsw.Index{ .graph = &g, .scorer = .of(&probe) };
@@ -450,8 +447,7 @@ test "a permuted insertion order builds a graph that is just as good" {
     for (0..2) |arm| {
         var g = try Graph.init(testing.allocator, Params.fromM(16, 100, 7), n);
         defer g.deinit();
-        if (arm == 1) g.insert_order = order;
-        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 4);
+        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 4, .{ .insert_order = if (arm == 1) order else null });
         checksums[arm] = g.checksum();
 
         // The seed node is the first one the build links, whichever that is.
@@ -499,7 +495,7 @@ test "every allocation a build makes fails the build, the repair pass's included
         fn run(alloc: std.mem.Allocator, c: *const Corpus) !void {
             var g = try Graph.init(testing.allocator, Params.fromM(4, 16, 11), n);
             defer g.deinit();
-            _ = try buildParallel(alloc, &g, c.scorer(), n, 1);
+            _ = try buildParallel(alloc, &g, c.scorer(), n, 1, .{});
         }
     }.run;
     try testing.checkAllAllocationFailures(testing.allocator, build, .{@as(*const Corpus, &corpus)});
@@ -514,7 +510,7 @@ test "parallel build produces a searchable graph with good recall" {
     var g = try Graph.init(testing.allocator, Params.fromM(16, 200, 11), n);
     defer g.deinit();
 
-    const stats = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 4);
+    const stats = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 4, .{});
     try testing.expect(stats.threads >= 1);
     try testing.expectEqual(@as(usize, n), stats.nodes);
 
@@ -571,7 +567,7 @@ test "§8.7 (b): the parallel graph is checksum-stable for a fixed thread count"
     for (0..5) |run| {
         var g = try Graph.init(testing.allocator, Params.fromM(8, 64, 31337), n);
         defer g.deinit();
-        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 4);
+        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 4, .{});
         const sum = g.checksum();
         if (run == 0) first = sum else if (sum != first) stable = false;
     }
@@ -593,14 +589,14 @@ test "§8.7 (b): the parallel graph is checksum-stable for a fixed thread count"
         defer g1.deinit();
         var b1 = try Builder.init(testing.allocator, &g1, corpus.scorer());
         defer b1.deinit(testing.allocator);
-        try b1.buildSerial(n);
+        try b1.buildSerial(n, .{});
         const s1 = g1.checksum();
 
         var g2 = try Graph.init(testing.allocator, Params.fromM(8, 64, 31337), n);
         defer g2.deinit();
         var b2 = try Builder.init(testing.allocator, &g2, corpus.scorer());
         defer b2.deinit(testing.allocator);
-        try b2.buildSerial(n);
+        try b2.buildSerial(n, .{});
         try testing.expectEqual(s1, g2.checksum());
     }
 }
@@ -613,7 +609,7 @@ test "§6.5: lock contention is measured, not assumed" {
 
     var g = try Graph.init(testing.allocator, Params.fromM(16, 100, 5), n);
     defer g.deinit();
-    const stats = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 4);
+    const stats = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 4, .{});
 
     // The number itself is host-dependent; what matters is that it is
     // collected, so "if it shows, partition-then-merge is the fallback" is a
@@ -630,7 +626,7 @@ test "parallel build with one thread still works" {
     defer corpus.deinit(testing.allocator);
     var g = try Graph.init(testing.allocator, Params.fromM(8, 40, 3), n);
     defer g.deinit();
-    const stats = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 1);
+    const stats = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 1, .{});
     try testing.expectEqual(@as(usize, 1), stats.threads);
     try testing.expectEqual(@as(usize, n), g.count);
     for (0..n) |i| try testing.expect(g.level0Slice(@intCast(i))[0] != empty_neighbour);
@@ -647,7 +643,7 @@ test "repair does not evict a reachable node's only reachable in-edge" {
     const lists = [_][]const u32{ &.{ 1, 4, 5 }, &.{ 0, 4 }, &.{}, &.{1}, &.{}, &.{} };
     for (lists, 0..) |l, i| @memcpy(g.level0Slice(@intCast(i))[0..l.len], l);
 
-    try testing.expectEqual(@as(usize, 2), try repairUnreachable(testing.allocator, &g));
+    try testing.expectEqual(@as(usize, 2), try repairUnreachable(testing.allocator, &g, .{}));
     try testing.expectEqual(@as(usize, 6), (try reachability(testing.allocator, &g)).reachable);
 }
 
@@ -663,7 +659,7 @@ test "repair does not evict an edge whose target's other in-edge hangs below it"
     const lists = [_][]const u32{ &.{ 1, 2 }, &.{3}, &.{}, &.{ 1, 2 }, &.{0} };
     for (lists, 0..) |l, i| @memcpy(g.level0Slice(@intCast(i))[0..l.len], l);
 
-    try testing.expectEqual(@as(usize, 1), try repairUnreachable(testing.allocator, &g));
+    try testing.expectEqual(@as(usize, 1), try repairUnreachable(testing.allocator, &g, .{}));
     try testing.expectEqual(@as(usize, 5), (try reachability(testing.allocator, &g)).reachable);
 }
 
@@ -691,7 +687,7 @@ test "almost every node is reachable, not merely out-linked" {
     defer g.deinit();
     var b = try Builder.init(testing.allocator, &g, corpus.scorer());
     defer b.deinit(testing.allocator);
-    try b.buildSerial(n);
+    try b.buildSerial(n, .{});
 
     const r = try reachability(testing.allocator, &g);
     const orphans = n - r.reachable;
@@ -723,12 +719,12 @@ test "extending a graph finds as much as rebuilding it from scratch" {
 
     var full = try Graph.init(testing.allocator, Params.fromM(16, 100, 77), n_new);
     defer full.deinit();
-    _ = try buildParallel(testing.allocator, &full, corpus.scorer(), n_new, 4);
+    _ = try buildParallel(testing.allocator, &full, corpus.scorer(), n_new, 4, .{});
 
     var ext = try Graph.init(testing.allocator, Params.fromM(16, 100, 77), n_new);
     defer ext.deinit();
-    _ = try buildParallel(testing.allocator, &ext, corpus.scorer(), n_old, 4);
-    _ = try extendParallel(testing.allocator, &ext, corpus.scorer(), n_old, n_new, 4);
+    _ = try buildParallel(testing.allocator, &ext, corpus.scorer(), n_old, 4, .{});
+    _ = try extendParallel(testing.allocator, &ext, corpus.scorer(), n_old, n_new, 4, .{});
 
     try testing.expectEqual(@as(usize, n_new), ext.count);
     // Every node the extension added must be findable, or the CSR cursor or
@@ -821,7 +817,7 @@ test "the parallel build's reachability is bounded, and varies run to run" {
     for (0..runs) |i| {
         var g = try Graph.init(testing.allocator, Params.fromM(16, 100, 1234), n);
         defer g.deinit();
-        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), n, threads);
+        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), n, threads, .{});
         sums[i] = g.checksum();
 
         const r = try reachability(testing.allocator, &g);
@@ -920,7 +916,7 @@ test "parallel build: every node is reachable from the entry point on level 0" {
 
     var g = try Graph.init(testing.allocator, Params.fromM(16, 100, 1234), n);
     defer g.deinit();
-    _ = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 8);
+    _ = try buildParallel(testing.allocator, &g, corpus.scorer(), n, 8, .{});
 
     // Level 0 only: an upper level may legitimately lose a node to the
     // diversity heuristic (the serial build shows one such at level 1 here),
@@ -944,7 +940,7 @@ test "serial build: every node is reachable from the entry point on level 0" {
     defer g.deinit();
     var b = try Builder.init(testing.allocator, &g, corpus.scorer());
     defer b.deinit(testing.allocator);
-    try b.buildSerial(n);
+    try b.buildSerial(n, .{});
 
     try testing.expectEqual(@as(usize, n), try reachableAtLevel(testing.allocator, &g, 0));
 }
@@ -984,7 +980,7 @@ test "searches against a graph being mutated see only valid ids" {
         defer g.deinit();
         // A walkable graph first, so the readers have an entry point and real
         // rows from their very first query.
-        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), half, build_threads);
+        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), half, build_threads, .{});
 
         const Reader = struct {
             g: *Graph,
@@ -1052,7 +1048,7 @@ test "searches against a graph being mutated see only valid ids" {
         }
 
         // The writer: the second half into the same graph the readers walk.
-        _ = try extendParallel(testing.allocator, &g, corpus.scorer(), half, n, build_threads);
+        _ = try extendParallel(testing.allocator, &g, corpus.scorer(), half, n, build_threads, .{});
 
         stop.store(true, .release);
         for (&threads) |*t| t.join();
@@ -1078,9 +1074,9 @@ test "--build-prefetch: the serial build and a one-thread drain write the same g
         defer g.deinit();
         var b = try Builder.init(testing.allocator, &g, scorer);
         defer b.deinit(testing.allocator);
-        try b.buildSerial(built);
+        try b.buildSerial(built, .{});
         sums[arm][0] = g.checksum();
-        try drainLive(testing.allocator, &g, scorer, built, total, 1);
+        try drainLive(testing.allocator, &g, scorer, built, total, 1, null);
         g.count = total;
         sums[arm][1] = g.checksum();
     }
@@ -1131,16 +1127,16 @@ test "a worker that cannot allocate leaves its share to the others, in both buil
         var g = try Graph.init(testing.allocator, Params.fromM(8, 32, 1), total);
         defer g.deinit();
         var fa = FailOneWorker{ .parent = testing.allocator, .owner = std.Thread.getCurrentId() };
-        const st = try buildParallel(fa.allocator(), &g, corpus.scorer(), total, 2);
+        const st = try buildParallel(fa.allocator(), &g, corpus.scorer(), total, 2, .{});
         try testing.expect(!fa.armed.load(.acquire));
         try testing.expectEqual(@as(usize, total), st.nodes);
     }
     {
         var g = try Graph.init(testing.allocator, Params.fromM(8, 32, 1), total);
         defer g.deinit();
-        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), built, 2);
+        _ = try buildParallel(testing.allocator, &g, corpus.scorer(), built, 2, .{});
         var fa = FailOneWorker{ .parent = testing.allocator, .owner = std.Thread.getCurrentId() };
-        try drainLive(fa.allocator(), &g, corpus.scorer(), built, total, 2);
+        try drainLive(fa.allocator(), &g, corpus.scorer(), built, total, 2, null);
         try testing.expect(!fa.armed.load(.acquire));
         g.count = total;
         try testing.expectEqual(@as(usize, total), (try reachability(testing.allocator, &g)).reachable);
@@ -1150,7 +1146,7 @@ test "a worker that cannot allocate leaves its share to the others, in both buil
         var g = try Graph.init(testing.allocator, Params.fromM(8, 32, 1), total);
         defer g.deinit();
         var fa = FailOneWorker{ .parent = testing.allocator, .owner = std.Thread.getCurrentId() };
-        try testing.expectError(error.OutOfMemory, buildParallel(fa.allocator(), &g, corpus.scorer(), total, 1));
+        try testing.expectError(error.OutOfMemory, buildParallel(fa.allocator(), &g, corpus.scorer(), total, 1, .{}));
     }
 }
 
@@ -1203,8 +1199,8 @@ test "the build and the query path reproduce a frozen graph and frozen results" 
         defer g.deinit();
         var b = try Builder.init(testing.allocator, &g, scorer);
         defer b.deinit(testing.allocator);
-        try b.buildSerial(built);
-        try drainLive(testing.allocator, &g, scorer, built, total, 1);
+        try b.buildSerial(built, .{});
+        try drainLive(testing.allocator, &g, scorer, built, total, 1, null);
         g.count = total;
         sums[arm] = g.checksum();
         if (with_select) continue;

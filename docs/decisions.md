@@ -1225,7 +1225,7 @@ merely *worse built* loses less as the search widens, and these do not.
 
 A reordered arrival changes two things at once: the level each point is drawn
 into, because `assignLevel` is keyed on the offset, and the sequence the points
-are linked in. `Graph.level_keys` separates them, drawing the level from the
+are linked in. `BuildOptions.level_keys` separates them, drawing the level from the
 point instead. Five builds, the same five arrival orders in both columns, so
 this is paired:
 
@@ -1244,7 +1244,7 @@ order returns, despite the level draw being the part of this that looks most
 like a bug.
 
 The obvious next candidate is the other half, the sequence, and
-`Graph.insert_order` tests it the same way: link the points in vector order
+`BuildOptions.insert_order` tests it the same way: link the points in vector order
 whatever order they arrived in. **It is worse.** Five
 builds, batch-100 arrival, `ef` 512:
 
@@ -1312,8 +1312,8 @@ order is demonstrated as *what varies between passes*, the serial arm being
 exactly reproducible and the concurrent one not; but neither of its halves is
 separately fixable. Stabilising the levels changes nothing, stabilising the
 sequence makes it worse, and stabilising both lands on a different and worse
-graph than file order builds. `assignLevelKey`, `Graph.level_keys` and
-`Graph.insert_order` stay as the instruments that measured this; nothing in the
+graph than file order builds. `assignLevelKey`, `BuildOptions.level_keys` and
+`BuildOptions.insert_order` stay as the instruments that measured this; nothing in the
 engine sets any of them.
 
 ### What this does not say
@@ -3051,7 +3051,7 @@ The eighth of the ten features put in scope on 2026-12-11.
   points has been deleted since it was built (`vacuumDue`), the collection
   goes Yellow and rebuilds, and the rebuild leaves every point tombstoned at
   its start out of the graph: no edge from it, none to it, never the entry
-  point (`hnsw.Graph.left_out`). An upsert of a point a rebuild left out
+  point (`BuildOptions.left_out`). An upsert of a point a rebuild left out
   moves it to a fresh offset at the tail, where the tail scan and the
   drainer cover it, as Qdrant's appendable segment does; in place it would
   be live and unreachable. At full capacity there is no fresh offset, so it

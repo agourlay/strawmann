@@ -789,7 +789,7 @@ const Args = struct {
     /// linked. Without it they move together and neither can be blamed.
     stable_levels: bool = false,
     /// Link the points in vector-id order whatever order they arrived in
-    /// (`Graph.insert_order`).
+    /// (`BuildOptions.insert_order`).
     ///
     /// The engine's stand-in for "sorted by external id": the bulk build links
     /// in offset order, which is arrival order, and this is the lever
@@ -1051,18 +1051,15 @@ pub fn main(init: std.process.Init) !void {
         if (args.stable_levels) {
             const k = try alloc.alloc(u64, corpus.count);
             for (k, 0..) |*x, node| x.* = if (order) |o| o[node] else node;
-            g.level_keys = k;
             keys = k;
         }
         // `inv[vector]` is the node holding it, so walking `inv` in vector
         // order links the points in the order the file has them, whatever
         // order they arrived in. With no permutation the two coincide and the
         // graph does not need telling.
-        if (args.stable_order) {
-            if (inv) |iv| g.insert_order = iv;
-        }
+        const insert_order = if (args.stable_order) inv else null;
         const t0 = nowNs();
-        const stats = try build_hnsw.buildParallel(alloc, g, corpus.scorer(), corpus.count, threads);
+        const stats = try build_hnsw.buildParallel(alloc, g, corpus.scorer(), corpus.count, threads, .{ .level_keys = keys, .insert_order = insert_order });
         const seconds = @as(f64, @floatFromInt(nowNs() - t0)) / std.time.ns_per_s;
         b.* = .{
             .graph = g,

@@ -164,7 +164,6 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         coll.config.seed,
     ), coll.config.capacity, coll.config.graph_placement, coll.config.dir);
     errdefer g.deinit();
-    g.cancel = &coll.drop_requested;
 
     // Scratch for widening rows the builder has to re-encode at publish
     // (below). Taken before the log opens so that an allocation failure
@@ -229,7 +228,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         .{ extend_from, n },
     );
     // The vacuum: every point tombstoned now, in the range this build links,
-    // is left out of the graph (`hnsw.Graph.left_out`). Taken under the
+    // is left out of the graph (`BuildOptions.left_out`). Taken under the
     // lock so it is one instant's tombstones, and recorded in `unlinked`
     // before any of them can be upserted again.
     var left_out = try std.bit_set.Dynamic.initEmpty(coll.alloc, coll.config.capacity);
@@ -249,8 +248,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         if (extend_from == 0) coll.unlinked.unsetAll();
         coll.unlinked.setUnion(left_out);
     }
-    g.left_out = &left_out;
-    defer g.left_out = null;
+    const opts: build_hnsw.BuildOptions = .{ .cancel = &coll.drop_requested, .left_out = &left_out };
     // §6.7's codes first, and the graph built with them where a code-to-code
     // score exists (`CodeScorer`): findings 68, a quantized collection's graph
     // cost what the fp32 one does (dbpedia W7-upload 275 s against Qdrant's
@@ -282,10 +280,10 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         .serial => {
             var b = try build_hnsw.Builder.init(coll.alloc, g, scorer);
             defer b.deinit(coll.alloc);
-            try b.buildSerial(n);
+            try b.buildSerial(n, opts);
         },
         .parallel => {
-            const stats = try build_hnsw.extendParallel(coll.alloc, g, scorer, extend_from, n, threads);
+            const stats = try build_hnsw.extendParallel(coll.alloc, g, scorer, extend_from, n, threads, opts);
             // §6.5: "Measure lock contention explicitly; if it shows,
             // partition-then-merge is the fallback." The measurement was
             // taken and then parked on a `build_stats` field that nothing
@@ -686,7 +684,7 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     coll.write_lock.unlock();
 
     Interleave.pause(.drain_link);
-    build_hnsw.drainLive(coll.alloc, g, scorerFor(coll), from, to, threads) catch {
+    build_hnsw.drainLive(coll.alloc, g, scorerFor(coll), from, to, threads, &coll.drop_requested) catch {
         // Nothing was published, so the chunk is tail again: an overwrite in
         // it must not count against the graph (`noteOverwrite`).
         coll.write_lock.lock();

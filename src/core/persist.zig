@@ -741,7 +741,7 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
     // --- which tombstones the graph links ---
     //
     // Not recorded, but readable: a point a vacuum left out has an empty
-    // level-0 row (`hnsw.Graph.left_out`), and any other node of a graph of
+    // level-0 row (`build.BuildOptions.left_out`), and any other node of a graph of
     // two or more has a neighbour. A linked tombstone is what the next vacuum
     // drops (`deleted_since_build`) and revives in place on an upsert; every
     // other one is `unlinked`, as the build that left it out recorded.
