@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const chars = @import("chars.zig");
+const Splitter = @import("splitter.zig").Splitter;
 const stopwords_english = @import("stopwords_english.zig");
 const snowball = @import("snowball.zig");
 const stem_english = @import("stem_english.zig");
@@ -65,21 +66,11 @@ pub const Mode = enum { document, query, ranking, phrase };
 pub const TokenIterator = struct {
     gpa: std.mem.Allocator,
     opts: Options,
-    text: []const u8,
-    pos: usize = 0,
+    pieces: Splitter,
     mode: Mode = .document,
     prefix: []const u8 = "",
     prefix_end: usize = 0,
     prefix_len: usize = 0,
-    /// The `code` tokenizer's current identifier, how much of it is read and,
-    /// joining, how many parts between `_` it has so far.
-    identifier: []const u8 = "",
-    identifier_at: usize = 0,
-    identifier_parts: usize = 0,
-    /// The last token is one the `code` tokenizer joined: not part of the
-    /// text's sequence, so in a phrase it is next to no other. Those come
-    /// after every other token.
-    detached: bool = false,
     /// A piece without its `_`, then a lowercased stopword: the piece is in
     /// `lowered` by then.
     scratch: std.ArrayList(u8) = .empty,
@@ -87,7 +78,11 @@ pub const TokenIterator = struct {
     stemmed: std.ArrayList(u8) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, opts: Options, text: []const u8) TokenIterator {
-        return .{ .gpa = gpa, .opts = opts, .text = text };
+        return .{ .gpa = gpa, .opts = opts, .pieces = switch (opts.kind) {
+            .word, .prefix => .{ .word = .{ .text = text } },
+            .whitespace => .{ .field = .{ .text = text } },
+            .code => .{ .code = .{ .identifiers = .{ .text = text } } },
+        } };
     }
 
     pub fn deinit(self: *TokenIterator) void {
@@ -96,125 +91,11 @@ pub const TokenIterator = struct {
         self.stemmed.deinit(self.gpa);
     }
 
-    /// The next stretch of text to make a token of, before any processing.
-    fn nextPiece(self: *TokenIterator) !?[]const u8 {
-        return switch (self.opts.kind) {
-            .word, .prefix => self.nextRun(.word),
-            .whitespace => self.nextRun(.field),
-            .code => self.nextCodePiece(),
-        };
-    }
-
-    /// What a run is made of: alphanumeric characters, those and `_`, or
-    /// anything but white space.
-    const Run = enum { word, identifier, field };
-
-    /// The next maximal run, as bytes of `text`.
-    fn nextRun(self: *TokenIterator, comptime run: Run) !?[]const u8 {
-        const s = self.text;
-        while (self.pos < s.len) {
-            const n, const in = try charAt(run, s, self.pos);
-            if (in) break;
-            self.pos += n;
-        }
-        if (self.pos >= s.len) return null;
-        const start = self.pos;
-        while (self.pos < s.len) {
-            const n, const in = try charAt(run, s, self.pos);
-            if (!in) break;
-            self.pos += n;
-        }
-        return s[start..self.pos];
-    }
-
-    /// The length of the character at `i` and whether it belongs to a run.
-    /// ASCII skips the decode and the tables: `char::is_alphanumeric` of an
-    /// ASCII character is `[A-Za-z0-9]`. A full-text filter tokenizes every
-    /// candidate's text, and the tables were 70% of its time.
-    inline fn charAt(comptime run: Run, s: []const u8, i: usize) !struct { usize, bool } {
-        const b = s[i];
-        if (b < 0x80) return .{ 1, switch (run) {
-            .word => std.ascii.isAlphanumeric(b),
-            .identifier => std.ascii.isAlphanumeric(b) or b == '_',
-            .field => !std.ascii.isWhitespace(b),
-        } };
-        const n = try std.unicode.utf8ByteSequenceLength(b);
-        if (i + n > s.len) return error.Utf8InvalidStartByte;
-        const cp = try std.unicode.utf8Decode(s[i..][0..n]);
-        return .{ n, switch (run) {
-            .word, .identifier => chars.isAlphanumeric(cp),
-            .field => !chars.inRanges(&@import("unicode_tables.zig").white_space, cp),
-        } };
-    }
-
-    /// Qdrant's `CodeTokenizer` (tokenizers/code.rs): every identifier's
-    /// subwords in text order, then, in a document or a ranking query, the
-    /// identifiers joined again. Joined ones are lowercase or absent: a query
-    /// word with case changes is split, so it could not match one that kept
-    /// them.
-    fn nextCodePiece(self: *TokenIterator) !?[]const u8 {
-        while (true) {
-            if (self.detached) {
-                if (try self.nextJoined()) |piece| return piece;
-            } else if (try self.nextSubword()) |piece| return piece;
-            if (try self.nextRun(.identifier)) |word| {
-                self.identifier = word;
-            } else {
-                if (self.detached or !self.opts.lowercase or self.mode == .query or self.mode == .phrase) return null;
-                self.detached = true;
-                self.identifier = "";
-                self.pos = 0;
-            }
-            self.identifier_at = 0;
-            self.identifier_parts = 0;
-        }
-    }
-
-    fn nextSubword(self: *TokenIterator) !?[]const u8 {
-        const word = self.identifier;
-        const at = &self.identifier_at;
-        if (at.* == 0 and isNumber(word)) {
-            at.* = word.len;
-            return try self.withoutUnderscores(word);
-        }
-        while (at.* < word.len and word[at.*] == '_') at.* += 1;
-        if (at.* == word.len) return null;
-        const start = at.*;
-        while (at.* < word.len and word[at.*] != '_') {
-            if (at.* > start and startsSubword(word, at.*)) break;
-            at.* += chars.charLen(word, at.*);
-        }
-        return word[start..at.*];
-    }
-
-    /// The identifier's next part between `_` that case splits, whole, and
-    /// after them the identifier without its `_` if it has several parts.
-    fn nextJoined(self: *TokenIterator) !?[]const u8 {
-        const word = self.identifier;
-        const at = &self.identifier_at;
-        if (isNumber(word)) return null;
-        while (at.* < word.len) {
-            if (word[at.*] == '_') {
-                at.* += 1;
-                continue;
-            }
-            const start = at.*;
-            var split = false;
-            while (at.* < word.len and word[at.*] != '_') : (at.* += chars.charLen(word, at.*)) {
-                if (at.* > start and startsSubword(word, at.*)) split = true;
-            }
-            self.identifier_parts += 1;
-            if (split) return word[start..at.*];
-        }
-        if (self.identifier_parts < 2) return null;
-        self.identifier_parts = 0;
-        return try self.withoutUnderscores(word);
-    }
-
-    fn withoutUnderscores(self: *TokenIterator, word: []const u8) ![]const u8 {
-        self.scratch.clearRetainingCapacity();
-        for (word) |b| if (b != '_') try self.scratch.append(self.gpa, b);
-        return self.scratch.items;
+    /// Whether the last token is one the `code` tokenizer joined: not part of
+    /// the text's sequence, so in a phrase it is next to no other. Those come
+    /// after every other token.
+    pub fn detached(self: *const TokenIterator) bool {
+        return self.pieces == .code and self.pieces.code.joining;
     }
 
     fn stopped(self: *TokenIterator, token: []const u8) !bool {
@@ -256,7 +137,8 @@ pub const TokenIterator = struct {
         // A prefix query is a word perhaps not typed out yet, so it is never
         // a stopword, and it asks for its longest indexed prefix alone.
         const partial = self.opts.kind == .prefix and (self.mode == .query or self.mode == .ranking);
-        while (try self.nextPiece()) |piece| {
+        const join = self.opts.lowercase and (self.mode == .document or self.mode == .ranking);
+        while (try self.pieces.next(self.gpa, &self.scratch, join)) |piece| {
             var token = chars.firstChars(piece, max_token_chars);
             if (self.opts.lowercase) {
                 self.lowered.clearRetainingCapacity();
@@ -285,29 +167,6 @@ pub const TokenIterator = struct {
     }
 };
 
-/// A number literal, which `code` keeps whole but for its `_`.
-fn isNumber(word: []const u8) bool {
-    return word.len > 0 and std.ascii.isDigit(word[0]);
-}
-
-/// Whether `word` has a lowercase (or caseless) letter at `i`.
-fn lowerAt(word: []const u8, i: usize) bool {
-    if (i >= word.len or word[i] == '_') return false;
-    return chars.classOf(std.unicode.utf8Decode(word[i..][0..chars.charLen(word, i)]) catch return false) == .lower;
-}
-
-/// Whether a subword starts at `i`, a character after another that is not
-/// `_`: an uppercase letter after a lowercase one or a digit (`camelCase`),
-/// or the last of several before a lowercase one (`HTTPServer`), unless that
-/// is a plural `s` (`getURLs`).
-fn startsSubword(word: []const u8, i: usize) bool {
-    const n = chars.charLen(word, i);
-    if (chars.classOf(std.unicode.utf8Decode(word[i..][0..n]) catch return false) != .upper) return false;
-    if (chars.classOf(chars.decodeBefore(word, i).cp) != .upper) return true;
-    const after = i + n;
-    return lowerAt(word, after) and !(word[after] == 's' and !lowerAt(word, after + 1));
-}
-
 /// `word` stemmed with the English Snowball stemmer, as Qdrant's
 /// `qdrant-rust-stemmers` 1.3.0 stems it, in `buf`, which must hold
 /// `word.len + snowball.capacity_slack` bytes. The input is expected
@@ -329,15 +188,6 @@ fn expectTokens(opts: Options, text: []const u8, want: []const []const u8) !void
         try testing.expectEqualStrings(want[i], t);
     }
     try testing.expectEqual(want.len, i);
-}
-
-test "the ASCII fast path agrees with the tables on every ASCII character" {
-    for (0..0x80) |c| {
-        const s = [_]u8{@intCast(c)};
-        const n, const alnum = try TokenIterator.charAt(.word, &s, 0);
-        try testing.expectEqual(@as(usize, 1), n);
-        try testing.expectEqual(chars.isAlphanumeric(@intCast(c)), alnum);
-    }
 }
 
 test "the word tokenizer splits on anything not alphanumeric" {
@@ -447,7 +297,7 @@ test "every tokenizer agrees with Qdrant's, with every option, for documents and
         var detached: usize = 0;
         for (line.tokens) |want| {
             try testing.expectEqualStrings(want, (try it.next()) orelse return error.MissingToken);
-            detached += @intFromBool(it.detached);
+            detached += @intFromBool(it.detached());
         }
         try testing.expectEqual(null, try it.next());
         if (line.mode == .document) try testing.expectEqual(line.detached, detached);
