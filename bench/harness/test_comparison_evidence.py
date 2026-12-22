@@ -494,27 +494,32 @@ class EnvironmentFloorTests(unittest.TestCase):
         meta["engine_comm"] = name
         p.write_text(json.dumps(meta))
 
+    def _refusals(self, floor: dict, *labels: str) -> list:
+        """The gate's reasons, by kind, for a floor both arms' engines measured."""
+        floor = {"rsd": {"W4": 0.01}, "arms": ["a", "b", "c"], **floor}
+        return list(self.m["regression"].floor_refusals(floor, labels or ["a", "b"]))
+
     def test_a_floor_from_another_environment_is_refused(self):
         self._label("a", "smt-on")
         self._label("b", "smt-on")
-        self.assertFalse(self.m["compare"].env_matches({"env_hash": "smt-off"}, "a", "b"))
+        self.assertEqual(self._refusals({"env_hash": "smt-off"}), ["env"])
 
     def test_the_same_environment_is_accepted(self):
         self._label("a", "smt-on")
         self._label("b", "smt-on")
-        self.assertTrue(self.m["compare"].env_matches({"env_hash": "smt-on"}, "a", "b"))
+        self.assertEqual(self._refusals({"env_hash": "smt-on"}), [])
 
     def test_one_arm_disagreeing_is_enough_to_refuse(self):
         self._label("a", "smt-on")
         self._label("b", "smt-off")
-        self.assertFalse(self.m["compare"].env_matches({"env_hash": "smt-on"}, "a", "b"))
+        self.assertEqual(self._refusals({"env_hash": "smt-on"}), ["env"])
 
     def test_permissive_where_it_cannot_know(self):
         """A floor predating the stamp, or a run without one, refuses nothing."""
         self._label("a", None)
         self._label("b", None)
-        self.assertTrue(self.m["compare"].env_matches({}, "a", "b"))
-        self.assertTrue(self.m["compare"].env_matches({"env_hash": "smt-off"}, "a", "b"))
+        self.assertEqual(self._refusals({}), [])
+        self.assertEqual(self._refusals({"env_hash": "smt-off"}), [])
 
     def test_parity_band_declines_across_environments(self):
         """The guard has to reach the band, not merely exist beside it."""
@@ -532,35 +537,30 @@ class EnvironmentFloorTests(unittest.TestCase):
         """The tables read the first arm's dataset alone, the verdict tool both."""
         for lab, ds in (("a", "sift1m"), ("b", "dbpedia"), ("c", "sift1m")):
             self.fx.label(lab, [_row("W4", 100.0)], good_stamp(), dataset=ds)
-        cmp = self.m["compare"]
-        floor = {"rsd": {"W4": 0.01}, "arms": ["a", "b", "c"], "dataset": "sift1m"}
-        self.assertEqual(cmp.floor_refused(floor, "a", "b"), "dataset")
-        self.assertIsNone(cmp.floor_refused(floor, "a", "c"))
+        self.assertEqual(self._refusals({"dataset": "sift1m"}, "a", "b"), ["dataset"])
+        self.assertEqual(self._refusals({"dataset": "sift1m"}, "a", "c"), [])
 
-    def test_the_verdict_tool_refuses_it_too(self):
-        """`regression.floor_refusals` applies the same rule to `cmd_compare`."""
+    def test_a_floor_from_another_engine_is_refused(self):
+        """A Qdrant-only floor banded strawmANN rows (findings 38)."""
+        self._label("a", None)
+        self._label("b", None)
+        for arms, want in ((["b"], ["engine"]), (None, ["unattributed"]), (["a", "b"], [])):
+            self.assertEqual(self._refusals({"arms": arms}), want, arms)
+        # No floor, nothing to refuse.
+        self.assertEqual(self._refusals({"rsd": {}, "arms": None}), [])
+
+    def test_every_refusal_is_worded_for_every_reader(self):
+        """The page, the tables' banner and the verdict tool print one table's
+        text, and a placeholder left in it would be printed as it stands."""
         self._label("a", "smt-on")
         self._label("b", "smt-on")
         reg = self.m["regression"]
-        noise = reg.Noise({"W4": 0.01}, {"W4": 3}, "src", [], env_hash="smt-off")
-        why = reg.floor_refusals(noise, ["a", "b"])
-        self.assertTrue(any("environment" in w for w in why), why)
-        clean = reg.Noise({"W4": 0.01}, {"W4": 3}, "src", [], env_hash="smt-on",
-                          arms=["a", "b"])
-        self.assertEqual(reg.floor_refusals(clean, ["a", "b"]), [])
-
-    def test_the_verdict_tool_refuses_a_floor_from_another_engine(self):
-        """`compare.floor_covers`' rule, which `cmd_compare` did not apply: a
-        Qdrant-only floor banded strawmANN rows (findings 38)."""
-        self._label("a", None)
-        self._label("b", None)
-        reg, cmp = self.m["regression"], self.m["compare"]
-        for arms, ok in ((["b"], False), (None, False), (["a", "b"], True)):
-            noise = reg.Noise({"W4": 0.01}, {"W4": 3}, "src", [], arms=arms)
-            self.assertEqual(reg.floor_refusals(noise, ["a", "b"]) == [], ok, arms)
-            self.assertEqual(cmp.floor_covers({"arms": arms}, "a", "b") is True, ok, arms)
-        # No floor, nothing to refuse.
-        self.assertEqual(reg.floor_refusals(reg.Noise({}, {}, "(none)", []), ["a", "b"]), [])
+        self.assertEqual(set(reg.FLOOR_WORDS), set(reg.FloorRefusal))
+        floor = {"rsd": {"W4": 0.01}, "dataset": "dbpedia", "env_hash": "smt-off"}
+        for arms in (["b"], None):
+            for words in reg.floor_refusals({**floor, "arms": arms}, ["a", "b"]).values():
+                for text in words:
+                    self.assertNotRegex(text, r"[{}]|None")
 
 
 class HarnessBoundRowTests(unittest.TestCase):

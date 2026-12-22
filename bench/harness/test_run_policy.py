@@ -271,7 +271,7 @@ class EnvHashStampTests(unittest.TestCase):
     `bench/setup.py` prints it, `workloads.env_hash_of_gate` stamps it into
     `run.json`, and `results.py` parses it out of `env.txt` for the §8 store.
     A stamp that silently stamps nothing is worse than no stamp -- the refusal
-    downstream (`compare.env_matches`) is permissive by design where it cannot
+    downstream (`regression.floor_refusals`) is permissive by design where it cannot
     know, so a null hash reads as "no disagreement" and permits everything.
     """
 

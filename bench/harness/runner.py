@@ -154,7 +154,7 @@ def env_hash_of_gate(out: str) -> str | None:
     of this matched the latter, so it never fired and every run.json carried a
     null hash while looking like it carried a real one -- a stamp that silently
     stamps nothing is worse than no stamp, because the refusal that reads it
-    (`compare.env_matches`) then permits everything.
+    (`regression.floor_refusals`) then permits everything.
     """
     m = re.search(r"environment hash: ([0-9a-f]+)", out)
     return m.group(1) if m else None

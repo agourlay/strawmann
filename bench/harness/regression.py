@@ -53,7 +53,9 @@ import statistics
 import sys
 import time
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from pathlib import Path
+from typing import NamedTuple
 
 from results_io import read_json, rows_of
 
@@ -163,33 +165,110 @@ def env_hash_of(d: Path) -> str | None:
     return read_json(d / "run.json").get("env_hash")
 
 
-def floor_refusals(noise: Noise, labels: list[str]) -> list[str]:
-    """Why this floor may not band these labels' rows: the dataset and
-    environment rules `compare.parity_band` and `report.load_noise` apply,
-    which the verdict tool did not. Empty means the floor applies."""
+class FloorRefusal(StrEnum):
+    """Why a noise floor may not band these labels' rows."""
+    #: Measured on another corpus: spread does not carry between them.
+    dataset = "dataset"
+    #: Measured under another environment hash. It covers SMT, the governor,
+    #: isolation and the rest of §7.1's body, and those move throughput:
+    #: Qdrant's saturating row read 10,313 against a twelve-run aggregate of
+    #: 14,716 and was taken for a 30% regression, when the aggregate had been
+    #: measured with SMT off and the run with it on. strawmANN's own figure
+    #: moved 1.5% across the same change, so no correction factor exists.
+    env = "env"
+    #: Measured on one engine of the two. Findings 38: six passes of strawmANN
+    #: gave W3 an RSD of 0.46% and banded a ratio whose Qdrant arm spreads
+    #: 13.16% over twelve runs, 934 to 1,806 qps.
+    engine = "engine"
+    #: Does not say which engine, which refuses where an unstamped dataset or
+    #: environment does not: a floor with no `dataset` might be this corpus's,
+    #: but one with no `arms` was measured on one label's repetitions, so it
+    #: cannot be both engines'.
+    unattributed = "unattributed"
+
+
+class FloorWording(NamedTuple):
+    """One refusal as each reader is told it: the HTML page, the banner over
+    the generated tables, and `regression.py`'s own output. `{floor}` is the
+    floor's corpus, `{rows}` the rows', `{arms}` and `{engines}` likewise."""
+    page: str
+    banner: str
+    verdict: str
+
+
+FLOOR_WORDS = {
+    FloorRefusal.dataset: FloorWording(
+        page="The noise floor was measured on {floor} and these rows are {rows}; run-to-run "
+             "spread does not carry between corpora, so no row here is banded.",
+        banner="NO NOISE FLOOR for {rows}: the measured spread on disk is {floor}'s, and "
+               "run-to-run spread does not carry between corpora, so no ratio below is "
+               "banded. A ratio near 1.0 here has not been shown to be a difference, nor "
+               "shown not to be.",
+        verdict="noise floor was measured on {floor} and these rows are {rows}; spread does "
+                "not carry between corpora"),
+    FloorRefusal.env: FloorWording(
+        page="The noise floor was measured under another environment hash than these rows "
+             "(SMT, governor, isolation: findings 46), so no row here is banded.",
+        banner="NO NOISE FLOOR for this pair: the measured spread on disk was measured under "
+               "another environment hash (SMT, governor, isolation: findings 46), so no "
+               "ratio below is banded.",
+        verdict="noise floor was measured under another environment hash than these rows "
+                "(SMT, governor, isolation: findings 46)"),
+    FloorRefusal.engine: FloorWording(
+        page="The noise floor was measured on {arms} and these rows are {engines}; "
+             "run-to-run spread does not carry between engines, so no row here is banded.",
+        banner="NO NOISE FLOOR for this pair: the measured spread on disk is {arms}'s alone. "
+               "Run-to-run spread does not carry between engines, so no ratio below is "
+               "banded. Findings 38: on W3 this floor reads 0.46% while Qdrant's own spread "
+               "over twelve runs is 13.16%, 934 to 1,806 qps.",
+        verdict="noise floor was measured on {arms} and these rows are {engines}; spread does "
+                "not carry between engines (findings 38)"),
+    FloorRefusal.unattributed: FloorWording(
+        page="The noise floor does not say which engine it was measured on and these rows are "
+             "{engines}; run-to-run spread does not carry between engines, so no row here "
+             "is banded.",
+        banner="NO NOISE FLOOR for this pair: the measured spread on disk does not record which "
+               "engine it was measured on, and a floor is always one engine's: "
+               "`measure_noise` reads one label's repetitions. Run-to-run spread does not "
+               "carry between engines, so no ratio below is banded. Findings 38: on W3 this "
+               "floor reads 0.46% while Qdrant's own spread over twelve runs is 13.16%, 934 "
+               "to 1,806 qps.",
+        verdict="noise floor does not say which engine it was measured on"),
+}
+
+
+def floor_refusals(floor: dict, labels: list[str]) -> dict[FloorRefusal, FloorWording]:
+    """Every reason this floor may not band these labels' rows, worded, the
+    first to report first; empty when it applies, and when there is no floor.
+
+    The one gate: the tables' parity band, the page's verdicts and this tool
+    each kept a copy, and they disagreed. Permissive where it cannot know: a
+    floor or a run without a dataset or environment stamp contradicts nothing.
+    """
+    if not floor.get("rsd"):
+        return {}
+    rows = {dataset_of(RESULTS / lbl) for lbl in labels} - {None}
+    envs = {env_hash_of(RESULTS / lbl) for lbl in labels} - {None}
+    engines = {engine_of(RESULTS / lbl) or lbl for lbl in labels}
+    arms = floor.get("arms") or []
     out = []
-    if noise.dataset:
-        rows_ds = {dataset_of(RESULTS / lbl) for lbl in labels} - {None}
-        if rows_ds and rows_ds != {noise.dataset}:
-            out.append(f"noise floor was measured on {noise.dataset} and these rows are "
-                       f"{', '.join(sorted(rows_ds))}; spread does not carry between corpora")
-    if noise.env_hash:
-        rows_env = {env_hash_of(RESULTS / lbl) for lbl in labels} - {None}
-        if rows_env and rows_env != {noise.env_hash}:
-            out.append("noise floor was measured under another environment hash than "
-                       "these rows (SMT, governor, isolation: findings 46)")
-    # `compare.floor_covers`' rule: a floor bands only the engines it was
-    # measured on, and one that does not say was measured on one engine.
-    # Without it a Qdrant-only floor banded strawmANN rows here (findings 38).
-    if noise.rsd:
-        want = {engine_of(RESULTS / lbl) or lbl for lbl in labels}
-        if not noise.arms:
-            out.append("noise floor does not say which engine it was measured on")
-        elif not want.issubset(noise.arms):
-            out.append(f"noise floor was measured on {', '.join(sorted(noise.arms))} and "
-                       f"these rows are {', '.join(sorted(want))}; spread does not carry "
-                       f"between engines (findings 38)")
-    return out
+    if floor.get("dataset") and rows and rows != {floor["dataset"]}:
+        out.append(FloorRefusal.dataset)
+    if floor.get("env_hash") and envs and envs != {floor["env_hash"]}:
+        out.append(FloorRefusal.env)
+    if not arms:
+        out.append(FloorRefusal.unattributed)
+    elif not engines.issubset(arms):
+        out.append(FloorRefusal.engine)
+    said = {"floor": floor.get("dataset"), "rows": ", ".join(sorted(rows)),
+            "arms": ", ".join(sorted(arms)), "engines": ", ".join(sorted(engines))}
+    return {why: FloorWording(*(text.format(**said) for text in FLOOR_WORDS[why]))
+            for why in out}
+
+
+def floor_refusal(floor: dict, labels: list[str]) -> FloorWording | None:
+    """The first of `floor_refusals`, for a reader told one reason, or None."""
+    return next(iter(floor_refusals(floor, labels).values()), None)
 
 
 def stamp_hash_of(d: Path) -> str | None:
@@ -253,7 +332,7 @@ def floor_for(labels: list[str]) -> dict:
         #: hashes cannot share a floor any more than arms from different
         #: corpora can. A disagreement is `MIXED_STAMP`, which matches no run's
         #: hash and so refuses the floor; `None` would read as "predates the
-        #: stamp" and be let through (`compare_licence.env_matches`).
+        #: stamp" and be let through (`floor_refusals`).
         "env_hash": (envs.pop() if len(envs) == 1
                      else MIXED_STAMP if len(envs - {None}) > 1 else None),
         #: Which arms the spread was measured on, as engines rather than
@@ -418,7 +497,7 @@ def cmd_compare(args) -> int:
     else:
         raw = floor_for([args.baseline, args.candidate])
     noise = Noise.from_dict(raw) if raw.get("rsd") else Noise({}, {}, "(none)", [])
-    refused = floor_refusals(noise, [args.baseline, args.candidate])
+    refused = floor_refusals(raw, [args.baseline, args.candidate])
     if refused:
         # A floor from another corpus or another environment bands nothing:
         # this tool printed REGRESSION (30%) from exactly such a floor.
@@ -427,8 +506,8 @@ def cmd_compare(args) -> int:
     print(f"{BOLD}{args.baseline} -> {args.candidate}{OFF}")
     print(f"noise floor: {noise.source if noise.rsd else 'NONE'}"
           f"{'' if noise.rsd else '  (no verdicts will be rendered)'}")
-    for why in refused:
-        print(f"{YELLOW}floor refused:{OFF} {why}")
+    for why in refused.values():
+        print(f"{YELLOW}floor refused:{OFF} {why.verdict}")
     for note in floor_stamp_notes(noise, [args.baseline, args.candidate]):
         print(f"  {YELLOW}{note}{OFF}")
     print()

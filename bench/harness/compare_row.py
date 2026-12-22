@@ -13,7 +13,6 @@ import regression
 from compare_licence import (
     T3_COLLECTION,
     dataset_of,
-    floor_refused,
     read_json,
     read_noise_meta,
     stale_reasons,
@@ -697,7 +696,7 @@ def parity_band(wid: str, a_label: str, b_label: str) -> float | None:
     rsd = (meta.get("rsd") or {}).get(wid)
     if rsd is None:
         return None
-    if floor_refused(meta, a_label, b_label):
+    if regression.floor_refusal(meta, [a_label, b_label]):
         return None
     return regression.noise_band(rsd, arms=2)
 

@@ -11,6 +11,7 @@ import re
 import paths
 import procstat
 import recall as recall_mod
+import regression
 import report_data
 import workloads
 from compare_licence import (
@@ -20,7 +21,6 @@ from compare_licence import (
     dataset_spec_of,
     engine_kind,
     env_mismatch,
-    floor_refused,
     gate_of,
     licence,
     read_json,
@@ -454,36 +454,8 @@ def unbanded_banner(a_label: str, b_label: str) -> list[str]:
     the dataset, and `report.py` already says it per row where a reader is
     looking at one row.
     """
-    meta = read_noise_meta(a_label, b_label)
-    if not meta.get("rsd"):
-        return []
-    # One gate, `floor_refused`, as `parity_band` and the report page ask it;
-    # each reason has its own sentence because the fixes differ: another
-    # corpus needs a floor for this corpus, another environment a floor
-    # measured under this one, another engine `--reps N` (which folds each
-    # arm's own spread) or a floor measured on the engine that is missing.
-    match floor_refused(meta, a_label, b_label):
-        case "dataset":
-            ds = dataset_spec_of(a_label, b_label).get("name")
-            return [(f"NO NOISE FLOOR for {ds}: the measured spread on disk is "
-                     f"{meta.get('dataset')}'s, and run-to-run spread does not carry "
-                     f"between corpora, so no ratio below is banded. A ratio near 1.0 "
-                     f"here has not been shown to be a difference, nor shown not to be.")]
-        case "env":
-            return [("NO NOISE FLOOR for this pair: the measured spread on disk was "
-                     "measured under another environment hash (SMT, governor, "
-                     "isolation: findings 46), so no ratio below is banded.")]
-        case "engine":
-            arms = meta.get("arms")
-            whose = (f"the measured spread on disk is {', '.join(arms)}'s alone" if arms
-                     else "the measured spread on disk does not record which engine it "
-                          "was measured on, and a floor is always one engine's: "
-                          "`measure_noise` reads one label's repetitions")
-            return [(f"NO NOISE FLOOR for this pair: {whose}. Run-to-run spread does "
-                     f"not carry between engines, so no ratio below is banded. "
-                     f"Findings 38: on W3 this floor reads 0.46% while Qdrant's own "
-                     f"spread over twelve runs is 13.16%, 934 to 1,806 qps.")]
-    return []
+    refusal = regression.floor_refusal(read_noise_meta(a_label, b_label), [a_label, b_label])
+    return [refusal.banner] if refusal else []
 
 
 def engine_name(label: str) -> str:

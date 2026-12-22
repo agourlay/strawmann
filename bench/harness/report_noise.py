@@ -18,42 +18,11 @@ from row_lookup import UPLOAD_ROWS
 
 def noise_refusal(runs: list) -> str | None:
     """Why the floor on disk may not band these rows, as the page says it, or
-    None. `compare_licence.floor_refused` decides; this only words it.
-
-    Run-to-run spread is a property of a corpus at a dimension, of each
-    engine and of the environment (SMT, governor, isolation), so a floor
-    measured on another corpus, on one engine only (findings 38: strawmANN's
-    0.46% on W3 against Qdrant's own 13.16%), or under another environment
-    hash (findings 46) is not a weaker answer but an answer to another
-    question. The page kept three copies of these rules, comparing
-    `runs[1]` in one and `runs[-1]` in another, and they drifted from the
-    README's; it now asks the README's gate.
-    """
+    None: `regression.floor_refusals`, the gate the README tables ask too."""
     if len(runs) < 2:
         return None
-    meta = noise_meta(runs)
-    if not meta.get("rsd"):
-        return None
-    a, b = runs[0].label, runs[-1].label
-    match compare_licence.floor_refused(meta, a, b):
-        case "dataset":
-            return (f"The noise floor was measured on {meta.get('dataset')} and these "
-                    f"rows are {compare_licence.floor_dataset_mismatch(meta, a, b)}; "
-                    f"run-to-run spread does not carry between corpora, so no row "
-                    f"here is banded.")
-        case "env":
-            return ("The noise floor was measured under another environment hash than "
-                    "these rows (SMT, governor, isolation: findings 46), so no row here "
-                    "is banded.")
-        case "engine":
-            arms = meta.get("arms")
-            engines = {(r.meta.get("engine_comm") or r.label) for r in runs}
-            whose = (f"was measured on {', '.join(arms)}" if arms
-                     else "does not say which engine it was measured on")
-            return (f"The noise floor {whose} and these rows are "
-                    f"{', '.join(sorted(engines))}; run-to-run spread does not carry "
-                    f"between engines, so no row here is banded.")
-    return None
+    refusal = regression.floor_refusal(noise_meta(runs), [runs[0].label, runs[-1].label])
+    return refusal.page if refusal else None
 
 
 def load_noise(runs: list | None = None) -> dict[str, float]:

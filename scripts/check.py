@@ -481,7 +481,7 @@ def check_regression() -> int:
         noise.write_text(json.dumps({
             "rsd": {"A": 0.05, "B": 0.05}, "reps": {"A": 5, "B": 5},
             # The engine the floor was measured on: regression.py refuses a
-            # floor that does not say (compare.floor_covers' rule).
+            # floor that does not say (regression.floor_refusals).
             "arms": ["strawmann"],
             "source": "synthetic", "discarded": []}))
         results = base / "bench/results"

@@ -7,7 +7,6 @@ import importlib
 import importlib.util
 import json
 import os
-import sys
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -415,9 +414,9 @@ class ReportValidationTests(ReportCase):
                     p = regression.RESULTS / lab / "noise.json"
                     p.write_text(_json.dumps({**_json.loads(p.read_text()), "env_hash": lab}))
                 mixed = regression.floor_for(["a", "b"])
-                import compare_licence
-                with mock.patch.object(compare_licence, "env_hash_of", lambda lab: lab):
-                    self.assertFalse(compare_licence.env_matches(mixed, "a", "b"))
+                with mock.patch.object(regression, "env_hash_of", lambda d: d.name):
+                    self.assertEqual(list(regression.floor_refusals(
+                        {**mixed, "dataset": None}, ["a", "b"])), ["env"])
                 # A row only one arm measured is not the ratio's spread.
                 (regression.RESULTS / "b" / "noise.json").write_text(_json.dumps(
                     {"rsd": {"W3": 0.04}, "reps": {"W3": 3}, "dataset": "dbpedia"}))
@@ -649,7 +648,7 @@ class ReportValidationTests(ReportCase):
             noise.parent.mkdir(parents=True, exist_ok=True)
             floor = {"rsd": {"W3": 0.001}, "reps": {"W3": 6}, "source": "t",
                      "discarded": [], "arms": ["a", "b"]}
-            # `compare.env_matches` reads the arms' `run.json`, which the
+            # `regression.floor_refusals` reads the arms' `run.json`, which the
             # fixture writes without a hash: stamp both arms.
             for r in runs:
                 rj = report.ROOT / "bench/results" / r.label / "run.json"
@@ -735,14 +734,6 @@ class ReportValidationTests(ReportCase):
             self.assertEqual(report.load_noise(runs), {})
             self.assertIn("does not say which engine",
                           report.noise_refusal(runs))
-
-            # The page and the README tables ask one gate: what `compare`
-            # refuses, the page refuses, and the other way round.
-            noise.write_text(json.dumps({**floor, "arms": ["a", "b"]}))
-            cmp = sys.modules["compare_licence"]
-            with mock.patch.object(cmp, "floor_covers", return_value=False):
-                self.assertEqual(report.load_noise(runs), {})
-            self.assertEqual(cmp.floor_refused(json.loads(noise.read_text()), "a", "b"), None)
 
     def test_a_native_qdrant_is_identified_by_commit_not_reported_as_unknown(self):
         """A native binary is the best-identified engine this harness runs.
@@ -920,21 +911,14 @@ class ReportValidationTests(ReportCase):
                     (d / "run.json").write_text(_json.dumps(
                         {"dataset": {"name": "dbpedia"}, "env_hash": "e1", "engine_comm": "strawmann"}))
                     (d / "rows.json").write_text(_json.dumps([{"id": "W3", "qps": 100.0, "when": "2026-09-01T00:00:00Z"}]))
-                n = regression.Noise.from_dict({"rsd": {"W3": 0.1}, "reps": {"W3": 3}, "source": "s",
-                                                "dataset": "sift1m", "env_hash": "e1",
-                                                "arms": ["strawmann"]})
-                self.assertEqual(n.dataset, "sift1m")
-                why = regression.floor_refusals(n, ["base", "cand"])
-                self.assertEqual(len(why), 1)
-                self.assertIn("sift1m", why[0])
-                same = regression.Noise.from_dict({"rsd": {"W3": 0.1}, "reps": {}, "source": "s",
-                                                   "dataset": "dbpedia", "env_hash": "e2",
-                                                   "arms": ["strawmann"]})
-                self.assertIn("environment hash", regression.floor_refusals(same, ["base", "cand"])[0])
-                ok = regression.Noise.from_dict({"rsd": {"W3": 0.1}, "reps": {}, "source": "s",
-                                                 "dataset": "dbpedia", "env_hash": "e1",
-                                                 "arms": ["strawmann"]})
-                self.assertEqual(regression.floor_refusals(ok, ["base", "cand"]), [])
+                floor = {"rsd": {"W3": 0.1}, "dataset": "dbpedia", "env_hash": "e1",
+                         "arms": ["strawmann"]}
+                for over, want in (({"dataset": "sift1m"}, "sift1m"),
+                                   ({"env_hash": "e2"}, "environment hash")):
+                    why = regression.floor_refusals({**floor, **over}, ["base", "cand"])
+                    self.assertEqual(len(why), 1)
+                    self.assertIn(want, next(iter(why.values())).verdict)
+                self.assertEqual(regression.floor_refusals(floor, ["base", "cand"]), {})
                 # And a measured floor records both keys, so it can be refused later.
                 m = regression.measure_noise([regression.RESULTS / "base", regression.RESULTS / "cand"], "s")
                 self.assertEqual((m.dataset, m.env_hash), ("dbpedia", "e1"))
