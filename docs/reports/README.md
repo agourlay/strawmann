@@ -34,6 +34,8 @@ pair's page here once the page is published: copy it in, then run
 
 All eight pages were re-rendered in place on 2026-12-08 from the same results, after the report fixes of that day: the vector pages gained the three W4 latency charts (pass 1's timings, a folded label had dropped them), the BM25 pages the load-time chart, and every page the note naming its noise floor. No ratio and no verdict changed.
 
+They were re-rendered again on 2026-12-22, from the same results: the band each ratio was judged against is printed under it instead of on hover, the tables carry headings a screen reader can use and fit a phone, workloads are described from the table that defines them, and the throughput unit reads "qps" throughout. The BM25 pages' rows take the noise floor of their own workload, so some bands narrowed (scifact 57% to 3%, ArguAna 6% to 2%, the others by a point). No ratio and no verdict changed.
+
 Only gated, licensed runs belong here. A `--lax` run or a smoke test says on its
 own page that it may not be quoted, so archiving one would add a page that
 exists to be disregarded.
