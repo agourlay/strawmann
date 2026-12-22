@@ -58,8 +58,7 @@ const TextLists = struct {
         // SAFETY: an allocator's backing store, written before it is read.
         var scratch: [2048]u8 = undefined;
         var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
-        var it = text.tokenizer.TokenIterator.init(bfa.allocator(), ti.opts, tm.query);
-        it.mode = if (tm.kind == .phrase) .phrase else .query;
+        var it = tm.queryTokens(bfa.allocator(), ti.opts);
         defer it.deinit();
         var unseen = false;
         while (it.next() catch return) |t| {
