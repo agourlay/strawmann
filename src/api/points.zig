@@ -30,19 +30,23 @@ const testing = std.testing;
 // qdrant.Points/Upsert
 // =========================================================================
 
+/// `UpdateBatch` runs each of its operations twice: `check` refuses what the
+/// request alone can be refused for and changes nothing, then `apply` writes.
+pub const Pass = enum { check, apply };
+
 /// One batch owns the collection writer lock until it commits or aborts.
 /// New dense rows go straight into the unpublished tail (§6.2).
-pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, vectors_only: bool) server.Completion {
+pub fn upsert(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, target: msg.Target) server.Completion {
     var r = wire.Reader.init(body);
     const up = msg.UpsertPoints.decode(&r) catch |e| return decodeErr(req, e);
 
     const held = ctx.engine.acquire(up.collection_name) orelse return notFound(req);
     defer held.release();
     @import("checkpoint.zig").pause(.write_acquired);
-    return writePoints(ctx, req, held.coll, out, up, vectors_only, false);
+    return writePoints(ctx, req, held.coll, out, up, target, .apply);
 }
 
-pub fn writePoints(ctx: *Context, req: *const server.Request, coll: *core.Collection, out: *server.ResponseBuf, up: msg.UpsertPoints, vectors_only: bool, preflight: bool) server.Completion {
+pub fn writePoints(ctx: *Context, req: *const server.Request, coll: *core.Collection, out: *server.ResponseBuf, up: msg.UpsertPoints, target: msg.Target, pass: Pass) server.Completion {
     if (coll.config.strict_enabled == true and limits.exceeds(coll.config.limits.upsert_max_batchsize, up.point_count)) return err(req, .invalid_argument, "upsert_max_batchsize exceeded");
     if (up.point_count == 0) return err(req, .invalid_argument, "Empty update request");
     var one: [1]core.Collection.PreparedPoint = undefined;
@@ -58,25 +62,24 @@ pub fn writePoints(ctx: *Context, req: *const server.Request, coll: *core.Collec
         // these from restrictions on collection-wide filter selectors.
         if (limits.check(coll, up.options.timeout, &null, true)) |reason| return err(req, .invalid_argument, reason);
         if (limits.storage(coll, .upsert)) |reason| return err(req, .invalid_argument, reason);
-        if (!preflight and !up.options.batch and !limits.rate(coll, true, up.point_count)) return err(req, .resource_exhausted, "write rate limit exceeded");
+        if (pass == .apply and up.options.origin == .request and !limits.rate(coll, true, up.point_count)) return err(req, .resource_exhausted, "write rate limit exceeded");
         if (condition) |*f| if (f.needsBinding()) coll.payload.bindIndexes(f);
-        var it = up.pointIterator();
-        it.vectors_only = vectors_only;
+        var it = up.pointIterator(target);
         while (it.next() catch |e| return decodeErr(req, e)) |pt| {
             const external = toExternalId(pt.id) orelse
                 return err(req, .invalid_argument, "malformed point id");
 
             var input: vector_input.Input = .{};
             if (input.parse(req, coll, pt)) |failure| return failure;
-            if (vectors_only and input.changed.empty()) return err(req, .invalid_argument, "must specify vectors to update for point");
-            if (preflight) {
+            if (target == .vectors and input.changed.empty()) return err(req, .invalid_argument, "must specify vectors to update for point");
+            if (pass == .check) {
                 if (input.stage(ctx, req, &batch, pt, external, .validate_only)) |failure| return failure;
                 continue;
             }
-            const action = writeAction(coll, external, up.mode, if (condition) |*f| f else null, if (vectors_only) input.changed else null) orelse return err(req, .not_found, "point not found");
+            const action = writeAction(coll, external, up.mode, if (condition) |*f| f else null, if (target == .vectors) input.changed else null) orelse return err(req, .not_found, "point not found");
             if (input.stage(ctx, req, &batch, pt, external, action)) |failure| return failure;
         }
-        if (preflight) return ok(req, "");
+        if (pass == .check) return ok(req, "");
         batch.commit() catch |e| return vector_input.writeFailure(req, e);
         break :operation coll.operation_id;
     };
@@ -299,22 +302,25 @@ fn validateIds(req: *const server.Request, ids: msg.PointsSelector.IdIterator) ?
 /// `/qdrant.Points/Delete` by a list of ids. A deleted point leaves search at
 /// once, and a text index's BM25 statistics with it (`Collection.delete`).
 /// An id the collection does not hold is not an error, as in Qdrant.
-pub fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, vectors_only: bool) server.Completion {
+pub fn deletePoints(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, target: msg.Target) server.Completion {
     var r = wire.Reader.init(body);
-    const dp = msg.DeletePoints.decodeWrite(&r, vectors_only) catch |e| return decodeErr(req, e);
+    const dp = msg.DeletePoints.decodeAs(&r, switch (target) {
+        .points => &msg.DeletePoints.message,
+        .vectors => &msg.DeletePoints.vectors_message,
+    }) catch |e| return decodeErr(req, e);
     const held = ctx.engine.acquire(dp.collection_name) orelse return notFound(req);
     defer held.release();
-    return applyDelete(req, out, held.coll, dp, vectors_only, false);
+    return applyDelete(req, out, held.coll, dp, target, .apply);
 }
 
-pub fn applyDelete(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, dp: msg.DeletePoints, vectors_only: bool, preflight: bool) server.Completion {
-    const mutation: Mutation = if (vectors_only) blk: {
+pub fn applyDelete(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, dp: msg.DeletePoints, target: msg.Target, pass: Pass) server.Completion {
+    const mutation: Mutation = if (target == .vectors) blk: {
         const names = dp.vectors_raw orelse return err(req, .invalid_argument, "missing vector names");
         const selected = selector.resolve(coll, .{ .include = names }) orelse return err(req, .invalid_argument, "unknown vector name");
         if (selected.mask.empty()) return err(req, .invalid_argument, "empty vector names");
         break :blk .{ .remove_vectors = selected.mask };
     } else .delete;
-    return mutateSelected(req, out, coll, dp.selector, mutation, dp.options, preflight);
+    return mutateSelected(req, out, coll, dp.selector, mutation, dp.options, pass);
 }
 
 pub const PayloadAction = enum { merge, replace, remove, clear };
@@ -324,15 +330,16 @@ pub fn setPayload(ctx: *Context, req: *const server.Request, body: []const u8, o
     const sp = if (action == .clear) blk: {
         const dp = msg.DeletePoints.decode(&r) catch |e| return decodeErr(req, e);
         break :blk msg.SetPayloadPoints{ .collection_name = dp.collection_name, .selector = dp.selector, .options = dp.options };
-    } else msg.SetPayloadPoints.decodeWrite(&r, action == .remove) catch |e| return decodeErr(req, e);
+    } else msg.SetPayloadPoints.decodeAs(&r, if (action == .remove) &msg.SetPayloadPoints.keys_message else &msg.SetPayloadPoints.message) catch |e| return decodeErr(req, e);
     const held = ctx.engine.acquire(sp.collection_name) orelse return notFound(req);
     defer held.release();
-    return applyPayload(req, out, held.coll, sp, action, 3, false);
+    return applyPayload(req, out, held.coll, sp, action, .apply);
 }
 
-pub fn applyPayload(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, sp: msg.SetPayloadPoints, action: PayloadAction, field: u32, preflight: bool) server.Completion {
+pub fn applyPayload(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, sp: msg.SetPayloadPoints, action: PayloadAction, pass: Pass) server.Completion {
     var path: [core.payload.max_path_steps + 1]core.payload.PathStep = undefined;
     const raw = sp.payload_raw orelse &.{};
+    const field = sp.payload_field;
     var patch: Patch = switch (action) {
         .merge => .{ .entries = raw, .field = field },
         .replace, .clear => .{ .entries = raw, .field = field, .mode = .replace },
@@ -349,17 +356,17 @@ pub fn applyPayload(req: *const server.Request, out: *server.ResponseBuf, coll: 
         path[0] = .{ .key = parsed.first };
         patch.steps = path[0 .. parsed.steps + 1];
     }
-    return mutateSelected(req, out, coll, sp.selector, .{ .merge = patch }, sp.options, preflight);
+    return mutateSelected(req, out, coll, sp.selector, .{ .merge = patch }, sp.options, pass);
 }
 
-fn mutateSelected(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, selection: ?msg.PointsSelector, mutation: Mutation, options: msg.WriteOptions, preflight: bool) server.Completion {
+fn mutateSelected(req: *const server.Request, out: *server.ResponseBuf, coll: *core.Collection, selection: ?msg.PointsSelector, mutation: Mutation, options: msg.WriteOptions, pass: Pass) server.Completion {
     const selected = selection orelse return err(req, .invalid_argument, "points selector is required");
     if (coll.config.strict_enabled == true) {
         const filter: ?core.payload.Filter = if (selected == .filter) msg.decodeFilter(selected.filter) catch |e| return decodeErr(req, e) else null;
         if (limits.check(coll, options.timeout, &filter, true)) |reason| return err(req, .invalid_argument, reason);
-        if (!preflight and !options.batch and !limits.rate(coll, true, limits.writeCost(coll, selection))) return err(req, .resource_exhausted, "write rate limit exceeded");
+        if (pass == .apply and options.origin == .request and !limits.rate(coll, true, limits.writeCost(coll, selection))) return err(req, .resource_exhausted, "write rate limit exceeded");
     }
-    if (preflight) {
+    if (pass == .check) {
         if (mutation == .merge and coll.config.strict_enabled == true and coll.config.limits.max_collection_payload_size_bytes != null) {
             coll.write_lock.lock();
             defer coll.write_lock.unlock();

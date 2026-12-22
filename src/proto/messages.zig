@@ -150,7 +150,7 @@ pub const PointStruct = struct {
     /// `map<string, Value> payload = 3`.
     pub const payload_field: u32 = 3;
 
-    pub fn decodeWrite(r: *Reader, vectors_only: bool) DecodeError!PointStruct {
+    pub fn decode(r: *Reader, target: Target) DecodeError!PointStruct {
         var id: ?PointId = null;
         var vectors: ?Vectors = null;
         var payload_start: ?usize = null;
@@ -172,7 +172,7 @@ pub const PointStruct = struct {
                     payload_end = r.pos;
                 },
                 2, 4 => {
-                    if ((t.field == 2) != vectors_only) {
+                    if ((t.field == 2) != (target == .vectors)) {
                         try r.skip(t.wire_type);
                         continue;
                     }
@@ -328,8 +328,21 @@ pub fn payloadEncodedBound(blob: []const u8) usize {
     return 2 * blob.len;
 }
 
+/// What a write addresses: whole points (`PointStruct`), or named vectors of
+/// existing ones (`PointVectors`).
+pub const Target = enum { points, vectors };
+
+/// The meaning of field number `field` under `layout`, which lists a
+/// message's fields by number: the RPC and the `PointsUpdateOperation` form
+/// of a write hold the same fields at different numbers. A number past the
+/// layout is an unknown field.
+fn fieldAt(layout: anytype, field: u32) @typeInfo(@TypeOf(layout)).pointer.child {
+    return if (field < layout.len) layout[field] else .skip;
+}
+
 pub const WriteOptions = struct {
-    batch: bool = false,
+    /// `UpdateBatch` charges the write rate for all its operations at once.
+    origin: enum { request, batch } = .request,
     wait: bool = false,
     timeout: ?u64 = null,
 };
@@ -364,23 +377,36 @@ pub const UpsertPoints = struct {
     /// it as 'visible to subsequent reads', not as 'fsynced'."
     options: WriteOptions = .{},
     body: []const u8 = &.{},
-    points_field: u32 = 3,
+    points_field: u32 = 0,
+
+    const Field = enum { skip, collection, wait, points, shard_key, update_filter, timeout, mode };
+    /// Field 4 is `WriteOrdering`: accepted, ignored.
+    pub const message = [_]Field{ .skip, .collection, .wait, .points, .skip, .shard_key, .update_filter, .timeout, .mode };
+    /// `PointsUpdateOperation.PointStructList`, and `UpdateVectors`, which
+    /// has no mode.
+    pub const operation = [_]Field{ .skip, .points, .shard_key, .update_filter, .mode };
 
     pub fn decode(r: *Reader) DecodeError!UpsertPoints {
+        return decodeAs(r, &message);
+    }
+
+    pub fn decodeAs(r: *Reader, layout: []const Field) DecodeError!UpsertPoints {
         var out: UpsertPoints = .{};
         out.body = r.buf;
         while (!r.atEnd()) {
             const t = try r.tag();
-            switch (t.field) {
-                1 => out.collection_name = try r.bytes(),
-                2 => out.options.wait = try r.boolean(),
-                3 => try out.countPoint(r, t.wire_type),
-                4 => try r.skip(t.wire_type), // WriteOrdering: accepted, ignored
-                5 => return sharding(),
-                6 => out.update_filter = try r.bytes(),
-                7 => out.options.timeout = try queries_mod.readTimeout(r),
-                8 => out.mode = try Mode.decode(r),
-                else => try r.skip(t.wire_type),
+            switch (fieldAt(layout, t.field)) {
+                .collection => out.collection_name = try r.bytes(),
+                .wait => out.options.wait = try r.boolean(),
+                .points => {
+                    try out.countPoint(r, t.wire_type);
+                    out.points_field = t.field;
+                },
+                .shard_key => return sharding(),
+                .update_filter => out.update_filter = try r.bytes(),
+                .timeout => out.options.timeout = try queries_mod.readTimeout(r),
+                .mode => out.mode = try Mode.decode(r),
+                .skip => try r.skip(t.wire_type),
             }
         }
         return out;
@@ -389,7 +415,7 @@ pub const UpsertPoints = struct {
     /// Pass over one entry of the points field. The count sizes the staging
     /// array, so it must agree with `RepeatedField`, which skips an entry of
     /// any other wire type by that type rather than as bytes.
-    pub fn countPoint(self: *UpsertPoints, r: *Reader, wire_type: wire.WireType) DecodeError!void {
+    fn countPoint(self: *UpsertPoints, r: *Reader, wire_type: wire.WireType) DecodeError!void {
         if (wire_type != .length_delimited) return DecodeError.InvalidArgument;
         // At minimum an id and a vector envelope. Reject short entries
         // before allocating the staging array.
@@ -399,17 +425,17 @@ pub const UpsertPoints = struct {
 
     /// Iterate the `points` field without materialising a list.
     pub const PointIterator = struct {
-        vectors_only: bool = false,
+        target: Target,
         inner: RepeatedField,
 
         pub fn next(self: *PointIterator) DecodeError!?PointStruct {
             var sub = (try self.inner.nextNested()) orelse return null;
-            return try PointStruct.decodeWrite(&sub, self.vectors_only);
+            return try PointStruct.decode(&sub, self.target);
         }
     };
 
-    pub fn pointIterator(self: UpsertPoints) PointIterator {
-        return .{ .inner = RepeatedField.init(self.body, self.points_field) };
+    pub fn pointIterator(self: UpsertPoints, target: Target) PointIterator {
+        return .{ .target = target, .inner = RepeatedField.init(self.body, self.points_field) };
     }
 };
 
@@ -699,40 +725,48 @@ pub const SetPayloadPoints = struct {
     options: WriteOptions = .{},
     /// As `PointStruct.payload_raw`: the span of the map entries.
     payload_raw: ?[]const u8 = null,
+    /// The number of the field `payload_raw` repeats.
+    payload_field: u32 = 0,
     selector: ?PointsSelector = null,
 
-    pub const payload_field: u32 = 3;
+    const Field = enum { skip, collection, wait, payload, payload_keys, selector, shard_key, key, timeout };
+    /// Set and overwrite. Field 6 is `WriteOrdering`, ignored.
+    pub const message = [_]Field{ .skip, .collection, .wait, .payload, .skip, .selector, .skip, .shard_key, .key, .timeout };
+    /// `DeletePayloadPoints`: the keys to remove rather than entries.
+    pub const keys_message = [_]Field{ .skip, .collection, .wait, .payload_keys, .skip, .selector, .skip, .shard_key, .timeout };
+    /// `PointsUpdateOperation.SetPayload` and `OverwritePayload`.
+    pub const operation = [_]Field{ .skip, .payload, .selector, .shard_key, .key };
+    /// `PointsUpdateOperation.DeletePayload`.
+    pub const keys_operation = [_]Field{ .skip, .payload_keys, .selector, .shard_key };
 
     pub fn decode(r: *Reader) DecodeError!SetPayloadPoints {
-        return decodeWrite(r, false);
+        return decodeAs(r, &message);
     }
 
-    pub fn decodeWrite(r: *Reader, remove: bool) DecodeError!SetPayloadPoints {
+    pub fn decodeAs(r: *Reader, layout: []const Field) DecodeError!SetPayloadPoints {
         var out: SetPayloadPoints = .{};
         var payload_start: ?usize = null;
         var payload_end: usize = 0;
         while (!r.atEnd()) {
             const before = r.pos;
             const t = try r.tag();
-            switch (t.field) {
-                1 => out.collection_name = try r.bytes(),
-                2 => out.options.wait = try r.boolean(),
-                payload_field => {
+            const field = fieldAt(layout, t.field);
+            switch (field) {
+                .collection => out.collection_name = try r.bytes(),
+                .wait => out.options.wait = try r.boolean(),
+                .payload, .payload_keys => {
                     if (t.wire_type != .length_delimited) return error.InvalidWireType;
                     const item = try r.bytes();
-                    if (!remove) try validateEntry(item);
+                    if (field == .payload) try validateEntry(item);
                     if (payload_start == null) payload_start = before;
                     payload_end = r.pos;
+                    out.payload_field = t.field;
                 },
-                5 => out.selector = try PointsSelector.decode(r, out.selector),
-                7 => return sharding(),
-                8 => if (remove) {
-                    out.options.timeout = try queries_mod.readTimeout(r);
-                } else {
-                    out.key = try r.bytes();
-                },
-                9 => out.options.timeout = try queries_mod.readTimeout(r),
-                else => try r.skip(t.wire_type),
+                .selector => out.selector = try PointsSelector.decode(r, out.selector),
+                .shard_key => return sharding(),
+                .key => out.key = try r.bytes(),
+                .timeout => out.options.timeout = try queries_mod.readTimeout(r),
+                .skip => try r.skip(t.wire_type),
             }
         }
         out.payload_raw = if (payload_start) |s| r.buf[s..payload_end] else null;
@@ -750,29 +784,33 @@ pub const DeletePoints = struct {
     selector: ?PointsSelector = null,
 
     vectors_raw: ?[]const u8 = null,
+
+    const Field = enum { skip, collection, wait, selector, vector_names, shard_key, timeout };
+    /// Delete, and `ClearPayloadPoints`. Field 4 is `WriteOrdering`, ignored.
+    pub const message = [_]Field{ .skip, .collection, .wait, .selector, .skip, .shard_key, .timeout };
+    /// `DeletePointVectors`, whose ordering is field 5.
+    pub const vectors_message = [_]Field{ .skip, .collection, .wait, .selector, .vector_names, .skip, .shard_key, .timeout };
+    /// `PointsUpdateOperation.DeletePoints` and `ClearPayload`.
+    pub const operation = [_]Field{ .skip, .selector, .shard_key };
+    /// `PointsUpdateOperation.DeleteVectors`.
+    pub const vectors_operation = [_]Field{ .skip, .selector, .vector_names, .shard_key };
+
     pub fn decode(r: *Reader) DecodeError!DeletePoints {
-        return decodeWrite(r, false);
+        return decodeAs(r, &message);
     }
 
-    pub fn decodeWrite(r: *Reader, vectors_only: bool) DecodeError!DeletePoints {
+    pub fn decodeAs(r: *Reader, layout: []const Field) DecodeError!DeletePoints {
         var out: DeletePoints = .{};
         while (!r.atEnd()) {
             const t = try r.tag();
-            switch (t.field) {
-                1 => out.collection_name = try r.bytes(),
-                2 => out.options.wait = try r.boolean(),
-                3 => out.selector = try PointsSelector.decode(r, out.selector),
-                4 => if (vectors_only) {
-                    out.vectors_raw = try r.bytes();
-                } else try r.skip(t.wire_type),
-                5 => if (vectors_only) try r.skip(t.wire_type) else return sharding(),
-                6 => if (vectors_only) return sharding() else {
-                    out.options.timeout = try queries_mod.readTimeout(r);
-                },
-                7 => if (vectors_only) {
-                    out.options.timeout = try queries_mod.readTimeout(r);
-                } else try r.skip(t.wire_type),
-                else => try r.skip(t.wire_type),
+            switch (fieldAt(layout, t.field)) {
+                .collection => out.collection_name = try r.bytes(),
+                .wait => out.options.wait = try r.boolean(),
+                .selector => out.selector = try PointsSelector.decode(r, out.selector),
+                .vector_names => out.vectors_raw = try r.bytes(),
+                .shard_key => return sharding(),
+                .timeout => out.options.timeout = try queries_mod.readTimeout(r),
+                .skip => try r.skip(t.wire_type),
             }
         }
         return out;

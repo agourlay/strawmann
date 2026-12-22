@@ -551,7 +551,7 @@ test "UpsertPoints iterates points without materialising a list" {
     try testing.expectEqualStrings("c", up.collection_name);
     try testing.expect(up.options.wait);
 
-    var it = up.pointIterator();
+    var it = up.pointIterator(.points);
     var count: usize = 0;
     while (try it.next()) |p| {
         try testing.expectEqualDeep(@as(PointId, .{ .num = count }), p.id);
@@ -964,7 +964,7 @@ test "PointStruct.payload_raw spans every map entry, not the last one" {
         try w.endNested(vs);
     }
     var r = Reader.init(w.written());
-    const pt = try PointStruct.decodeWrite(&r, false);
+    const pt = try PointStruct.decode(&r, .points);
     var it = payload.WireEntries.init(pt.payload_raw.?, PointStruct.payload_field);
     var n: usize = 0;
     while (try it.next()) |e| : (n += 1) {
@@ -1403,7 +1403,7 @@ test "write timeouts respect each RPC field and zero handling" {
         try testing.expect((try decodeOptions(T, &.{ field << 3, 0 })).options.timeout == null);
     }
     var r = Reader.init(&.{ 56, 4 });
-    try testing.expectEqual(4, (try messages.DeletePoints.decodeWrite(&r, true)).options.timeout.?);
+    try testing.expectEqual(4, (try messages.DeletePoints.decodeAs(&r, &messages.DeletePoints.vectors_message)).options.timeout.?);
     try testing.expectEqual(0, (try decodeOptions(CreateFieldIndexCollection, &.{ 26, 1, 'x', 56, 0 })).options.timeout.?);
 }
 

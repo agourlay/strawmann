@@ -52,8 +52,8 @@ pub fn dropIndex(ctx: *Context, req: *const server.Request, body: []const u8, ou
 
 const Kind = enum(u32) { upsert = 1, legacy_delete, merge, replace, remove, legacy_clear, update_vectors, delete_vectors, delete, clear };
 const Op = union(enum) {
-    write: struct { up: msg.UpsertPoints, vectors: bool },
-    delete: struct { dp: msg.DeletePoints, vectors: bool },
+    write: struct { up: msg.UpsertPoints, target: msg.Target },
+    delete: struct { dp: msg.DeletePoints, target: msg.Target },
     payload: struct { sp: msg.SetPayloadPoints, action: points.PayloadAction },
 
     fn decode(r: *Reader, options: msg.WriteOptions) !Op {
@@ -64,57 +64,41 @@ const Op = union(enum) {
         if (kind == .legacy_delete or kind == .legacy_clear) {
             const sel = try msg.PointsSelector.decode(r, null);
             if (!r.atEnd()) return error.InvalidArgument;
-            return if (kind == .legacy_delete) .{ .delete = .{ .dp = .{ .selector = sel, .options = options }, .vectors = false } } else .{ .payload = .{ .sp = .{ .selector = sel, .options = options }, .action = .clear } };
+            return if (kind == .legacy_delete) .{ .delete = .{ .dp = .{ .selector = sel, .options = options }, .target = .points } } else .{ .payload = .{ .sp = .{ .selector = sel, .options = options }, .action = .clear } };
         }
         var sub = try r.nested();
         if (!r.atEnd()) return error.InvalidArgument;
-        var up: msg.UpsertPoints = .{ .body = sub.buf, .points_field = 1, .options = options };
-        var sp: msg.SetPayloadPoints = .{ .options = options };
-        var dp: msg.DeletePoints = .{ .options = options };
-        while (!sub.atEnd()) {
-            const f = try sub.tag();
-            switch (kind) {
-                .upsert, .update_vectors => switch (f.field) {
-                    1 => try up.countPoint(&sub, f.wire_type),
-                    2 => return errors.sharding(),
-                    3 => up.update_filter = try sub.bytes(),
-                    4 => up.mode = try msg.UpsertPoints.Mode.decode(&sub),
-                    else => try sub.skip(f.wire_type),
-                },
-                .merge, .replace, .remove => switch (f.field) {
-                    1 => {
-                        if (f.wire_type != .length_delimited) return error.InvalidWireType;
-                        const item = try sub.bytes();
-                        if (kind != .remove) try msg.validateEntry(item);
-                        sp.payload_raw = sub.buf;
-                    },
-                    2 => sp.selector = try msg.PointsSelector.decode(&sub, sp.selector),
-                    3 => return errors.sharding(),
-                    4 => sp.key = try sub.bytes(),
-                    else => try sub.skip(f.wire_type),
-                },
-                .delete_vectors, .delete, .clear => switch (f.field) {
-                    1 => dp.selector = try msg.PointsSelector.decode(&sub, dp.selector),
-                    2 => if (kind == .delete_vectors) {
-                        dp.vectors_raw = try sub.bytes();
-                    } else return errors.sharding(),
-                    3 => return errors.sharding(),
-                    else => try sub.skip(f.wire_type),
-                },
-                else => unreachable,
-            }
+        switch (kind) {
+            .upsert, .update_vectors => {
+                var up = try msg.UpsertPoints.decodeAs(&sub, &msg.UpsertPoints.operation);
+                up.options = options;
+                return .{ .write = .{ .up = up, .target = if (kind == .upsert) .points else .vectors } };
+            },
+            .delete, .delete_vectors => {
+                const target: msg.Target = if (kind == .delete) .points else .vectors;
+                var dp = try msg.DeletePoints.decodeAs(&sub, switch (target) {
+                    .points => &msg.DeletePoints.operation,
+                    .vectors => &msg.DeletePoints.vectors_operation,
+                });
+                dp.options = options;
+                return .{ .delete = .{ .dp = dp, .target = target } };
+            },
+            .clear => {
+                const dp = try msg.DeletePoints.decodeAs(&sub, &msg.DeletePoints.operation);
+                return .{ .payload = .{ .sp = .{ .selector = dp.selector, .options = options }, .action = .clear } };
+            },
+            .merge, .replace, .remove => {
+                const action: points.PayloadAction = switch (kind) {
+                    .merge => .merge,
+                    .remove => .remove,
+                    else => .replace,
+                };
+                var sp = try msg.SetPayloadPoints.decodeAs(&sub, if (action == .remove) &msg.SetPayloadPoints.keys_operation else &msg.SetPayloadPoints.operation);
+                sp.options = options;
+                return .{ .payload = .{ .sp = sp, .action = action } };
+            },
+            .legacy_delete, .legacy_clear => unreachable, // returned above
         }
-        return switch (kind) {
-            .upsert, .update_vectors => .{ .write = .{ .up = up, .vectors = kind == .update_vectors } },
-            .delete, .delete_vectors => .{ .delete = .{ .dp = dp, .vectors = kind == .delete_vectors } },
-            .clear => .{ .payload = .{ .sp = .{ .selector = dp.selector, .options = options }, .action = .clear } },
-            .merge, .replace, .remove => .{ .payload = .{ .sp = sp, .action = switch (kind) {
-                .merge => .merge,
-                .remove => .remove,
-                else => .replace,
-            } } },
-            else => unreachable,
-        };
     }
 
     fn cost(self: Op, c: *Collection) usize {
@@ -125,32 +109,32 @@ const Op = union(enum) {
         };
     }
 
-    fn apply(self: Op, ctx: *Context, req: *const server.Request, coll: *Collection, out: *server.ResponseBuf, check: bool) server.Completion {
+    fn apply(self: Op, ctx: *Context, req: *const server.Request, coll: *Collection, out: *server.ResponseBuf, pass: points.Pass) server.Completion {
         return switch (self) {
-            .write => |x| points.writePoints(ctx, req, coll, out, x.up, x.vectors, check),
-            .delete => |x| points.applyDelete(req, out, coll, x.dp, x.vectors, check),
-            .payload => |x| points.applyPayload(req, out, coll, x.sp, x.action, 1, check),
+            .write => |x| points.writePoints(ctx, req, coll, out, x.up, x.target, pass),
+            .delete => |x| points.applyDelete(req, out, coll, x.dp, x.target, pass),
+            .payload => |x| points.applyPayload(req, out, coll, x.sp, x.action, pass),
         };
     }
 };
 
 pub fn run(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     var h = Header.decode(body) catch |e| return reply.decodeErr(req, e);
-    h.options.batch = true;
+    h.options.origin = .batch;
     if (h.count == 0) return reply.err(req, .invalid_argument, "empty batch");
     if (h.count > out.available().len / 16) return reply.err(req, .resource_exhausted, "batch response too large");
     const held = ctx.engine.acquire(h.name) orelse return reply.notFound(req);
     defer held.release();
     const start = out.len;
     var cost: usize = 0;
-    for ([_]bool{ true, false }) |check| {
-        if (!check and !limits.rate(held.coll, true, cost)) return reply.err(req, .resource_exhausted, "write rate limit exceeded");
+    for ([_]points.Pass{ .check, .apply }) |pass| {
+        if (pass == .apply and !limits.rate(held.coll, true, cost)) return reply.err(req, .resource_exhausted, "write rate limit exceeded");
         var it = msg.RepeatedField.init(body, 3);
         while (it.nextNested() catch |e| return reply.decodeErr(req, e)) |raw| {
             var r = raw;
             const op = Op.decode(&r, h.options) catch |e| return reply.decodeErr(req, e);
-            if (check) cost +|= op.cost(held.coll);
-            const result = op.apply(ctx, req, held.coll, out, check);
+            if (pass == .check) cost +|= op.cost(held.coll);
+            const result = op.apply(ctx, req, held.coll, out, pass);
             if (result.result == .failure) return result;
         }
     }

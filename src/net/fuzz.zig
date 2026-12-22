@@ -126,7 +126,7 @@ pub fn fuzzProtoMessages(input: []const u8) void {
     {
         var r = proto.Reader.init(input);
         if (msg.UpsertPoints.decode(&r)) |up| {
-            var it = up.pointIterator();
+            var it = up.pointIterator(.points);
             var n: usize = 0;
             while (it.next() catch null) |pt| {
                 n += 1;

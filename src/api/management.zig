@@ -90,6 +90,8 @@ fn exclusive(c: *core.Collection, req: *const server.Request, timeout: ?u64, bus
     return reply.queryExpired(req, timeout);
 }
 
+pub const VectorChange = enum { create, delete };
+
 const Change = struct {
     opts: msg.WriteOptions = .{},
     collection: []const u8 = "",
@@ -98,8 +100,8 @@ const Change = struct {
     datatype: dist.Datatype = .float32,
     modifier: core.sparse.Modifier = .none,
 
-    fn decode(body: []const u8, create: bool, max_dim: usize) !Change {
-        const timeout_field: u32 = if (create) 6 else 4;
+    fn decode(body: []const u8, change: VectorChange, max_dim: usize) !Change {
+        const timeout_field: u32 = if (change == .create) 6 else 4;
         var result: Change = .{};
         var r = wire.Reader.init(body);
         while (!r.atEnd()) {
@@ -116,14 +118,14 @@ const Change = struct {
                         while (!order.atEnd()) {
                             if ((try order.tag()).field != 1 or try order.varint() > 2) return invalid("unknown write ordering");
                         }
-                    } else if (create and t.field <= 5) try result.params(try r.nested(), t.field == 5) else return unsupported("unknown vector name option");
+                    } else if (change == .create and t.field <= 5) try result.params(try r.nested(), t.field == 5) else return unsupported("unknown vector name option");
                 },
                 else => return unsupported("unknown vector name option"),
             }
         }
         if (result.name.len == 0) return invalid("vector name must not be empty");
         if (collections.vectorNameError(result.name)) |m| return invalid(m);
-        if (create and result.kind == null) return invalid("missing vector configuration");
+        if (change == .create and result.kind == null) return invalid("missing vector configuration");
         if (result.kind) |k| if (k == .dense and (k.dense.dim == 0 or k.dense.dim > max_dim)) return invalid("invalid vector size");
         return result;
     }
@@ -156,14 +158,16 @@ const Change = struct {
     }
 };
 
-pub fn vector(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, create: bool) server.Completion {
-    const change = Change.decode(body, create, ctx.engine.max_dim) catch |e| return reply.decodeErr(req, e);
-    return whenIdle(ctx, req, changeVector, .{ change, out, create });
+pub fn vector(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, kind: VectorChange) server.Completion {
+    const change = Change.decode(body, kind, ctx.engine.max_dim) catch |e| return reply.decodeErr(req, e);
+    return whenIdle(ctx, req, changeVector, .{ change, out });
 }
-fn changeVector(ctx: *Context, req: *const server.Request, change: Change, out: *server.ResponseBuf, create: bool, busy: *?Busy) server.Completion {
+fn changeVector(ctx: *Context, req: *const server.Request, change: Change, out: *server.ResponseBuf, busy: *?Busy) server.Completion {
     const c = ctx.engine.findLocked(change.collection) orelse return reply.notFound(req);
     if (exclusive(c, req, change.opts.timeout, busy)) |failure| return failure;
     const column = c.vectorColumn(change.name);
+    // `decode` gives a create a kind and a delete none.
+    const create = change.kind != null;
     if (create and column != null) return err(req, .already_exists, "vector already exists");
     if (!create and column == null) return err(req, .not_found, "unknown vector name");
     if (create and c.config.has_dense and !c.config.dense_map and change.kind.? == .dense) return err(req, .invalid_argument, "collection uses an unnamed vector");
