@@ -37,6 +37,7 @@ from pathlib import Path
 
 import perfstat
 
+import paths
 from identity import stamp_hash
 from row_schema import Gate, LoadMode, Status
 
@@ -656,7 +657,7 @@ def main():
 
     args = ap.parse_args()
     root = Path(args.root) if getattr(args, "root", None) else \
-        Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+        paths.checkout_root()
     with closing(connect(db_path(args.db, root))) as db:
         return _dispatch(db, args, root)
 

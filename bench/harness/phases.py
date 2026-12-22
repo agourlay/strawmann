@@ -536,15 +536,15 @@ def capture_collections(uri: str, label: str, client_cpus: str,
     tmp = out.with_suffix(".part.json")
     say(f"{label}: reading back the collection config for {', '.join(names)}")
     code, text = sh(["taskset", "-c", client_cpus,
-                     "cargo", "run", "--release", "--quiet", "--",
-                     "collection-info", "--engine", uri, "--label", label,
-                     # Every collection any row creates, from the table rather
-                     # than from a list kept in step by hand. The default was
-                     # `bench0,bench2,bench6,bench7,bench8`, so `bench1` and
-                     # `bench12` were simply absent from the report — and
-                     # `bench12` is the one W12's numbers depend on.
-                     "--collections", ",".join(names),
-                     "--json", str(tmp)], 300, cwd=CONF)
+                     *paths.conformance_argv(
+                         "collection-info", "--engine", uri, "--label", label,
+                         # Every collection any row creates, from the table rather
+                         # than from a list kept in step by hand. The default was
+                         # `bench0,bench2,bench6,bench7,bench8`, so `bench1` and
+                         # `bench12` were simply absent from the report — and
+                         # `bench12` is the one W12's numbers depend on.
+                         "--collections", ",".join(names),
+                         "--json", str(tmp))], 300, cwd=CONF)
     print(text.rstrip(), flush=True)
     if code != 0:
         print(f"!! could not read {label}'s collection config; the report will "
@@ -618,9 +618,8 @@ def drop_collections(uri: str, client_cpus: str, names: list[str]) -> None:
         return
     say(f"dropping collections nothing reads again: {', '.join(names)}")
     code, text = sh(["taskset", "-c", client_cpus,
-                     "cargo", "run", "--release", "--quiet", "--",
-                     "drop-collections", "--engine", uri,
-                     "--collections", ",".join(names)], 300, cwd=CONF)
+                     *paths.conformance_argv("drop-collections", "--engine", uri,
+                                             "--collections", ",".join(names))], 300, cwd=CONF)
     print(text.rstrip(), flush=True)
     if code != 0:
         print("!! could not drop them; the run continues and simply holds the "
@@ -669,15 +668,16 @@ def text_relevance_argv(dataset: str, uri: str, label: str, v: workloads.TextVar
                         out: Path) -> list[str]:
     """One W15 variant's recall against `bench15` as the rows left it."""
     tc = paths.text_dataset(dataset)
-    return ["cargo", "run", "--release", "--quiet", "--", "text-relevance",
-            "--engine", uri, "--label", label,
-            "--collection", workloads.W15_COLLECTION, "--field", workloads.TEXT_FIELD,
-            "--corpus", str(tc.corpus), "--queries", str(tc.queries),
-            *paths.text_tokenizer_flags(dataset),
-            "--k1", str(v.k1), "--b", str(v.b),
-            *(["--parity", v.parity] if v.parity else []),
-            *(["--qrels", str(tc.qrels)] if tc.qrels else []),
-            "--skip-upload", "--json", str(out)]
+    return paths.conformance_argv(
+        "text-relevance",
+        "--engine", uri, "--label", label,
+        "--collection", workloads.W15_COLLECTION, "--field", workloads.TEXT_FIELD,
+        "--corpus", str(tc.corpus), "--queries", str(tc.queries),
+        *paths.text_tokenizer_flags(dataset),
+        "--k1", str(v.k1), "--b", str(v.b),
+        *(["--parity", v.parity] if v.parity else []),
+        *(["--qrels", str(tc.qrels)] if tc.qrels else []),
+        "--skip-upload", "--json", str(out))
 
 
 def run_text_recall(dataset: str, uri: str, label: str, client_cpus: str) -> int:

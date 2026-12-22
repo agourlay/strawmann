@@ -18,7 +18,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import os
 import subprocess
 import sys
 import tempfile
@@ -31,7 +30,7 @@ import results_io
 import paths
 import recall
 
-ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+ROOT = paths.checkout_root()
 CONF = ROOT / "conformance"
 
 
@@ -58,7 +57,7 @@ def cargo(*args: object, partial: tuple[Path, ...] = ()) -> None:
     was there before is kept: the failure may be a build that never ran.
     """
     new = [f for f in partial if not f.exists()]
-    cmd = ["cargo", "run", "--release", "--quiet", "--", *[str(a) for a in args]]
+    cmd = paths.conformance_argv(*[str(a) for a in args])
     if rc := subprocess.run(cmd, cwd=CONF, check=False).returncode:
         for f in new:
             f.unlink(missing_ok=True)

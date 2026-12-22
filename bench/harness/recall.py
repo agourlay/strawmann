@@ -53,7 +53,7 @@ import paths
 import regression
 from identity import COLLECTIONS
 
-ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+ROOT = paths.checkout_root()
 CONF = ROOT / "conformance"
 
 
@@ -681,8 +681,7 @@ def build_filtered_truth(engine: str, label: str, collection: str, grade: str,
     out = filtered_truth_path(label, DATASET, collection, grade)
     out.parent.mkdir(parents=True, exist_ok=True)
     base, queries_file, _ = paths.dataset(DATASET)
-    cmd = [
-        "cargo", "run", "--release", "--quiet", "--",
+    cmd = paths.conformance_argv(
         "filtered-truth",
         "--engine", engine,
         "--collection", collection,
@@ -705,7 +704,7 @@ def build_filtered_truth(engine: str, label: str, collection: str, grade: str,
         # them never hits: laion 1003 wrote twelve, read none, and said
         # nothing. A cache is for conditions whose matching set repeats, as
         # the datasets' shipped filters would (findings 55).
-    ]
+    )
     print(f"\n=== {collection} filtered truth, {grade}: "
           f"{FILTER_FIELD} in {{{','.join(values)}}} ===", flush=True)
     r = subprocess.run(cmd, cwd=CONF)
@@ -763,8 +762,7 @@ def sweep(engine: str, label: str, collection: str, queries: int,
         if built is None:
             return 1
         gt = built
-    cmd = [
-        "cargo", "run", "--release", "--quiet", "--",
+    cmd = paths.conformance_argv(
         "relevance",
         "--engine", engine,
         "--label", label,
@@ -778,7 +776,7 @@ def sweep(engine: str, label: str, collection: str, queries: int,
         "--skip-upload",
         "--json", str(out),
         "--ef", *[str(e) for e in ef],
-    ]
+    )
     if grade is not None:
         cmd += ["--filter-field", FILTER_FIELD, "--filter-values", ",".join(values)]
         # The collection is a prefix of the corpus, and the truth was built
@@ -848,19 +846,19 @@ def tests_relevance_argv(engine: str, label: str, tests: Path, metric: str, limi
     `bench16` behind and this measures that collection. `--acorn` as W12's
     sweeps send it, when the rows did.
     """
-    return ["cargo", "run", "--release", "--quiet", "--",
-            "relevance",
-            "--engine", engine,
-            "--label", label,
-            "--collection", TESTS_COLLECTION,
-            "--skip-upload",
-            "--dataset-tests", str(tests),
-            "--metric", metric,
-            "--limit", str(limit),
-            "--limit-queries", str(queries),
-            "--json", str(out),
-            "--ef", *[str(e) for e in ef],
-            *(["--acorn"] if acorn else [])]
+    return paths.conformance_argv(
+        "relevance",
+        "--engine", engine,
+        "--label", label,
+        "--collection", TESTS_COLLECTION,
+        "--skip-upload",
+        "--dataset-tests", str(tests),
+        "--metric", metric,
+        "--limit", str(limit),
+        "--limit-queries", str(queries),
+        "--json", str(out),
+        "--ef", *[str(e) for e in ef],
+        *(["--acorn"] if acorn else []))
 
 
 def sweep_tests(engine: str, label: str, queries: int, ef: list[int] | None = None) -> int:

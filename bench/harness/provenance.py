@@ -43,7 +43,9 @@ import urllib.request
 from enum import StrEnum
 from pathlib import Path
 
-ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+import paths
+
+ROOT = paths.checkout_root()
 
 
 def run_out(cmd: list[str], cwd: Path | None = None, timeout: int = 10) -> str | None:

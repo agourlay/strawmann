@@ -77,7 +77,7 @@ class Context:
 
     def reload(self) -> None:
         """Read every knob from the environment again, and reset the session."""
-        self.ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+        self.ROOT = paths.checkout_root()
 
         self.BFB = _find_bfb(self.ROOT)
 

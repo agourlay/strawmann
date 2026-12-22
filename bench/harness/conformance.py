@@ -73,8 +73,7 @@ def vector_differ_argv(dataset: str, strawmann_uri: str, qdrant_uri: str,
                        out: Path) -> list[str]:
     # Read here rather than at import, so `--data-dir` reaches the differ too.
     base, queries, gt = paths.dataset(dataset)
-    return [
-        "cargo", "run", "--release", "--quiet", "--",
+    return paths.conformance_argv(
         "differ",
         "--strawmann", strawmann_uri,
         "--qdrant", qdrant_uri,
@@ -86,7 +85,7 @@ def vector_differ_argv(dataset: str, strawmann_uri: str, qdrant_uri: str,
         # and `base.fbin` is the stem of two different corpora.
         "--dataset", dataset,
         "--json", str(out),
-    ]
+    )
 
 
 def text_differ_argv(dataset: str, strawmann_uri: str, qdrant_uri: str,
@@ -94,12 +93,13 @@ def text_differ_argv(dataset: str, strawmann_uri: str, qdrant_uri: str,
     """The text differ over the corpus W15 measured, under its tokenizer and
     BM25's defaults; its T1 for strawmANN licenses the W15 rows."""
     tc = paths.text_dataset(dataset)
-    return ["cargo", "run", "--release", "--quiet", "--", "text-differ",
-            "--strawmann", strawmann_uri, "--qdrant", qdrant_uri,
-            "--corpus", str(tc.corpus), "--queries", str(tc.queries),
-            *paths.text_tokenizer_flags(dataset),
-            *(["--qrels", str(tc.qrels)] if tc.qrels else []),
-            "--dataset", dataset, "--json", str(out)]
+    return paths.conformance_argv(
+        "text-differ",
+        "--strawmann", strawmann_uri, "--qdrant", qdrant_uri,
+        "--corpus", str(tc.corpus), "--queries", str(tc.queries),
+        *paths.text_tokenizer_flags(dataset),
+        *(["--qrels", str(tc.qrels)] if tc.qrels else []),
+        "--dataset", dataset, "--json", str(out))
 
 
 def written_at(path: Path) -> int | None:

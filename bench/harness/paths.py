@@ -62,6 +62,22 @@ def _env_path(name: str, default: Path) -> Path:
     return Path(v).expanduser() if v else default
 
 
+def checkout_root() -> Path:
+    """The checkout whose `bench/results` and `conformance` are read and
+    written: this one, or `$STRAWMANN_ROOT`'s (the tests, and an arm's child).
+
+    A function because each module binds its own `ROOT` at import, and the
+    tests move the variable and reload them.
+    """
+    return Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+
+
+def conformance_argv(command: str, *args: str) -> list[str]:
+    """`conformance`'s binary running `command`, from its directory: cargo
+    rebuilds it when its source moved."""
+    return ["cargo", "run", "--release", "--quiet", "--", command, *args]
+
+
 #: `XDG_CACHE_HOME` first, as the spec says, and `~/.cache` only as its
 #: documented fallback. Hardcoding the fallback is what made this unmovable.
 XDG_CACHE = _env_path("XDG_CACHE_HOME", Path.home() / ".cache")

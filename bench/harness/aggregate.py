@@ -48,12 +48,13 @@ from pathlib import Path
 import results_io
 
 import bfb_output
+import paths
 import procstat
 import recall as recall_mod
 from regression import MIXED_STAMP, stamp_hash_of
 from workloads import BUILD_KEYS, W11_SEARCH_N, Gate
 
-ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+ROOT = paths.checkout_root()
 
 #: Numeric fields the fold takes from pass 1 instead of medianing, because they
 #: describe the *configuration* the passes share rather than what any one pass

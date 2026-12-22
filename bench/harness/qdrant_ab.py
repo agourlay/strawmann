@@ -29,7 +29,6 @@ most useful when someone already knows what changed.
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import subprocess
 import sys
@@ -43,7 +42,7 @@ import engines
 import paths
 from host_load import wait_quiet
 
-ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+ROOT = paths.checkout_root()
 STORAGE = paths.QDRANT_STORAGE
 CONTAINER = "strawmann-qdrant-ab"
 REST_PORT, GRPC_PORT = 6336, 6335
