@@ -163,7 +163,27 @@ pub const Graph = struct {
         self.count = n;
     }
 
-    pub const Entry = struct { entry_point: u32, max_level: u8 };
+    /// The entry point and its level, always read and promoted as a pair.
+    ///
+    /// The parallel build shares it between threads as one 64-bit word (`pack`:
+    /// `level << 32 | entry`) and promotes it under a lock; its readers do not
+    /// take the lock, so the pair has to be readable in one atomic load or a
+    /// reader can pair a level with the wrong node. See `Builder.insertOne`.
+    pub const Entry = struct {
+        entry_point: u32,
+        max_level: u8,
+
+        pub fn pack(self: Entry) u64 {
+            return (@as(u64, self.max_level) << 32) | @as(u64, self.entry_point);
+        }
+
+        pub fn unpack(word: u64) Entry {
+            return .{
+                .entry_point = @truncate(word),
+                .max_level = @intCast(word >> 32),
+            };
+        }
+    };
 
     /// Promote the entry point of a graph readers may be traversing
     /// (`build.insertLive`). The entry first, the level second, each with

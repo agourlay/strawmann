@@ -13,7 +13,6 @@ const parallel_build = @import("parallel_build.zig");
 const repair = @import("repair.zig");
 const Builder = builder.Builder;
 const Scorer = builder.Scorer;
-const EntrySnapshot = builder.EntrySnapshot;
 const layoutUpperLevels = builder.layoutUpperLevels;
 const buildParallel = parallel_build.buildParallel;
 const extendParallel = parallel_build.extendParallel;
@@ -77,13 +76,13 @@ test "a CSR layout that outruns the arena is an error, not an assert that vanish
     g.upper_neighbours = full; // `deinit` frees what `init` allocated
 }
 
-test "EntrySnapshot packs and unpacks the pair losslessly, including the sentinel" {
-    for ([_]EntrySnapshot{
+test "Graph.Entry packs and unpacks the pair losslessly, including the sentinel" {
+    for ([_]Graph.Entry{
         .{ .entry_point = 0, .max_level = 0 },
         .{ .entry_point = 123_456, .max_level = 7 },
         .{ .entry_point = empty_neighbour, .max_level = 255 },
     }) |e| {
-        const back = EntrySnapshot.unpack(e.pack());
+        const back = Graph.Entry.unpack(e.pack());
         try testing.expectEqual(e.entry_point, back.entry_point);
         try testing.expectEqual(e.max_level, back.max_level);
     }
@@ -95,14 +94,14 @@ test "a builder reading a shared entry word never pairs a level with the wrong n
     // from one write with the node from another. With two separate fields
     // (the old layout) this test observed torn pairs within a few thousand
     // iterations; with the packed word it cannot, by construction.
-    var word = std.atomic.Value(u64).init((EntrySnapshot{ .entry_point = 0, .max_level = 0 }).pack());
+    var word = std.atomic.Value(u64).init((Graph.Entry{ .entry_point = 0, .max_level = 0 }).pack());
     const Writer = struct {
         fn run(w: *std.atomic.Value(u64), stop: *std.atomic.Value(bool)) void {
             var i: u32 = 1;
             while (!stop.load(.acquire)) : (i +%= 1) {
                 // Node k always carries level k % 8, so a consistent pair
                 // satisfies that invariant and a torn one (usually) does not.
-                w.store((EntrySnapshot{ .entry_point = i, .max_level = @intCast(i % 8) }).pack(), .release);
+                w.store((Graph.Entry{ .entry_point = i, .max_level = @intCast(i % 8) }).pack(), .release);
             }
         }
     };
@@ -110,7 +109,7 @@ test "a builder reading a shared entry word never pairs a level with the wrong n
     const t = try std.Thread.spawn(.{}, Writer.run, .{ &word, &stop });
     var torn: usize = 0;
     for (0..200_000) |_| {
-        const snap = EntrySnapshot.unpack(word.load(.acquire));
+        const snap = Graph.Entry.unpack(word.load(.acquire));
         if (snap.max_level != snap.entry_point % 8) torn += 1;
     }
     stop.store(true, .release);

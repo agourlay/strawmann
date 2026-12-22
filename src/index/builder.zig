@@ -65,28 +65,6 @@ const InsertScore = struct {
 
 const InsertWalk = hnsw.Walk(InsertScore, visited.Generation);
 
-/// `(max_level, entry_point)` as one 64-bit word: `level << 32 | entry`.
-///
-/// The parallel build shares the entry point between threads and promotes it
-/// under a lock; readers do not take the lock, so the pair has to be readable
-/// in one atomic load or a reader can pair a level with the wrong node. See
-/// `Builder.insertOne`.
-pub const EntrySnapshot = struct {
-    entry_point: u32,
-    max_level: u8,
-
-    pub fn pack(self: EntrySnapshot) u64 {
-        return (@as(u64, self.max_level) << 32) | @as(u64, self.entry_point);
-    }
-
-    pub fn unpack(word: u64) EntrySnapshot {
-        return .{
-            .entry_point = @truncate(word),
-            .max_level = @intCast(word >> 32),
-        };
-    }
-};
-
 /// Assign levels to `from..count` and lay out their upper-level CSR offsets.
 ///
 /// `Graph.init` sizes `upper_neighbours` from an *expected* level distribution
@@ -193,7 +171,7 @@ pub const Builder = struct {
     locks: ?*NodeLocks = null,
     contention: u64 = 0,
     /// Set only by `buildParallel`: the shared `(max_level, entry_point)` pair
-    /// as one atomic word, see `EntrySnapshot`. When null, `insertOne` reads
+    /// as one atomic word, see `Graph.Entry`. When null, `insertOne` reads
     /// the graph's fields directly, which is the serial build.
     entry: ?*const std.atomic.Value(u64) = null,
 
@@ -275,12 +253,12 @@ pub const Builder = struct {
         // its two loads a promotion could land, leaving it with the *new*
         // `max_level` and the *old* `entry_point`: a descent starting at a
         // level the old entry does not have, indexing a CSR row it does not
-        // own. `EntrySnapshot` packs the pair into one word so a load is
+        // own. `Graph.Entry` packs the pair into one word so a load is
         // either wholly before or wholly after the promotion. Serial builds
         // have no promotion in flight and read the fields, which keeps the
         // §8.7 checksum test unchanged.
-        const snap: EntrySnapshot = if (self.entry) |e|
-            EntrySnapshot.unpack(e.load(.acquire))
+        const snap: Graph.Entry = if (self.entry) |e|
+            Graph.Entry.unpack(e.load(.acquire))
         else
             .{ .entry_point = g.entry_point, .max_level = g.max_level };
 

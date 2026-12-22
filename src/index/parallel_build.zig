@@ -10,7 +10,6 @@ const empty_neighbour = hnsw.empty_neighbour;
 const builder = @import("builder.zig");
 const Builder = builder.Builder;
 const Scorer = builder.Scorer;
-const EntrySnapshot = builder.EntrySnapshot;
 const layoutUpperLevels = builder.layoutUpperLevels;
 const NodeLocks = builder.NodeLocks;
 const repairUnreachable = @import("repair.zig").repairUnreachable;
@@ -161,7 +160,7 @@ pub fn extendParallel(
         .next = .init(from),
         .count = count,
         .entry_lock = try NodeLocks.init(alloc, 1),
-        .entry = .init((EntrySnapshot{
+        .entry = .init((Graph.Entry{
             .entry_point = graph.entry_point,
             .max_level = graph.max_level,
         }).pack()),
@@ -200,16 +199,16 @@ pub fn extendParallel(
             // pre-check reads the packed word, so it is a consistent pair
             // too; the locked re-check is what makes the decision.
             const level = sh.graph.node_levels[node];
-            if (level > EntrySnapshot.unpack(sh.entry.load(.acquire)).max_level) {
+            if (level > Graph.Entry.unpack(sh.entry.load(.acquire)).max_level) {
                 var c: u64 = 0;
                 sh.entry_lock.lock(0, &c);
-                if (level > EntrySnapshot.unpack(sh.entry.load(.acquire)).max_level) {
+                if (level > Graph.Entry.unpack(sh.entry.load(.acquire)).max_level) {
                     // Graph fields first, then the word the readers use,
                     // so a reader that observes the new word finds a graph
                     // whose entry already reaches that level.
                     sh.graph.max_level = level;
                     sh.graph.entry_point = node;
-                    sh.entry.store((EntrySnapshot{ .entry_point = node, .max_level = level }).pack(), .release);
+                    sh.entry.store((Graph.Entry{ .entry_point = node, .max_level = level }).pack(), .release);
                 }
                 sh.entry_lock.unlock(0);
             }
@@ -334,7 +333,7 @@ pub fn drainLive(
         .locks = &locks,
         .next = .init(from),
         .to = to,
-        .entry = .init((EntrySnapshot{
+        .entry = .init((Graph.Entry{
             .entry_point = graph.entry_point,
             .max_level = graph.max_level,
         }).pack()),
