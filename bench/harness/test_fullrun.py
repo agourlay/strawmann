@@ -471,7 +471,9 @@ class FullrunRowInvocationTests(FullrunCase):
 
     def _dirs(self, *names):
         for n in names:
-            (self.f.ROOT / "bench/results" / n).mkdir(parents=True, exist_ok=True)
+            d = self.f.ROOT / "bench/results" / n
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "rows.json").write_text("[]")
 
     def test_the_previous_pair_is_found_across_both_spellings(self):
         """Every published label carries `rel-` before the date, and `sort` was
@@ -498,6 +500,15 @@ class FullrunRowInvocationTests(FullrunCase):
         self._dirs("sm-dbp1m-perf-1110", "qd-dbp1m-perf-1110", "sm-dbp1m-perf-1118")
         self.assertEqual(f.previous_pair(["sm-dbp1m-perf-1130", "qd-dbp1m-perf-1130"]),
                          ["sm-dbp1m-perf-1110", "qd-dbp1m-perf-1110"])
+        # Nor is one whose Qdrant arm died before its first row.
+        (f.ROOT / "bench/results/qd-dbp1m-perf-1118").mkdir()
+        self.assertEqual(f.previous_pair(["sm-dbp1m-perf-1130", "qd-dbp1m-perf-1130"])[0],
+                         "sm-dbp1m-perf-1110")
+
+    def test_a_reference_that_is_no_rate_is_refused(self):
+        for bad in ("0", "-5", "nan", "inf"):
+            with self.assertRaisesRegex(ValueError, "not a rate", msg=bad):
+                self.f.resolve_rps_reference(bad, ["a", "b"], self.f.RunConfig())
 
     def test_labels_off_the_convention_have_no_previous_pair(self):
         f = self.f

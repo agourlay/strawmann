@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import glob
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -111,9 +112,12 @@ def resolve_rps_reference(arg: str | None, labels: list[str],
         return None
     if str(arg).lower() != "auto":
         try:
-            return float(arg)
+            rate = float(arg)
         except (TypeError, ValueError):
             raise ValueError(f"{arg!r} is not a number or `auto`") from None
+        if not (math.isfinite(rate) and rate > 0):
+            raise ValueError(f"{arg!r} is not a rate an open-loop row can be offered")
+        return rate
     here = run_setting(cfg)
 
     def spell(setting: tuple) -> str:
@@ -253,11 +257,13 @@ def previous_pair(labels: list[str], now: dt.datetime | None = None) -> list[str
     found = []
     for d in (ROOT / "bench/results").glob(f"{stem}-*"):
         m = re.fullmatch(re.escape(stem) + r"(-rel)?-(\d{4})", d.name)
-        # Both halves, or it is not a pair: a night the gate refused leaves
-        # an `sm-` directory with no rows and no `qd-` twin (dbpedia 1118), and
-        # taking it hid the 1110 pair's W4 from `--rps-reference auto`.
-        if m and d.is_dir() and d.name not in labels and \
-                (d.parent / ("qd-" + d.name.removeprefix("sm-"))).is_dir() and \
+        # Rows in both halves, or it is not a pair: a night the gate refused
+        # leaves an `sm-` directory with no rows and no `qd-` twin (dbpedia
+        # 1118), one that died in Qdrant's arm leaves both, and taking either
+        # hid the pair before it from `--rps-reference auto`.
+        twin = d.parent / ("qd-" + d.name.removeprefix("sm-"))
+        if m and d.name not in labels and \
+                all((x / "rows.json").is_file() for x in (d, twin)) and \
                 (when := label_time(d.name, now)) < own:
             found.append((when, d.name))
     if not found:
