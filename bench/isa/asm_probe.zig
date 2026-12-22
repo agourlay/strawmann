@@ -4,10 +4,12 @@
 //!  A silent change in vectorisation is a regression even if the wall-clock
 //!  didn't move on the current host."
 //!
-//! Every kernel is re-exported here under a stable, greppable symbol name with
+//! The kernels §6.6.2 makes claims about are re-exported here under a stable, greppable symbol name with
 //! `export fn`, which forces it to be emitted as a real function rather than
 //! inlined into a caller. `dump_asm.py` builds this per ISA arm, disassembles
-//! it, and writes one file per (arm, kernel) into `docs/asm/`.
+//! it, and writes one file per (arm, kernel) into `docs/asm/`. Not covered: the
+//! fp16 kernels, the `uint8` and SQ8 Euclid and Manhattan, PQ's ADC and
+//! TurboQuant's `dotInt`.
 //!
 //! This file is the mechanism by which claims about what the compiler emits
 //! stop being claims. §11 lists three failure modes it catches directly:
@@ -36,8 +38,8 @@ export fn sm_manhattan_f32(a: [*]const f32, b: [*]const f32, n: usize) f32 {
 //
 // `sm_dot_u8i8` is the one that should lower to `vpdpbusd` on any arm with
 // VNNI (both the 256-bit AVX-VNNI arm and the 512-bit AVX512_VNNI arm), and to
-// the `vpmaddubsw` → `vpmaddwd` → `vpaddd` sequence on plain AVX2. That is the
-// §6.6.2 claim; this symbol is where it gets checked.
+// widened i32 multiplies on plain AVX2 (`DotU8I8.callGeneric`). This symbol is
+// where §6.6.2's claim gets checked.
 
 export fn sm_dot_u8i8(a: [*]const u8, b: [*]const i8, n: usize) i32 {
     return dist.dot_i8.u8i8_native.call(a[0..n], b[0..n]);

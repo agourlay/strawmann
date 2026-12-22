@@ -263,7 +263,7 @@ pub fn validateIndex(req: *const server.Request, p: msg.VectorParams, qspec: msg
     // `1/ln(1) = inf` and every node is assigned the maximum level, blowing the
     // arena; at M=2 the expected upper-level usage exceeds what is allocated.
     // Both are reachable from a client-supplied `hnsw_config`, and the only
-    // guard downstream is an assert that vanishes in ReleaseFast.
+    // guard downstream fails the build (`builder.layoutUpperLevels`).
     // 0 builds no main graph, Qdrant's multitenant setting: the payload
     // blocks (`payload_m`) are the only links.
     if (p.hnsw_m) |m| {

@@ -31,8 +31,7 @@ const tu = @import("../testing_util.zig");
 const parallel = @import("../parallel.zig");
 const pq_adc = dist.pq_adc;
 
-//: k-means passes per subspace. 25 was a literal at the one call site, beside
-//: five other integers; it is the only training knob that was not named.
+/// k-means passes per subspace.
 pub const default_iterations: usize = 25;
 
 pub const centroids_8bit = 256;
@@ -147,16 +146,6 @@ pub const Codebook = struct {
     }
 };
 
-/// Deterministic k-means over one subspace.
-///
-/// §6.7: "k-means codebooks trained on a sample". Determinism matters here for
-/// the same reason it matters for the graph (§8.7): a codebook that differs run
-/// to run makes every quantized score differ run to run, and the differ could
-/// not then distinguish "we disagree with Qdrant" from "we disagree with
-/// ourselves".
-///
-/// So initialisation is seeded and by strided selection rather than by random
-/// sampling, and the assignment tie-break is lowest centroid index.
 /// The buffers one k-means run works in, owned by the caller so the allocator
 /// is never asked to be thread-safe. Named for the same reason
 /// `hnsw.Index.Scratch` and `quantized.QueryScratch` are: four bare slices in a
@@ -167,6 +156,16 @@ pub const Scratch = struct {
     counts: []u32,
 };
 
+/// Deterministic k-means over one subspace.
+///
+/// §6.7: "k-means codebooks trained on a sample". Determinism matters here for
+/// the same reason it matters for the graph (§8.7): a codebook that differs run
+/// to run makes every quantized score differ run to run, and the differ could
+/// not then distinguish "we disagree with Qdrant" from "we disagree with
+/// ourselves".
+///
+/// So initialisation is seeded and by strided selection rather than by random
+/// sampling, and the assignment tie-break is lowest centroid index.
 fn kmeansSubspace(
     sample: []const f32,
     n: usize,
@@ -355,7 +354,6 @@ const SubspaceWorker = struct {
     }
 };
 
-/// Encode one vector to `m` byte codes.
 /// `Σ(xᵢ−yᵢ)²` in index order, the one sum k-means and `encode` both rank
 /// by, so a vector encodes to the centroid training assigned it.
 fn squaredL2(a: []const f32, b: []const f32) f32 {
@@ -367,6 +365,7 @@ fn squaredL2(a: []const f32, b: []const f32) f32 {
     return d;
 }
 
+/// Encode one vector to `m` byte codes.
 pub fn encode(cb: *const Codebook, dst: []u8, v: []const f32) void {
     std.debug.assert(dst.len == cb.m);
     std.debug.assert(v.len == cb.dim);

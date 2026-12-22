@@ -114,9 +114,10 @@ pub const Graph = struct {
     /// The lengths, in `u32`s, of the two link arrays a graph of `capacity`
     /// holds: what a mapping for them must cover.
     pub fn linksLen(params: Params, capacity: usize) struct { level0: usize, upper: usize } {
-        // Upper levels hold ~1/M of level 0's edges in expectation. Allocating
-        // for 1/4 of the nodes having one upper level is generous at M=16
-        // (expected fraction is 1/16) and avoids a second pass to size it.
+        // Upper levels hold ~1/M of level 0's edges in expectation. Room for
+        // two upper lists on 1/4 of the nodes is generous at M=16 (expected:
+        // 1/15 of a list a node) and avoids a second pass to size it.
+        // `layoutUpperLevels` refuses a draw that does not fit.
         return .{
             .level0 = capacity * params.m0,
             .upper = @max(params.m * 4, (capacity / 4 + 1) * params.m * 2),

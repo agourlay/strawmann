@@ -16,7 +16,7 @@ const builtin = @import("builtin");
 ///
 /// VEX encoding (AVX) is required for the non-destructive 3-operand form; with
 /// only SSSE3 the instruction overwrites its table operand, which would force a
-/// reload of the LUT on every subquantizer. The 256-bit form is AVX2 and the
+/// reload of the table on every lookup. The 256-bit form is AVX2 and the
 /// 512-bit form is AVX512BW (`vpshufb zmm` is a BW instruction, not an F one).
 pub fn hasVpshufb(comptime L: usize) bool {
     if (builtin.zig_backend != .stage2_llvm) return false;
@@ -67,7 +67,7 @@ pub fn hasVnniAt(comptime bytes: usize) bool {
 /// instruction does 64 lookups over four independent tables.
 ///
 /// Note `vpshufb` zeroes the output byte when the index has bit 7 set. The
-/// callers here always mask to 4 bits first, so that behaviour is unreachable -
+/// caller (`quant.turbo.dotInt`) always masks to 4 bits first, so that behaviour is unreachable -
 /// but the scalar fallback masks explicitly so the two paths agree on inputs
 /// that would otherwise diverge.
 pub inline fn shuffleBytes(comptime L: usize, tbl: @Vector(L, u8), idx: @Vector(L, u8)) @Vector(L, u8) {

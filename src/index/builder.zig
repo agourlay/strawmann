@@ -96,8 +96,7 @@ pub const EntrySnapshot = struct {
 /// `std.debug.assert(cursor <= upper_neighbours.len)`, which is nothing at all
 /// in ReleaseFast: past the budget, every `upperSlice` on a high node is an
 /// out-of-bounds write into the heap. `api/collections.zig` bounds `m` to
-/// [4, 512] specifically because of this and says in its own comment that "the
-/// only guard downstream is an assert that vanishes in ReleaseFast". This is
+/// [4, 512] specifically because of this. This is
 /// that guard.
 ///
 /// Returning an error rather than growing the arena: growth mid-build is the

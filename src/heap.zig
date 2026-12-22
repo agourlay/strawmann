@@ -36,10 +36,13 @@ pub const Candidate = struct {
 
     /// The §8.7 total order: score descending, then id ascending.
     ///
-    /// Returns true when `a` should rank before `b`. Scores are assumed
-    /// finite: a NaN compares unequal to everything, so it would fall through
-    /// to the id tie-break and corrupt the heap order. The API layer rejects
-    /// non-finite vectors before a score can be produced from them.
+    /// Returns true when `a` should rank before `b`. A NaN compares unequal to
+    /// everything, so it falls through to the id tie-break and the results
+    /// around it can come out of order. The API refuses non-finite vectors,
+    /// which leaves finite ones whose products overflow (components near 1e19
+    /// and up, or past 65504 stored as float16). Not checked for: a test here
+    /// is paid by every point scored. Qdrant has no one rule either, its scan
+    /// drops a NaN and its graph search ranks it first.
     pub fn better(a: Candidate, b: Candidate) bool {
         if (a.score != b.score) return a.score > b.score;
         return a.id < b.id;
@@ -145,7 +148,7 @@ pub const TopK = struct {
     }
 };
 
-/// A min-heap used as the HNSW candidate frontier.
+/// A max-heap, best at the root, used as the HNSW candidate frontier.
 ///
 /// Distinct from `TopK` because it is unbounded-in-quality but bounded-in-size,
 /// and because the traversal pops the *best* candidate to expand next while
@@ -157,14 +160,6 @@ pub const Frontier = struct {
 
     pub fn init(storage: []Candidate) Frontier {
         return .{ .items = storage };
-    }
-
-    pub fn reset(self: *Frontier) void {
-        self.len = 0;
-    }
-
-    pub fn isEmpty(self: *const Frontier) bool {
-        return self.len == 0;
     }
 
     /// Push. When the frontier is full, the **worst** candidate makes way, and
@@ -390,7 +385,7 @@ test "frontier pops best-first" {
         n += 1;
     }
     try testing.expectEqual(@as(usize, 5), n);
-    try testing.expect(f.isEmpty());
+    try testing.expectEqual(@as(usize, 0), f.len);
 }
 
 test "frontier evicts its worst rather than allocating when full" {

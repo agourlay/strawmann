@@ -490,7 +490,7 @@ fn hasVpermps() bool {
 }
 
 /// `out[j] = tbl[idx[j] & 15]`: one `vpermps zmm`, the whole 4-bit codebook
-/// in one register (Zig has no runtime-indexed `@shuffle`, see `pq_adc.zig`).
+/// in one register (Zig has no runtime-indexed `@shuffle`, see `simd.hasVpshufb`).
 inline fn permute16(tbl: @Vector(16, f32), idx: @Vector(16, u32)) @Vector(16, f32) {
     return asm ("vpermps %[tbl], %[idx], %[out]"
         : [out] "=v" (-> @Vector(16, f32)),

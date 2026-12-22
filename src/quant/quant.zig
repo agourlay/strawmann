@@ -164,6 +164,7 @@ test {
     _ = scalar;
     _ = binary;
     _ = pq;
+    _ = turbo;
 }
 
 test "§6.7: bfb's turbo spellings parse, and nothing near them does" {
