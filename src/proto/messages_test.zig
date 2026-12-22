@@ -140,17 +140,17 @@ test "a sparse vector decodes in the oneof and the legacy layouts, and its lengt
 
 test "a nested field index retains its array path in every variant" {
     // Each `PayloadIndexParams` variant with its `nested` field set.
-    for (1..9) |variant| {
+    for (std.enums.values(messages.IndexVariant)) |variant| {
         var buf: [64]u8 = undefined;
         var w = Writer.init(&buf);
         try w.writeStringField(3, "offers");
         const pip = try w.beginNested(5, 2);
-        const vp = try w.beginNested(@intCast(variant), 2);
-        try w.writeStringField(CreateFieldIndexCollection.nested_field[variant], "offers");
+        const vp = try w.beginNested(@backingInt(variant), 2);
+        try w.writeStringField(variant.nestedField(), "offers");
         try w.endNested(vp);
         try w.endNested(pip);
         var r = Reader.init(w.written());
-        try testing.expectEqualStrings("offers", (try CreateFieldIndexCollection.decode(&r)).nested.?);
+        try testing.expectEqualStrings("offers", (try CreateFieldIndexCollection.decode(&r)).params.?.nested().?);
     }
 }
 

@@ -151,16 +151,16 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
     // type than `field_type` are INVALID_ARGUMENT.
     const field_type = cf.field_type orelse
         return err(req, .invalid_argument, "cannot convert field_type");
-    const variants = msg.CreateFieldIndexCollection.params_variant_of_type;
-    if (field_type >= variants.len) {
-        if (cf.params_variant != null) return err(req, .invalid_argument, "field type is missing");
+    const variant = msg.IndexVariant.ofFieldType(field_type) orelse {
+        if (cf.params != null) return err(req, .invalid_argument, "field type is missing");
         return err(req, .unimplemented, "field index type inference (an unknown field_type without params)");
-    }
-    if (cf.params_variant) |v| if (v != variants[@intCast(field_type)])
+    };
+    if (cf.params) |p| if (p != variant)
         return err(req, .invalid_argument, "field_type and field_index_params do not match");
     const kind = core.payload.Kind.fromFieldType(field_type) orelse
         return err(req, .unimplemented, "field index types other than keyword, integer, float, datetime, text, boolean and UUID");
-    if (cf.nested) |array| {
+    const nested = if (cf.params) |p| p.nested() else null;
+    if (nested) |array| {
         const name = if (std.mem.endsWith(u8, array, "[]")) array[0 .. array.len - 2] else array;
         if (!std.mem.eql(u8, path.first, name) or path.steps < 2 or steps[0] != .wildcard or steps[1] != .key) return err(req, .invalid_argument, "field must be inside the specified array");
         for (steps[1..path.steps]) |step| if (step != .key) return err(req, .invalid_argument, "nested index supports one array level");
@@ -171,13 +171,13 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
         if (coll.config.limits.max_payload_index_count) |max| if (coll.payload.fields.items.len >= max and coll.payload.field(cf.field_name) == null) return err(req, .resource_exhausted, "max_payload_index_count reached");
     }
     const built = if (kind == .text) blk: {
-        const opts = switch (textIndexOptions(cf.text_params)) {
+        const opts = switch (textIndexOptions(if (cf.params) |p| p.text else null)) {
             .ok => |o| o,
             .refused => |f| return err(req, f.status, f.message),
         };
         break :blk coll.payload.createTextIndex(coll.alloc, cf.field_name, opts, coll.id_space.count(), &coll.deleted.bits);
     } else blk: {
-        break :blk coll.payload.createScopedIndex(coll.alloc, cf.field_name, kind.scalar().?, coll.id_space.count(), cf.integer_mode, &coll.deleted.bits, cf.nested != null, cf.tenant);
+        break :blk coll.payload.createScopedIndex(coll.alloc, cf.field_name, kind.scalar().?, coll.id_space.count(), if (cf.params) |p| p.integerMode() else .both, &coll.deleted.bits, nested != null, if (cf.params) |p| p.tenant() else false);
     };
     built catch |e| return switch (e) {
         error.OutOfMemory => err(req, .resource_exhausted, "out of memory building the payload index"),

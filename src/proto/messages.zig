@@ -443,6 +443,140 @@ pub const UpsertPoints = struct {
 // Payload index and SetPayload (§2 phases 2 and 3)
 // =========================================================================
 
+/// The variants of `PayloadIndexParams`' oneof, by field number (VERIFIED,
+/// collections.proto at Qdrant e58b886f3).
+pub const IndexVariant = enum(u32) {
+    text = 1,
+    integer = 2,
+    keyword = 3,
+    float = 4,
+    geo = 5,
+    boolean = 6,
+    datetime = 7,
+    uuid = 8,
+
+    /// The variant that goes with `FieldType` (Keyword 0 .. Uuid 7), as
+    /// Qdrant's `convert_field_type` pairs them. Null for an unknown type.
+    pub fn ofFieldType(field_type: u64) ?IndexVariant {
+        const by_type = [_]IndexVariant{ .keyword, .integer, .float, .geo, .text, .boolean, .datetime, .uuid };
+        return if (field_type < by_type.len) by_type[@intCast(field_type)] else null;
+    }
+
+    const Fields = struct {
+        /// `optional string nested`.
+        nested: u32,
+        /// `is_tenant` or `is_principal`, 0 where the variant has neither.
+        special: u32 = 0,
+    };
+
+    fn fields(self: IndexVariant) Fields {
+        return switch (self) {
+            .text => .{ .nested = 13 },
+            .integer => .{ .nested = 7, .special = 3 },
+            .keyword => .{ .nested = 6, .special = 1 },
+            .float => .{ .nested = 5, .special = 2 },
+            .geo => .{ .nested = 4 },
+            .boolean => .{ .nested = 4 },
+            .datetime => .{ .nested = 5, .special = 2 },
+            .uuid => .{ .nested = 5, .special = 1 },
+        };
+    }
+
+    pub fn nestedField(self: IndexVariant) u32 {
+        return self.fields().nested;
+    }
+
+    /// Whether `special` is `is_tenant`: for the others it is
+    /// `is_principal`, a layout hint that changes no answer.
+    fn hasTenant(self: IndexVariant) bool {
+        return self == .keyword or self == .uuid;
+    }
+};
+
+/// `PayloadIndexParams`: the variant sent, with what this engine reads of it.
+pub const IndexParams = union(IndexVariant) {
+    text: TextIndexParams,
+    integer: Integer,
+    keyword: Scope,
+    float: Scope,
+    geo: Scope,
+    boolean: Scope,
+    datetime: Scope,
+    uuid: Scope,
+
+    /// `nested` is the array whose elements the index is over.
+    const Scope = struct { nested: ?[]const u8 = null, tenant: bool = false };
+    const Integer = struct { nested: ?[]const u8 = null, mode: value_mod.IntegerMode = .both };
+
+    pub fn nested(self: IndexParams) ?[]const u8 {
+        return switch (self) {
+            inline else => |p| p.nested,
+        };
+    }
+
+    pub fn tenant(self: IndexParams) bool {
+        return switch (self) {
+            .text, .integer => false,
+            inline else => |p| p.tenant,
+        };
+    }
+
+    pub fn integerMode(self: IndexParams) value_mod.IntegerMode {
+        return if (self == .integer) self.integer.mode else .both;
+    }
+
+    fn decode(r: *Reader, variant: IndexVariant) DecodeError!IndexParams {
+        return switch (variant) {
+            .text => .{ .text = try TextIndexParams.decode(r) },
+            .integer => .{ .integer = try decodeInteger(r) },
+            inline else => |v| @unionInit(IndexParams, @tagName(v), try decodeScope(r, v)),
+        };
+    }
+
+    fn decodeScope(r: *Reader, variant: IndexVariant) DecodeError!Scope {
+        var out: Scope = .{};
+        var special = false;
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            if (t.field == variant.fields().nested) {
+                out.nested = try r.bytes();
+            } else if (t.field == variant.fields().special) {
+                special = try r.boolean();
+            } else try r.skip(t.wire_type);
+        }
+        if (special and out.nested != null) return nestedSpecial();
+        out.tenant = special and variant.hasTenant();
+        return out;
+    }
+
+    /// `lookup` and `range` both default to true, and one must hold.
+    fn decodeInteger(r: *Reader) DecodeError!Integer {
+        const variant: IndexVariant = .integer;
+        var out: Integer = .{};
+        var special = false;
+        var lookup = true;
+        var range = true;
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => lookup = try r.boolean(),
+                2 => range = try r.boolean(),
+                variant.fields().special => special = try r.boolean(),
+                variant.fields().nested => out.nested = try r.bytes(),
+                else => try r.skip(t.wire_type),
+            }
+        }
+        if (special and out.nested != null) return nestedSpecial();
+        if (!lookup and !range) return invalidArgument("the 'lookup' and 'range' capabilities can't be both disabled");
+        out.mode = if (!lookup) .range_only else if (!range) .lookup_only else .both;
+        return out;
+    }
+
+    fn nestedSpecial() DecodeError {
+        return invalidArgument("nested indexes cannot be tenant or principal indexes");
+    }
+};
+
 /// `CreateFieldIndexCollection { collection_name = 1; wait = 2; field_name = 3;
 /// FieldType field_type = 4; PayloadIndexParams field_index_params = 5;
 /// ordering = 6; timeout = 7; }` (VERIFIED, points.proto).
@@ -453,15 +587,8 @@ pub const CreateFieldIndexCollection = struct {
     /// `optional FieldType field_type`: null when absent, which is not
     /// keyword (Keyword is 0 sent explicitly, as bfb does for `-k`).
     field_type: ?u64 = null,
-    /// The `PayloadIndexParams` oneof variant sent, by field number
-    /// (text 1, integer 2, keyword 3, ...), so the handler can check it
-    /// against `field_type` as Qdrant does.
-    params_variant: ?u32 = null,
-    integer_mode: value_mod.IntegerMode = .both,
-    /// `PayloadIndexParams.text_index_params` (field 1 of its oneof), when sent.
-    text_params: ?TextIndexParams = null,
-    tenant: bool = false,
-    nested: ?[]const u8 = null,
+    /// The handler checks its variant against `field_type` as Qdrant does.
+    params: ?IndexParams = null,
 
     pub fn decode(r: *Reader) DecodeError!CreateFieldIndexCollection {
         var out: CreateFieldIndexCollection = .{};
@@ -483,22 +610,12 @@ pub const CreateFieldIndexCollection = struct {
                     var sub = try r.nested();
                     while (!sub.atEnd()) {
                         const pt = try sub.tag();
-                        switch (pt.field) {
-                            1 => {
-                                var tp = try sub.nested();
-                                out.text_params = try TextIndexParams.decode(&tp);
-                                out.tenant = false;
-                                out.nested = out.text_params.?.nested;
-                                out.params_variant = 1;
-                            },
-                            2...8 => {
-                                var vp = try sub.nested();
-                                out.integer_mode = try validateIndexParams(&vp, pt.field, &out.nested, &out.tenant);
-                                out.text_params = null;
-                                out.params_variant = pt.field;
-                            },
-                            else => try sub.skip(pt.wire_type),
-                        }
+                        const variant = std.enums.fromInt(IndexVariant, pt.field) orelse {
+                            try sub.skip(pt.wire_type);
+                            continue;
+                        };
+                        var vp = try sub.nested();
+                        out.params = try IndexParams.decode(&vp, variant);
                     }
                 },
                 7 => out.options.timeout = try r.varint(),
@@ -507,51 +624,6 @@ pub const CreateFieldIndexCollection = struct {
         }
         if (out.field_name.len == 0) return invalidArgument("field_name is required");
         return out;
-    }
-
-    /// The field number of `optional string nested` in each
-    /// `PayloadIndexParams` variant, by the variant's oneof field number:
-    /// Integer 7, Keyword 6, Float 5, Geo 4, Bool 4, Datetime 5, Uuid 5
-    /// (VERIFIED, collections.proto at Qdrant e58b886f3). Text's is 13, read
-    /// by `TextIndexParams`.
-    pub const nested_field = [_]u32{ 0, 13, 7, 6, 5, 4, 4, 5, 5 };
-
-    /// The `PayloadIndexParams` variant that goes with each `FieldType`
-    /// (Keyword 0 .. Uuid 7), as Qdrant's `convert_field_type` pairs them.
-    pub const params_variant_of_type = [_]u32{ 3, 2, 4, 5, 1, 6, 7, 8 };
-
-    fn validateIndexParams(r: *Reader, variant: u32, nested: *?[]const u8, tenant: *bool) DecodeError!value_mod.IntegerMode {
-        // IntegerIndexParams.lookup and .range both default to true.
-        var special = false;
-        nested.* = null;
-        var lookup = true;
-        var range = true;
-        while (!r.atEnd()) {
-            const t = try r.tag();
-            if (t.field == nested_field[variant]) {
-                nested.* = try r.bytes();
-                continue;
-            }
-            const flag: u32 = switch (variant) {
-                2 => 3,
-                3, 8 => 1,
-                4, 7 => 2,
-                else => 0,
-            };
-            if (t.field == flag) {
-                special = try r.boolean();
-                continue;
-            }
-            if (variant == 2) switch (t.field) {
-                1 => lookup = try r.boolean(),
-                2 => range = try r.boolean(),
-                else => try r.skip(t.wire_type),
-            } else try r.skip(t.wire_type);
-        }
-        tenant.* = special and (variant == 3 or variant == 8);
-        if (special and nested.* != null) return invalidArgument("nested indexes cannot be tenant or principal indexes");
-        if (!lookup and !range) return invalidArgument("the 'lookup' and 'range' capabilities can't be both disabled");
-        return if (!lookup) .range_only else if (!range) .lookup_only else .both;
     }
 };
 

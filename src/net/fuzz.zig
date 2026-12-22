@@ -706,7 +706,7 @@ fn checkSeeds(seeds: [9][]const u8) !void {
     const sp = try msg.ScrollPoints.decode(&r);
     try t.expect(sp.order_by != null and (try sp.filter()) != null);
     r = proto.Reader.init(seeds[5]);
-    try t.expect((try msg.CreateFieldIndexCollection.decode(&r)).text_params != null);
+    try t.expect((try msg.CreateFieldIndexCollection.decode(&r)).params.? == .text);
     r = proto.Reader.init(seeds[6]);
     try t.expect((try msg.DeletePoints.decode(&r)).selector.? == .ids);
     r = proto.Reader.init(seeds[7]);

@@ -467,9 +467,9 @@ fn writePayloadSchema(w: *wire.Writer, coll: *core.Collection) wire.Writer.Error
         const info = try w.beginNested(2, 3);
         try w.writeVarintField(1, f.kind().schemaType());
         if (f.nested or f.tenant or f.index == .text or (f.index == .integer and f.index.integer.mode != .both)) {
-            const variant = msg.CreateFieldIndexCollection.params_variant_of_type[f.kind().schemaType() - 1];
+            const variant = msg.IndexVariant.ofFieldType(f.kind().schemaType() - 1).?;
             const params = try w.beginNested(2, 3);
-            const inner = try w.beginNested(variant, 3);
+            const inner = try w.beginNested(@backingInt(variant), 3);
             switch (f.index) {
                 .integer => |ix| {
                     try w.writeVarintFieldAlways(1, @intFromBool(ix.mode != .range_only));
@@ -479,7 +479,7 @@ fn writePayloadSchema(w: *wire.Writer, coll: *core.Collection) wire.Writer.Error
                 else => if (f.tenant) try w.writeBoolField(1, true),
             }
             if (f.nested) if (std.mem.indexOf(u8, f.name, "[]")) |pos| {
-                try w.writeStringField(msg.CreateFieldIndexCollection.nested_field[variant], f.name[0 .. pos + 2]);
+                try w.writeStringField(variant.nestedField(), f.name[0 .. pos + 2]);
             };
             try w.endNested(inner);
             try w.endNested(params);
