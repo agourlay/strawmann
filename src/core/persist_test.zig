@@ -22,7 +22,7 @@ const payload_mod = @import("payload.zig");
 const wire = @import("../wire.zig");
 const text = @import("../text/text.zig");
 const tu = @import("../testing_util.zig");
-const scroll = scroll_mod.scroll;
+const scrollFiltered = scroll_mod.scrollFiltered;
 const search = collection.search;
 const invalidateIndex = collection.invalidateIndex;
 const idLess = scroll_mod.idLess;
@@ -861,18 +861,18 @@ test "§12 scroll pages through id order, not arrival order" {
     for (arrival) |id| _ = try c.upsert(.{ .num = id }, &v);
 
     var buf: [8]ExternalId = undefined;
-    const page = try scroll(&c, null, buf[0..2]);
+    const page = try scrollFiltered(&c, null, null, buf[0..2]);
     try testing.expectEqual(@as(usize, 2), page.ids.len);
     try testing.expectEqual(@as(u64, 10), page.ids[0].num);
     try testing.expectEqual(@as(u64, 20), page.ids[1].num);
     try testing.expectEqual(@as(u64, 30), page.next.?.num);
 
     // Resuming from the cursor repeats nothing and skips nothing.
-    const page2 = try scroll(&c, page.next, buf[0..2]);
+    const page2 = try scrollFiltered(&c, page.next, null, buf[0..2]);
     try testing.expectEqual(@as(u64, 30), page2.ids[0].num);
     try testing.expectEqual(@as(u64, 40), page2.ids[1].num);
 
-    const page3 = try scroll(&c, page2.next, buf[0..2]);
+    const page3 = try scrollFiltered(&c, page2.next, null, buf[0..2]);
     try testing.expectEqual(@as(usize, 1), page3.ids.len);
     try testing.expectEqual(@as(u64, 50), page3.ids[0].num);
     try testing.expectEqual(@as(?ExternalId, null), page3.next);
@@ -901,7 +901,7 @@ test "scroll walks the whole collection exactly once" {
     var cursor: ?ExternalId = null;
     var pages: usize = 0;
     while (true) {
-        const p = try scroll(&c, cursor, &buf);
+        const p = try scrollFiltered(&c, cursor, null, &buf);
         for (p.ids) |id| try seen.append(testing.allocator, id.num);
         pages += 1;
         try testing.expect(pages < 1000); // no infinite paging
@@ -929,7 +929,7 @@ test "scroll skips tombstones and never hands back a dead cursor" {
     defer seen.deinit(testing.allocator);
     var cursor: ?ExternalId = null;
     while (true) {
-        const p = try scroll(&c, cursor, &buf);
+        const p = try scrollFiltered(&c, cursor, null, &buf);
         for (p.ids) |id| try seen.append(testing.allocator, id.num);
         cursor = p.next orelse break;
     }
@@ -944,10 +944,10 @@ test "upsert invalidates a cached scroll order" {
     for ([_]u64{ 10, 30 }) |id| _ = try c.upsert(.{ .num = id }, &v);
 
     var buf: [8]ExternalId = undefined;
-    _ = try scroll(&c, null, &buf); // caches the order
+    _ = try scrollFiltered(&c, null, null, &buf); // caches the order
     _ = try c.upsert(.{ .num = 20 }, &v);
 
-    const p = try scroll(&c, null, &buf);
+    const p = try scrollFiltered(&c, null, null, &buf);
     try testing.expectEqual(@as(usize, 3), p.ids.len);
     try testing.expectEqual(@as(u64, 20), p.ids[1].num);
 }

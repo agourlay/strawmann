@@ -102,13 +102,10 @@ pub const Page = struct {
 /// `out` bounds the page. `start` is inclusive, so a cursor returned by the
 /// previous call resumes exactly where it left off with no point repeated and
 /// none skipped.
-pub fn scroll(coll: *Collection, start: ?ExternalId, out: []ExternalId) !Page {
-    return scrollFiltered(coll, start, null, out);
-}
-
-/// `scroll` admitting only what `filter` admits, tombstones aside. The
-/// cursor is the next *admitted* point, for the same reason it is the next
-/// live one: a cursor onto a point the filter rejects yields an empty page.
+///
+/// Only what `filter` admits, when given, tombstones aside. The cursor is the
+/// next *admitted* point, for the same reason it is the next live one: a
+/// cursor onto a point the filter rejects yields an empty page.
 pub fn scrollFiltered(coll: *Collection, start: ?ExternalId, filter: ?hnsw.Index.Filter, out: []ExternalId) !Page {
     // Held for the whole page: `Collection.dropScrollOrder` frees a retired order only
     // when this counter is zero. Taken *after* the order exists, see
@@ -282,7 +279,7 @@ test "a scroll order is retired, not freed, while a page is being read" {
 
     // And a fresh page sees the new points.
     var page_buf: [16]ExternalId = undefined;
-    const page = try scroll(&c, null, &page_buf);
+    const page = try scrollFiltered(&c, null, null, &page_buf);
     try testing.expectEqual(@as(usize, 12), page.ids.len);
 }
 
