@@ -598,20 +598,27 @@ test "--cpus without --pin is refused, since it would pin nothing" {
     try std.testing.expect((try parseOptions(&.{ "strawmann", "--cpus", "0-3", "--pin" }, &w, &w)).?.pin);
 }
 
+/// What this binary was built as, for `--probe` and the startup banner, which
+/// must say the same: `provenance.py` reads either, `--probe` when no server
+/// log survives. Two binaries that differ only in the visited set answer
+/// identically and cost different amounts of memory traffic, so a row has to
+/// name it, exactly as it names the ISA arm and the optimize mode.
+fn printBuildFacts(w: *Io.Writer, indent: []const u8, vnni_label: []const u8) !void {
+    try w.print("{s}build mode             : {s}\n", .{ indent, build_options.optimize_mode });
+    try w.print("{s}isa build              : {s}\n", .{ indent, build_options.isa_build_name });
+    try w.print("{s}visited set            : {s}\n", .{ indent, @tagName(build_options.visited_set) });
+    try w.print("{s}f32 lanes / accumulators: {d} / {d}\n", .{ indent, dist.native.lanes, dist.native.accumulators });
+    // The query path scores through `dist.native` (the kernels compiled for
+    // this build's target, `isa build` above); `dispatch.active` is the
+    // comptime-selected vtable the micro-benchmarks and `-Dforce-isa` drive.
+    // This line used to be labelled as the tier the kernels dispatch to,
+    // which no served query consults.
+    try w.print("{s}dispatch table         : {s} (bench and --probe; queries use the isa build's kernels)\n", .{ indent, dist.dispatch.active.label() });
+    try w.print("{s}{s}: {}\n", .{ indent, vnni_label, dist.dot_i8.u8i8_native.uses_vnni });
+}
+
 fn printProbe(w: *Io.Writer, gpa: std.mem.Allocator, bandwidth: bool) !void {
-    try w.print("build mode             : {s}\n", .{build_options.optimize_mode});
-    try w.print("isa build              : {s}\n", .{build_options.isa_build_name});
-    try w.print("visited set            : {s}\n", .{@tagName(build_options.visited_set)});
-    try w.print("f32 lanes / accumulators: {d} / {d}\n", .{ dist.native.lanes, dist.native.accumulators });
-    // The query path scores through `dist.native` (the kernels compiled
-    // for this build's target, `isa build` above); `dispatch.active` is
-    // the comptime-selected vtable the micro-benchmarks and `-Dforce-isa`
-    // drive. This line used to be labelled as the tier the kernels
-    // dispatch to, which no served query consults. `--probe` is the
-    // harness's fallback when no server log survives, so it says the same
-    // things the banner does.
-    try w.print("dispatch table         : {s} (bench and --probe; queries use the isa build's kernels)\n", .{dist.dispatch.active.label()});
-    try w.print("compiled vnni (u8xi8)  : {}\n", .{dist.dot_i8.u8i8_native.uses_vnni});
+    try printBuildFacts(w, "", "compiled vnni (u8xi8)  ");
     try w.print("cores                  : {d}\n", .{std.Thread.getCpuCount() catch 0});
     if (!bandwidth) {
         try w.print("bandwidth              : not probed (--no-bandwidth-probe)\n", .{});
@@ -782,16 +789,7 @@ pub fn main(init: std.process.Init) !void {
 
     try w.print("strawmann listening on {s}:{d}\n", .{ opts.host, port });
     try w.print("  reports qdrant version : {s}\n", .{build_options.qdrant_version});
-    try w.print("  build mode             : {s}\n", .{build_options.optimize_mode});
-    try w.print("  isa build              : {s}\n", .{build_options.isa_build_name});
-    // Two binaries that differ only here answer identically and cost different
-    // amounts of memory traffic, so a row measured by one may not be read as a
-    // row measured by the other. The banner is where the harness learns it,
-    // exactly as it learns the ISA arm and the optimize mode.
-    try w.print("  visited set            : {s}\n", .{@tagName(build_options.visited_set)});
-    try w.print("  f32 lanes / accumulators: {d} / {d}\n", .{ dist.native.lanes, dist.native.accumulators });
-    try w.print("  dispatch table         : {s} (bench and --probe; queries use the isa build's kernels)\n", .{dist.dispatch.active.label()});
-    try w.print("  vnni (u8xi8)           : {}\n", .{dist.dot_i8.u8i8_native.uses_vnni});
+    try printBuildFacts(w, "  ", "vnni (u8xi8)           ");
     try w.print("  io threads / workers   : {d} / {d}\n", .{ opts.io_threads, opts.workers });
     try w.print("  streams / connections  : {d} per connection / {d} per io thread\n", .{ opts.streams_per_conn, opts.connections_per_io });
     if (opts.idle_timeout_s == 0) {
