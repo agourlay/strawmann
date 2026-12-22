@@ -28,6 +28,7 @@ pub fn compare_ranks(ours: &[Returned], theirs: &[Returned], eps: &Epsilon) -> T
     let mut tau_n = 0usize;
     let mut tau_excluded = 0usize;
     let mut rbo_sum = 0.0f64;
+    let mut rbo_n = 0usize;
     let mut first: Option<String> = None;
     // Queries both engines answered with nothing. Two empty lists have no
     // segment to compare, τ of None and an RBO of 1.0, so a run in which
@@ -104,9 +105,9 @@ pub fn compare_ranks(ours: &[Returned], theirs: &[Returned], eps: &Epsilon) -> T
             None => tau_excluded += 1,
         }
         rbo_sum += rank_biased_overlap(&a.ids, &b.ids, 0.9);
+        rbo_n += 1;
     }
 
-    let nf = n.max(1) as f64;
     // Nothing compared is not agreement: at least one query with results.
     let passed = n > empty && structural == 0 && mismatched == 0;
     TierResult {
@@ -114,7 +115,7 @@ pub fn compare_ranks(ours: &[Returned], theirs: &[Returned], eps: &Epsilon) -> T
         tier: Tier::T2RankTies,
         passed,
         detail: format!(
-            "{n} queries, {mismatched}/{segments} ε-tie segments differ{}{}; Kendall τ={} over {tau_n} queries ({tau_excluded} with <2 common ids excluded), RBO={:.4}{}",
+            "{n} queries, {mismatched}/{segments} ε-tie segments differ{}{}; Kendall τ={} over {tau_n} queries ({tau_excluded} with <2 common ids excluded), RBO={}{}",
             if structural > 0 {
                 format!(", {structural} structural mismatches")
             } else {
@@ -130,7 +131,13 @@ pub fn compare_ranks(ours: &[Returned], theirs: &[Returned], eps: &Epsilon) -> T
             } else {
                 "n/a".to_string()
             },
-            rbo_sum / nf,
+            // Over the queries it was taken on: the empty and the unequal
+            // ones, counted above, are not an overlap of 0.
+            if rbo_n > 0 {
+                format!("{:.4}", rbo_sum / rbo_n as f64)
+            } else {
+                "n/a".to_string()
+            },
             first.map(|f| format!(", first: {f}")).unwrap_or_default()
         ),
         distribution: None,

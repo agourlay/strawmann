@@ -27,8 +27,8 @@ pub fn compare_exact(
     // excused by being closer to the oracle. Returning a different *number* of
     // results, or different *points*, than Qdrant is a compatibility defect no
     // amount of numerical accuracy fixes, and folding the two together let a
-    // count mismatch pass.
-    let mut structural: Vec<String> = Vec::new();
+    // count mismatch pass. A flag: `problems` holds what is said about it.
+    let mut structural = false;
     // Every violation is counted even though only the first 8 are quoted.
     // Without this the report cannot distinguish nine bad scores from nine
     // million: both print eight examples and a distribution.
@@ -40,11 +40,7 @@ pub fn compare_exact(
     // answered nothing, produced an empty distribution and `problems.is_empty()`
     // — a green T1 licensing a performance claim on zero evidence.
     if n == 0 {
-        structural.push(format!(
-            "no queries compared (ours answered {}, theirs {})",
-            ours.len(),
-            theirs.len()
-        ));
+        structural = true;
         problems.push("no queries compared".into());
     }
     // A differing number of *queries* answered is structural, and was silently
@@ -52,13 +48,9 @@ pub fn compare_exact(
     // said. An engine that answered 50 of 100 queries would be compared on its
     // 50 and pass.
     if ours.len() != theirs.len() {
-        structural.push(format!(
-            "answered {} vs {} queries; compared the first {n}",
-            ours.len(),
-            theirs.len()
-        ));
+        structural = true;
         problems.push(format!(
-            "answered {} vs {} queries",
+            "answered {} vs {} queries; compared the first {n}",
             ours.len(),
             theirs.len()
         ));
@@ -66,12 +58,7 @@ pub fn compare_exact(
     // And both must have answered the whole ground-truth query set: the row
     // claims conformance over that set, not over whatever subset came back.
     if ours.len() != oracle_gt.n_queries || theirs.len() != oracle_gt.n_queries {
-        structural.push(format!(
-            "ground truth covers {} queries; ours answered {}, theirs {}",
-            oracle_gt.n_queries,
-            ours.len(),
-            theirs.len()
-        ));
+        structural = true;
         problems.push(format!(
             "ground truth covers {} queries; ours answered {}, theirs {}",
             oracle_gt.n_queries,
@@ -88,36 +75,27 @@ pub fn compare_exact(
         let a = &ours[qi];
         let b = &theirs[qi];
         if a.ids.len() != expected_len || b.ids.len() != expected_len {
+            structural = true;
             short_lists += 1;
             if short_lists <= 3 {
-                let msg = format!(
+                problems.push(format!(
                     "query {qi}: expected {expected_len} results (limit {limit}, n_base {}), got ours {} theirs {}",
                     oracle_gt.n_base,
                     a.ids.len(),
                     b.ids.len()
-                );
-                structural.push(msg.clone());
-                problems.push(msg);
+                ));
             }
         }
+        // At least one of two unequal lists is off `expected_len`, so it is
+        // counted above.
         if a.ids.len() != b.ids.len() {
-            structural.push(format!(
-                "query {qi}: {} vs {} results",
-                a.ids.len(),
-                b.ids.len()
-            ));
-            problems.push(format!(
-                "query {qi}: {} vs {} results",
-                a.ids.len(),
-                b.ids.len()
-            ));
             continue;
         }
         // The *points* first: §8.3's "never excused" clause.
         if let Err(why) = ids_agree_up_to_ties(a, b, eps) {
+            structural = true;
             id_violations += 1;
             if id_violations <= 3 {
-                structural.push(format!("query {qi}: {why}"));
                 problems.push(format!("query {qi}: {why}"));
             }
         }
@@ -127,7 +105,7 @@ pub fn compare_exact(
             magnitudes.push(b.scores[i].abs().max(a.scores[i].abs()));
             if !eps.holds(d, b.scores[i]) {
                 violations += 1;
-                if problems.len() < 8 {
+                if violations <= 8 {
                     // The *allowed* value at this magnitude, and the overshoot
                     // as a multiple. Printing the bare `eps.value` beside an
                     // absolute delta compared a distance against a ratio and
@@ -145,12 +123,12 @@ pub fn compare_exact(
         }
     }
     if short_lists > 3 {
-        structural.push(format!(
-            "{short_lists} queries returned other than {expected_len} results"
+        problems.push(format!(
+            "{short_lists} queries returned other than {expected_len} results (first 3 shown)"
         ));
     }
     if id_violations > 3 {
-        structural.push(format!(
+        problems.push(format!(
             "{id_violations} queries with id disagreements (first 3 shown)"
         ));
     }
@@ -167,13 +145,12 @@ pub fn compare_exact(
     // did. Qdrant's ids disagreeing with the oracle is a finding, reported but
     // not ours to fail on.
     if ours_oracle.id_violations > 0 {
-        let msg = format!(
+        structural = true;
+        problems.push(format!(
             "{} of our results hold ids the fp64 oracle does not (first: {})",
             ours_oracle.id_violations,
             ours_oracle.first_id_violation.as_deref().unwrap_or("?")
-        );
-        structural.push(msg.clone());
-        problems.push(msg);
+        ));
     }
     let theirs_ids = if theirs_oracle.id_violations > 0 {
         format!(
@@ -205,10 +182,10 @@ pub fn compare_exact(
             problems.join("; "),
             ours_vs_oracle,
             theirs_vs_oracle,
-            if ours_vs_oracle > theirs_vs_oracle {
-                "the oracle says WE are further off"
-            } else {
-                "the oracle says QDRANT is further off"
+            match ours_vs_oracle.total_cmp(&theirs_vs_oracle) {
+                std::cmp::Ordering::Greater => "the oracle says WE are further off",
+                std::cmp::Ordering::Less => "the oracle says QDRANT is further off",
+                std::cmp::Ordering::Equal => "the oracle puts neither further off",
             }
         )
     };
@@ -234,9 +211,8 @@ pub fn compare_exact(
     //   * disagree and we are further from the oracle than Qdrant -> fail. That
     //     is a real defect and the tier still catches it.
     //
-    // A divergence in *ids* is never excused this way: `structural` holds the
-    // count mismatches and the id disagreements, and any entry there fails
-    // the tier outright.
+    // A divergence in *ids* is never excused this way: `structural` is set by
+    // a count mismatch or an id disagreement, and fails the tier outright.
     // Judged with `OracleDelta::accurate`, which scales by each score's own
     // magnitude. This was `eps.holds(ours_vs_oracle, 1.0)`, which fed a
     // magnitude of 1.0 to a *relative* ε and so demanded an absolute deviation
@@ -247,12 +223,11 @@ pub fn compare_exact(
     // that only ever applied to cosine.
     let we_are_accurate = ours_oracle.accurate();
     let we_are_better = ours_vs_oracle <= theirs_vs_oracle;
-    let value_ok =
-        structural.is_empty() && (problems.is_empty() || (we_are_accurate && we_are_better));
+    let value_ok = !structural && (problems.is_empty() || (we_are_accurate && we_are_better));
 
     let detail = if problems.is_empty() {
         verdict
-    } else if value_ok && structural.is_empty() {
+    } else if value_ok {
         format!(
             "{verdict} | ACCEPTED: we are within ε of the fp64 oracle (max deviation {:.3e}, \
 at most {:.3} of what ε permits at that score); Qdrant is the engine that drifted, and \

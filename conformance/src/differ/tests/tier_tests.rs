@@ -528,7 +528,53 @@ fn t2_does_not_pass_on_nothing() {
     // One real query among empties is enough to judge.
     let mut mixed = empty.clone();
     mixed[0] = ret(&[1, 2], &[2.0, 1.0]);
-    assert!(compare_ranks(&mixed, &mixed, &e).passed);
+    let r = compare_ranks(&mixed, &mixed, &e);
+    assert!(r.passed);
+    // And the empties are not averaged in as an overlap of 0.
+    assert!(r.detail.contains("RBO=1.0000"), "{}", r.detail);
+}
+
+#[test]
+fn t1_counts_every_bad_query_past_the_quoted_ones() {
+    let n = 9u32;
+    let gt = gt(
+        Metric::Euclid,
+        100,
+        2,
+        (0..n * 2).collect(),
+        (0..n * 2).map(|i| f64::from(i % 2) + 1.0).collect(),
+    );
+    let e = eps(Metric::Euclid, 1e-6);
+    let good: Vec<_> = (0..n)
+        .map(|q| ret(&[2 * q, 2 * q + 1], &[1.0, 2.0]))
+        .collect();
+    let wrong_ids: Vec<_> = (0..n)
+        .map(|q| ret(&[2 * q + 50, 2 * q + 1], &[1.0, 2.0]))
+        .collect();
+    let r = compare_exact(&good, &wrong_ids, &gt, &e, 2, None);
+    assert!(!r.passed);
+    assert!(
+        r.detail.contains("9 queries with id disagreements"),
+        "{}",
+        r.detail
+    );
+    // The scores are the truth's on both sides, so neither engine is blamed.
+    assert!(
+        r.detail.contains("neither further off") && !r.detail.contains("QDRANT"),
+        "{}",
+        r.detail
+    );
+
+    // Short lists are quoted three times and then counted.
+    let short: Vec<_> = (0..n).map(|q| ret(&[2 * q], &[1.0])).collect();
+    let r = compare_exact(&good, &short, &gt, &e, 2, None);
+    assert!(!r.passed);
+    assert_eq!(r.detail.matches("got ours").count(), 3, "{}", r.detail);
+    assert!(
+        r.detail.contains("9 queries returned other than 2 results"),
+        "{}",
+        r.detail
+    );
 }
 
 #[test]
