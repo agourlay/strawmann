@@ -250,20 +250,26 @@ impl Epsilon {
     /// `calibrate` so the constant and `docs/tolerance.md` stop drifting apart
     /// through hand-editing.
     pub fn rust_literal(&self) -> String {
+        let (qdrant_spread, strawmann_spread) = self.spreads();
         format!(
-            "    // docs/tolerance.md: {} d={}, {}.\n    (Metric::{:?}, {}, {:.3e}, {}, {:e}, {:e}),",
+            "    // docs/tolerance.md: {} d={dim}, {}.
+    CalibratedCell {{
+        metric: Metric::{:?},
+        dim: {dim},
+        epsilon: {:.3e},
+        relative: {},
+        qdrant_spread: {qdrant_spread:e},
+        strawmann_spread: {strawmann_spread:e},
+    }},",
             self.metric.as_str(),
-            self.dim,
             self.describe()
                 .split_once(" = ")
                 .map(|(_, r)| r)
                 .unwrap_or(""),
             self.metric,
-            self.dim,
             self.value,
             self.relative,
-            self.spreads().0,
-            self.spreads().1
+            dim = self.dim,
         )
     }
 
@@ -319,6 +325,21 @@ pub fn calibrate(
     eps
 }
 
+/// One measured cell of `docs/tolerance.md`.
+///
+/// The spreads are the two maxima in the cell's own kind (relative for a
+/// relative cell). They ride along so a default ε describes the derivation it
+/// came from: without them `describe` saw two zero spreads and printed the
+/// §8.4 floor beside a value marked calibrated (findings 66).
+pub struct CalibratedCell {
+    pub metric: Metric,
+    pub dim: usize,
+    pub epsilon: f64,
+    pub relative: bool,
+    pub qdrant_spread: f64,
+    pub strawmann_spread: f64,
+}
+
 /// The calibrated cells recorded in `docs/tolerance.md`, as data.
 ///
 /// §8.4 step 3 puts the derived ε in `docs/tolerance.md`; a run that needs a
@@ -332,22 +353,16 @@ pub fn calibrate(
 /// noise, which flatters recall.
 ///
 /// A new `calibrate` run must add its cell here as well as to the document.
-///
-/// Each cell is `(metric, dim, ε, relative, qdrant spread, strawmann spread)`,
-/// the two maxima in the cell's own kind (relative for a relative cell). They
-/// ride along so a default ε describes the derivation it came from: without
-/// them `describe` saw two zero spreads and printed the §8.4 floor beside a
-/// value marked calibrated (findings 66).
-pub const CALIBRATED: &[(Metric, usize, f64, bool, f64, f64)] = &[
+pub const CALIBRATED: &[CalibratedCell] = &[
     // docs/tolerance.md: cosine d=1536, 4 × max(qdrant 0, strawmann 2.384e-7).
-    (
-        Metric::Cosine,
-        1536,
-        9.537e-7,
-        false,
-        0.0,
-        2.384185791015625e-7,
-    ),
+    CalibratedCell {
+        metric: Metric::Cosine,
+        dim: 1536,
+        epsilon: 9.537e-7,
+        relative: false,
+        qdrant_spread: 0.0,
+        strawmann_spread: 2.384185791015625e-7,
+    },
     // docs/tolerance.md: euclid d=128, measured 2026-09-08 over 8 forced-ISA
     // arms and two Qdrant arms, n=30,000 scores. Both spreads came back
     // *exactly* zero, so `calibrate`'s floor clause applies and the value is
@@ -361,28 +376,35 @@ pub const CALIBRATED: &[(Metric, usize, f64, bool, f64, f64)] = &[
     // any order. §8.1's "different summation order gives different last bits"
     // is true of the general case and false of this corpus, so no arrangement
     // of accumulators — 4 or 8, SSE2 through AVX-512 — can disagree here.
-    (Metric::Euclid, 128, 4.172e-7, true, 0.0, 0.0),
+    CalibratedCell {
+        metric: Metric::Euclid,
+        dim: 128,
+        epsilon: 4.172e-7,
+        relative: true,
+        qdrant_spread: 0.0,
+        strawmann_spread: 0.0,
+    },
     // docs/tolerance.md: cosine d=512 (laion-small-clip), 4 × max(qdrant 2.384e-7,
     // strawmann 2.384e-7), 2026-09-29 over 8 forced-ISA arms and two Qdrant arms
     // (the native build and the v1.19.0 image), n=10,000 scores.
-    (
-        Metric::Cosine,
-        512,
-        9.537e-7,
-        false,
-        2.384185791015625e-7,
-        2.384185791015625e-7,
-    ),
+    CalibratedCell {
+        metric: Metric::Cosine,
+        dim: 512,
+        epsilon: 9.537e-7,
+        relative: false,
+        qdrant_spread: 2.384185791015625e-7,
+        strawmann_spread: 2.384185791015625e-7,
+    },
     // docs/tolerance.md: cosine d=2048 (h-and-m-2048-angular-filters), same arms,
     // same spreads, same ε.
-    (
-        Metric::Cosine,
-        2048,
-        9.537e-7,
-        false,
-        2.384185791015625e-7,
-        2.384185791015625e-7,
-    ),
+    CalibratedCell {
+        metric: Metric::Cosine,
+        dim: 2048,
+        epsilon: 9.537e-7,
+        relative: false,
+        qdrant_spread: 2.384185791015625e-7,
+        strawmann_spread: 2.384185791015625e-7,
+    },
 ];
 
 /// Where a default ε came from, so the run can print it.
@@ -451,21 +473,22 @@ pub fn default_epsilon(metric: Metric, dim: usize) -> (Epsilon, EpsilonSource) {
         Distribution::default(),
         DEFAULT_MULTIPLE,
     );
-    for &(m, d, value, relative, q, s) in CALIBRATED {
-        if m == metric && d == dim {
-            e.value = value;
-            e.relative = relative;
-            if relative {
-                e.qdrant_spread.max_relative = q;
-                e.strawmann_spread.max_relative = s;
-            } else {
-                e.qdrant_spread.max = q;
-                e.strawmann_spread.max = s;
-            }
-            return (e, EpsilonSource::Calibrated);
-        }
+    let Some(cell) = CALIBRATED
+        .iter()
+        .find(|c| c.metric == metric && c.dim == dim)
+    else {
+        return (e, EpsilonSource::Floor);
+    };
+    e.value = cell.epsilon;
+    e.relative = cell.relative;
+    if cell.relative {
+        e.qdrant_spread.max_relative = cell.qdrant_spread;
+        e.strawmann_spread.max_relative = cell.strawmann_spread;
+    } else {
+        e.qdrant_spread.max = cell.qdrant_spread;
+        e.strawmann_spread.max = cell.strawmann_spread;
     }
-    (e, EpsilonSource::Floor)
+    (e, EpsilonSource::Calibrated)
 }
 
 /// A tolerance table, one entry per (metric, dim).
@@ -522,87 +545,17 @@ impl Table {
     }
 
     fn render_markdown(rows: &[String]) -> String {
-        let mut s = String::new();
-        s.push_str("# Calibrated tolerances (§8.4)\n\n");
-        s.push_str("Derived, not chosen. Each ε is a multiple of the larger of two measured\n");
-        s.push_str("spreads: Qdrant's disagreement with itself across its runtime-dispatched\n");
-        s.push_str("kernels, and strawmann's across the §7.5 forced-ISA matrix.\n\n");
-        s.push_str("| metric | dim | ε | kind | ×  | Qdrant spread | strawmann spread |\n");
-        s.push_str("|---|--:|--:|---|--:|---|---|\n");
-        for row in rows {
-            s.push_str(row);
-            s.push('\n');
-        }
-        s.push_str(
-            "\nThese cells are mirrored in `conformance/src/score/tolerance.rs` (`CALIBRATED`),\n",
-        );
-        s.push_str("which is what `differ` and `relevance` default to when `--epsilon` is not\n");
-        s.push_str(
-            "given; a new calibration must update both, and each run prints which ε it used.\n",
-        );
-        // Which cells are *absent* is the part a reader needs and the table
-        // cannot show -- and, since 2026-09-08, so is the part where a cell is
-        // present and equals the floor anyway. Both live here, in the generated
-        // prose, because a hand-written note outside the table does not survive
-        // the next `calibrate`.
-        s.push_str("\nOnly the cells above are calibrated. Every other (metric, dim) falls back\n");
-        s.push_str("to §8.4's computed floor, `expected_summation_error(dim)`. A floor is not a\n");
-        s.push_str("calibration: it is what summation error *should* be at that width, not what\n");
-        s.push_str("these two engines were measured to disagree by. `calibrate` is what turns\n");
-        s.push_str("the one into the other, and each run says which of the two it used.\n");
-        s.push_str("\n### euclid at d=128: measured, and measured at zero\n\n");
-        s.push_str("The euclid/128 cell is SIFT1M, the corpus the published comparison runs\n");
-        s.push_str("on, and its ε *equals* the floor, so the row looks like a floor and is\n");
-        s.push_str("not one. Across eight forced-ISA arms (SSE2 through AVX-512, VNNI and\n");
-        s.push_str("VPOPCNTDQ) and two Qdrant arms, over 30,000 scores, both cross-arm spreads\n");
-        s.push_str("came back **exactly** zero, so `calibrate`'s floor clause set the value.\n\n");
-        s.push_str("That zero is arithmetic rather than luck, and it is worth knowing before\n");
-        s.push_str("anyone re-runs the calibration expecting a number. SIFT descriptors are\n");
-        s.push_str("uint8, so a squared euclid over d=128 is an integer of at most\n");
-        s.push_str("128·255² = 8,323,200 (the observed maximum is 126,546) and every partial\n");
-        s.push_str("sum is exactly representable in fp32 below 2²⁴ = 16,777,216. A sum of\n");
-        s.push_str("exact integers is the same in any order, so no arrangement of accumulators\n");
-        s.push_str("can disagree, and the final square root is a correctly-rounded operation on\n");
-        s.push_str("an identical input. The distinction the cell buys is therefore the label\n");
-        s.push_str("and not the number: `calibrated` says a measurement found the disagreement\n");
-        s.push_str("to be nil, where `floor` says nobody looked.\n");
-        s.push_str("\n## Why these are not `1e-6`\n\n");
-        s.push_str("§8.1 is explicit that bit-exact equality with Qdrant is **not achievable**:\n");
-        s.push_str(
-            "its AVX path uses 4 accumulators over 32 floats with FMA, ours uses 8 with a\n",
-        );
-        s.push_str("different reduction tree, and different summation order gives different\n");
-        s.push_str("last bits. That is not a defect in either engine, and it is a statement\n");
-        s.push_str("about the general case: on a corpus whose distances are exact integers it\n");
-        s.push_str("does not hold, which is what the euclid/128 row above measures. What *is*\n");
-        s.push_str("achievable is value equality within a tolerance derived from how much each\n");
-        s.push_str("engine already disagrees with itself, which is what this table records.\n");
-        s.push_str(TEXT_TOLERANCE_NOTE);
-        s
+        let rows: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        TEMPLATE.replace("{rows}\n", &rows)
     }
 }
 
-/// The text query's two tolerances, which the table does not hold: generated
-/// with it, so `calibrate` does not drop them.
-const TEXT_TOLERANCE_NOTE: &str = "
-## The text query (BM25): fixed, not calibrated
-
-`text-differ` and `text-relevance` do not read the table above. Their two
-tolerances are flags with a fixed default of `1e-5`, both relative to the
-oracle's score:
-
-- `--value-epsilon` (T1 score value): the largest
-  `|engine score - oracle score| / oracle score` a returned point may show.
-- `--tie-epsilon` (T2 tie-aware rank, and the tie at the cut in recall):
-  two scores this close are a tie, free to come back in either order.
-
-A BM25 score is an `f32` sum of a handful of per-term weights (one per query
-term the point holds), so its summation error sits near `1e-7` relative, two
-orders under the default, and there is no kernel dispatch to disagree across
-ISAs. The value is a ceiling on that arithmetic rather than a measured spread,
-and each text row records both (`value_epsilon`, `tie_epsilon`) beside the
-delta it measured, which is bound into its hash.
-";
+/// `docs/tolerance.md` with `{rows}` where the table's rows go. Its prose says
+/// what the table cannot: which cells are absent, why a measured cell can equal
+/// the floor, and the text query's two fixed tolerances. It lives in the
+/// template because a hand-written note in the document does not survive the
+/// next `calibrate`.
+const TEMPLATE: &str = include_str!("tolerance.template.md");
 
 #[cfg(test)]
 mod tests {
@@ -766,15 +719,19 @@ mod tests {
             floored.describe()
         );
         // And the literal for `CALIBRATED` is what a human would have typed.
-        assert!(
-            floored.rust_literal().contains("(Metric::Cosine, 768, "),
-            "{}",
-            floored.rust_literal()
-        );
-        assert!(
-            floored.rust_literal().contains("false, 0e0, 0e0),"),
-            "{}",
-            floored.rust_literal()
+        let literal = measured.rust_literal();
+        let (comment, cell) = literal.split_once('\n').unwrap();
+        assert!(comment.starts_with("    // docs/tolerance.md: cosine d=768, "));
+        assert_eq!(
+            cell,
+            "    CalibratedCell {
+        metric: Metric::Cosine,
+        dim: 768,
+        epsilon: 1.600e-5,
+        relative: false,
+        qdrant_spread: 1e-6,
+        strawmann_spread: 4e-6,
+    },"
         );
     }
 
