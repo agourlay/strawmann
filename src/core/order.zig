@@ -215,6 +215,14 @@ const Stream = struct {
     }
 
     fn walk(self: *Stream, comptime K: type, comptime E: type, sorted: []const E, tail: []const E, tl: *std.ArrayList(E)) void {
+        // An integer field's keys are its values rounded to f64, so a start
+        // past 2^53 is rounded alike before it bounds them: compared exactly,
+        // it cut the keys rounded below it. `Gather` rechecks each value.
+        var bounds = self.order.*;
+        if (K == f64) if (bounds.start) |s| switch (s) {
+            .int => |x| bounds.start = .{ .float = @floatFromInt(x) },
+            .float => {},
+        };
         const Cmp = struct {
             fn lt(_: void, a: E, b: E) bool {
                 return a.v < b.v;
@@ -229,7 +237,7 @@ const Stream = struct {
         // The tail's entries from the start on, sorted as the rest.
         tl.clearRetainingCapacity();
         for (tail) |e| {
-            if (!fromStart(self.order, keyValue(K, e.v))) continue;
+            if (!fromStart(&bounds, keyValue(K, e.v))) continue;
             tl.append(self.alloc, e) catch {
                 self.err = true;
                 return;
@@ -238,8 +246,8 @@ const Stream = struct {
         std.sort.pdq(E, tl.items, {}, Cmp.lt);
         // The sorted part's entries from the start on: a suffix ascending, a
         // prefix descending, since keys only grow.
-        const lo = std.sort.partitionPoint(E, sorted, self.order, Cmp.beforeStart);
-        const hi = std.sort.partitionPoint(E, sorted, self.order, Cmp.notPastStart);
+        const lo = std.sort.partitionPoint(E, sorted, @as(*const Order, &bounds), Cmp.beforeStart);
+        const hi = std.sort.partitionPoint(E, sorted, @as(*const Order, &bounds), Cmp.notPastStart);
         const span = sorted[lo..hi];
         const t = tl.items;
         if (self.order.dir == .asc) {
@@ -375,6 +383,25 @@ test "order: an integer field ascending and descending, a row per value, ties by
     try expectRows(try both(&c, &s, &from, .integer, null, 10, &buf), &.{ .{ 10, 5 }, .{ 12, 5 }, .{ 11, 9 } });
     var down = Order{ .first = "k", .steps = &.{}, .dir = .desc, .start = .{ .int = 5 } };
     try expectRows(try both(&c, &s, &down, .integer, null, 10, &buf), &.{ .{ 12, 5 }, .{ 10, 5 }, .{ 15, 3 }, .{ 11, 1 } });
+}
+
+test "order: a start past 2^53 keeps the rows whose keys round below it" {
+    var c = try collection.makeCollection(4, .dot, 64);
+    defer c.deinit();
+    const base: i64 = 1 << 60;
+    try put(&c, 1, .{ .i = base + 1 });
+    try put(&c, 2, .{ .i = base + 2 });
+    try c.createPayloadIndex("k", .integer);
+    try put(&c, 3, .{ .i = base + 3 }); // in the tail
+    var s = Scratch{};
+    defer s.deinit(testing.allocator);
+    var buf: [4][2]f64 = undefined;
+    for ([_]Direction{ .asc, .desc }, [_][2]f64{ .{ 2, 3 }, .{ 2, 1 } }) |dir, ids| {
+        const order = Order{ .first = "k", .steps = &.{}, .dir = dir, .start = .{ .int = base + 2 } };
+        const rows = try both(&c, &s, &order, .integer, null, 4, &buf);
+        try testing.expectEqual(2, rows.len);
+        for (ids, rows) |id, row| try testing.expectEqual(id, row[0]);
+    }
 }
 
 test "order: an overwrite's stale entry and a deleted point give no row, a filter is honoured" {
