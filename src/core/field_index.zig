@@ -111,9 +111,9 @@ pub const Kind = enum(u8) {
     /// A text index scored with BM25 (`FieldTypeText = 4`, `Text = 5`), the
     /// only text index this engine builds (decisions.md, 2026-10-07).
     text = 5,
+    boolean = 6,
     /// A sorted `(microseconds, offset)` array (`DatetimeIndex`), answering
     /// `datetime_range`.
-    boolean = 6,
     datetime = 7,
     uuid = 8,
 

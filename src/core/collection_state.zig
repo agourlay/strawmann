@@ -322,9 +322,10 @@ pub const Collection = struct {
     /// Search does not take this lock. It reads a graph published with release
     /// ordering and an arena whose rows are only ever appended, so the cost
     /// falls entirely on ingest, which §2's Yellow→Green flow already
-    /// separates from querying. The one read path that does take it is
-    /// `scrollOrder`, deliberately, to build the id order once per mutation
-    /// epoch without racing a publish.
+    /// separates from querying. The reads that do take it are `scrollOrder`,
+    /// to build the id order once per mutation epoch without racing a publish,
+    /// and the API's reads of stored named, sparse and multi vectors, whose
+    /// rows are replaced in place (`api/output.zig`, `search.zig`, `examples.zig`).
     write_lock: lock.Mutex = .{},
 
     /// §6.7, quantized codes, when a mode is configured. `null` until the
@@ -602,6 +603,20 @@ pub const Collection = struct {
         self.freeData();
     }
 
+    /// Free every retired graph and store, and return how many there were. The
+    /// caller knows no search still reads one (`reclaimRetired`, `resetIndex`).
+    pub fn freeRetired(self: *Collection) usize {
+        const freed = self.retired_graphs.items.len + self.retired_quant.items.len;
+        for (self.retired_graphs.items) |g| {
+            g.deinit();
+            self.alloc.destroy(g);
+        }
+        self.retired_graphs.clearRetainingCapacity();
+        for (self.retired_quant.items) |q| destroyStore(self.alloc, q);
+        self.retired_quant.clearRetainingCapacity();
+        return freed;
+    }
+
     /// Requires exclusive access and a joined builder. The next index request
     /// will build from the live rows using the updated settings.
     pub fn resetIndex(self: *Collection) void {
@@ -615,12 +630,8 @@ pub const Collection = struct {
             g.deinit();
             self.alloc.destroy(g);
         }
-        for (self.retired_graphs.items) |g| {
-            g.deinit();
-            self.alloc.destroy(g);
-        }
+        _ = self.freeRetired();
         self.retired_graphs.deinit(self.alloc);
-        for (self.retired_quant.items) |q| destroyStore(self.alloc, q);
         self.retired_quant.deinit(self.alloc);
         if (self.quant.load(.acquire)) |q| destroyStore(self.alloc, q);
         self.retired_graphs = .empty;
@@ -920,20 +931,14 @@ pub const Collection = struct {
     pub fn createPayloadIndexWithMode(self: *Collection, name: []const u8, kind: payload_mod.ScalarKind, mode: payload_mod.IntegerMode) Error!void {
         self.write_lock.lock();
         defer self.write_lock.unlock();
-        self.payload.createIndexWithMode(self.alloc, name, kind, self.id_space.count(), mode, &self.deleted.bits) catch |e| return switch (e) {
-            error.OutOfMemory => Error.OutOfMemory,
-            else => Error.PayloadRejected,
-        };
+        self.payload.createIndexWithMode(self.alloc, name, kind, self.id_space.count(), mode, &self.deleted.bits) catch |e| return payloadError(e);
     }
 
     /// `CreateFieldIndex` for a BM25 text field (decisions.md, 2026-10-07).
     pub fn createPayloadTextIndex(self: *Collection, name: []const u8, opts: text_mod.tokenizer.Options) Error!void {
         self.write_lock.lock();
         defer self.write_lock.unlock();
-        self.payload.createTextIndex(self.alloc, name, opts, self.id_space.count(), &self.deleted.bits) catch |e| return switch (e) {
-            error.OutOfMemory => Error.OutOfMemory,
-            else => Error.PayloadRejected,
-        };
+        self.payload.createTextIndex(self.alloc, name, opts, self.id_space.count(), &self.deleted.bits) catch |e| return payloadError(e);
     }
 
     pub fn delete(self: *Collection, id: ExternalId) bool {

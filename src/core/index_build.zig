@@ -41,20 +41,7 @@ pub fn reclaimRetired(coll: *Collection) usize {
     // seq_cst: the writer half of the store-buffering pair `SearchGuard.begin`
     // describes, against the publication a few lines above the call site.
     if (coll.active_searches.load(.seq_cst) != 0) return 0;
-
-    var freed: usize = 0;
-    for (coll.retired_graphs.items) |g| {
-        g.deinit();
-        coll.alloc.destroy(g);
-        freed += 1;
-    }
-    coll.retired_graphs.clearRetainingCapacity();
-    for (coll.retired_quant.items) |q| {
-        destroyStore(coll.alloc, q);
-        freed += 1;
-    }
-    coll.retired_quant.clearRetainingCapacity();
-    return freed;
+    return coll.freeRetired();
 }
 
 /// A graph whose links live under `placement`, Qdrant's
@@ -718,6 +705,5 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     return true;
 }
 
-const destroyStore = collection.destroyStore;
 const needsRebuild = collection.needsRebuild;
 const vacuumDue = collection.vacuumDue;

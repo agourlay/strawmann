@@ -67,7 +67,7 @@ pub const Scroll = scroll_state.Scroll;
 ///
 /// The caller must hold `SearchGuard` for as long as it uses the result, and
 /// must **not** hold it while this builds: `beginInPlace` drains
-/// `active_searches` with the write lock held, so a guard-holder waiting for
+/// `searches_before_in_place` with the write lock held, so a guard-holder waiting for
 /// the write lock here would deadlock against the first in-place upsert.
 /// `scroll` does the dance; test callers with no concurrent writer need not.
 pub fn scrollOrder(coll: *Collection) ![]const u32 {

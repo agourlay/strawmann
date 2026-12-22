@@ -979,7 +979,7 @@ test "a mapped placement is writable and changes are visible through a fresh rea
 
 /// `POSIX_FADV_DONTNEED`. Not in `std.os.linux`'s enum, and the value is the
 /// same on every architecture this targets.
-pub const POSIX_FADV_DONTNEED: usize = 4;
+const POSIX_FADV_DONTNEED: usize = 4;
 
 /// How many of a region's pages are resident right now, via `mincore(2)`.
 ///
@@ -993,7 +993,7 @@ pub const POSIX_FADV_DONTNEED: usize = 4;
 /// — the enum, the flags passed to `mmap` — is a statement of intent; this is
 /// the kernel's answer. `null` if `mincore` is unavailable, so a caller can
 /// tell "not resident" from "could not ask".
-pub fn residentPages(bytes: []const u8, buf: []u8) ?usize {
+fn residentPages(bytes: []const u8, buf: []u8) ?usize {
     const page = 4096;
     const pages = (bytes.len + page - 1) / page;
     if (pages > buf.len) return null;

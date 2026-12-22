@@ -512,7 +512,6 @@ fn encodeAllProduct(alloc: std.mem.Allocator, cb: *const quant.pq.Codebook, code
 /// the encoding cost is paid once rather than per distance evaluation.
 pub const Query = struct {
     kernel: dist.Kernel,
-    /// The fp32 query, kept for the rescore stage.
     /// The query in the store's encoding, tagged as `Store` is, with the
     /// store's own half alongside so `score` and `prefetch` switch once.
     prepared: Prepared = .none,

@@ -457,27 +457,9 @@ pub const Scalars = struct {
     }
 };
 
-/// The strings of a `RepeatedStrings { repeated string strings = 1; }`;
-/// other fields are skipped.
-pub const RepeatedStrings = struct {
-    r: wire.Reader,
-
-    pub fn init(list: []const u8) RepeatedStrings {
-        return .{ .r = wire.Reader.init(list) };
-    }
-
-    pub fn next(self: *RepeatedStrings) wire.Error!?[]const u8 {
-        while (!self.r.atEnd()) {
-            const t = try self.r.tag();
-            if (t.field == 1) {
-                if (t.wire_type != .length_delimited) return error.InvalidWireType;
-                return try self.r.bytes();
-            }
-            try self.r.skip(t.wire_type);
-        }
-        return null;
-    }
-};
+/// The strings of a `RepeatedStrings { repeated string strings = 1; }`:
+/// field 1 under the same rule.
+pub const RepeatedStrings = Elems;
 
 /// The integers of a `RepeatedIntegers { repeated int64 integers = 1; }`,
 /// packed (proto3's encoding) or not.

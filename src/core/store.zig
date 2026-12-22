@@ -189,9 +189,8 @@ pub const Store = struct {
 
     /// Bind index-specific tokenization and numeric conversions once per filter.
     pub fn bindIndexes(self: *const Store, filter: *Filter) void {
-        const rw: *RwLock = @constCast(&self.index_lock);
-        rw.lockShared();
-        defer rw.unlockShared();
+        self.lockFields();
+        defer self.unlockFields();
         if (filter.node_count != 0) {
             var steps: [max_path_steps + 1]PathStep = undefined;
             self.bindGroup(filter, 0, filter.node_count, &steps, 0);
@@ -533,9 +532,8 @@ pub const Store = struct {
     /// Which key kinds an index on the path `first` then `rest` holds: a
     /// keyword index the strings, an integer index the integers.
     pub fn keyIndexKinds(self: *const Store, first: []const u8, rest: []const PathStep) KeyKinds {
-        const rw: *RwLock = @constCast(&self.index_lock);
-        rw.lockShared();
-        defer rw.unlockShared();
+        self.lockFields();
+        defer self.unlockFields();
         const f = self.fieldAt(first, rest) orelse return .{ .strings = false, .integers = false };
         return .{ .strings = f.index == .keyword, .integers = f.index == .integer and f.index.integer.mode != .range_only };
     }
@@ -545,9 +543,8 @@ pub const Store = struct {
     /// value's), so the visitor verifies. False when no index of that
     /// key's kind is on the path.
     pub fn keyPostings(self: *const Store, first: []const u8, rest: []const PathStep, e: KeyElem, visitor: anytype) bool {
-        const rw: *RwLock = @constCast(&self.index_lock);
-        rw.lockShared();
-        defer rw.unlockShared();
+        self.lockFields();
+        defer self.unlockFields();
         const f = self.fieldAt(first, rest) orelse return false;
         const postings = switch (e) {
             .string => |str| switch (f.index) {
@@ -567,9 +564,8 @@ pub const Store = struct {
     /// What an order on the path `first` then `rest` reads, null when no
     /// index there orders (`OrderKind`).
     pub fn orderKind(self: *const Store, first: []const u8, rest: []const PathStep) ?OrderKind {
-        const rw: *RwLock = @constCast(&self.index_lock);
-        rw.lockShared();
-        defer rw.unlockShared();
+        self.lockFields();
+        defer self.unlockFields();
         const f = self.fieldAt(first, rest) orelse return null;
         return switch (f.index) {
             .integer => |*ii| if (ii.mode == .lookup_only) null else .integer,
@@ -583,9 +579,8 @@ pub const Store = struct {
     /// order on the path reads, under the shared index lock, so writes wait
     /// until it returns. False when no index there orders.
     pub fn orderEntries(self: *const Store, first: []const u8, rest: []const PathStep, visitor: anytype) bool {
-        const rw: *RwLock = @constCast(&self.index_lock);
-        rw.lockShared();
-        defer rw.unlockShared();
+        self.lockFields();
+        defer self.unlockFields();
         const f = self.fieldAt(first, rest) orelse return false;
         switch (f.index) {
             .integer => |*ii| if (ii.mode == .lookup_only) return false else visitor.entries(.integer, .{ .float = .{ .sorted = ii.sorted.sorted.items, .tail = ii.sorted.tail.items } }),
@@ -899,9 +894,8 @@ pub const Store = struct {
     /// indexed, in which case the caller evaluates blobs directly.
     pub fn select(self: *const Store, filter: *const Filter, bits: []u64, bound: usize) ?Selection {
         // The lock is the one thing a *reader* mutates, like `SearchGuard`.
-        const rw: *RwLock = @constCast(&self.index_lock);
-        rw.lockShared();
-        defer rw.unlockShared();
+        self.lockFields();
+        defer self.unlockFields();
         const pick = self.cheapestMust(filter) orelse return null;
         // When the picked condition is the whole filter and no posting is
         // stale, a posting *is* the answer: re-reading each blob to confirm it
