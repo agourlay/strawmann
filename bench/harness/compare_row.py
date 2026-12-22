@@ -176,11 +176,15 @@ class Row:
         if (refused := self._row_gate(dirty)) is not None:
             return refused
         self._spread_notes()
+        # Before the open-loop branch: an arm that failed there is neither
+        # saturated nor short, so its cell read "offered", both kept up.
+        if self.qa is None or self.qb is None:
+            return Unavailable()
         if self.ra.get("load_mode") == "open-loop" or self.id.startswith("W4-sat"):
             return self._open_loop_ratio()
         # A zero on either side is no ratio (and `band_side` would take
         # log(0) of it), not an infinitely large or small one.
-        if self.qa is None or self.qb is None or self.qa <= 0 or self.qb <= 0:
+        if self.qa <= 0 or self.qb <= 0:
             return Unavailable()
         if (refused := self._policy_gate()) is not None:
             return refused
@@ -766,8 +770,10 @@ def joined(a_label: str, b_label: str,
         if not ra or not rb:
             continue
         # Upload rows have no qps; their timing is the W1/W2 measurement and is
-        # reported by the runner, not here.
-        if ra.get("qps") is None and rb.get("qps") is None and ra["status"] == Status.ok:
+        # reported by the runner, not here. One that failed on either engine
+        # stays: asking only the first hid the second's failure.
+        if (ra.get("qps") is None and rb.get("qps") is None
+                and ra["status"] == rb["status"] == Status.ok):
             continue
         rec_a = recall_at(a_label, dataset, ra, wid)
         rec_b = recall_at(b_label, dataset, rb, wid)

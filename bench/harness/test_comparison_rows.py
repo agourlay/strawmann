@@ -42,6 +42,23 @@ class ComparisonRowTests(ComparisonCase):
         self.assertEqual(rows["W12-sel1"].refusal,
                          "payload index suppressed: the row measured a full scan")
 
+    def test_an_open_loop_row_with_a_failed_arm_is_not_offered(self):
+        """`offered` means both engines kept up; an arm that failed has no
+        qps, no latency and no target, so nothing contradicted it."""
+        a = {**_row("W4-sat50", 1000), "load_mode": "open-loop", "rps_target": 1000}
+        rows, _ = self._joined([a], [_row("W4-sat50", None, status="FAILED")],
+                               good_stamp(), good_stamp())
+        self.assertEqual(rows["W4-sat50"].ratio, "-")
+        self.assertIn("FAILED", rows["W4-sat50"].note_text)
+
+    def test_an_upload_that_failed_on_either_engine_is_shown(self):
+        """The skip asked only the first engine, so the second's failure
+        dropped the row."""
+        ok, bad = _row("W1", None), _row("W1", None, status="FAILED")
+        for a, b, shown in ((ok, ok, False), (bad, ok, True), (ok, bad, True)):
+            rows, _ = self._joined([a], [b], good_stamp(), good_stamp())
+            self.assertEqual("W1" in rows, shown, (a["status"], b["status"]))
+
     def test_filtered_row_without_a_payload_index_measured_a_full_scan(self):
         """The number is real and the row it is filed under is not.
 
