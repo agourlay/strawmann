@@ -238,7 +238,7 @@ def storage_table(runs: list[Run], compact: bool = False) -> str:
         f"{run.label}: " + (next((r.get("io_source") for r in run.rows if r.get("io_source")),
                                  "unmeasured"))
         for run in runs)
-    head = "<th></th>" + "".join(f'<th class="num">{r.label}</th>' for r in runs)
+    head = "<th>measure</th>" + "".join(f'<th class="num">{r.label}</th>' for r in runs)
     table = (f'<div class="tablewrap"><table><thead><tr>{head}</tr></thead>'
              f'<tbody>{"".join(body)}</tbody></table></div>')
     if compact and not has_writers(runs):

@@ -183,6 +183,17 @@ def build_figures(runs: list[Run], df: pd.DataFrame) -> list[dict]:
     return [accessible(c) for c in out if c]
 
 
+
+_TH = re.compile(r"<th(?=[\s>])(?![^>]*\bscope=)([^>]*)>")
+
+
+def scoped_headers(page: str) -> str:
+    """Every `<th>` with the `scope` that ties it to its column. All of them
+    sit in a `<thead>`; done once here for the fourteen places that build one."""
+    return _TH.sub(lambda m: f'<th scope="{"colgroup" if "colspan" in m[1] else "col"}"{m[1]}>',
+                   page)
+
+
 def accessible(chart: dict) -> dict:
     """The chart wrapped as one image with a label: its title and the first
     sentence of its note. A screen reader otherwise met a Plotly SVG of
@@ -198,6 +209,11 @@ def accessible(chart: dict) -> dict:
 CSS = "\n" + (HERE / "templates/report.css").read_text()
 
 
+def _tagged(series: dict[str, str]) -> str:
+    """The palette as the script reads it, keyed as `run_meta_tag` tags."""
+    return json.dumps({SERIES_TAG + engine: hue for engine, hue in series.items()})
+
+
 #: Re-theme every chart to match the page.
 #:
 #: Plotly cannot read CSS variables, so a chart cannot inherit the theme the way
@@ -207,11 +223,6 @@ CSS = "\n" + (HERE / "templates/report.css").read_text()
 #: something sets data-theme, so a chart never disagrees with the page around it.
 THEME_JS = ("\n" + (HERE / "templates/report.js").read_text()).replace(
     "__SERIES_DARK__", _tagged(SERIES_DARK)).replace("__SERIES__", _tagged(SERIES))
-
-
-def _tagged(series: dict[str, str]) -> str:
-    """The palette as the script reads it, keyed as `run_meta_tag` tags."""
-    return json.dumps({SERIES_TAG + engine: hue for engine, hue in series.items()})
 
 
 @dataclass(frozen=True)
@@ -438,7 +449,7 @@ def build(runs: list[Run], title: str) -> str:
     # Engine names in place of run labels, everywhere but the regions that
     # keep them (`renamed`). Before the scripts go in: plotly's source is not
     # the page's text.
-    body = code_spans(renamed(body, display_names(runs)))
+    body = scoped_headers(code_spans(renamed(body, display_names(runs))))
     # Plotly's JS is embedded rather than fetched: a report mailed to someone
     # has to render in six months, when a CDN URL has moved.
     return body.replace(

@@ -20,17 +20,8 @@
     <p class="lede">{{ runs | map(attribute='label') | join(' against ') }}
       &middot; {{ cpu }} &middot; generated {{ stamp }}</p>
     {%- if glance and glance.features is defined %}
-    <h2>Feature collections</h2>
-    <p>Source corpus · {{ glance.dataset }}. Counts reflect the collection at capture time.
-      Dense settings can describe a placeholder alongside a sparse index.
-      These workloads have no recall comparison.</p>
-    <div class="tablewrap"><table>
-      <thead><tr><th>Run</th><th>Collection</th><th>Points</th><th>Dense dimensions</th><th>Dense metric</th></tr></thead>
-      <tbody>{% for c in glance.features %}
-        <tr><td>{{ c.run }}</td><td>{{ c.name }}</td><td class="num">{{ c.points }}</td>
-          <td class="num">{{ c.dim }}</td><td>{{ c.metric }}</td></tr>
-      {% endfor %}</tbody>
-    </table></div>
+    <p>Feature workloads over {{ glance.dataset }}, with no recall comparison.
+      What each engine built is under <a href="#feature-collections">Feature collections</a>.</p>
     {%- elif glance %}
     {#- The subject of the measurement. Everything below is a claim about
         *this* corpus at *this* width in *this* storage format, and a reader
@@ -75,7 +66,7 @@
     {{ ungated | join(' and ') }}, so these numbers describe this machine in its current
     state rather than the engines.
     {%- else %}
-    <b>Host gate passed</b> for every run here.
+    <b class="pass">Host gate passed</b> for every run here.
     {%- endif %}
     {%- if licence.comparative %}
     Conformance passed through tier {{ licence.tier }}.
@@ -269,7 +260,7 @@
           rate regardless.</dd>
         <dt>noise floor</dt><dd>How much a number moves between identical runs on
           this machine. A ratio inside it is shown grey with &asymp;: no measured
-          difference. Hover a ratio to see its band.</dd>
+          difference. The band is printed under the ratio.</dd>
         {%- if is_text %}
         <dt>conformance tier</dt><dd>What the two engines were shown to agree on
           before any speed was quoted. T1 (scores) and T2 (tie-aware rank) against
@@ -287,7 +278,7 @@
     </details>
   </section>
 
-  <nav class="toc">
+  <nav class="toc" aria-label="Sections">
     <a href="#summary">Summary</a>
     <a href="#throughput">Throughput</a>
     {%- if tables.recall %}<a href="#recall">Recall</a>{%- endif %}
@@ -301,8 +292,8 @@
   <p class="lede">Queries per second; higher is better.
   {%- if runs | length > 1 %} The ratio is {{ runs[0].label }}
   over {{ runs[1].label }}: green is faster, red slower, grey
-  &asymp; inside the noise floor (hover a ratio for its band). A dash means the pair is
-  not compared, and the note says why.{%- endif %} An <code>ef</code> sweep is one row showing its
+  &asymp; inside the noise floor. The band each ratio was judged against is printed under
+  it. A dash means the pair is not compared, and the note says why.{%- endif %} An <code>ef</code> sweep is one row showing its
   range; every measurement is under <a href="#all-throughput">All throughput rows</a>.</p>
   {{ tables.throughput_compact|safe }}
   {%- for c in figures if c.section == 'throughput' %}
@@ -707,6 +698,23 @@
   </details>
   {%- endif %}
 
+  {%- if glance and glance.features is defined %}
+  <details class="sec" id="feature-collections">
+    <summary>Feature collections <span class="muted">points, width and metric per collection</span></summary>
+    <div class="body">
+    <p class="note">Source corpus: {{ glance.dataset }}. Counts reflect the collection at
+      capture time. Dense settings can describe a placeholder alongside a sparse index.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>run</th><th>collection</th><th class="num">points</th><th class="num">dense dimensions</th><th>dense metric</th></tr></thead>
+      <tbody>{% for c in glance.features %}
+        <tr><td>{{ c.run }}</td><td>{{ c.name }}</td><td class="num">{{ c.points }}</td>
+          <td class="num">{{ c.dim }}</td><td>{{ c.metric }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    </div>
+  </details>
+  {%- endif %}
+
   {%- if tables.collections %}
   <details class="sec" id="collections">
     <summary>Collection config <span class="muted">what each engine says it built</span></summary>
@@ -728,7 +736,9 @@
     <summary>Per workload <span class="muted">every metric of every row, engine beside engine</span></summary>
     <div class="body">
     <p class="note">Metric down, engine across, so a comparison is two adjacent cells.
-    Metrics a row did not measure are dropped rather than shown empty.</p>
+    Metrics a row did not measure are dropped rather than shown empty. Only the ratio in
+    a heading was judged against a noise floor and is coloured by it; the ratios beside the
+    other metrics have none and carry no verdict.</p>
     {{ tables.workloads|safe }}
     </div>
   </details>

@@ -61,10 +61,54 @@
   }
   new MutationObserver(apply).observe(document.documentElement,
       {attributes: true, attributeFilter: ['data-theme']});
+  // On a phone the row labels of the horizontal charts ("W3  search, fp32,
+  // single query") took the whole width and left the bars none: the id alone,
+  // and whether the row is compared, until there is room.
+  function fit() {
+    if (!window.Plotly) return;
+    var narrow = window.innerWidth <= 560;
+    document.querySelectorAll('.plotly-graph-div').forEach(function (d) {
+      if (!d.layout || !d.data || narrow === !!d.shortLabels) return;
+      if (!narrow) { Plotly.relayout(d, d.shortLabels); d.shortLabels = null; return; }
+      var rows = [];
+      d.data.forEach(function (t) {
+        Array.prototype.forEach.call(t.y || [], function (y) {
+          if (/^W\d\S*  /.test(y) && rows.indexOf(y) < 0) rows.push(y);
+        });
+      });
+      if (!rows.length) return;
+      d.shortLabels = {'margin.l': d.layout.margin.l, 'yaxis.tickmode': 'auto',
+                       'yaxis.tickvals': null, 'yaxis.ticktext': null};
+      Plotly.relayout(d, {'margin.l': 120, 'yaxis.tickmode': 'array', 'yaxis.tickvals': rows,
+        'yaxis.ticktext': rows.map(function (y) {
+          return y.split('  ')[0] + (/not compared/.test(y) ? '<br>(not compared)' : '');
+        })});
+    });
+  }
+  // A table wider than its box scrolls, which a keyboard can only do to an
+  // element that takes focus. Named by the heading above it; one that fits is
+  // left out of the tab order.
+  function regions() {
+    var name = '';
+    document.querySelectorAll('h2,h3,summary,.tablewrap,pre').forEach(function (el) {
+      if (!el.matches('.tablewrap,pre')) {
+        name = el.textContent.replace(/\s+/g, ' ').trim();
+      } else if (el.scrollWidth > el.clientWidth) {
+        el.tabIndex = 0;
+        el.setAttribute('role', 'region');
+        el.setAttribute('aria-label', name);
+      } else {
+        ['tabindex', 'role', 'aria-label'].forEach(function (a) { el.removeAttribute(a); });
+      }
+    });
+  }
+  window.addEventListener('resize', function () { regions(); fit(); });
   // A chart drawn inside a closed <details> is laid out at zero width, so it
   // is resized when its section opens. `toggle` does not bubble; capture does.
   document.addEventListener('toggle', function (e) {
-    if (!window.Plotly || !e.target.open) return;
+    if (!e.target.open) return;
+    regions();
+    if (!window.Plotly) return;
     e.target.querySelectorAll('.plotly-graph-div').forEach(function (d) {
       Plotly.Plots.resize(d);
     });
@@ -77,4 +121,6 @@
   }
   window.addEventListener('hashchange', reveal);
   reveal();
+  regions();
+  fit();
 })();

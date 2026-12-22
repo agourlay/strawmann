@@ -68,8 +68,6 @@ _BASE_UPLOAD_ROWS = ("W0-upload", "W1", "W2", "W6-upload", "W7-upload", "W7-2bit
                      "W16-upload")
 
 
-def _upload_rows() -> tuple[str, ...]:
-    """Every row `Workload.upload_only` marks, in table order.
 def _all_workloads() -> list:
     """The rows of every table, `FEATURES` or not, the run's own table first.
 
@@ -85,6 +83,8 @@ def _all_workloads() -> list:
     return out
 
 
+def _upload_rows() -> tuple[str, ...]:
+    """Every row `Workload.upload_only` marks, in table order.
 
     A hand list stopped at W16-upload, so W17 to W28's upload rows (and
     W23-delete) printed as throughput rows reading "ok" and missed the ingest

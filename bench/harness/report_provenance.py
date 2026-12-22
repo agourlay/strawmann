@@ -622,7 +622,7 @@ def _engines_table(runs: list[Run], shared_host: bool) -> str:
     # The one place the run label is the information: it names the result
     # directory every number here was read from. `renamed` leaves it alone.
     names = display_names(runs)
-    head = "<th></th>" + "".join(
+    head = "<th>setting</th>" + "".join(
         f"<th>{names[r.label]}"
         + (f'<br><code>{r.label}</code>' if names[r.label] != r.label else "")
         + "</th>" for r in runs)

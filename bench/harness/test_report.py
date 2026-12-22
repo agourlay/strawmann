@@ -106,6 +106,84 @@ class ContrastTests(unittest.TestCase):
         self.assertIn(".down::before{content:", css)
 
 
+class PageStructureTests(ReportCase):
+    """What a keyboard, a screen reader and a phone get of the page."""
+
+    def _page(self, a_rows, b_rows):
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, _ = self._pair(Path(tmp), a_rows, b_rows)
+            return report.build(runs, "t").split("</style>", 1)[1]
+
+    def test_every_table_header_is_scoped_and_says_something(self):
+        import report_page
+        page = self._page([_row("W1", None), _row("W3", 4000)],
+                          [_row("W1", None), _row("W3", 2000)])
+        heads = re.findall(r"<th[\s>][^>]*>?(?:.*?)</th>", page)
+        self.assertGreater(len(heads), 10)
+        for th in heads:
+            self.assertRegex(th, r'^<th scope="col(group)?"')
+            self.assertTrue(re.sub(r"<[^>]+>", "", th).strip(), th)
+        self.assertEqual(report_page.scoped_headers('<thead><th colspan="2">'),
+                         '<thead><th scope="colgroup" colspan="2">')
+
+    def test_a_scrolling_table_takes_focus_and_a_shape_its_theme(self):
+        js = self.report.THEME_JS
+        self.assertIn("el.tabIndex = 0", js)
+        self.assertIn("'].line.color'] = c.series[s.name]", js)
+
+    def test_a_phone_stacks_the_tables_that_hid_their_numbers(self):
+        """At 390 px the id and description columns filled the screen."""
+        page = self._page([_row("W1", None, upload_s=1.0), _row("W3", 4000)],
+                          [_row("W1", None, upload_s=2.0), _row("W3", 2000)])
+        self.assertEqual(page.count('<table class="throughput stack">'), 2)
+        self.assertEqual(page.count('<table class="stack">'), 1)
+        self.assertIn("table.stack tr{display:grid", self.report.CSS)
+
+    def test_a_phone_keeps_the_ids_of_a_horizontal_chart(self):
+        """Their labels left the bars no width. The script finds a row by the
+        two spaces `row_label` puts after the id."""
+        import report_charts
+        self.assertRegex(report_charts.row_label("W3"), r"^W\d\S*  ")
+        self.assertIn(r"/^W\d\S*  /.test(y)", self.report.THEME_JS)
+
+    def test_a_passing_gate_is_not_drawn_as_a_refusal(self):
+        self.assertIn(".banner b.pass{color:var(--ok)}", self.report.CSS)
+        tpl = (Path(__file__).resolve().parent / "templates/report.html.j2").read_text()
+        self.assertIn('<b class="pass">Host gate passed</b>', tpl)
+
+    def test_the_page_does_not_disown_what_the_engine_serves(self):
+        """It said §1 removes sparse vectors and multivectors "permanently"
+        and that Qdrant has no AVX-512, true of its fp32 kernels only."""
+        page = self._page([_row("W3", 4000)], [_row("W3", 2000)])
+        limits = page.split('id="limits"', 1)[1].split("</details>", 1)[0]
+        for stale in ("sparse vectors", "multivectors", "permanently", "has no AVX-512"):
+            self.assertNotIn(stale, limits)
+        self.assertIn("fp32 distance kernels", limits)
+
+    def test_only_a_judged_ratio_is_coloured(self):
+        """Latency, CPU and build times have no noise floor and were painted
+        green or red past 2%."""
+        lat = lambda us: {"client_p50_us": us, "client_p99_us": us * 2}
+        page = self._page([_row("W3", 4000, latency=lat(100.0))],
+                          [_row("W3", 2000, latency=lat(300.0))])
+        row = re.search(r'<td class="desc">client p50</td>.*?</tr>', page)[0]
+        self.assertIn("3.00x", row)
+        self.assertNotIn('class="up"', row)
+
+    def test_the_index_wait_is_printed_once(self):
+        rows = [_row("W2", None, index_wait_s=18.1, wall_s=20.0)]
+        page = self._page(rows, rows)
+        self.assertEqual(self._section(page, "W2").count("<td class=\"num\">18.1 s</td>"), 2)
+
+    def test_log_ticks_are_whole_numbers(self):
+        """Without a format plotly labels 20 and 2 alike, "2"."""
+        import report_charts
+        src = Path(report_charts.__file__).read_text()
+        for line in src.splitlines():
+            if 'axes(type="log"' in line:
+                self.assertRegex(line, "tickformat=|tickvals=", line)
+
+
 class ReportHostTests(ReportCase):
     """report.py: one machine is one Host card; the page opens with its bandwidth."""
 
@@ -973,7 +1051,7 @@ class ReportHostTests(ReportCase):
         the card's edge and crushed the notes to one word wide."""
         with tempfile.TemporaryDirectory() as tmp:
             report, runs, df = self._pair(Path(tmp), [_row("W3", 4000)], [_row("W3", 2000)])
-            self.assertIn('<table class="throughput">', report.throughput_table(runs, df))
+            self.assertIn('<table class="throughput stack">', report.throughput_table(runs, df))
             self.assertIn("table.throughput td.desc{white-space:normal", report.CSS)
 
     def test_the_ingest_wait_is_hatched_in_the_engine_colour(self):
@@ -991,10 +1069,20 @@ class ReportHostTests(ReportCase):
     def test_every_upload_only_row_is_an_upload_row(self):
         """A hand list stopped at W16-upload, so W17 to W28's upload rows
         printed as throughput rows and missed the ingest table."""
+        import report_data
         import workloads
         for t in workloads.FEATURE_TABLES.values():
             for w in t():
                 self.assertEqual(w.id in self.report.UPLOAD_ROWS, w.upload_only, w.id)
+                # And is described, `FEATURES` or not: the page printed bare ids.
+                self.assertTrue(report_data.describe(w.id), w.id)
+
+    def test_an_upload_row_is_described_as_an_upload(self):
+        """The ingest table called W6-upload "search, SQ8 scalar quantization"."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [_row("W6-upload", None, index_wait_s=9.0)]
+            report, runs, df = self._pair(Path(tmp), rows, rows)
+            self.assertIn("scalar quantization: load", report.ingest_table(runs, df))
 
     def test_upload_rows_build_under_a_text_corpus(self):
         """Derived from the tables, it raised under a BM25 corpus, whose feature
@@ -1008,13 +1096,3 @@ class ReportHostTests(ReportCase):
             workloads.use_dataset(was)
         self.assertIn("W15-upload", ids)
         self.assertIn("W1", ids)
-        import report_data
-                # And is described, `FEATURES` or not: the page printed bare ids.
-                self.assertTrue(report_data.describe(w.id), w.id)
-
-    def test_an_upload_row_is_described_as_an_upload(self):
-        """The ingest table called W6-upload "search, SQ8 scalar quantization"."""
-        with tempfile.TemporaryDirectory() as tmp:
-            rows = [_row("W6-upload", None, index_wait_s=9.0)]
-            report, runs, df = self._pair(Path(tmp), rows, rows)
-            self.assertIn("scalar quantization: load", report.ingest_table(runs, df))

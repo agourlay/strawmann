@@ -236,6 +236,15 @@ def _qps_range(rows: list) -> str:
     return f'<td class="num">{lo:,.0f} to {hi:,.0f}</td>'
 
 
+def _sweep_band(got: list) -> str:
+    """The widest band the sweep's ratios were judged against, printed as
+    `ratio_cell` prints a row's: each point's own is only on hover."""
+    if any(vd.kind == VerdictKind.no_floor for _, vd in got):
+        return '<span class="band">no floor</span>'
+    bands = [vd.band for _, vd in got if vd.band is not None]
+    return f'<span class="band">up to ±{max(bands) * 100:.0f}%</span>' if bands else ""
+
+
 def _sweep_row(fam: str, members: list[str], a: str, b: str | None, df: pd.DataFrame,
                joined_rows: dict, noise: dict, reps: int | None) -> tuple[str, bool]:
     """A whole `ef` sweep as one row: the qps range per engine and the range of
@@ -282,7 +291,7 @@ def _sweep_row(fam: str, members: list[str], a: str, b: str | None, df: pd.DataF
             clear = all(vd.kind == VerdictKind.clears for _, vd in got)
             klass = ("up" if lo >= 1 else "down" if hi < 1 else "muted") if clear else "muted"
             cells.append(f'<td class="num {klass}" title="{html.escape("; ".join(tips))}">'
-                         f'{text}</td>')
+                         f'{text}{_sweep_band(got)}</td>')
         elif parity:
             cells.append(f'<td class="num muted" title="{html.escape("; ".join(tips))}">'
                          'parity</td>')
@@ -322,14 +331,12 @@ def _pair_lead(wid: str, x) -> list[str]:
             _num_cell(x)]
 
 
-def _pair_head(a: str, b: str | None, numeric: bool) -> str:
-    """The throughput tables' header; `numeric` is the compact table's
-    right-aligned columns and the ratio's tooltip."""
-    th = '<th class="num"' if numeric else "<th"
-    head = f"<th>workload</th><th></th>{th}>{a}</th>"
+def _pair_head(a: str, b: str | None) -> str:
+    """The throughput tables' header, its figures aligned as their cells are."""
+    head = f'<th>workload</th><th>description</th><th class="num">{a}</th>'
     if b:
-        tip = f' title="{a} throughput divided by {b} throughput"' if numeric else ""
-        head += f"{th}>{b}</th>{th}{tip}>ratio</th>"
+        head += (f'<th class="num">{b}</th><th class="num" '
+                 f'title="{a} throughput divided by {b} throughput">ratio</th>')
     return head + "<th>notes</th>"
 
 
@@ -415,13 +422,13 @@ def compact_throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
         body.append("<tr>" + "".join(cells) + "</tr>")
     if not body:
         return ""
-    head = _pair_head(a, b, numeric=True)
+    head = _pair_head(a, b)
     top = _pair_banners(a, b)
     foot = (f'<p class="note">{RESCORE_FOOTNOTE}</p>' if any_rescore else "")
     # The word alone, with no note in this table to say what it means.
     if any(jr.ratio == "parity" for w, jr in joined_rows.items() if w in order):
         foot += f'<p class="note">{PARITY_FOOTNOTE}</p>'
-    return (f'{top}<div class="tablewrap"><table class="throughput"><thead><tr>{head}</tr>'
+    return (f'{top}<div class="tablewrap"><table class="throughput stack"><thead><tr>{head}</tr>'
             f'</thead><tbody>{"".join(body)}</tbody></table></div>{foot}')
 
 
@@ -438,7 +445,7 @@ def throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
     noise = load_noise(runs)
     a, b, joined_rows = _pair_rows(runs)
     order = list(dict.fromkeys(df["id"]))
-    head = _pair_head(a, b, numeric=False)
+    head = _pair_head(a, b)
     top = _pair_banners(a, b)
 
     body = []
@@ -480,7 +487,7 @@ def throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
         cells.append(f'<td class="notes">{" ".join(notes)}</td>')
         body.append("<tr>" + "".join(cells) + "</tr>")
 
-    return (f'{top}<div class="tablewrap"><table class="throughput"><thead><tr>{head}</tr></thead>'
+    return (f'{top}<div class="tablewrap"><table class="throughput stack"><thead><tr>{head}</tr></thead>'
             f'<tbody>{"".join(body)}</tbody></table></div>')
 
 
@@ -832,7 +839,8 @@ def ingest_table(runs: list[Run], df: pd.DataFrame) -> str:
                   f'{html.escape(runs[0].label)}\'s: above 1, {html.escape(runs[0].label)} '
                   f'finished sooner">{html.escape(runs[1].label)} / '
                   f'{html.escape(runs[0].label)} time</th>' if len(runs) > 1 else "")
-    head = ("<th>workload</th><th></th>" + "".join(f"<th>{r.label}</th>" for r in runs)
+    head = ("<th>workload</th><th>description</th>"
+            + "".join(f'<th class="num">{r.label}</th>' for r in runs)
             + ratio_head)
     # Said under the table, not only in the header's tooltip: a touch screen
     # has no hover.
@@ -851,5 +859,5 @@ def ingest_table(runs: list[Run], df: pd.DataFrame) -> str:
             f"added to both engines, so the difference between them survives it and "
             f"the ratio does not, and it is the faster engine the ratio "
             f"understates.</p>")
-    return (f'<div class="tablewrap"><table><thead><tr>{head}</tr></thead>'
+    return (f'<div class="tablewrap"><table class="stack"><thead><tr>{head}</tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></div>{note}')

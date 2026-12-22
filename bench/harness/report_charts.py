@@ -57,6 +57,10 @@ from report_throughput import chart_row_ids
 #: read `20k` in one chart and `20000` in another.
 SI_TICKS = "~s"
 
+#: Tick labels for a log axis of anything else. Without a format plotly labels
+#: the ticks inside a decade by their digit alone, so 2 and 20 both read "2".
+FULL_TICKS = ",~f"
+
 
 def layout(**over) -> dict:
     """Shared chart layout, with per-chart overrides merged in.
@@ -208,7 +212,7 @@ def chart_ef_sweep(runs: list[Run], df: pd.DataFrame) -> dict | None:
         return None
     fig.update_layout(**layout(xaxis_title=EF_AXIS,
                               yaxis_title="qps (queries per second), log scale"))
-    fig.update_xaxes(type="log")
+    fig.update_xaxes(type="log", tickvals=[32, 64, 128, 256, 512])
     fig.update_yaxes(type="log", tickformat=SI_TICKS)
     return dict(
         section="throughput-more", title="W10: throughput against ef",
@@ -239,7 +243,7 @@ def chart_latency_percentiles(runs: list[Run]) -> dict | None:
     if not any_pts:
         return None
     fig.update_layout(**layout(yaxis_title="milliseconds, log scale"))
-    fig.update_yaxes(type="log")
+    fig.update_yaxes(type="log", tickformat=FULL_TICKS)
     return dict(
         section="latency", title="W4: request latency percentiles under saturation",
         html=fig_html(fig),
@@ -352,7 +356,7 @@ def chart_server_vs_client(runs: list[Run]) -> dict | None:
     if not any_pts:
         return None
     fig.update_layout(**layout(yaxis_title="milliseconds, log scale"))
-    fig.update_yaxes(type="log")
+    fig.update_yaxes(type="log", tickformat=FULL_TICKS)
     return dict(
         section="latency", title="W4: server time against client round trip",
         html=fig_html(fig),
@@ -630,7 +634,7 @@ def _dumbbell(runs: list[Run], values: dict[str, dict[str, float]],
                                                          if log and not force_log else "")))
     ticks = dict(tickformat=SI_TICKS) if si else {}
     if log:
-        fig.update_xaxes(type="log", **ticks)
+        fig.update_xaxes(type="log", tickformat=SI_TICKS if si else FULL_TICKS)
     else:
         # Linear from zero, so a dot's position is its magnitude and the
         # spacing between two dots is the difference between them.
@@ -951,7 +955,8 @@ def chart_load(runs: list[Run], df: pd.DataFrame) -> dict:
                         customdata=sub[mask]["foreign"],
                         hovertemplate="%{y}: %{x}% per core"
                                       "<br>%{customdata}<extra></extra>")
-    fig.update_layout(**layout(barmode="group",
+    ids = {w: w for w in df["id"]}
+    fig.update_layout(**layout(barmode="group", margin=_label_margin(ids),
                               height=110 + 22 * len(df["id"].unique()),
                               xaxis_title="peak system load, percent per core"))
     fig.update_yaxes(autorange="reversed")

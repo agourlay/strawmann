@@ -207,7 +207,7 @@ def latency_table(runs: list[Run], which: str = "client") -> str:
     if not body:
         return ""
 
-    head = "<th>workload</th><th></th>"
+    head = "<th>workload</th><th>description</th>"
     for run in runs:
         head += "".join(f'<th class="num">{run.label} {name}</th>' for name, _ in LAT_COLS)
     return (_open_loop_banners(runs)
