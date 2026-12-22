@@ -806,17 +806,16 @@
 
     {%- if not is_text %}
     <p><b>Part of the measured throughput gap is kernel width, not architecture.</b>
-    Read from a <code>dev</code> checkout: Qdrant's distance path tops out at four
-    256-bit accumulators and has no AVX-512, while these kernels use 512-bit ones on a
-    machine that has them. That is a real difference and it is not the same claim as
+    Read from a <code>dev</code> checkout: Qdrant's fp32 distance kernels top out at four
+    256-bit accumulators, while these use 512-bit ones on a machine that has them. Its
+    integer kernels for quantized codes do have AVX-512. That is a real difference and it is not the same claim as
     "the design is faster".</p>
     {%- endif %}
 
-    <p><b>The engines are not equivalent, by construction.</b> §1 removes sharding,
-    replication, consensus, snapshots, sparse vectors, multivectors and disk-resident
-    operation, permanently. Payload storage and filtering were in that list until
-    2026-09-03 and are now built (M7), so W12 measures a filtered search with a keyword
-    index on both engines. Anything still unbuilt answers <code>UNIMPLEMENTED</code>
+    <p><b>The engines are not equivalent, by construction.</b> §1 leaves out sharding,
+    replication, consensus, crash durability and larger-than-RAM operation, among
+    others: work Qdrant does and strawmANN never pays for. Anything left out that a
+    request asks for answers <code>UNIMPLEMENTED</code>
     naming the construct and reports <code>n/a</code>, never a silent degradation. A
     strawman that was not faster would mean it was badly built; the question is by how
     much, and where the model was wrong.</p>
