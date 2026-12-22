@@ -29,6 +29,156 @@ pub const ParallelStats = struct {
     nodes: usize = 0,
 };
 
+/// What the threads of one build share: a cursor over the positions left to
+/// link, the node locks and the entry word every insertion starts from.
+///
+/// `extendParallel` and `drainLive` differ only in what they do with a claimed
+/// position, which is the `insert` they give `work`.
+const Crew = struct {
+    alloc: std.mem.Allocator,
+    graph: *Graph,
+    scorer: Scorer,
+    opts: BuildOptions,
+    locks: NodeLocks,
+    next: std.atomic.Value(usize),
+    end: usize,
+    /// The pair every insertion starts from, readable in one load
+    /// (`Graph.Entry`). The graph's own two fields are what `hnsw.Index`
+    /// reads; this word is what the *builders* read.
+    entry: std.atomic.Value(u64),
+    contention: std.atomic.Value(u64) = .init(0),
+    /// A worker could not allocate its scratch.
+    err: std.atomic.Value(bool) = .init(false),
+
+    fn init(alloc: std.mem.Allocator, graph: *Graph, scorer: Scorer, opts: BuildOptions, from: usize, end: usize) !Crew {
+        return .{
+            .alloc = alloc,
+            .graph = graph,
+            .scorer = scorer,
+            .opts = opts,
+            .locks = try NodeLocks.init(alloc, end),
+            .next = .init(from),
+            .end = end,
+            .entry = .init((Graph.Entry{
+                .entry_point = graph.entry_point,
+                .max_level = graph.max_level,
+            }).pack()),
+        };
+    }
+
+    fn deinit(self: *Crew) void {
+        self.locks.deinit(self.alloc);
+    }
+
+    /// A builder for one thread, on the shared locks and entry word.
+    fn builderFor(self: *Crew) !Builder {
+        var b = try Builder.init(self.alloc, self.graph, self.scorer);
+        b.locks = &self.locks;
+        b.entry = &self.entry;
+        return b;
+    }
+
+    /// One thread: `insert` on each position claimed, until none is left or
+    /// the build is asked to stop.
+    fn work(self: *Crew, ctx: anytype, comptime insert: fn (@TypeOf(ctx), *Builder, usize) void) void {
+        var b = self.builderFor() catch {
+            self.err.store(true, .release);
+            return;
+        };
+        defer b.deinit(self.alloc);
+        while (!self.opts.cancelled()) {
+            const i = self.next.fetchAdd(1, .monotonic);
+            if (i >= self.end) break;
+            insert(ctx, &b, i);
+        }
+        _ = self.contention.fetchAdd(b.contention, .monotonic);
+    }
+
+    /// Whether every position was linked, once the `spawned` threads are done.
+    fn finish(self: *const Crew, spawned: usize) error{ SpawnFailed, OutOfMemory, Cancelled }!void {
+        if (spawned == 0) return error.SpawnFailed;
+        // A worker that could not allocate leaves its share to the others;
+        // only when none ran is a node left unlinked, and `next` is what says
+        // so.
+        if (self.err.load(.acquire) and self.next.load(.acquire) < self.end) return error.OutOfMemory;
+        if (self.opts.cancelled()) return error.Cancelled;
+    }
+};
+
+/// `extendParallel`'s crew: it skips the seed and the nodes left out, and
+/// promotes the entry point under a lock of its own.
+const Bulk = struct {
+    crew: *Crew,
+    /// The node the graph was seeded with, already placed.
+    seed: u32,
+    entry_lock: *NodeLocks,
+
+    fn run(self: *Bulk) void {
+        self.crew.work(self, insertAt);
+    }
+
+    fn insertAt(self: *Bulk, b: *Builder, i: usize) void {
+        if (self.toLink(i)) |node| self.insert(b, node);
+    }
+
+    /// The node at position `i`, or null when there is nothing to link there.
+    fn toLink(self: *const Bulk, i: usize) ?u32 {
+        const node = self.crew.opts.nodeAt(i);
+        return if (node == self.seed or self.crew.opts.leavesOut(node)) null else node;
+    }
+
+    fn insert(self: *Bulk, b: *Builder, node: u32) void {
+        b.insertOne(node);
+
+        // Entry point promotion, under its own lock. The unlocked
+        // pre-check reads the packed word, so it is a consistent pair
+        // too; the locked re-check is what makes the decision.
+        const g = self.crew.graph;
+        const entry = &self.crew.entry;
+        const level = g.node_levels[node];
+        if (level > Graph.Entry.unpack(entry.load(.acquire)).max_level) {
+            var c: u64 = 0;
+            self.entry_lock.lock(0, &c);
+            if (level > Graph.Entry.unpack(entry.load(.acquire)).max_level) {
+                // Graph fields first, then the word the readers use,
+                // so a reader that observes the new word finds a graph
+                // whose entry already reaches that level.
+                g.max_level = level;
+                g.entry_point = node;
+                entry.store((Graph.Entry{ .entry_point = node, .max_level = level }).pack(), .release);
+            }
+            self.entry_lock.unlock(0);
+        }
+    }
+
+    // Match the shared cursor in `Crew.work`: each lane may own one claimed
+    // node. The scheduler decides which insertion and promotion finish
+    // next, using the same node locks, entry word and per-lane scratch.
+    fn simulate(self: *Bulk, hook: sysinfo.IndexSchedule) !usize {
+        const crew = self.crew;
+        var builders: [2]Builder = undefined;
+        var initialized: usize = 0;
+        defer for (builders[0..initialized]) |*b| b.deinit(crew.alloc);
+        for (&builders) |*b| {
+            b.* = try crew.builderFor();
+            initialized += 1;
+        }
+        var pending: [2]?u32 = @splat(null);
+        while (!crew.opts.cancelled()) {
+            for (&pending) |*slot| {
+                while (slot.* == null and crew.next.load(.monotonic) < crew.end) {
+                    slot.* = self.toLink(crew.next.fetchAdd(1, .monotonic));
+                }
+            }
+            if (pending[0] == null and pending[1] == null) break;
+            const lane = try hook.choose(hook.context, pending);
+            self.insert(&builders[lane], pending[lane].?);
+            pending[lane] = null;
+        }
+        return builders.len;
+    }
+};
+
 /// Parallel bulk build.
 ///
 /// §8.7 option (b): the resulting graph depends on thread count, because
@@ -99,9 +249,6 @@ pub fn extendParallel(
         return .{ .threads = threads, .nodes = count };
     }
 
-    var locks = try NodeLocks.init(alloc, count);
-    defer locks.deinit(alloc);
-
     // The node the bulk build seeds the graph with; the workers skip it.
     var seed: u32 = empty_neighbour;
     // Seed the graph with node 0 serially. Every insertion needs an entry
@@ -134,134 +281,22 @@ pub fn extendParallel(
     }
     graph.count = count; // neighbours() needs the full range addressable
 
-    const Shared = struct {
-        graph: *Graph,
-        opts: BuildOptions,
-        scorer: Scorer,
-        locks: *NodeLocks,
-        seed: u32,
-        next: std.atomic.Value(usize),
-        count: usize,
-        entry_lock: NodeLocks,
-        /// The pair every insertion starts from, readable in one load. The
-        /// graph's own two fields are kept in step under `entry_lock` so the
-        /// finished graph is what `hnsw.Index` expects; this word is what the
-        /// *builders* read.
-        entry: std.atomic.Value(u64),
-        contention: std.atomic.Value(u64),
-        alloc: std.mem.Allocator,
-        err: std.atomic.Value(bool),
-    };
-
-    var shared = Shared{
-        .graph = graph,
-        .opts = opts,
-        .scorer = scorer,
-        .locks = &locks,
-        // A bulk build walks the whole order and skips the seed, which is
-        // already placed; an extension starts at the first node the copied
-        // graph does not have.
-        .seed = seed,
-        .next = .init(from),
-        .count = count,
-        .entry_lock = try NodeLocks.init(alloc, 1),
-        .entry = .init((Graph.Entry{
-            .entry_point = graph.entry_point,
-            .max_level = graph.max_level,
-        }).pack()),
-        .contention = .init(0),
-        .alloc = alloc,
-        .err = .init(false),
-    };
-    defer shared.entry_lock.deinit(alloc);
-
-    const Worker = struct {
-        fn run(sh: *Shared) void {
-            var b = Builder.init(sh.alloc, sh.graph, sh.scorer) catch {
-                sh.err.store(true, .release);
-                return;
-            };
-            defer b.deinit(sh.alloc);
-            b.locks = sh.locks;
-            b.contention = 0;
-            b.entry = &sh.entry;
-
-            while (true) {
-                if (sh.opts.cancelled()) break;
-                const i = sh.next.fetchAdd(1, .monotonic);
-                if (i >= sh.count) break;
-                const node: u32 = sh.opts.nodeAt(i);
-                if (node == sh.seed or sh.opts.leavesOut(node)) continue;
-                insert(sh, &b, node);
-            }
-            _ = sh.contention.fetchAdd(b.contention, .monotonic);
-        }
-
-        fn insert(sh: *Shared, b: *Builder, node: u32) void {
-            b.insertOne(node);
-
-            // Entry point promotion, under its own lock. The unlocked
-            // pre-check reads the packed word, so it is a consistent pair
-            // too; the locked re-check is what makes the decision.
-            const level = sh.graph.node_levels[node];
-            if (level > Graph.Entry.unpack(sh.entry.load(.acquire)).max_level) {
-                var c: u64 = 0;
-                sh.entry_lock.lock(0, &c);
-                if (level > Graph.Entry.unpack(sh.entry.load(.acquire)).max_level) {
-                    // Graph fields first, then the word the readers use,
-                    // so a reader that observes the new word finds a graph
-                    // whose entry already reaches that level.
-                    sh.graph.max_level = level;
-                    sh.graph.entry_point = node;
-                    sh.entry.store((Graph.Entry{ .entry_point = node, .max_level = level }).pack(), .release);
-                }
-                sh.entry_lock.unlock(0);
-            }
-        }
-
-        // Match the shared cursor in run(): each lane may own one claimed
-        // node. The scheduler decides which insertion and promotion finish
-        // next, using the same node locks, entry word and per-lane scratch.
-        fn simulate(sh: *Shared, hook: sysinfo.IndexSchedule) !usize {
-            var builders: [2]Builder = undefined;
-            var initialized: usize = 0;
-            defer for (builders[0..initialized]) |*b| b.deinit(sh.alloc);
-            for (&builders) |*b| {
-                b.* = try Builder.init(sh.alloc, sh.graph, sh.scorer);
-                initialized += 1;
-                b.locks = sh.locks;
-                b.entry = &sh.entry;
-                b.contention = 0;
-            }
-            var pending: [2]?u32 = @splat(null);
-            while (!sh.opts.cancelled()) {
-                for (&pending) |*slot| {
-                    while (slot.* == null and sh.next.load(.monotonic) < sh.count) {
-                        const i = sh.next.fetchAdd(1, .monotonic);
-                        const node: u32 = sh.opts.nodeAt(i);
-                        if (node != sh.seed and !sh.opts.leavesOut(node)) slot.* = node;
-                    }
-                }
-                if (pending[0] == null and pending[1] == null) break;
-                const lane = try hook.choose(hook.context, pending);
-                insert(sh, &builders[lane], pending[lane].?);
-                pending[lane] = null;
-            }
-            return builders.len;
-        }
-    };
+    // A bulk build walks the whole order and skips the seed, which is
+    // already placed; an extension starts at the first node the copied
+    // graph does not have.
+    var crew: Crew = try .init(alloc, graph, scorer, opts, from, count);
+    defer crew.deinit();
+    var entry_lock = try NodeLocks.init(alloc, 1);
+    defer entry_lock.deinit(alloc);
+    var bulk: Bulk = .{ .crew = &crew, .seed = seed, .entry_lock = &entry_lock };
 
     const spawned = if (sysinfo.simulation and threads == 2 and sysinfo.IndexSchedule.current != null)
-        try Worker.simulate(&shared, sysinfo.IndexSchedule.current.?)
+        try bulk.simulate(sysinfo.IndexSchedule.current.?)
     else
-        try parallel.spawnWorkers(alloc, @max(1, threads), Worker.run, .{&shared});
-    if (spawned == 0) return error.SpawnFailed;
-    // As `drainLive`: a worker that could not allocate leaves its share to
-    // the others, and only a node left unlinked makes it an error.
-    if (shared.err.load(.acquire) and shared.next.load(.acquire) < count) return error.OutOfMemory;
-    // Stopped part-way: the graph is not a graph of `count` nodes, and the
+        try parallel.spawnWorkers(alloc, @max(1, threads), Bulk.run, .{&bulk});
+    // Stopped part-way, the graph is not a graph of `count` nodes, and the
     // caller must not publish it.
-    if (opts.cancelled()) return error.Cancelled;
+    try crew.finish(spawned);
 
     // Before anything can search it. `linkBack` evicts back-edges as it prunes
     // and the eviction order follows the threads', so a build can leave nodes
@@ -273,7 +308,7 @@ pub fn extendParallel(
 
     return .{
         .threads = spawned,
-        .contended_acquisitions = shared.contention.load(.acquire),
+        .contended_acquisitions = crew.contention.load(.acquire),
         .nodes = count,
         .repaired = repaired,
     };
@@ -315,63 +350,21 @@ pub fn drainLive(
     threads: usize,
     cancel: ?*const std.atomic.Value(bool),
 ) !void {
-    const opts: BuildOptions = .{ .cancel = cancel };
     std.debug.assert(from == graph.count and from > 0 and from <= to);
     if (from == to) return;
     if (graph.entry_point == empty_neighbour) return error.NoEntryPoint;
     try layoutUpperLevels(graph, from, to, null);
 
-    var locks = try NodeLocks.init(alloc, to);
-    defer locks.deinit(alloc);
-
-    const Shared = struct {
-        graph: *Graph,
-        opts: BuildOptions,
-        scorer: Scorer,
-        locks: *NodeLocks,
-        next: std.atomic.Value(usize),
-        to: usize,
-        entry: std.atomic.Value(u64),
-        alloc: std.mem.Allocator,
-        err: std.atomic.Value(bool),
-    };
-    var shared = Shared{
-        .graph = graph,
-        .opts = opts,
-        .scorer = scorer,
-        .locks = &locks,
-        .next = .init(from),
-        .to = to,
-        .entry = .init((Graph.Entry{
-            .entry_point = graph.entry_point,
-            .max_level = graph.max_level,
-        }).pack()),
-        .alloc = alloc,
-        .err = .init(false),
-    };
-
-    const Worker = struct {
-        fn run(sh: *Shared) void {
-            var b = Builder.init(sh.alloc, sh.graph, sh.scorer) catch {
-                sh.err.store(true, .release);
-                return;
-            };
-            defer b.deinit(sh.alloc);
-            b.locks = sh.locks;
-            b.entry = &sh.entry;
-            while (true) {
-                if (sh.opts.cancelled()) break;
-                const i = sh.next.fetchAdd(1, .monotonic);
-                if (i >= sh.to) break;
-                b.insertOne(@intCast(i));
-            }
+    var crew: Crew = try .init(alloc, graph, scorer, .{ .cancel = cancel }, from, to);
+    defer crew.deinit();
+    const insert = struct {
+        fn run(c: *Crew) void {
+            c.work({}, node);
+        }
+        fn node(_: void, b: *Builder, i: usize) void {
+            b.insertOne(@intCast(i));
         }
     };
-
     const n_threads = @max(1, @min(threads, to - from));
-    if (try parallel.spawnWorkers(alloc, n_threads, Worker.run, .{&shared}) == 0) return error.SpawnFailed;
-    // A worker that could not allocate leaves its share to the others; only
-    // when none ran is a node left unlinked, and `next` is what says so.
-    if (shared.err.load(.acquire) and shared.next.load(.acquire) < to) return error.OutOfMemory;
-    if (opts.cancelled()) return error.Cancelled;
+    try crew.finish(try parallel.spawnWorkers(alloc, n_threads, insert.run, .{&crew}));
 }
