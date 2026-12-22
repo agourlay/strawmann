@@ -924,6 +924,16 @@ def main(argv: list[str]) -> int:
                          f"the whole corpus")
     paths.add_data_argument(ap)
     args = ap.parse_args(argv[1:])
+    collections = [c.strip() for c in args.collections.split(",")]
+    # These two sweeps search as their rows do and read none of these: a sweep
+    # asked for at another setting ran at the rows' and said nothing.
+    quant = args.oversampling is not None or args.rescore is not None
+    if quant and {FILTERED_COLLECTION, TESTS_COLLECTION} & set(collections):
+        ap.error(f"--oversampling/--rescore do not apply to {FILTERED_COLLECTION} or "
+                 f"{TESTS_COLLECTION}: name the others with --collections")
+    if args.limit != DEFAULT_LIMIT and TESTS_COLLECTION in collections:
+        ap.error(f"--limit does not apply to {TESTS_COLLECTION}, whose tests set it: "
+                 f"name the others with --collections")
     paths.use_data_dir(args.data_dir)
 
     for f in paths.dataset(DATASET):
@@ -932,8 +942,7 @@ def main(argv: list[str]) -> int:
             return 1
 
     rc = 0
-    for raw in args.collections.split(","):
-        c = raw.strip()
+    for c in collections:
         if c == TESTS_COLLECTION:
             rc |= sweep_tests(args.engine, args.label, args.queries,
                               [int(x) for x in args.ef.split(",")] if args.ef else None)

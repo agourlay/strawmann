@@ -511,6 +511,17 @@ class PoolSweepTests(unittest.TestCase):
                          [(3.2, (32,)), (6.4, (64,)), (12.8, (128,)), (25.6, (256,)),
                           (51.2, (512,))])
 
+    def test_a_flag_a_named_sweep_ignores_is_refused(self):
+        rc = self.m["recall"]
+        for argv in (["--collections", "bench12", "--rescore", "false"],
+                     ["--collections", "bench2,bench16", "--oversampling", "2"],
+                     ["--collections", "bench16", "--limit", "100"]):
+            with contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit, msg=argv):
+                rc.main(["recall.py", "lbl", *argv])
+            self.assertIn("do", err.getvalue())
+            self.assertIn("not apply to", err.getvalue())
+
     def test_a_failed_sweep_leaves_no_earlier_curve(self):
         """The rows of a re-measured label joined the previous run's curve
         when its own sweep failed, under a message saying they carry none."""
