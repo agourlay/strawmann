@@ -473,7 +473,13 @@ async fn campaign(args: Args) -> Result<()> {
         failures.is_empty(),
         "model mismatches at seeds {failures:?}"
     );
-    directed
+    directed?;
+    let replaced = reference::Reference::get().map_or(0, reference::Reference::replaced);
+    ensure!(
+        replaced == 0,
+        "Qdrant died {replaced} times between histories that passed"
+    );
+    Ok(())
 }
 
 /// The fixed seeds always run. A budget extends the campaign until its

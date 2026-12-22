@@ -8,6 +8,7 @@ use qdrant_client::config::QdrantConfig;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ pub(super) struct Reference {
     commit: Option<String>,
     pub url: String,
     child: Mutex<Option<Child>>,
+    replaced: AtomicUsize,
 }
 
 /// The server's environment: nothing inherited that configures Qdrant (no
@@ -78,6 +80,7 @@ impl Reference {
             commit,
             url: format!("http://127.0.0.1:{grpc}"),
             child: Mutex::new(None),
+            replaced: AtomicUsize::new(0),
         };
         ensure!(REFERENCE.set(reference).is_ok(), "Qdrant started twice");
         let reference = REFERENCE.get().unwrap();
@@ -99,13 +102,17 @@ impl Reference {
             .with_context(|| format!("start {}", self.binary.display()))
     }
 
-    async fn ready(&self) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let client = Qdrant::new(
+    fn client(&self) -> Result<Qdrant> {
+        Ok(Qdrant::new(
             QdrantConfig::from_url(&self.url)
                 .skip_compatibility_check()
                 .timeout(Duration::from_secs(1)),
-        )?;
+        )?)
+    }
+
+    async fn ready(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let client = self.client()?;
         while Instant::now() < deadline {
             if let Some(status) = self
                 .child
@@ -136,6 +143,33 @@ impl Reference {
             *child = Some(self.spawn()?);
         }
         self.ready().await
+    }
+
+    /// Before a trial: replace a server that a previous one crashed, or that
+    /// did not come back from a restart. Its storage goes too, since loading it
+    /// may be what fails. A bug that kills Qdrant can then still be reduced,
+    /// and the seeds after it still run.
+    pub(super) async fn revive(&self) -> Result<()> {
+        if self.client()?.health_check().await.is_ok() {
+            return Ok(());
+        }
+        eprintln!("Qdrant is gone, starting it again on empty storage");
+        self.replace()?;
+        self.ready().await
+    }
+
+    /// How many times the server had to be replaced. A trial that crashes it
+    /// reports a mismatch, so in a campaign without one this must be zero.
+    pub(super) fn replaced(&self) -> usize {
+        self.replaced.load(Ordering::Relaxed)
+    }
+
+    fn replace(&self) -> Result<()> {
+        self.replaced.fetch_add(1, Ordering::Relaxed);
+        self.stop();
+        std::fs::create_dir(&self.dir).with_context(|| format!("create {}", self.dir.display()))?;
+        *self.child.lock().unwrap() = Some(self.spawn()?);
+        Ok(())
     }
 
     pub(super) fn stop(&self) {
@@ -180,6 +214,33 @@ mod tests {
         assert_eq!(env["QDRANT__STORAGE__STORAGE_PATH"], "./storage");
         assert_eq!(env["QDRANT__STORAGE__SNAPSHOTS_PATH"], "./snapshots");
         assert_eq!(env["PATH"], "/usr/bin");
+    }
+
+    #[test]
+    fn a_crashed_server_is_replaced_on_empty_storage() {
+        let dir = std::env::temp_dir().join(format!("model-test-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        // Exits at once, as a server that cannot load its storage does.
+        let reference = Reference {
+            binary: "/bin/true".into(),
+            dir: dir.clone(),
+            env: Vec::new(),
+            commit: None,
+            url: "http://127.0.0.1:1".into(),
+            child: Mutex::new(None),
+            replaced: AtomicUsize::new(0),
+        };
+        let first = reference.spawn().unwrap();
+        let pid = first.id();
+        *reference.child.lock().unwrap() = Some(first);
+        std::fs::write(dir.join("corrupt"), "x").unwrap();
+        reference.replace().unwrap();
+        assert!(!dir.join("corrupt").exists());
+        assert_eq!(reference.replaced(), 1);
+        assert_ne!(reference.child.lock().unwrap().as_ref().unwrap().id(), pid);
+        reference.stop();
+        assert!(!dir.exists());
+        reference.stop();
     }
 
     #[test]

@@ -276,13 +276,18 @@ impl Target<'_> {
         }
     }
 
-    pub(super) fn session(&self, capacity: usize) -> Result<Session> {
+    pub(super) async fn session(&self, capacity: usize) -> Result<Session> {
         let (server, url) = match self {
             Self::Local(path) => {
                 let (proc, url) = start(path, capacity)?;
                 (Some(proc), url)
             }
-            Self::Reference(url) => (None, (*url).to_owned()),
+            Self::Reference(url) => {
+                if let Some(server) = super::reference::Reference::get() {
+                    server.revive().await?;
+                }
+                (None, (*url).to_owned())
+            }
         };
         let client = Qdrant::new(
             QdrantConfig::from_url(&url)
@@ -316,7 +321,7 @@ impl Target<'_> {
     }
 
     pub async fn trial(&self, trace: &Trace) -> Result<Option<Failure>> {
-        let session = self.session(trace.capacity)?;
+        let session = self.session(trace.capacity).await?;
         let client = &session.client;
         let name = format!("model_{:032x}", rand::random::<u128>());
         let collection = Collection {

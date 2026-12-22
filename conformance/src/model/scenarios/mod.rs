@@ -49,13 +49,16 @@ pub(super) async fn run(args: &Args, selected: Case) -> Result<()> {
         }
         for target in targets {
             let label = target.label();
-            let session = target.session(if case == Case::Capacity { 4 } else { 256 })?;
+            let session = target
+                .session(if case == Case::Capacity { 4 } else { 256 })
+                .await?;
             let mut env = Fixture {
                 session: &session,
                 created: Vec::new(),
             };
             let result = env.exercise(case, matches!(target, Target::Local(_))).await;
             let cleanup = env.cleanup().await;
+            let failed = result.is_err();
             if let Err(e) = result {
                 let report = format!("{label} --scenario {name}: {e:#}");
                 eprintln!("{report}");
@@ -70,7 +73,12 @@ pub(super) async fn run(args: &Args, selected: Case) -> Result<()> {
             } else {
                 println!("{label} --scenario {name} passed");
             }
-            cleanup?;
+            // A crashed server fails its cleanup too. The scenario is reported
+            // already, and the next one gets a new server.
+            match cleanup {
+                Err(e) if failed => eprintln!("{label} --scenario {name} cleanup: {e:#}"),
+                other => other?,
+            }
         }
     }
     ensure!(failures.is_empty(), "{}", failures.join("\n"));
