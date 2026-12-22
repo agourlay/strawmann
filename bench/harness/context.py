@@ -144,7 +144,7 @@ class Context:
         #: plus margin: W11-steady ran 19.0 s and W11 51.3 s. Fixed, and so is the
         #: write rate they make at a given corpus size (1,900 and 3,300 points/s at
         #: 1M): the rate is what the row measures. A corpus whose searches run longer
-        #: gets a shorter search (`W11_STEADY_QUERIES`, `W11_QUERIES`), not a longer
+        #: gets a shorter search (`W11_MAX_SEARCH_S`), not a longer
         #: append, and the row is measured over the append alone. Reading the span
         #: back off the previous search, as 0a3de76 did, set the rate from a search
         #: the rate itself had set: 2,000 points/s on 0924, 200 on 0925, and about

@@ -857,10 +857,8 @@ def _sched_delta(before: Snapshot, after: Snapshot,
     # to tell which fraction, so they are withheld rather than printed small.
     # A sampler that ran through the row has already counted the threads that
     # exited during it, so its sums are the row's and the end-of-row
-    # subtraction below would only lose them again. Coverage is then 1.0 by
-    # construction and nothing is suppressed: the reason for suppressing was
-    # that the survivors' sum described an unknown fraction of the row, and
-    # this does not.
+    # subtraction below would only lose them again, and what it banked is not
+    # suppressed.
     # Coverage is computed the same way whether or not a sampler ran, because
     # it describes the *engine* rather than the instrument: what fraction of
     # the row's CPU the threads alive at the end still account for, and so how
@@ -1167,9 +1165,8 @@ def _self_test() -> int:
     assert idle["oncpu_s"] == 0.0009, idle
 
     # And the banked sums reach the row: with a sampler, the thread-summed
-    # fields are the sampler's and coverage is 1.0 by construction, because the
-    # reason for suppressing them -- a survivors-only sum covering an unknown
-    # fraction of the row -- no longer applies.
+    # fields are the sampler's and are not suppressed, whatever the coverage:
+    # a survivors-only sum was the reason to.
     lost_pair = snap_sched(0.0, 13.0, 0.0, 0.07)
     assert lost_pair["sched_coverage"] == 0.0054, lost_pair
     assert lost_pair["runqueue_wait_s"] is None

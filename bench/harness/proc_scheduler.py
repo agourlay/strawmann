@@ -130,7 +130,7 @@ def thread_counters(pid: int) -> dict[str, dict[str, float]]:
     """Per-thread scheduler counters, keyed by tid, at this instant.
 
     The per-tid split `sched_counters` immediately sums away. Kept separate
-    here because a sum taken once at the end cannot see a thread that has
+    because a sum taken once at the end cannot see a thread that has
     already exited, and that is the whole difficulty — see `SchedSampler`.
     """
     out: dict[str, dict[str, float]] = {}
@@ -296,39 +296,11 @@ def sched_counters(pid: int) -> dict[str, float | None] | None:
         return out
     out["threads"] = float(len(tids))
 
-    sums: dict[str, float] = {}
-    seen: set[str] = set()
-    for tid in tids:
-        t = f"/proc/{pid}/task/{tid}"
-        if (s := _read(f"{t}/schedstat")) and (p := parse_schedstat(s)):
-            for k, v in p.items():
-                sums[k] = sums.get(k, 0.0) + v
-                seen.add(k)
-        if st := _read(f"{t}/status"):
-            for line, key in (("voluntary_ctxt_switches:", "ctx_switches_voluntary"),
-                              ("nonvoluntary_ctxt_switches:", "ctx_switches_involuntary")):
-                for row in st.splitlines():
-                    # `nonvoluntary_` ends with the same text as `voluntary_`,
-                    # so the prefix has to be anchored or every nonvoluntary
-                    # count lands in both fields.
-                    if row.startswith(line):
-                        try:
-                            sums[key] = sums.get(key, 0.0) + int(row.split()[1])
-                            seen.add(key)
-                        except (IndexError, ValueError):
-                            pass
-                        break
-        if sc := _read(f"{t}/sched"):
-            for row in sc.splitlines():
-                if row.startswith("se.nr_migrations"):
-                    try:
-                        sums["migrations"] = sums.get("migrations", 0.0) + int(row.split(":")[1])
-                        seen.add("migrations")
-                    except (IndexError, ValueError):
-                        pass
-                    break
     # A counter no thread reported is absent (the kernel lacks CONFIG_SCHEDSTATS
     # or CONFIG_SCHED_DEBUG), which is not the same as measuring zero.
-    for k in seen:
-        out[k] = sums[k]
+    sums: dict[str, float] = {}
+    for got in thread_counters(pid).values():
+        for k, v in got.items():
+            sums[k] = sums.get(k, 0.0) + v
+    out.update(sums)
     return out

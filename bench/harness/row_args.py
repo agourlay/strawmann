@@ -96,9 +96,9 @@ def client_concurrency(w: Workload) -> dict:
     """What the load generator was asked to offer, per row.
 
     The rows do not agree about this and the table prints their throughput in
-    one column: W3 pins `-p 1`, W4 `-p 64 -t 16 -c`, the W10 ladder `-p 8`, and
-    W5, W6, the W6 ladder and both W12 ladders pin nothing and take bfb's
-    default of 2. None of it reached `rows.json`, so a reader comparing two qps
+    one column: W3 pins `-p 1`, the W10 ladder `-p 8` and the saturating rows
+    `-p 64 -t 16 -c`. None of it reached `rows.json`, and W5, W6 and W12 took
+    bfb's default of 2 at the time, so a reader comparing two qps
     cells could not see that one row offered four times the concurrency of the
     other. Findings 52 has the two wrong conclusions that came of it, both drawn
     in one sitting from the published columns.

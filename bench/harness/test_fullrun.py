@@ -1073,6 +1073,14 @@ class SchedCoverageTests(unittest.TestCase):
             self.assertIn("ctx_switches_involuntary", counters, tid)
             break
 
+    def test_the_engine_s_counters_are_its_threads_summed(self):
+        import proc_scheduler
+        threads = {"1": {"oncpu_s": 1.0, "migrations": 2.0}, "2": {"oncpu_s": 0.5}}
+        with mock.patch.object(proc_scheduler, "thread_counters", return_value=threads):
+            got = proc_scheduler.sched_counters(os.getpid())
+        self.assertEqual((got["oncpu_s"], got["migrations"]), (1.5, 2.0))
+        self.assertIsNone(got["runqueue_wait_s"])  # no thread reported it: not zero
+
     def test_a_banked_row_still_suppresses_what_the_sampler_did_not_bank(self):
         procstat = importlib.import_module("procstat")
         before = self._snap(procstat, {"cpu_user_s": 0.0, "cpu_system_s": 0.0, "oncpu_s": 0.0,

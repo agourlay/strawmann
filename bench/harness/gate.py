@@ -61,7 +61,8 @@ def gate(lax: bool) -> Gate:
     """
     settle("the §7.1 gate")
     say("§7.1 host gate")
-    code, out = sh([sys.executable, str(ROOT / "bench/setup.py"), "check"], 120)
+    code, out = sh([sys.executable, str(ROOT / "bench/setup.py"), "check"],
+                   workloads.GATE_TIMEOUT_S)
     print(out.rstrip(), flush=True)
     # The return code, not a string. `"check(s) failed" not in out` passed
     # when setup.py was missing, crashed, or timed out, because a traceback
@@ -227,11 +228,10 @@ def settle(what: str, timeout_s: float = SETTLE_TIMEOUT_S) -> None:
         load1 = workloads.read_load1()
         pct = int(load1 / cores * 100)
         if pct <= SETTLE_TARGET_PCT:
-            # Low average is not quiet: the gate fails on any single foreign
-            # process over 20% of a core, which moves a twelve-core average by
-            # 2.4% — under this threshold, so the fast path returned and the
-            # gate then refused the run on a process settle never looked for
-            # (`NOT quiescent: claude(29%)` at load 0.35). Both conditions, and
+            # Low average is not quiet: the gate fails on foreign CPU summed
+            # over `setup.FOREIGN_BUDGET_CORES`, one core of twelve, which is
+            # under this threshold, so the fast path returned and the gate
+            # then refused a run settle had passed. Both conditions, and
             # the same instrument the gate uses for the one that matters.
             if not (busy := foreign_load()):
                 if announced:
@@ -250,9 +250,9 @@ def settle(what: str, timeout_s: float = SETTLE_TIMEOUT_S) -> None:
             lo, hi = min(recent), max(recent)
             if hi <= 0 or (hi - lo) / hi <= SETTLE_PLATEAU_REL:
                 # A plateau is the machine's floor only if nothing foreign is
-                # holding it up: one process steadily burning a fifth of a core
-                # plateaus the average exactly like an idle desktop, and the
-                # gate samples per process. Settle once released three arms on a
+                # holding it up: one process steadily burning a core plateaus
+                # the average exactly like an idle desktop. Settle once
+                # released three arms on a
                 # "floor" that was an editor at 20%, and the failing verdict
                 # went into six rows' stamps. So the plateau test asks the
                 # gate's own instrument before believing itself.

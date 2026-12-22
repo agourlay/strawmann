@@ -691,6 +691,13 @@ def _mixed_rows() -> list[Workload]:
 MATCHED_OVERSAMPLING = 2
 
 
+def _searches_quantized(w: Workload) -> bool:
+    """Whether an oversampling policy applies to `w`: a flag-path search of a
+    quantized collection."""
+    return (not w.upload_only and "--search" in [str(a) for a in w.args]
+            and collection_of(w) in quantized_collections())
+
+
 def _matched_oversampling(w: Workload) -> Workload:
     """`--quantization-oversampling 2` on a quantized search row that names none.
 
@@ -699,11 +706,7 @@ def _matched_oversampling(w: Workload) -> Workload:
     W7 sends 4 because binary quantization is inert without it, and a policy
     that overwrote a row's own choice would be changing two things at once.
     """
-    if w.upload_only or "--search" not in [str(a) for a in w.args]:
-        return w
-    if collection_of(w) not in quantized_collections():
-        return w
-    if "--quantization-oversampling" in [str(a) for a in w.args]:
+    if not _searches_quantized(w) or "--quantization-oversampling" in [str(a) for a in w.args]:
         return w
     return dataclasses.replace(
         w, args=[*w.args, "--quantization-oversampling", str(MATCHED_OVERSAMPLING)])
@@ -759,9 +762,7 @@ def _pool_oversampling(w: Workload) -> Workload:
     remedy for a `limit`-sized pool, and a pool matched to `ef` is the thing it
     approximated. Upload rows and the fp32 collections are left alone.
     """
-    if w.upload_only or "--search" not in [str(a) for a in w.args]:
-        return w
-    if collection_of(w) not in quantized_collections():
+    if not _searches_quantized(w):
         return w
     args = [str(a) for a in w.args]
     ef, limit = ef_of(w), int(args[args.index("--search-limit") + 1])
