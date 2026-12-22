@@ -70,7 +70,7 @@ pub fn allowedCpus(out: *[max_cpus]usize) []const usize {
 
 test "allowedCpus reads back the mask a thread was pinned to" {
     const Probe = struct {
-        buf: [max_cpus]usize = undefined,
+        buf: [max_cpus]usize = @splat(0),
         got: []const usize = &.{},
         fn run(self: *@This(), cpu: usize) void {
             pinToCpu(cpu);

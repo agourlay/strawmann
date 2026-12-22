@@ -194,7 +194,7 @@ test "the banner's build mode keeps the pre-0.17 names" {
 
 /// Say why the command line cannot be served, on `w`, and fail with the error
 /// `main` turns into exit code 2 without a stack trace.
-fn refuse(w: *Io.Writer, comptime fmt: []const u8, args: anytype) (Io.Writer.Error || error{BadArgument}) {
+fn refuse(w: *Io.Writer, comptime fmt: []const u8, args: anytype) !noreturn {
     try w.print(fmt, args);
     try w.flush();
     return error.BadArgument;
@@ -214,7 +214,7 @@ fn flagValue(flag: Flag, value: ?[]const u8, w: *Io.Writer) ![]const u8 {
 fn parse(comptime T: type, flag: Flag, value: ?[]const u8, w: *Io.Writer) !T {
     const v = try flagValue(flag, value, w);
     return std.fmt.parseInt(T, v, 10) catch {
-        return refuse(w, "error: {s} expects a whole number from 0 to {d}, got '{s}'\n", .{ flag.text(), std.math.maxInt(T), v });
+        try refuse(w, "error: {s} expects a whole number from 0 to {d}, got '{s}'\n", .{ flag.text(), std.math.maxInt(T), v });
     };
 }
 
@@ -232,7 +232,7 @@ fn enumChoices(comptime E: type) []const u8 {
 fn parseEnum(comptime E: type, flag: Flag, value: ?[]const u8, w: *Io.Writer) !E {
     const v = try flagValue(flag, value, w);
     return std.meta.stringToEnum(E, v) orelse {
-        return refuse(w, "error: {s} must be one of {s}, got '{s}'\n", .{ flag.text(), comptime enumChoices(E), v });
+        try refuse(w, "error: {s} must be one of {s}, got '{s}'\n", .{ flag.text(), comptime enumChoices(E), v });
     };
 }
 
@@ -503,7 +503,7 @@ fn parseOptions(args: []const [:0]const u8, out: *Io.Writer, w: *Io.Writer) !?Op
         }.get;
 
         const flag = Flag.parse(a) orelse {
-            return refuse(w, "error: unknown argument '{s}' (--help lists them)\n", .{a});
+            try refuse(w, "error: unknown argument '{s}' (--help lists them)\n", .{a});
         };
 
         switch (flag) {
@@ -528,7 +528,7 @@ fn parseOptions(args: []const [:0]const u8, out: *Io.Writer, w: *Io.Writer) !?Op
             .max_dim => {
                 opts.max_dim = try parse(usize, .max_dim, next(args, &i), w);
                 validateMaxDim(opts.max_dim) catch {
-                    return refuse(w, "error: --max-dim must be between 1 and {d}, got {d}\n", .{ max_dim_limit, opts.max_dim });
+                    try refuse(w, "error: --max-dim must be between 1 and {d}, got {d}\n", .{ max_dim_limit, opts.max_dim });
                 };
             },
             .streams => opts.streams_per_conn = try parse(usize, .streams, next(args, &i), w),
@@ -558,13 +558,13 @@ fn parseOptions(args: []const [:0]const u8, out: *Io.Writer, w: *Io.Writer) !?Op
     };
 
     if (opts.default_placement.isMapped() and opts.data_dir == null) {
-        return refuse(w, "error: --default-placement {s} needs --data-dir <path>\n", .{opts.default_placement.name()});
+        try refuse(w, "error: --default-placement {s} needs --data-dir <path>\n", .{opts.default_placement.name()});
     }
     if (net.server.Address.parseIp4(opts.host, opts.port) == null) {
-        return refuse(w, "error: --host must be a dotted-quad IPv4 address, got '{s}'\n", .{opts.host});
+        try refuse(w, "error: --host must be a dotted-quad IPv4 address, got '{s}'\n", .{opts.host});
     }
     if (opts.cpus != null and !opts.pin) {
-        return refuse(w, "error: --cpus names the CPUs --pin may use; pass --pin with it\n", .{});
+        try refuse(w, "error: --cpus names the CPUs --pin may use; pass --pin with it\n", .{});
     }
 
     return opts;
@@ -782,8 +782,8 @@ pub fn main(init: std.process.Init) !void {
 
     const port = srv.bind() catch |e| {
         // Before any stats or teardown: nothing has been served.
-        err.print("error: cannot listen on {s}:{d}: {s}\n", .{ opts.host, opts.port, listenFailure(e) }) catch {};
-        err.flush() catch {};
+        err.print("error: cannot listen on {s}:{d}: {s}\n", .{ opts.host, opts.port, listenFailure(e) }) catch |we| std.log.debug("write: {t}", .{we});
+        err.flush() catch |we| std.log.debug("flush stderr: {t}", .{we});
         std.process.exit(1);
     };
 
@@ -904,18 +904,18 @@ fn dispatchToWorker(ctx: *anyopaque, worker: usize, req: *const net.server.Reque
 fn cpuPool(opts: Options, allowed: []const usize, out: []usize, w: *Io.Writer) ![]const usize {
     const spec = opts.cpus orelse {
         if (allowed.len < opts.workers) {
-            return refuse(w, "error: --pin gives each worker a CPU, but this process may run on {d} and --workers is {d}\n", .{ allowed.len, opts.workers });
+            try refuse(w, "error: --pin gives each worker a CPU, but this process may run on {d} and --workers is {d}\n", .{ allowed.len, opts.workers });
         }
         return allowed[0..@min(allowed.len, opts.io_threads +| opts.workers)];
     };
     const n = parseCpuList(spec, out) catch {
-        return refuse(w, "error: --cpus must be a list like 4-11 or 0,2,4-6, of at most {d} CPUs, got '{s}'\n", .{ out.len, spec });
+        try refuse(w, "error: --cpus must be a list like 4-11 or 0,2,4-6, of at most {d} CPUs, got '{s}'\n", .{ out.len, spec });
     };
     for (out[0..n]) |cpu| if (cpu >= strawmann.threads.max_cpus) {
-        return refuse(w, "error: --cpus names CPU {d}, past the last one a thread can be pinned to ({d})\n", .{ cpu, strawmann.threads.max_cpus - 1 });
+        try refuse(w, "error: --cpus names CPU {d}, past the last one a thread can be pinned to ({d})\n", .{ cpu, strawmann.threads.max_cpus - 1 });
     };
     if (n < opts.workers) {
-        return refuse(w, "error: --cpus lists {d} cpu(s) but --workers {d} needs one each\n", .{ n, opts.workers });
+        try refuse(w, "error: --cpus lists {d} cpu(s) but --workers {d} needs one each\n", .{ n, opts.workers });
     }
     return out[0..n];
 }
