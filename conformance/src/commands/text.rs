@@ -251,6 +251,7 @@ fn load_text_inputs(
     allowed: Option<&(dyn Fn(usize) -> bool + Sync)>,
 ) -> anyhow::Result<TextInputs> {
     check_bm25_params(t.k1, t.b)?;
+    anyhow::ensure!(limit > 0, "--limit 0 compares nothing");
     let params = t.params();
     let (docs, corpus_checksum) = text::read_corpus(&t.corpus)?;
     let (queries, query_checksum) = text::read_queries(&t.queries)?;
@@ -553,6 +554,42 @@ fn load_bm25_truth(
     Ok(truth)
 }
 
+/// One engine's rankings over a query set against the truth's.
+#[derive(Debug, Default)]
+struct RankingCheck {
+    max_rel: f64,
+    rank_mismatches: usize,
+    non_matching: usize,
+    /// Points returned and compared. With none, every other field is a clean
+    /// zero, so no verdict passes on it.
+    scored: usize,
+}
+
+impl RankingCheck {
+    /// T1: every returned point holds a query term and scores the oracle's.
+    fn values_hold(&self, value_epsilon: f64) -> bool {
+        self.scored > 0 && self.max_rel <= value_epsilon && self.non_matching == 0
+    }
+
+    /// T2: every query's points are the truth's, ties apart.
+    fn ranks_hold(&self) -> bool {
+        self.scored > 0 && self.rank_mismatches == 0
+    }
+
+    fn holds(&self, value_epsilon: f64) -> bool {
+        self.values_hold(value_epsilon) && self.ranks_hold()
+    }
+
+    /// What a verdict's detail adds when there was nothing to judge.
+    fn nothing_note(&self) -> &'static str {
+        if self.scored == 0 {
+            "; no point was returned, so nothing was compared"
+        } else {
+            ""
+        }
+    }
+}
+
 /// T1 and T2 of one engine's rankings over `queries` against `want`.
 fn text_tiers(
     index: &text::Bm25Index,
@@ -562,22 +599,25 @@ fn text_tiers(
     k1: f64,
     b: f64,
     a: &TextDifferRun,
-) -> (f64, usize, usize) {
-    let mut max_rel = 0.0f64;
-    let mut rank_mismatches = 0;
-    let mut non_matching = 0;
+) -> RankingCheck {
+    let mut out = RankingCheck::default();
     for (q, query) in queries.iter().enumerate() {
         let w = &want[q][..want[q].len().min(a.limit)];
         let c = index.check_ranking(query, w, &got[q], k1, b, a.tie_epsilon);
-        max_rel = max_rel.max(c.max_rel_delta);
-        rank_mismatches += usize::from(c.rank_mismatch);
-        non_matching += usize::from(c.non_matching);
+        out.max_rel = out.max_rel.max(c.max_rel_delta);
+        out.rank_mismatches += usize::from(c.rank_mismatch);
+        out.non_matching += usize::from(c.non_matching);
+        out.scored += got[q].ids.len();
     }
-    (max_rel, rank_mismatches, non_matching)
+    out
 }
 
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        a.metamorphic_queries > 0,
+        "--metamorphic-queries 0 would pass the metamorphic tiers on nothing"
+    );
     let TextInputs {
         docs,
         corpus_checksum,
@@ -627,28 +667,32 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         let got = eng
             .query_text(&a.collection, &a.field, &queries, a.limit as u64, k1, b)
             .await?;
-        let (max_rel, rank, nm) =
-            text_tiers(&index, &queries, &truth.hits, &got, a.text.k1, a.text.b, &a);
+        let c = text_tiers(&index, &queries, &truth.hits, &got, a.text.k1, a.text.b, &a);
         let side = text::TierEngine::from(eng.kind().await?);
         if side == text::TierEngine::Strawmann {
-            strawmann_max_rel = max_rel;
+            strawmann_max_rel = c.max_rel;
         }
         tiers.push(TextTier {
             tier: "T1 score value",
             engine: side,
-            outcome: TextOutcome::of(max_rel <= a.value_epsilon && nm == 0),
+            outcome: TextOutcome::of(c.values_hold(a.value_epsilon)),
             detail: format!(
-                "max relative |Δscore| {max_rel:.3e} (ε {:.0e}); {nm} points hold no query term",
-                a.value_epsilon
+                "max relative |Δscore| {:.3e} (ε {:.0e}); {} points hold no query term{}",
+                c.max_rel,
+                a.value_epsilon,
+                c.non_matching,
+                c.nothing_note()
             ),
         });
         tiers.push(TextTier {
             tier: "T2 tie-aware rank",
             engine: side,
-            outcome: TextOutcome::of(rank == 0),
+            outcome: TextOutcome::of(c.ranks_hold()),
             detail: format!(
-                "{rank} of {} queries outside the truth's score sequence",
-                queries.len()
+                "{} of {} queries outside the truth's score sequence{}",
+                c.rank_mismatches,
+                queries.len(),
+                c.nothing_note()
             ),
         });
         results.push(got);
@@ -717,14 +761,17 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
             ),
         ];
         for (name, got, want, kk, bb) in runs {
-            let (max_rel, rank, nm) = text_tiers(&index, &mq, want, &got, kk, bb, &a);
+            let c = text_tiers(&index, &mq, want, &got, kk, bb, &a);
             tiers.push(TextTier {
                 tier: name,
                 engine: side,
-                outcome: TextOutcome::of(max_rel <= a.value_epsilon && rank == 0 && nm == 0),
+                outcome: TextOutcome::of(c.holds(a.value_epsilon)),
                 detail: format!(
-                    "{rank} of {} queries off, max relative |Δscore| {max_rel:.3e}",
-                    mq.len()
+                    "{} of {} queries off, max relative |Δscore| {:.3e}{}",
+                    c.rank_mismatches,
+                    mq.len(),
+                    c.max_rel,
+                    c.nothing_note()
                 ),
             });
         }
@@ -749,9 +796,8 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         let got = eng
             .query_text(&a.collection, &a.field, &mq, a.limit as u64, k1, b)
             .await?;
-        let (max_rel, rank, nm) =
-            text_tiers(&after, &mq, &after_truth, &got, a.text.k1, a.text.b, &a);
-        let pass = max_rel <= a.value_epsilon && rank == 0 && nm == 0;
+        let c = text_tiers(&after, &mq, &after_truth, &got, a.text.k1, a.text.b, &a);
+        let pass = c.holds(a.value_epsilon);
         let side = text::TierEngine::from(eng.kind().await?);
         let reported = side == text::TierEngine::Qdrant;
         tiers.push(TextTier {
@@ -763,10 +809,13 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
                 TextOutcome::of(pass)
             },
             detail: format!(
-                "{} of {} points deleted; {rank} of {} queries off, max relative |Δscore| {max_rel:.3e}{}",
+                "{} of {} points deleted; {} of {} queries off, max relative |Δscore| {:.3e}{}{}",
                 gone.len(),
                 docs.len(),
+                c.rank_mismatches,
                 mq.len(),
+                c.max_rel,
+                c.nothing_note(),
                 match (reported, pass) {
                     (true, true) => "; agreed, reported only: Qdrant's immutable segments keep a deleted point's df until a rebuild",
                     (true, false) => "; reported only: Qdrant's immutable segments keep a deleted point's df until a rebuild",
@@ -957,6 +1006,74 @@ mod tests {
         assert!(check_bm25_params(-0.1, 0.75).is_err());
         assert!(check_bm25_params(f64::NAN, 0.75).is_err());
         assert!(check_bm25_params(1.2, 1.5).is_err());
+    }
+
+    /// `TextDifferRun` as the command line would give it.
+    fn differ_run(extra: &[&str]) -> TextDifferRun {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            run: TextDifferRun,
+        }
+        let argv = ["t", "--corpus", "c", "--queries", "q", "--dataset", "d"];
+        <Cli as clap::Parser>::try_parse_from(argv.iter().chain(extra))
+            .unwrap()
+            .run
+    }
+
+    #[test]
+    fn a_query_set_that_returns_nothing_passes_no_text_tier() {
+        let a = differ_run(&[]);
+        let index = text::Bm25Index::build(a.text.params(), &[vec!["alpha beta".to_string()]]);
+        let run = |queries: &[&str], got: &[relevance::Returned]| {
+            let queries: Vec<String> = queries.iter().map(|q| (*q).to_string()).collect();
+            let want: Vec<_> = queries
+                .iter()
+                .map(|q| index.search(q, 1.2, 0.75, 10, None))
+                .collect();
+            text_tiers(&index, &queries, &want, got, 1.2, 0.75, &a)
+        };
+        let none = relevance::Returned {
+            ids: vec![],
+            scores: vec![],
+        };
+        for c in [run(&[], &[]), run(&["zeta"], &[none])] {
+            assert!(!c.values_hold(1e-5) && !c.ranks_hold() && !c.holds(1e-5));
+            assert!(c.nothing_note().contains("nothing was compared"));
+        }
+        let hit = index.search("alpha", 1.2, 0.75, 10, None);
+        let c = run(
+            &["alpha"],
+            &[relevance::Returned {
+                ids: vec![0],
+                scores: vec![hit[0].1],
+            }],
+        );
+        assert!(c.holds(1e-5) && c.nothing_note().is_empty(), "{c:?}");
+    }
+
+    #[test]
+    fn a_text_differ_over_no_query_or_no_depth_is_refused() {
+        let dir = std::env::temp_dir().join(format!("text-differ-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (corpus, queries) = (dir.join("corpus.jsonl"), dir.join("queries.txt"));
+        std::fs::write(&corpus, "{\"id\":\"a\",\"values\":[\"alpha\"]}\n").unwrap();
+        let mut a = differ_run(&[]);
+        a.text.corpus = corpus;
+        a.text.queries = queries.clone();
+        let load = |limit| {
+            load_text_inputs(&a.text, None, limit, None)
+                .err()
+                .map(|e| e.to_string())
+        };
+        std::fs::write(&queries, "").unwrap();
+        assert!(load(10).unwrap().contains("holds no query"));
+        std::fs::write(&queries, "alpha\n").unwrap();
+        assert!(load(0).unwrap().contains("--limit 0"));
+        assert_eq!(load(10), None);
+        let e = run_text_differ(differ_run(&["--metamorphic-queries", "0"])).unwrap_err();
+        assert!(e.to_string().contains("--metamorphic-queries 0"), "{e}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

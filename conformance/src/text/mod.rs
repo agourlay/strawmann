@@ -328,11 +328,13 @@ pub fn read_corpus(path: &Path) -> anyhow::Result<(Vec<Vec<String>>, u64)> {
 }
 
 /// `queries.txt`, one query per line, every line kept (a blank one is a query
-/// that matches nothing), and its checksum.
+/// that matches nothing), and its checksum. A file with no line is refused:
+/// every check over no query passes.
 pub fn read_queries(path: &Path) -> anyhow::Result<(Vec<String>, u64)> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let text =
         std::str::from_utf8(&bytes).with_context(|| format!("{} is not UTF-8", path.display()))?;
+    anyhow::ensure!(!text.is_empty(), "{} holds no query", path.display());
     Ok((
         text.lines().map(str::to_string).collect(),
         checksum_bytes(&bytes),
