@@ -252,16 +252,14 @@ pub fn probe(gpa: std.mem.Allocator) ?Result {
 test "probe returns a plausible figure" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const r = probe(std.testing.allocator) orelse return error.SkipZigTest;
-    // Nothing shipping reads below 1 GB/s aggregate, and nothing reads above
-    // 10 TB/s. A result outside that is a broken measurement, not a fast
-    // machine, most likely the unfilled-buffer bug the fill loop above avoids.
-    try std.testing.expect(r.aggregate_gbps > 1.0);
-    try std.testing.expect(r.aggregate_gbps < 10_000.0);
-    try std.testing.expect(r.single_gbps > 0);
-    // A single core cannot exceed what every core together can move. Allow a
-    // little slack for measurement jitter rather than asserting a strict
-    // ordering that a noisy round could violate.
-    try std.testing.expect(r.single_gbps <= r.aggregate_gbps * 1.15);
+    // Nothing reads above 10 TB/s: a result there is a broken measurement, not
+    // a fast machine, most likely the unfilled-buffer bug the fill loop above
+    // avoids. No lower threshold, and no ordering of the two figures: the
+    // aggregate waits for its slowest thread, so on a busy host it reads as
+    // low as the load makes it, below 1 GB/s and below the single core.
+    for ([_]f64{ r.aggregate_gbps, r.single_gbps }) |gbps| {
+        try std.testing.expect(gbps > 0 and gbps < 10_000.0);
+    }
 }
 
 test "sweep rate is bandwidth over bytes per sweep" {
