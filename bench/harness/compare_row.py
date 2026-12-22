@@ -44,7 +44,7 @@ from workloads import W11_MIN_OVERLAP, Status, stamp_hash
 RECALL_TOL = 0.01
 
 #: Why the rescore pools differ, said once: the page's note and the
-#: summary table's footnote (`report_throughput.RESCORE_FOOTNOTE`) wrap it.
+#: summary table's footnote (`report_cells.RESCORE_FOOTNOTE`) wrap it.
 RESCORE_REASON = ("strawmANN rescores <code>max(asked, ef)</code> candidates and "
                   "Qdrant rescores <code>limit</code> of them, so at equal nominal "
                   "parameters they are not answering the same question (decisions §5)")

@@ -35,6 +35,13 @@ from pathlib import Path
 
 import compare_licence
 import workloads
+from report_cells import (  # noqa: F401  re-exported
+    CAVEATS,
+    W16_CAVEAT,
+    ratio_cell,
+    ratio_class,
+    short_notes,
+)
 from report_charts import (  # noqa: F401  (re-exported: `report.X` is the tests' entry point)
     chart_build,
     chart_dram_per_query,
@@ -88,6 +95,7 @@ from report_data import (  # noqa: F401
     segments_of,
     text_segment_note,
 )
+from report_ingest import _duration_cell, ingest_table  # noqa: F401  re-exported
 from report_latency import (  # noqa: F401  re-exported
     _us,
     compact_latency_table,
@@ -129,6 +137,7 @@ from report_provenance import (  # noqa: F401  re-exported
     segment_policy_of,
     segments_requested,
 )
+from report_recall import _graph_quality_note, recall_table  # noqa: F401  re-exported
 from report_resources import (  # noqa: F401  re-exported
     UNREPORTED_PLACEMENT,
     placements_of,
@@ -146,18 +155,9 @@ from report_summary import (  # noqa: F401  re-exported
     summary,
 )
 from report_throughput import (  # noqa: F401  re-exported
-    CAVEATS,
-    W16_CAVEAT,
-    _duration_cell,
-    _graph_quality_note,
     _num_cell,
     _sweep_row,
     compact_throughput_table,
-    ingest_table,
-    ratio_cell,
-    ratio_class,
-    recall_table,
-    short_notes,
     throughput_table,
 )
 from report_workloads import (  # noqa: F401  re-exported

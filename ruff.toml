@@ -103,5 +103,6 @@ known-first-party = ["paths", "workloads", "compare", "compare_row",
                      "report_noise", "report_counters", "report_latency",
                      "report_page", "report_provenance", "report_resources",
                      "report_summary", "report_throughput", "report_workloads",
+                     "report_cells", "report_ingest", "report_recall",
                      "engines", "identity",
                      "workload_types"]

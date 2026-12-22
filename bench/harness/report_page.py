@@ -62,6 +62,7 @@ from report_data import (
     segment_note,
     segments_of,
 )
+from report_ingest import ingest_table
 from report_latency import compact_latency_table, latency_table
 from report_noise import load_noise, noise_provenance, reps_of
 from report_provenance import (
@@ -76,15 +77,10 @@ from report_provenance import (
     segment_policies_of,
     segments_requested,
 )
+from report_recall import recall_table, relevance_table
 from report_resources import placements_of, storage_table
 from report_summary import grouped_losses, kpis, licence_of, summary
-from report_throughput import (
-    compact_throughput_table,
-    ingest_table,
-    recall_table,
-    relevance_table,
-    throughput_table,
-)
+from report_throughput import compact_throughput_table, throughput_table
 from report_workloads import collection_table, workload_sections
 
 # --------------------------------------------------------------------------

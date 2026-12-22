@@ -22,10 +22,11 @@ from report_data import (
     ratio_value,
     text_segment_note,
 )
+from report_ingest import INGEST_SUM, _ingest_totals
 from report_latency import _us, open_loop_is_instrument_limited, open_loop_mismatch
 from report_noise import VerdictKind, load_noise, ratio_verdict
 from report_resources import has_writers, placement_refusal, written_before_writers
-from report_throughput import INGEST_SUM, SWEEP_ID, _ingest_totals
+from report_throughput import SWEEP_ID
 from row_lookup import describe
 from workloads import Direction
 

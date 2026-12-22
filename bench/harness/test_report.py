@@ -399,7 +399,7 @@ class ReportHostTests(ReportCase):
         rows = [_row(f"W16-ef{ef}", 500, ef=ef) for ef in (64, 128, 256)]
         with tempfile.TemporaryDirectory() as tmp:
             report, runs, df = self._pair(Path(tmp), rows, rows)
-            rt = importlib.import_module("report_throughput")
+            rt = importlib.import_module("report_cells")
             for html in (report.throughput_table(runs, df), report.workload_sections(runs, df)):
                 self.assertEqual(html.count(rt.W16_CAVEAT), 1)
                 self.assertIn("caveat as W16-ef64", html)
@@ -763,7 +763,7 @@ class ReportHostTests(ReportCase):
             notes.note(notes.NoteKind.recall_unequal, a=0.95, b=0.90,
                        rescore=notes.RESCORE_DIFFER),
             notes.note(notes.NoteKind.unaccounted, "b", client_us=1000.0, server_us=100.0)])
-        out, rescore = importlib.import_module("report_throughput").short_notes(jr)
+        out, rescore = importlib.import_module("report_cells").short_notes(jr)
         self.assertTrue(rescore)
         self.assertEqual(out, [
             '<span class="caveat">recall differs: 0.9500 vs 0.9000<sup>1</sup></span>',
@@ -999,7 +999,7 @@ class ReportHostTests(ReportCase):
 
     def test_an_unjudged_ratio_draws_no_arrow(self):
         """With no floor for the row a 1.00x was green and pointed up."""
-        rt = importlib.import_module("report_throughput")
+        rt = importlib.import_module("report_cells")
         self.assertEqual(rt.ratio_class("W3", 1.0, {}, None)[0], "plain")
         self.assertEqual(rt.ratio_class("W3", 1.8, {}, None)[0], "plain")
         self.assertEqual(rt.ratio_class("W3", 1.8, {"W3": 0.001}, 3)[0], "up")
@@ -1008,7 +1008,7 @@ class ReportHostTests(ReportCase):
     def test_w5_does_not_promise_an_exact_16x_between_qps_and_rps(self):
         """The page printed 14.1x and 15.5x under "differ by 16x": qps is the
         wall rate and rps bfb's windowed median."""
-        rt = importlib.import_module("report_throughput")
+        rt = importlib.import_module("report_cells")
         self.assertNotIn("differ by 16x", rt.CAVEATS["W5"])
         self.assertIn("not exactly", rt.CAVEATS["W5"])
         tpl = (Path(rt.__file__).parent / "templates" / "report.html.j2").read_text()

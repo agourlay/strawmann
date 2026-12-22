@@ -15,11 +15,11 @@ import compare_ratio
 import compare_row
 import procstat
 import workloads
+from report_cells import band_label, caveat_span, note_span, ratio_class
 from report_counters import _faults_cell
 from report_data import Run, pair_rows, ratio_value, row_bracket_s
 from report_noise import load_noise, reps_of
 from report_resources import placements_of
-from report_throughput import band_label, caveat_span, note_span, ratio_class
 from row_lookup import describe
 
 # --------------------------------------------------------------------------

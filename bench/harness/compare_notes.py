@@ -2,7 +2,7 @@
 """The notes a joined row carries: what kind each is, and its wording.
 
 `compare_row.Row` used to append sentences, and every reader of them
-(`report_throughput.short_notes`, the workload sections, the rescore lede)
+(`report_cells.short_notes`, the workload sections, the rescore lede)
 parsed the sentences back by substring and regex to learn what they said. A
 note is now a kind and the values it states; the sentence is rendered here
 and nowhere else, and readers ask the kind.
