@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::{
+    divergence::Ledger,
     failure::{Failure, Phase},
     rpc::Collection,
     state::{Client, Delivery, Dispatch, Op, State},
@@ -171,7 +172,7 @@ impl Target<'_> {
         }
     }
 
-    pub async fn trial(&self, trace: &Trace) -> Result<Option<Failure>> {
+    pub async fn trial(&self, trace: &Trace, ledger: &Ledger) -> Result<Option<Failure>> {
         let session = self.session(trace.capacity).await?;
         let client = &session.client;
         let name = format!("model_{:032x}", rand::random::<u128>());
@@ -221,11 +222,8 @@ impl Target<'_> {
             if let Err(e) = result {
                 let found = Failure::new(self.label(), at, op, &e);
                 // A known Qdrant divergence that clears once the optimizers
-                // are done does not end the history. Campaigns only; replays
-                // load no ledger.
-                if let Some(ledger) = super::campaign::LEDGER.get()
-                    && let Some(entry) = ledger.known(&found)
-                {
+                // are done does not end the history.
+                if let Some(entry) = ledger.known(&found) {
                     let lasting = ledger
                         .lasting(async || {
                             let read = async {
@@ -240,7 +238,7 @@ impl Target<'_> {
                         failure = lasting;
                         break;
                     }
-                    super::campaign::KNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ledger.excuse();
                     println!(
                         "seed {} step {}: known Qdrant divergence ({}): {}",
                         trace.seed,

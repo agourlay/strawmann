@@ -17,6 +17,7 @@
 use super::failure::Failure;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -49,9 +50,19 @@ impl Entry {
 pub struct Ledger {
     corpus: BTreeMap<String, Entry>,
     classes: Vec<Entry>,
+    excused: Cell<usize>,
 }
 
 impl Ledger {
+    /// Counts one failure that was known and cleared, for the summary.
+    pub fn excuse(&self) {
+        self.excused.set(self.excused.get() + 1);
+    }
+
+    pub fn excused(&self) -> usize {
+        self.excused.get()
+    }
+
     pub fn load(file: &Path, corpus: &BTreeSet<String>) -> Result<Self> {
         let text = fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
         Self::parse(&text, corpus).with_context(|| format!("ledger {}", file.display()))

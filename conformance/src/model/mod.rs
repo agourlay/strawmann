@@ -121,7 +121,7 @@ pub async fn run(mut args: Args) -> Result<()> {
                     reference::Reference::start(binary, args.qdrant_commit.clone()).await?;
                 args.qdrant = Some(started.url.clone());
             }
-            campaign::campaign(args).await
+            campaign::run(args).await
         } => result,
         _ = interrupt.recv() => anyhow::bail!("interrupted"),
         _ = terminate.recv() => anyhow::bail!("terminated"),
