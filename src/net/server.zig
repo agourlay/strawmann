@@ -413,6 +413,7 @@ pub const Server = struct {
     /// thread that dies silently after `start` has already returned success.
     pub fn bind(self: *Server) !u16 {
         var port = self.config.addr.port;
+        if (port != 0) try sockets_mod.requireFreePort(self.config.addr);
         for (self.io) |*t| {
             t.listen_fd = try listenReusePort(Address.init(self.config.addr.ip, port));
             if (self.config.sndbuf) |n| try sys.setsockoptInt(t.listen_fd, linux.SOL.SOCKET, linux.SO.SNDBUF, n);
@@ -1325,6 +1326,24 @@ test "SO_REUSEPORT lets two sockets bind the same port" {
     const b = try listenReusePort(Address.init(Address.loopback, port));
     defer sys.close(b);
     try testing.expectEqual(port, try boundPort(b));
+}
+
+test "a second server on a taken port is refused, not given a share of its connections" {
+    const s = try startTestServer(emptyOkDispatch);
+    defer {
+        s.srv.stop();
+        s.srv.deinit();
+    }
+    var dummy: u8 = 0;
+    const second = try Server.init(testing.allocator, .{
+        .addr = Address.init(Address.loopback, s.port),
+        .streams_per_conn = 1,
+        .connections_per_io = 1,
+        .request_buffer = 4096,
+        .response_buffer = 4096,
+    }, emptyOkDispatch, @ptrCast(&dummy));
+    defer second.deinit();
+    try testing.expectError(error.AddressInUse, second.bind());
 }
 
 test "Address parses dotted-quad and rejects everything else" {

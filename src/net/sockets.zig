@@ -21,8 +21,17 @@ pub const sys = struct {
         return @intCast(try check(linux.socket(domain, sock_type, protocol)));
     }
 
-    pub fn bind(fd: linux.fd_t, addr: *const linux.sockaddr, len: linux.socklen_t) SysError!void {
-        _ = try check(linux.bind(fd, addr, len));
+    /// The refusals an operator can act on, told apart from the rest.
+    pub const BindError = SysError || error{ AddressInUse, AddressUnavailable, AccessDenied };
+
+    pub fn bind(fd: linux.fd_t, addr: *const linux.sockaddr, len: linux.socklen_t) BindError!void {
+        return switch (linux.errno(linux.bind(fd, addr, len))) {
+            .SUCCESS => {},
+            .ADDRINUSE => error.AddressInUse,
+            .ADDRNOTAVAIL => error.AddressUnavailable,
+            .ACCES => error.AccessDenied,
+            else => error.SyscallFailed,
+        };
     }
 
     pub fn listen(fd: linux.fd_t, backlog: u32) SysError!void {
@@ -170,6 +179,20 @@ pub fn listenReusePort(addr: Address) !linux.fd_t {
     try sys.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
     try sys.listen(fd, 512);
     return fd;
+}
+
+/// Fail when something already listens on `addr`.
+///
+/// `listenReusePort` cannot tell: a second server of the same user also sets
+/// SO_REUSEPORT, so its bind succeeds and the kernel gives it a share of the
+/// first one's connections. A socket without the option is refused, and
+/// SO_REUSEADDR keeps a stopped server's TIME_WAIT connections from counting.
+pub fn requireFreePort(addr: Address) !void {
+    const fd = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, linux.IPPROTO.TCP);
+    defer sys.close(fd);
+    try sys.setsockoptInt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, 1);
+    const sa = addr.sockaddrIn();
+    try sys.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
 }
 
 /// The port a listening socket actually bound, for tests and for logging when
