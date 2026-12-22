@@ -3,7 +3,7 @@
 //! `payload.zig`, which re-exports these names).
 
 const std = @import("std");
-const futex_lock = @import("../lock.zig");
+const RwLock = @import("../lock.zig").RwLock;
 const text = @import("../text/text.zig");
 const field_index_mod = @import("field_index.zig");
 const filter_mod = @import("filter.zig");
@@ -44,76 +44,6 @@ pub const chunk_size: usize = 1 << 24;
 /// Never moved, so a reader's slice stays valid; bounded so the pointer table
 /// is a fixed array the reader indexes without a lock.
 pub const max_chunks = 4096;
-
-/// Readers-writer lock over the postings. `std.Io.RwLock` needs an `Io`
-/// instance this server does not carry, so this is the project's futex mutex
-/// plus a reader count: a reader takes the mutex for one increment, a writer
-/// holds it and waits for the count to drain. A reader can be long (a text
-/// search, a walk over every payload block), so the writer sleeps on the
-/// count's futex rather than spinning, with `waiting` set in it so the last
-/// reader out knows to wake it; without a writer no reader pays a syscall.
-pub const RwLock = struct {
-    mutex: futex_lock.Mutex = .{},
-    /// The readers inside, and `waiting` while a writer sleeps on them.
-    readers: std.atomic.Value(u32) = .init(0),
-
-    const waiting: u32 = 1 << 31;
-
-    pub fn lockShared(self: *RwLock) void {
-        self.mutex.lock();
-        _ = self.readers.fetchAdd(1, .acquire);
-        self.mutex.unlock();
-    }
-
-    pub fn unlockShared(self: *RwLock) void {
-        if (self.readers.fetchSub(1, .release) == waiting | 1) futex_lock.futexWake(&self.readers, 1);
-    }
-
-    pub fn lock(self: *RwLock) void {
-        self.mutex.lock();
-        // No reader can come in while the mutex is held, so the count only
-        // falls, and once it is zero nothing else writes it.
-        var n = self.readers.load(.acquire);
-        while (n & ~waiting != 0) {
-            if (n & waiting == 0) {
-                n = self.readers.cmpxchgWeak(n, n | waiting, .acquire, .acquire) orelse n | waiting;
-                continue;
-            }
-            futex_lock.futexWait(&self.readers, n);
-            n = self.readers.load(.acquire);
-        }
-        if (n != 0) self.readers.store(0, .monotonic);
-    }
-
-    pub fn unlock(self: *RwLock) void {
-        self.mutex.unlock();
-    }
-};
-
-test "a writer sleeps until the last reader leaves, and wakes when it does" {
-    var l: RwLock = .{};
-    l.lockShared();
-    l.lockShared();
-    var acquired: std.atomic.Value(bool) = .init(false);
-    const Writer = struct {
-        fn run(lk: *RwLock, done: *std.atomic.Value(bool)) void {
-            lk.lock();
-            done.store(true, .release);
-            lk.unlock();
-        }
-    };
-    const t = try std.Thread.spawn(.{}, Writer.run, .{ &l, &acquired });
-    // The writer announces that it sleeps on the count.
-    while (l.readers.load(.acquire) & RwLock.waiting == 0) std.Thread.yield() catch {};
-    l.unlockShared();
-    try std.testing.expect(!acquired.load(.acquire));
-    l.unlockShared();
-    t.join();
-    try std.testing.expect(acquired.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 0), l.readers.load(.acquire));
-    l.lockShared();
-    l.unlockShared();
-}
 
 pub const Selection = struct {
     /// Points the filter admits, verified against their blobs.

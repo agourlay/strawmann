@@ -96,7 +96,6 @@ pub const IntegerMode = value_mod.IntegerMode;
 pub const ScalarKind = field_index_mod.ScalarKind;
 pub const FloatEntry = field_index_mod.FloatEntry;
 pub const max_blob = value_mod.max_blob;
-pub const RwLock = store_mod.RwLock;
 pub const Store = store_mod.Store;
 pub const BitsCtx = store_mod.BitsCtx;
 pub const testBit = store_mod.testBit;

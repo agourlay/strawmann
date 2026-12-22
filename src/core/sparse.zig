@@ -21,7 +21,7 @@
 
 const std = @import("std");
 const heap = @import("../heap.zig");
-const payload = @import("payload.zig");
+const RwLock = @import("../lock.zig").RwLock;
 
 pub const Modifier = enum(u8) { none = 0, idf = 1 };
 
@@ -69,7 +69,7 @@ pub const Space = struct {
     /// Postings an overwrite or a clear left behind, never decreasing. While
     /// it is zero every posting is current and a search skips `gens`.
     stale: usize = 0,
-    lock: payload.RwLock = .{},
+    lock: RwLock = .{},
 
     pub fn init(alloc: std.mem.Allocator, name: []const u8, modifier: Modifier, capacity: usize) !Space {
         const owned = try alloc.dupe(u8, name);
