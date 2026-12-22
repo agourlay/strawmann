@@ -540,7 +540,9 @@ pub struct TruthCheck {
 /// Check each record's shipped ids against our filtered fp64 top-k.
 ///
 /// `base_pre` is the corpus after `oracle::preprocess`; `payloads[i]` is row
-/// `i`'s payload. The depth is each record's own `closest_ids` length.
+/// `i`'s payload. The depth is the file's, its longest `closest_ids`: a record
+/// shorter than that is right only when its condition matches no more points,
+/// and read at its own length a truncated list was graded exact.
 pub fn check_truth(
     metric: Metric,
     base_pre: &[f32],
@@ -550,12 +552,13 @@ pub fn check_truth(
     records: &[TestRecord],
     eps: &Epsilon,
 ) -> TruthCheck {
+    let k = records.iter().map(|r| r.closest_ids.len()).max();
+    let k = k.unwrap_or(0);
     let per: Vec<QueryCheck> = records
         .par_iter()
         .enumerate()
         .map_init(Vec::new, |scratch: &mut Vec<Neighbour>, (qi, r)| {
             let q = oracle::preprocess(metric, &r.query);
-            let k = r.closest_ids.len();
             let ours = match &r.conditions {
                 None => oracle::top_k_into(metric, base_pre, n_base, dim, &q, k, scratch),
                 Some(c) => {
@@ -944,6 +947,41 @@ mod tests {
         // Unconditioned and short is still a malformed record.
         let e = truth_from_tests(&[rec(vec![1, 2], None)], 10, Metric::Cosine, 12, 0).unwrap_err();
         assert!(e.contains("ships 2"), "{e}");
+    }
+
+    #[test]
+    fn a_shipped_list_cut_short_of_what_its_condition_matches_is_a_mismatch() {
+        let c = |v: i64| {
+            parse(json!({"and": [{"s": {"match": {"value": v}}}]}))
+                .unwrap()
+                .unwrap()
+        };
+        let base = [1.0f32, 0.0, 0.9, 0.1, 0.8, 0.2, 0.7, 0.3];
+        // Three rows hold s = 1, one holds s = 2.
+        let payloads = [
+            json!({"s":1}),
+            json!({"s":1}),
+            json!({"s":1}),
+            json!({"s":2}),
+        ];
+        let rec = |ids: &[u32], v| TestRecord {
+            line: 1,
+            query: vec![1.0, 0.0],
+            conditions: Some(c(v)),
+            closest_ids: ids.to_vec(),
+            closest_scores: ids
+                .iter()
+                .map(|&i| f64::from(base[i as usize * 2]))
+                .collect(),
+        };
+        let check = |recs: &[TestRecord]| {
+            let t = check_truth(Metric::Dot, &base, 4, 2, &payloads, recs, &eps());
+            (t.exact, t.mismatched)
+        };
+        // A condition matching one point ships one id.
+        assert_eq!(check(&[rec(&[0, 1], 1), rec(&[3], 2)]), (2, 0));
+        // One matching three ships one, or none.
+        assert_eq!(check(&[rec(&[0, 1], 1), rec(&[0], 1), rec(&[], 1)]), (1, 2));
     }
 
     #[test]
