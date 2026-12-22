@@ -521,20 +521,26 @@ class StrawmannNative:
         with self.log.open("w") as fh:
             self.proc = p = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT,
                                              cwd=ROOT)
-        for _ in range(60):
-            time.sleep(0.5)
-            if p.poll() is not None:
-                print(f"strawmann exited immediately; see {self.log}", file=sys.stderr)
-                print(self.log.read_text()[-2000:], file=sys.stderr)
-                return None
-            if strawmann_listening(self.log.read_text(errors="replace")):
-                break
-        else:
-            # Alive and silent for 30 s used to fall through as started, and the
-            # first row's transport error was the only sign.
-            print(f"WARNING: strawmann (pid {p.pid}) has not said it is listening "
-                  f"after 30 s; carrying on, see {self.log}", file=sys.stderr)
-        time.sleep(1)
+        try:
+            for _ in range(60):
+                time.sleep(0.5)
+                if p.poll() is not None:
+                    print(f"strawmann exited immediately; see {self.log}", file=sys.stderr)
+                    print(self.log.read_text()[-2000:], file=sys.stderr)
+                    return None
+                if strawmann_listening(self.log.read_text(errors="replace")):
+                    break
+            else:
+                # Alive and silent for 30 s used to fall through as started, and the
+                # first row's transport error was the only sign.
+                print(f"WARNING: strawmann (pid {p.pid}) has not said it is listening "
+                      f"after 30 s; carrying on, see {self.log}", file=sys.stderr)
+            time.sleep(1)
+        except BaseException:
+            # `running_engine` owns only a start that returned: an interrupt
+            # in here would leave the engine holding its port and its cores.
+            self.stop()
+            raise
         print(f"  strawmann pid {p.pid}, port {self.port}", flush=True)
         return f"pid {p.pid}"
 

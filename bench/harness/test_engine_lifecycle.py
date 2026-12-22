@@ -218,6 +218,25 @@ class StrawmannReadinessTests(unittest.TestCase):
         self.assertFalse(engines.strawmann_listening(usage))
         self.assertFalse(engines.strawmann_listening(""))
 
+    def test_an_interrupted_start_stops_the_engine(self):
+        """`running_engine` owns a start that returned, so ^C in the readiness
+        wait left strawmANN on its port and its cores."""
+        import engines
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = engines.StrawmannNative(["/x/strawmann"], 6334, Path(tmp) / "server.log",
+                                             wipe=False)
+            proc = mock.Mock(pid=1, **{"poll.return_value": None})
+            ended = []
+            with mock.patch.object(engines, "stop_scope", lambda _u: True), \
+                    mock.patch.object(engines, "refuse_busy_ports", lambda *_a: False), \
+                    mock.patch.object(engines, "maybe_scope", lambda argv, _u: argv), \
+                    mock.patch.object(engines.subprocess, "Popen", lambda *a, **k: proc), \
+                    mock.patch.object(engines, "_terminate", lambda p, _s: ended.append(p)), \
+                    mock.patch.object(engines.time, "sleep", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt), engines.running_engine(engine):
+                self.fail("never started")
+        self.assertEqual(ended, [proc])
+
 
 class QdrantBinaryLogFdTests(FullrunCase):
     """The native Qdrant's start opened the server log and never closed it."""
