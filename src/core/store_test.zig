@@ -682,7 +682,7 @@ test "a text match ORed with another condition keeps both on a text index, and n
             try testing.expectEqual(indexed, f.must[0].match.text.indexed);
             for (case[1], 0..) |want, off| try testing.expectEqual(want, store.matches(@intCast(off), &f));
             var bits: [1]u64 = undefined;
-            try testing.expect(store.select(&f, &bits, 4) == null);
+            try testing.expect(select(&store, &f, &bits, 4) == null);
         }
     }
 }
