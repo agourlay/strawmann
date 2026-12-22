@@ -137,14 +137,14 @@ fn exactAnswersWithGather(on: bool, ids: *[6][5]u64, scores: *[6][5]f32) !void {
     for (stored) |*x| x.* = rnd.floatNorm(f32);
     try uploadRandom(&c, "xg", 8, stored, &req_buf, &out);
 
-    const before = api.search.exact_queries_gathered.load(.monotonic);
+    const before = api.dense_search.exact_queries_gathered.load(.monotonic);
     for (0..6) |qi| {
         const q = stored[qi * 37 * 8 ..][0..8];
         const resp = try c.call("/qdrant.Points/QueryBatch", try buildQuery(&req_buf, "xg", q, .{ .limit = 5, .exact = true }), &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
         try testing.expectEqual(@as(usize, 5), try readFirstBatch(resp.body, &ids[qi], &scores[qi]));
     }
-    try testing.expectEqual(before + @as(u64, if (on) 6 else 0), api.search.exact_queries_gathered.load(.monotonic));
+    try testing.expectEqual(before + @as(u64, if (on) 6 else 0), api.dense_search.exact_queries_gathered.load(.monotonic));
 }
 
 test "e2e: below full_scan_threshold, an approximate query does not start a build either" {

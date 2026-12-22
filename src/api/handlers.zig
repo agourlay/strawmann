@@ -7,7 +7,7 @@
 //!
 //! This file is the dispatch. The RPCs live by family: `collections.zig`,
 //! `points.zig` (writes and field indexes), `scroll.zig`, `search.zig` (one
-//! query, Query, QueryGroups) and `batch.zig` (QueryBatch).
+//! query, Query), `query_groups.zig` and `batch.zig` (QueryBatch).
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -19,6 +19,7 @@ const points = @import("points.zig");
 const read = @import("read.zig");
 const scroll = @import("scroll.zig");
 const search = @import("search.zig");
+const query_groups = @import("query_groups.zig");
 const batch = @import("batch.zig");
 const reply_mod = @import("reply.zig");
 const engine = @import("engine.zig");
@@ -71,7 +72,7 @@ pub fn handle(ctx_ptr: *anyopaque, req: *const server.Request, out: *server.Resp
         .points_update_vectors => points.upsert(ctx, req, body, out, .vectors),
         .points_query_batch => batch.queryBatch(ctx, req, body, out),
         .points_query => search.querySingle(ctx, req, body, out),
-        .points_query_groups => search.queryGroups(ctx, req, body, out),
+        .points_query_groups => query_groups.queryGroups(ctx, req, body, out),
         .points_get => read.handle(.get, ctx, req, body, out),
         .points_count => read.handle(.count, ctx, req, body, out),
         .points_facet => read.handle(.facet, ctx, req, body, out),

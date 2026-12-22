@@ -722,7 +722,7 @@ test "e2e: prefetch stages fused by RRF and DBSF, as Qdrant scores them" {
             for (stages) |st| {
                 var norm: [10]@import("../index/index.zig").Candidate = undefined;
                 for (st[0], st[1], 0..) |id, sc, j| norm[j] = .{ .id = @intCast(id), .score = sc };
-                api.search.dbsfNormalise(norm[0..st[0].len]);
+                api.fusion.dbsfNormalise(norm[0..st[0].len]);
                 for (norm[0..st[0].len]) |x| want[x.id] += x.score;
             }
         } else {

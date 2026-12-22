@@ -150,7 +150,9 @@ Newest entries at the bottom of each section.
   `collection_config.zig` (what a create carries, the quantization config
   included) and `decode_error.zig`. `api/handlers.zig` is the dispatch alone;
   the handlers live by service in `collections.zig`, `points.zig`,
-  `scroll.zig`, `search.zig` and `batch.zig`, with `engine.zig` (the engine
+  `scroll.zig`, `search.zig` and `batch.zig` (since 2026-12-22 also
+  `query_groups.zig`, `query_response.zig` and one file per kind of query
+  that `search.zig` dispatches to), with `engine.zig` (the engine
   and its builds), `plan.zig` (the filtered planner), `order.zig`
   (`order_by`), `predicate.zig`, `reply.zig` and `workspace.zig` beside them,
   and `api.zig` the one facade. Each split file is one concern a reader can
@@ -2904,7 +2906,7 @@ The fourth of the ten features put in scope on 2026-12-11.
   better. The fused list is cut by `score_threshold` and `limit`.
 - **What strawmANN does.** The same: each stage runs as an ordinary query
   (`search.searchOne`), its ranking is kept with the reported scores, and
-  `fusedSearchOne` applies the formulas in f32 and sums per point. The query's
+  `fusion.fuse` applies the formulas in f32 and sums per point. The query's
   filter is applied to every stage, as Qdrant merges it into them.
 - **Not replicated.** Nested prefetch, `lookup_from`, a prefetch rescored by
   a vector or text query, a filter on both a stage and its query, a stage's
@@ -3133,8 +3135,8 @@ The tenth of the ten features put in scope on 2026-12-11.
   intermediate fail the whole query. No prefetch is "cannot apply Formula
   without prefetches".
 - **What strawmANN did.** Refused both by name.
-- **What strawmANN does.** Both, in `core/formula.zig` and `mmrSearchOne`
-  and `formulaSearchOne` in `api/search.zig`. The formula is decoded once
+- **What strawmANN does.** Both, in `core/formula.zig`,
+  `api/formula_search.zig` and `api/mmr.zig`. The formula is decoded once
   per query into a fixed array of nodes; its payload variables are read
   through the filter's JSON paths, its conditions are filter conditions.
   MMR's relevance is each candidate's nearest score, exact on a float

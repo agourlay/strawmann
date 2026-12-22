@@ -13,6 +13,8 @@ pub const points = @import("points.zig");
 pub const scroll = @import("scroll.zig");
 pub const order = @import("order.zig");
 pub const search = @import("search.zig");
+pub const fusion = @import("fusion.zig");
+pub const dense_search = @import("dense_search.zig");
 pub const batch = @import("batch.zig");
 pub const predicate = @import("predicate.zig");
 

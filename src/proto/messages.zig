@@ -905,7 +905,7 @@ pub const ScoredPoint = struct {
     order_value: ?value_mod.OrderValue = null,
 
     pub fn encode(self: ScoredPoint, w: *Writer) Writer.Error!void {
-        // `maxEncodedSize` is a *promise* the batch sizer in `api/search.zig`
+        // `maxEncodedSize` is a *promise* the batch sizer in `api/query_response.zig`
         // spends: `queryBatchFits` multiplies it by the point count to decide
         // whether a response can be encoded at all, and answers before a byte
         // is written. If this function ever writes more than the promise, that

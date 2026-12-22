@@ -788,7 +788,7 @@ test "e2e: §6.7 quantization is configured on the collection and used for searc
     // "Configured on the collection": the request's scalar config reached
     // the collection, and Green means the codes were actually built, so the
     // search below is the two-stage path (`coll.quant != null and !exact`
-    // in `search.searchOne`) and not the fp32 one.
+    // in `dense_search.resolve`) and not the fp32 one.
     {
         // Sent in the vector's params, so read back there, as Qdrant does.
         const info = try getInfo(&c, "q", &req_buf, &out);

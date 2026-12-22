@@ -148,7 +148,7 @@ pub const Collection = struct {
     /// separates from querying. The reads that do take it are `scrollOrder`,
     /// to build the id order once per mutation epoch without racing a publish,
     /// and the API's reads of stored named, sparse and multi vectors, whose
-    /// rows are replaced in place (`api/output.zig`, `search.zig`, `examples.zig`).
+    /// rows are replaced in place (`api/output.zig`, `mmr.zig`, `examples.zig`).
     write_lock: lock.Mutex = .{},
 
     /// The mode requested at collection creation, applied after the bulk
