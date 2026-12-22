@@ -239,7 +239,10 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         defer coll.write_lock.unlock();
         var it = coll.deleted.bits.iterator(.{});
         while (it.next()) |off| {
-            if (off >= extend_from and off < n) left_out.set(off);
+            // An extension copies the rows of the points an earlier vacuum left
+            // out: still left out here, or the repair pass takes them for
+            // orphans and evicts the entry point's links to reach them.
+            if (off < n and (off >= extend_from or coll.unlinked.isSet(off))) left_out.set(off);
         }
         // A whole build links every live point, so it also forgets one an
         // earlier vacuum left out and an upsert revived in place.

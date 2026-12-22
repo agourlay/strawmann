@@ -435,6 +435,17 @@ test "an extension after a vacuum does not count the tombstones the vacuum left 
     try buildIndex(&c, .parallel, 2);
     try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
     try testing.expect(!vacuumDue(&c));
+
+    // Unlinked in the graph too: the repair pass once gave each an in-edge,
+    // and the entry point's own list ended up holding nothing else.
+    const g = publishedGraph(&c).?;
+    try testing.expectEqual(@as(usize, 2 * n), g.count);
+    for (0..g.count) |i| {
+        for (g.level0Slice(@intCast(i))) |nb| {
+            if (nb == hnsw.empty_neighbour) break;
+            try testing.expect(!c.deleted.isSet(nb));
+        }
+    }
 }
 
 test "a build asked to stop publishes nothing, on either path" {
