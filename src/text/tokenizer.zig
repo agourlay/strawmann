@@ -2,12 +2,10 @@
 //! whitespace tokens share case conversion, stopword removal and stemming.
 //!
 //! "Alphanumeric" and "lowercase" are Rust's (`char::is_alphanumeric`,
-//! `str::to_lowercase`, final sigma included), from `unicode_tables.zig`,
-//! generated from the standard library of the rustc that builds the Qdrant
-//! under comparison.
+//! `str::to_lowercase`, final sigma included), from `chars.zig`.
 
 const std = @import("std");
-const tables = @import("unicode_tables.zig");
+const chars = @import("chars.zig");
 const stopwords_english = @import("stopwords_english.zig");
 const snowball = @import("snowball.zig");
 const stem_english = @import("stem_english.zig");
@@ -57,107 +55,6 @@ const stopword_set = std.StaticStringMap(void).initComptime(blk: {
     }
     break :blk kvs;
 });
-
-fn inRanges(ranges: []const [2]u21, cp: u21) bool {
-    var lo: usize = 0;
-    var hi: usize = ranges.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (cp < ranges[mid][0]) {
-            hi = mid;
-        } else if (cp > ranges[mid][1]) {
-            lo = mid + 1;
-        } else {
-            return true;
-        }
-    }
-    return false;
-}
-
-/// `char::is_alphanumeric`.
-pub fn isAlphanumeric(cp: u21) bool {
-    if (cp < 0x80) return std.ascii.isAlphanumeric(@intCast(cp));
-    return inRanges(&tables.alphanumeric, cp);
-}
-
-fn lowerOf(cp: u21) ?tables.Lower {
-    var lo: usize = 0;
-    var hi: usize = tables.lowercase.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const e = tables.lowercase[mid];
-        if (cp < e.cp) {
-            hi = mid;
-        } else if (cp > e.cp) {
-            lo = mid + 1;
-        } else {
-            return e;
-        }
-    }
-    return null;
-}
-
-/// The code point that ends at byte `end` of `s`, and where it starts.
-fn decodeBefore(s: []const u8, end: usize) struct { cp: u21, start: usize } {
-    var start = end - 1;
-    while (start > 0 and (s[start] & 0xC0) == 0x80) start -= 1;
-    return .{ .cp = std.unicode.utf8Decode(s[start..end]) catch 0xFFFD, .start = start };
-}
-
-/// Rust's `case_ignorable_then_cased`: skip what final sigma skips, then is
-/// the next character cased? `backward` walks from `at` to the start of `s`.
-fn ignorableThenCased(s: []const u8, at: usize, backward: bool) bool {
-    var i = at;
-    while (true) {
-        // SAFETY: both branches below assign it before it is read.
-        var cp: u21 = undefined;
-        if (backward) {
-            if (i == 0) return false;
-            const d = decodeBefore(s, i);
-            cp = d.cp;
-            i = d.start;
-        } else {
-            if (i >= s.len) return false;
-            const n = std.unicode.utf8ByteSequenceLength(s[i]) catch return false;
-            cp = std.unicode.utf8Decode(s[i..][0..n]) catch return false;
-            i += n;
-        }
-        if (inRanges(&tables.sigma_skip, cp)) continue;
-        return inRanges(&tables.sigma_cased, cp);
-    }
-}
-
-/// `str::to_lowercase` of `s` (valid UTF-8), appended to `out`.
-pub fn appendLowercase(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    var i: usize = 0;
-    while (i < s.len) {
-        const b = s[i];
-        if (b < 0x80) {
-            try out.append(gpa, std.ascii.toLower(b));
-            i += 1;
-            continue;
-        }
-        const n = try std.unicode.utf8ByteSequenceLength(b);
-        const cp = try std.unicode.utf8Decode(s[i..][0..n]);
-        if (cp == 0x3A3) {
-            // `map_uppercase_sigma`: final when a cased character precedes it
-            // and none follows, across what final sigma skips.
-            const final = ignorableThenCased(s, i, true) and !ignorableThenCased(s, i + n, false);
-            try appendCodePoint(gpa, out, if (final) 0x3C2 else 0x3C3);
-        } else if (lowerOf(cp)) |e| {
-            for (e.to[0..e.len]) |t| try appendCodePoint(gpa, out, t);
-        } else {
-            try out.appendSlice(gpa, s[i..][0..n]);
-        }
-        i += n;
-    }
-}
-
-fn appendCodePoint(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cp: u21) !void {
-    var buf: [4]u8 = undefined;
-    const n = try std.unicode.utf8Encode(cp, &buf);
-    try out.appendSlice(gpa, buf[0..n]);
-}
 
 /// What the text is, which `prefix` and `code` split differently: a document,
 /// a filter's query, a ranking query or a phrase (`TokenizerTextKind`).
@@ -245,8 +142,8 @@ pub const TokenIterator = struct {
         if (i + n > s.len) return error.Utf8InvalidStartByte;
         const cp = try std.unicode.utf8Decode(s[i..][0..n]);
         return .{ n, switch (run) {
-            .word, .identifier => isAlphanumeric(cp),
-            .field => !inRanges(&tables.white_space, cp),
+            .word, .identifier => chars.isAlphanumeric(cp),
+            .field => !chars.inRanges(&@import("unicode_tables.zig").white_space, cp),
         } };
     }
 
@@ -285,7 +182,7 @@ pub const TokenIterator = struct {
         const start = at.*;
         while (at.* < word.len and word[at.*] != '_') {
             if (at.* > start and startsSubword(word, at.*)) break;
-            at.* += charLen(word, at.*);
+            at.* += chars.charLen(word, at.*);
         }
         return word[start..at.*];
     }
@@ -303,7 +200,7 @@ pub const TokenIterator = struct {
             }
             const start = at.*;
             var split = false;
-            while (at.* < word.len and word[at.*] != '_') : (at.* += charLen(word, at.*)) {
+            while (at.* < word.len and word[at.*] != '_') : (at.* += chars.charLen(word, at.*)) {
                 if (at.* > start and startsSubword(word, at.*)) split = true;
             }
             self.identifier_parts += 1;
@@ -341,7 +238,7 @@ pub const TokenIterator = struct {
             if (b >= 0x80) break;
         } else return false;
         self.scratch.clearRetainingCapacity();
-        try appendLowercase(self.gpa, &self.scratch, word);
+        try chars.appendLowercase(self.gpa, &self.scratch, word);
         return std.mem.eql(u8, self.scratch.items, token);
     }
 
@@ -360,10 +257,10 @@ pub const TokenIterator = struct {
         // a stopword, and it asks for its longest indexed prefix alone.
         const partial = self.opts.kind == .prefix and (self.mode == .query or self.mode == .ranking);
         while (try self.nextPiece()) |piece| {
-            var token = firstChars(piece, max_token_chars);
+            var token = chars.firstChars(piece, max_token_chars);
             if (self.opts.lowercase) {
                 self.lowered.clearRetainingCapacity();
-                try appendLowercase(self.gpa, &self.lowered, token);
+                try chars.appendLowercase(self.gpa, &self.lowered, token);
                 token = self.lowered.items;
             }
             if (!partial and try self.stopped(token)) continue;
@@ -378,7 +275,7 @@ pub const TokenIterator = struct {
                 if (len > self.opts.max_len and self.opts.kind != .prefix) continue;
             }
             if (self.opts.kind != .prefix) return token;
-            if (partial) return firstChars(token, self.opts.max_len);
+            if (partial) return chars.firstChars(token, self.opts.max_len);
             self.prefix = token;
             self.prefix_len = 0;
             self.prefix_end = 0;
@@ -388,40 +285,15 @@ pub const TokenIterator = struct {
     }
 };
 
-/// The first `n` characters of `s`, valid UTF-8.
-fn firstChars(s: []const u8, n: usize) []const u8 {
-    if (s.len <= n) return s; // a character is a byte at least
-    var end: usize = 0;
-    var count: usize = 0;
-    while (end < s.len and count < n) : (count += 1) end += charLen(s, end);
-    return s[0..end];
-}
-
-/// The bytes of the character at `i` of valid UTF-8.
-fn charLen(s: []const u8, i: usize) usize {
-    return std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-}
-
 /// A number literal, which `code` keeps whole but for its `_`.
 fn isNumber(word: []const u8) bool {
     return word.len > 0 and std.ascii.isDigit(word[0]);
 }
 
-/// `CharClass` of tokenizers/code.rs, `_` aside: caseless letters are lower.
-const CharClass = enum { upper, lower, digit };
-
-fn classOf(cp: u21) CharClass {
-    if (cp < 0x80) {
-        const b: u8 = @intCast(cp);
-        return if (std.ascii.isUpper(b)) .upper else if (std.ascii.isDigit(b)) .digit else .lower;
-    }
-    return if (inRanges(&tables.uppercase, cp)) .upper else if (inRanges(&tables.numeric, cp)) .digit else .lower;
-}
-
 /// Whether `word` has a lowercase (or caseless) letter at `i`.
 fn lowerAt(word: []const u8, i: usize) bool {
     if (i >= word.len or word[i] == '_') return false;
-    return classOf(std.unicode.utf8Decode(word[i..][0..charLen(word, i)]) catch return false) == .lower;
+    return chars.classOf(std.unicode.utf8Decode(word[i..][0..chars.charLen(word, i)]) catch return false) == .lower;
 }
 
 /// Whether a subword starts at `i`, a character after another that is not
@@ -429,9 +301,9 @@ fn lowerAt(word: []const u8, i: usize) bool {
 /// or the last of several before a lowercase one (`HTTPServer`), unless that
 /// is a plural `s` (`getURLs`).
 fn startsSubword(word: []const u8, i: usize) bool {
-    const n = charLen(word, i);
-    if (classOf(std.unicode.utf8Decode(word[i..][0..n]) catch return false) != .upper) return false;
-    if (classOf(decodeBefore(word, i).cp) != .upper) return true;
+    const n = chars.charLen(word, i);
+    if (chars.classOf(std.unicode.utf8Decode(word[i..][0..n]) catch return false) != .upper) return false;
+    if (chars.classOf(chars.decodeBefore(word, i).cp) != .upper) return true;
     const after = i + n;
     return lowerAt(word, after) and !(word[after] == 's' and !lowerAt(word, after + 1));
 }
@@ -464,7 +336,7 @@ test "the ASCII fast path agrees with the tables on every ASCII character" {
         const s = [_]u8{@intCast(c)};
         const n, const alnum = try TokenIterator.charAt(.word, &s, 0);
         try testing.expectEqual(@as(usize, 1), n);
-        try testing.expectEqual(isAlphanumeric(@intCast(c)), alnum);
+        try testing.expectEqual(chars.isAlphanumeric(@intCast(c)), alnum);
     }
 }
 
