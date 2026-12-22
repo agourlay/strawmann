@@ -100,7 +100,10 @@ pub fn Batch(comptime Collection: type, comptime Error: type) type {
             const preprocessing = if (vector == .absent) norm.Preprocessed.not_applicable else norm.preprocessInPlace(c.config.datatype, c.config.metric, vec);
             var i: usize = dim;
             while (i < flat.len) : (i += dim) _ = norm.preprocessInPlace(c.config.datatype, c.config.metric, flat[i .. i + dim]);
-            if (c.multi != null) @import("multivector.zig").convert(c.config.datatype, flat);
+            // An overwrite's codes are encoded from this input (`noteOverwrite`)
+            // and a build's from the stored row, so both see what is stored.
+            const stored = if (c.multi != null) flat else if (mutation == .overwrite) vec else flat[0..0];
+            @import("multivector.zig").convert(c.config.datatype, stored);
             const slot: ?u64 = if (c.multi) |*m| (if (vector == .absent) 0 else m.prepare(flat) catch |e| return multiError(e)) else null;
             // New rows are outside the published count. Only an overwrite
             // needs to retain its input across reuse of the decoder scratch.

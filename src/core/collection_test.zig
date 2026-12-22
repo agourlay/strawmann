@@ -892,6 +892,36 @@ test "an overwrite re-encodes the quantized row in place" {
     }
 }
 
+test "an overwrite's codes are the ones a build encodes from the stored row" {
+    // uint8 and float16 storage round the vector. The overwrite used to be
+    // encoded from the client's values, so its codes changed at the rebuild.
+    for ([_]dist.Datatype{ .uint8, .float16 }) |dt| {
+        const dim = 16;
+        var c = try makeCollectionDt(dim, .dot, dt, 256);
+        defer c.deinit();
+        var prng = std.Random.DefaultPrng.init(0xc0de5);
+        const rnd = prng.random();
+        for (0..200) |i| {
+            var v: [dim]f32 = undefined;
+            for (&v) |*x| x.* = rnd.float(f32) * 6;
+            _ = try c.upsert(.{ .num = i }, &v);
+        }
+        c.quant_mode = .scalar;
+        try buildIndex(&c, .serial, 1);
+        const store = &c.quant.load(.acquire).?.store;
+        for (0..200) |i| {
+            var v: [dim]f32 = undefined;
+            for (&v) |*x| x.* = rnd.float(f32) * 6;
+            _ = try c.upsert(.{ .num = i }, &v);
+        }
+        const got = try testing.allocator.dupe(u8, store.scalar.codes);
+        defer testing.allocator.free(got);
+        var row: [dim]f32 = undefined;
+        for (0..200) |i| store.encodeRow(@intCast(i), c.space.readInto(@intCast(i), &row));
+        try testing.expectEqualSlices(u8, store.scalar.codes, got);
+    }
+}
+
 test "the quantized store is published as one pointer and retired, never freed, under a reader" {
     var c = try makeCollection(8, .dot, 512);
     defer c.deinit();
