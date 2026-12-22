@@ -26,6 +26,7 @@ const hnsw = @import("../index/hnsw.zig");
 const state = @import("collection_state.zig");
 const index_build = @import("index_build.zig");
 const exact_scan = @import("exact_scan.zig");
+const gather = @import("exact_gather.zig");
 const vector_space = @import("vector_space.zig");
 pub const strideFor = vector_space.strideFor;
 
@@ -47,14 +48,14 @@ pub const probeScratchStride = exact_scan.probeScratchStride;
 pub const bruteForceRangeMulti = exact_scan.bruteForceRangeMulti;
 pub const searchSelected = exact_scan.searchSelected;
 pub const bruteForce = exact_scan.bruteForce;
-pub const exact_scan_cap = exact_scan.exact_scan_cap;
-pub const exactScanCapped = exact_scan.exactScanCapped;
-const acquireScanSlot = exact_scan.acquireScanSlot;
-const releaseScanSlot = exact_scan.releaseScanSlot;
-pub const ExactGather = exact_scan.ExactGather;
-/// The process-wide gather (`exact_scan.exact_gather`), a `var` an alias
+pub const exact_scan_cap = gather.exact_scan_cap;
+pub const exactScanCapped = gather.exactScanCapped;
+const acquireScanSlot = gather.acquireScanSlot;
+const releaseScanSlot = gather.releaseScanSlot;
+pub const ExactGather = gather.ExactGather;
+/// The process-wide gather (`exact_gather.exact_gather`), a `var` an alias
 /// cannot copy.
-pub const exact_gather = &exact_scan.exact_gather;
+pub const exact_gather = &gather.exact_gather;
 
 pub const VectorSpace = state.VectorSpace;
 pub const max_converted_dim = state.max_converted_dim;

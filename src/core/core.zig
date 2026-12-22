@@ -38,6 +38,7 @@ test {
     _ = @import("vector_space.zig");
     _ = @import("index_build.zig");
     _ = @import("exact_scan.zig");
+    _ = @import("exact_gather.zig");
     _ = quantized_search;
     _ = persist;
     _ = @import("persist_test.zig");
