@@ -25,7 +25,24 @@ pub const ISA_UNSET: &str = "unknown";
 /// of the ISA matrix that cannot say which ISA it was built for is the one
 /// number where the omission matters most.
 pub fn identity_known(strawmann_commit: &str, qdrant_version: &str, isa_build: &str) -> bool {
-    strawmann_commit != COMMIT_UNSET && qdrant_version != QDRANT_UNSET && isa_build != ISA_UNSET
+    unset_builds(strawmann_commit, qdrant_version, isa_build).is_empty()
+}
+
+/// The environment variables a row's identity is missing, by name: what the
+/// reader has to set.
+pub fn unset_builds(
+    strawmann_commit: &str,
+    qdrant_version: &str,
+    isa_build: &str,
+) -> Vec<&'static str> {
+    [
+        (strawmann_commit == COMMIT_UNSET, "STRAWMANN_COMMIT"),
+        (qdrant_version == QDRANT_UNSET, "QDRANT_VERSION"),
+        (isa_build == ISA_UNSET, "STRAWMANN_ISA_BUILD"),
+    ]
+    .into_iter()
+    .filter_map(|(unset, name)| unset.then_some(name))
+    .collect()
 }
 
 /// The builds into a row hash, as the vector and the text row both bind them.
@@ -57,5 +74,26 @@ impl BuildIdentity {
             strawmann_commit: env("STRAWMANN_COMMIT", COMMIT_UNSET),
             isa_build: env("STRAWMANN_ISA_BUILD", ISA_UNSET),
         }
+    }
+
+    /// What both differs say on stderr when a build is unnamed. The same rule
+    /// as the licence bits, so the warning and the bits cannot disagree.
+    pub fn warning(&self) -> Option<String> {
+        let unset = unset_builds(
+            &self.strawmann_commit,
+            &self.qdrant_version,
+            &self.isa_build,
+        );
+        (!unset.is_empty()).then(|| {
+            format!(
+                "WARNING: this row identifies its builds as strawmann={} qdrant={} isa={}. \
+                 §8 binds a perf row to 'the same build'; set {} (fullrun.py does). \
+                 The hash is still printed, but the row licenses no claim.",
+                self.strawmann_commit,
+                self.qdrant_version,
+                self.isa_build,
+                unset.join(", ")
+            )
+        })
     }
 }

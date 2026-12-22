@@ -44,7 +44,9 @@ pub use t2::*;
 pub use t3::*;
 pub use t4::*;
 
-use crate::build::{hash_builds, identity_known};
+#[cfg(test)]
+use crate::build::identity_known;
+use crate::build::{hash_builds, unset_builds};
 use crate::engine::WireShape;
 use crate::oracle::{GroundTruth, Metric, Rescorer};
 use crate::relevance::{self, Geometric};

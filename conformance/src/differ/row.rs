@@ -31,47 +31,100 @@ pub struct ConformanceRow {
     pub limit: usize,
 }
 
+/// The tiers in the order each needs the ones before it (`Tier`'s own order).
+const LADDER: [Tier; 6] = [
+    Tier::T0Wire,
+    Tier::T1ExactValue,
+    Tier::Metamorphic,
+    Tier::T2RankTies,
+    Tier::T3AnnStatistical,
+    Tier::T4QuantFidelity,
+];
+
+/// Why a row does not license a claim: the first thing missing, in the order
+/// the claim needs them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The variables that would have named the builds.
+    BuildUnknown(Vec<&'static str>),
+    TierFailed(Tier),
+    TierNotRun(Tier),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::BuildUnknown(unset) => write!(
+                f,
+                "the build under test is not identified ({} unset)",
+                unset.join(", ")
+            ),
+            Refusal::TierFailed(Tier::T3AnnStatistical) => write!(
+                f,
+                "{} did not pass, so the engines are not shown to be at equal recall \
+                 and the faster one may simply be searching less",
+                Tier::T3AnnStatistical.as_str()
+            ),
+            Refusal::TierFailed(t) => write!(f, "{} did not pass", t.as_str()),
+            Refusal::TierNotRun(t) => write!(f, "{} was not run", t.as_str()),
+        }
+    }
+}
+
 impl ConformanceRow {
+    /// Whether this row's one result for `tier` passed; `None` when the tier
+    /// was not run. Two results for one tier are no pass.
+    fn tier_passed(&self, tier: Tier) -> Option<bool> {
+        let mut evidence = self.tiers.iter().filter(|t| !t.advisory && t.tier == tier);
+        let first = evidence.next()?;
+        Some(first.passed && evidence.next().is_none())
+    }
+
+    /// What keeps the row from a claim that needs every tier through `needed`.
+    fn refusal(&self, needed: Tier) -> Option<Refusal> {
+        // §8 binds a perf row to "the same build, on the same data": a row that
+        // cannot say which build it judged licenses nothing, whatever its tiers
+        // say. The hash is still computed and printed: it is an identity, not
+        // a verdict. A `-dirty` commit is a known build with uncommitted
+        // changes, and the suffix is in the string the hash binds.
+        let unset = unset_builds(
+            &self.strawmann_commit,
+            &self.qdrant_version,
+            &self.isa_build,
+        );
+        if !unset.is_empty() {
+            return Some(Refusal::BuildUnknown(unset));
+        }
+        LADDER
+            .into_iter()
+            .filter(|&t| t <= needed)
+            .find_map(|t| match self.tier_passed(t) {
+                Some(true) => None,
+                Some(false) => Some(Refusal::TierFailed(t)),
+                None => Some(Refusal::TierNotRun(t)),
+            })
+    }
+
+    /// Why `licenses_performance_claim` is false, `None` when it is true.
+    pub fn performance_refusal(&self) -> Option<Refusal> {
+        self.refusal(Tier::T1ExactValue)
+    }
+
+    /// Why `licenses_comparative_claim` is false, `None` when it is true.
+    pub fn comparative_refusal(&self) -> Option<Refusal> {
+        self.refusal(Tier::T3AnnStatistical)
+    }
+
     /// The highest tier reached with everything below it green.
     ///
     /// §8.9's report has a "conformance tier reached" column; a tier that
     /// passed while a lower one failed does not count, because the lower tier
     /// is what licensed it.
     pub fn tier_reached(&self) -> Option<Tier> {
-        let mut reached = None;
-        for tier in [
-            Tier::T0Wire,
-            Tier::T1ExactValue,
-            Tier::Metamorphic,
-            Tier::T2RankTies,
-            Tier::T3AnnStatistical,
-            Tier::T4QuantFidelity,
-        ] {
-            let mut evidence = self.tiers.iter().filter(|t| !t.advisory && t.tier == tier);
-            if !evidence.next().is_some_and(|t| t.passed) || evidence.next().is_some() {
-                break;
-            }
-            reached = Some(tier);
-        }
-        reached
-    }
-
-    /// Does the row name the builds it was taken on?
-    ///
-    /// `main` fills these with `COMMIT_UNSET`, `QDRANT_UNSET` and `ISA_UNSET`
-    /// when the environment did not say. §8 binds a perf row
-    /// to "the same build, on the same data": a row that cannot say which
-    /// build it judged licenses nothing, whatever its tiers say. The hash is
-    /// still computed and printed — it is an identity, not a verdict — but
-    /// the licence bits are false. A `-dirty` commit is a known build with
-    /// uncommitted changes; it stays a warning, and the suffix is in the
-    /// commit string the hash binds.
-    pub fn build_identity_known(&self) -> bool {
-        identity_known(
-            &self.strawmann_commit,
-            &self.qdrant_version,
-            &self.isa_build,
-        )
+        LADDER
+            .into_iter()
+            .take_while(|&t| self.tier_passed(t) == Some(true))
+            .last()
     }
 
     /// §8: no performance number publishes without this being true.
@@ -81,8 +134,7 @@ impl ConformanceRow {
     /// that our arithmetic matches Qdrant's, which is what makes our cycles
     /// comparable to theirs *per unit of work*.
     pub fn licenses_performance_claim(&self) -> bool {
-        self.build_identity_known()
-            && matches!(self.tier_reached(), Some(t) if t >= Tier::T1ExactValue)
+        self.performance_refusal().is_none()
     }
 
     /// A **comparative** throughput or latency claim needs more, and T1 is not
@@ -101,8 +153,7 @@ impl ConformanceRow {
     /// be at unequal recall", which is precisely the wrong number waiting to be
     /// published.
     pub fn licenses_comparative_claim(&self) -> bool {
-        self.build_identity_known()
-            && matches!(self.tier_reached(), Some(t) if t >= Tier::T3AnnStatistical)
+        self.comparative_refusal().is_none()
     }
 
     /// The hash a perf row must carry to be accepted.

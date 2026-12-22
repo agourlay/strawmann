@@ -3,7 +3,7 @@
 //! fixtures strawmANN's tokenizer and stemmer are checked against.
 
 use crate::common::{write_file, write_json};
-use crate::report::{connect_both, text_row_json, text_tier_line};
+use crate::report::{connect_both, text_row_json, text_tier_line, text_verdict_lines};
 use crate::{engine, relevance, text};
 use std::path::{Path, PathBuf};
 use text::text_licenses;
@@ -894,37 +894,31 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
     for s in &semantic {
         println!("semantic: {s}");
     }
-    println!(
-        "§7.4: {} a strawmann-vs-Qdrant comparison of the text query",
-        if licenses {
-            "LICENSES"
-        } else {
-            "does NOT license"
-        }
-    );
+    // The build identity, as the vector differ reads it (`fullrun.py` sets all
+    // three).
+    let build = crate::build::BuildIdentity::from_env();
+    if let Some(w) = build.warning() {
+        eprintln!("{w}");
+    }
+    let conf = text::TextConformanceRow {
+        dataset: &a.dataset,
+        params,
+        k1: a.text.k1,
+        b: a.text.b,
+        limit: a.limit,
+        value_epsilon: a.value_epsilon,
+        tie_epsilon: a.tie_epsilon,
+        qdrant_version: &build.qdrant_version,
+        strawmann_commit: &build.strawmann_commit,
+        isa_build: &build.isa_build,
+        corpus_checksum,
+        query_checksum,
+        tiers: &tiers,
+    };
+    for line in text_verdict_lines(&conf) {
+        println!("{line}");
+    }
     if let Some(path) = &a.json {
-        // The build identity, as the vector differ reads it (`fullrun.py`
-        // sets all three).
-        let crate::build::BuildIdentity {
-            qdrant_version,
-            strawmann_commit,
-            isa_build,
-        } = crate::build::BuildIdentity::from_env();
-        let conf = text::TextConformanceRow {
-            dataset: &a.dataset,
-            params,
-            k1: a.text.k1,
-            b: a.text.b,
-            limit: a.limit,
-            value_epsilon: a.value_epsilon,
-            tie_epsilon: a.tie_epsilon,
-            qdrant_version: &qdrant_version,
-            strawmann_commit: &strawmann_commit,
-            isa_build: &isa_build,
-            corpus_checksum,
-            query_checksum,
-            tiers: &tiers,
-        };
         let row = text_row_json(
             &conf,
             strawmann_max_rel,

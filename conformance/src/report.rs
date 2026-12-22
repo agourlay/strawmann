@@ -144,33 +144,28 @@ pub fn differ_verdict_lines(row: &differ::ConformanceRow) -> Vec<String> {
         ),
         format!("conformance hash: {:016x}", row.hash()),
     ];
-    if row.licenses_performance_claim() {
-        out.push(
-            "§8: LICENSES single-engine performance rows (kernels, cost model, ISA".to_string(),
-        );
-        out.push("     matrix). They must carry the hash above.".to_string());
-    } else if !row.build_identity_known() {
-        out.push(
-            "§8: does NOT license any performance number - the build under test is".to_string(),
-        );
-        out.push(format!(
-            "     not identified (strawmann={}, qdrant={}).",
-            row.strawmann_commit, row.qdrant_version
-        ));
-    } else {
-        out.push("§8: does NOT license any performance number - T1 did not pass.".to_string());
+    match row.performance_refusal() {
+        None => {
+            out.push(
+                "§8: LICENSES single-engine performance rows (kernels, cost model, ISA".to_string(),
+            );
+            out.push("     matrix). They must carry the hash above.".to_string());
+        }
+        Some(why) => out.push(format!(
+            "§8: does NOT license any performance number: {why}."
+        )),
     }
-    if row.licenses_comparative_claim() {
-        out.push(
-            "§7.4: LICENSES a strawmann-vs-Qdrant throughput or latency comparison:".to_string(),
-        );
-        out.push("      T3 passed, so the two engines are at equal recall.".to_string());
-    } else {
-        out.push("§7.4: does NOT license a strawmann-vs-Qdrant throughput or latency".to_string());
-        out.push(
-            "      comparison - T3 did not pass, so the engines are at unequal recall".to_string(),
-        );
-        out.push("      and the faster one may simply be searching less.".to_string());
+    match row.comparative_refusal() {
+        None => {
+            out.push(
+                "§7.4: LICENSES a strawmann-vs-Qdrant throughput or latency comparison:"
+                    .to_string(),
+            );
+            out.push("      T3 passed, so the two engines are at equal recall.".to_string());
+        }
+        Some(why) => out.push(format!(
+            "§7.4: does NOT license a strawmann-vs-Qdrant throughput or latency comparison: {why}."
+        )),
     }
     out
 }
@@ -188,6 +183,38 @@ pub fn text_tier_line(t: &text::TierOutcome) -> String {
         t.engine.as_str(),
         t.detail
     )
+}
+
+/// What the text row reached and what it licenses, as `differ_verdict_lines`
+/// says it for vectors: the row's own licence, which needs named builds beside
+/// the tiers, and not the tiers alone.
+pub fn text_verdict_lines(conf: &text::TextConformanceRow) -> Vec<String> {
+    let failed: Vec<String> = conf
+        .tiers
+        .iter()
+        .filter(|t| t.outcome == text::Outcome::Fail)
+        .map(|t| format!("{} failed on {}", t.tier, t.engine.as_str()))
+        .collect();
+    let unset =
+        crate::build::unset_builds(conf.strawmann_commit, conf.qdrant_version, conf.isa_build);
+    let claim = "a strawmann-vs-Qdrant comparison of the text query";
+    vec![
+        format!(
+            "conformance tier reached: {}",
+            conf.tier_reached().unwrap_or("none")
+        ),
+        format!("conformance hash: {:016x}", conf.hash()),
+        if conf.licenses_comparative() {
+            format!("§7.4: LICENSES {claim}")
+        } else if unset.is_empty() {
+            format!("§7.4: does NOT license {claim}: {}", failed.join(", "))
+        } else {
+            format!(
+                "§7.4: does NOT license {claim}: {}",
+                differ::Refusal::BuildUnknown(unset)
+            )
+        },
+    ]
 }
 
 /// The text conformance row `--json` writes. The fields `results.py` records,
@@ -384,23 +411,59 @@ mod tests {
 
     #[test]
     fn the_differ_verdict_says_why_nothing_is_licensed() {
-        let r = row(vec![tier(differ::Tier::T1ExactValue, false, "")], "abc123");
+        use differ::Tier;
+        // `failed` fails, every tier before it passes, none after it ran.
+        let through = |failed: Option<Tier>| {
+            let mut tiers = Vec::new();
+            for t in [
+                Tier::T0Wire,
+                Tier::T1ExactValue,
+                Tier::Metamorphic,
+                Tier::T2RankTies,
+                Tier::T3AnnStatistical,
+            ] {
+                tiers.push(tier(t, Some(t) != failed, ""));
+                if Some(t) == failed {
+                    break;
+                }
+            }
+            row(tiers, "abc123")
+        };
+        let said = |r: &differ::ConformanceRow| differ_verdict_lines(r)[3..].join("\n");
+        let r = through(Some(Tier::T0Wire));
         let lines = differ_verdict_lines(&r);
         assert_eq!(lines[0], "");
-        assert_eq!(lines[2], format!("conformance hash: {:016x}", r.hash()));
-        assert!(lines.contains(
-            &"§8: does NOT license any performance number - T1 did not pass.".to_string()
-        ));
-        assert!(lines.iter().any(|l| l.contains("T3 did not pass")));
-        // An unidentified build is named as the reason before T1 is.
-        let anon = row(vec![], "unknown");
-        let lines = differ_verdict_lines(&anon);
         assert_eq!(lines[1], "conformance tier reached: none");
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("not identified (strawmann=unknown"))
+        assert_eq!(lines[2], format!("conformance hash: {:016x}", r.hash()));
+        // T0 failed: neither T1 nor recall is what refused it.
+        let s = said(&r);
+        assert_eq!(
+            s.matches("T0 wire conformance did not pass").count(),
+            2,
+            "{s}"
         );
+        assert!(!s.contains("T1") && !s.contains("recall"), "{s}");
+        let s = said(&through(Some(Tier::T2RankTies)));
+        assert!(s.contains("§8: LICENSES"), "{s}");
+        assert!(
+            s.contains("T2 rank agreement under ties did not pass"),
+            "{s}"
+        );
+        assert!(!s.contains("recall"), "{s}");
+        let s = said(&through(Some(Tier::T3AnnStatistical)));
+        assert!(s.contains("not shown to be at equal recall"), "{s}");
+        // `--max-tier T1`: T2 did not fail, it never ran.
+        let mut r = through(None);
+        r.tiers.truncate(3);
+        assert!(said(&r).contains("T2 rank agreement under ties was not run"));
+        // An unnamed build is the reason, by the variable that is missing,
+        // when every tier passed.
+        let mut r = through(None);
+        assert!(!said(&r).contains("does NOT"));
+        r.isa_build = crate::build::ISA_UNSET.to_string();
+        let s = said(&r);
+        assert_eq!(s.matches("(STRAWMANN_ISA_BUILD unset)").count(), 2, "{s}");
+        assert!(!s.contains("recall"), "{s}");
     }
 
     #[test]
@@ -510,5 +573,27 @@ mod tests {
         };
         let v = text_row_json(&anonymous, 3e-7, 9, 10, &semantic);
         assert_eq!(v["licenses_comparative"], false);
+        // And the console says what the row says.
+        let last = |c: &text::TextConformanceRow| text_verdict_lines(c).pop().unwrap();
+        let s = last(&anonymous);
+        assert!(
+            s.contains("does NOT license") && s.contains("STRAWMANN_COMMIT unset"),
+            "{s}"
+        );
+        let named = text::TextConformanceRow {
+            strawmann_commit: "abc",
+            ..anonymous
+        };
+        assert!(last(&named).contains("§7.4: LICENSES"));
+        let failed = [outcome(
+            "T2 tie-aware rank",
+            text::TierEngine::Qdrant,
+            text::Outcome::Fail,
+        )];
+        let refused = text::TextConformanceRow {
+            tiers: &failed,
+            ..named
+        };
+        assert!(last(&refused).ends_with("T2 tie-aware rank failed on qdrant"));
     }
 }
