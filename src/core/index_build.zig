@@ -165,46 +165,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         coll.write_lock.unlock();
     }
 
-    // Extend the published graph rather than rebuild it, where that is sound.
-    //
-    // A rebuild costs the whole collection every time: W11 appends 200,000
-    // points to 1,000,000 and re-inserts all 1,200,000, and every query scans
-    // the pending tail until it lands (findings 25, 31 — the row reads 0.41x).
-    // A bulk build *is* insertion one node at a time into a graph that already
-    // holds its predecessors, so inserting only what arrived is the same
-    // operation for six times less work.
-    //
-    // Three conditions, and all three are about soundness rather than taste:
-    //
-    //   * the published graph must have the parameters this build was asked
-    //     for, or the extension inherits a graph nobody requested;
-    //   * nothing may have been overwritten in place since it was built. An
-    //     overwritten row sits in the graph at the position its *old* vector
-    //     occupied, and only a full rebuild moves it. `overwritten_since_build`
-    //     is exactly that count;
-    //   * and it must actually be smaller, or there is nothing to extend.
-    //
-    // The copy is what keeps this safe with no new concurrency: readers keep
-    // traversing the old graph, untouched, and see the new points when this one
-    // is published. Nothing here mutates a graph a reader can reach — which is
-    // what separates it from the live insertion findings 31 asks for, and is
-    // why it can be done now.
-    const prior = publishedGraph(coll);
-    const extend_from: usize = blk: {
-        if (mode != .parallel) break :blk 0;
-        const old_g = prior orelse break :blk 0;
-        if (coll.index.overwritten_since_build.load(.acquire) != 0) break :blk 0;
-        // A vacuum is a whole rebuild: the copy would keep every tombstone
-        // it links.
-        if (vacuumDue(coll)) break :blk 0;
-        // Nor would it link a point an earlier vacuum left out.
-        if (coll.index.revived_unlinked.load(.acquire) != 0) break :blk 0;
-        if (old_g.count == 0 or old_g.count >= n) break :blk 0;
-        if (!std.meta.eql(old_g.params, g.params)) break :blk 0;
-        if (old_g.capacity != g.capacity) break :blk 0;
-        g.copyFrom(old_g);
-        break :blk old_g.count;
-    };
+    const extend_from = extendPublished(coll, g, mode, n);
     if (log_rebuilds and extend_from > 0) index_log.print(
         "index: extending from {d} rather than rebuilding {d}\n",
         .{ extend_from, n },
@@ -242,6 +203,85 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // SAFETY: read only through the scorer `bind` returns, which it initialises first.
     var code_scorer: CodeScorer = undefined;
     const scorer = (if (pending) |*st| code_scorer.bind(coll, st) else null) orelse scorerFor(coll);
+    try linkGraph(coll, g, scorer, mode, extend_from, n, threads, opts);
+    try buildPayloadLinks(coll, g, scorer, n, threads);
+    // Reserve all fallible bookkeeping before making either pointer visible.
+    try coll.index.reserveRetired(coll.alloc);
+    const next = if (pending) |st| blk: {
+        const snapshot = try coll.alloc.create(QuantizedIndex);
+        snapshot.* = .{ .graph = g, .store = st };
+        break :blk snapshot;
+    } else null;
+
+    if (@import("builtin").is_test) {
+        if (coll.build_hook) |hook| hook(coll);
+    }
+
+    Interleave.pause(.graph_publish);
+    const published = publishBuilt(coll, g, next, n, widen);
+
+    // Published, so the timing is a fact rather than an estimate. `again=true`
+    // says ingest outran this build and the next one is already due, which is
+    // the shape a row like W11 would show if it never returned to a quiet
+    // graph for the whole measurement.
+    if (log_rebuilds) index_log.print(
+        "index: rebuild published points={d} re-encoded={d} ms={d} again={}\n",
+        .{ n, published.moved, (monotonicNs() -| build_started_ns) / std.time.ns_per_ms, published.due_again },
+    );
+    if (log_rebuilds) logGraphQuality(coll.alloc, g);
+
+    // Reclaim, now that the replacement is published. Without this the
+    // retired list only ever grew: every rebuild added a graph (and, on a
+    // quantized collection, a store) that lived until the collection was
+    // dropped. If a search is in flight the reclaim is skipped and the drainer
+    // or the next rebuild retries, so this is best-effort by design and never blocks the
+    // build on a reader.
+    _ = reclaimRetired(coll);
+}
+
+/// Extend the published graph rather than rebuild it, where that is sound:
+/// copy it into `g` and return the count it covers, or 0 for a whole build.
+///
+/// A rebuild costs the whole collection every time: W11 appends 200,000
+/// points to 1,000,000 and re-inserts all 1,200,000, and every query scans
+/// the pending tail until it lands (findings 25, 31 — the row reads 0.41x).
+/// A bulk build *is* insertion one node at a time into a graph that already
+/// holds its predecessors, so inserting only what arrived is the same
+/// operation for six times less work.
+///
+/// Three conditions, and all three are about soundness rather than taste:
+///
+///   * the published graph must have the parameters this build was asked
+///     for, or the extension inherits a graph nobody requested;
+///   * nothing may have been overwritten in place since it was built. An
+///     overwritten row sits in the graph at the position its *old* vector
+///     occupied, and only a full rebuild moves it. `overwritten_since_build`
+///     is exactly that count;
+///   * and it must actually be smaller, or there is nothing to extend.
+///
+/// The copy is what keeps this safe with no new concurrency: readers keep
+/// traversing the old graph, untouched, and see the new points when this one
+/// is published. Nothing here mutates a graph a reader can reach — which is
+/// what separates it from the live insertion findings 31 asks for, and is
+/// why it can be done now.
+fn extendPublished(coll: *Collection, g: *hnsw.Graph, mode: BuildMode, n: usize) usize {
+    if (mode != .parallel) return 0;
+    const old_g = publishedGraph(coll) orelse return 0;
+    if (coll.index.overwritten_since_build.load(.acquire) != 0) return 0;
+    // A vacuum is a whole rebuild: the copy would keep every tombstone
+    // it links.
+    if (vacuumDue(coll)) return 0;
+    // Nor would it link a point an earlier vacuum left out.
+    if (coll.index.revived_unlinked.load(.acquire) != 0) return 0;
+    if (old_g.count == 0 or old_g.count >= n) return 0;
+    if (!std.meta.eql(old_g.params, g.params)) return 0;
+    if (old_g.capacity != g.capacity) return 0;
+    g.copyFrom(old_g);
+    return old_g.count;
+}
+
+/// Link the points `[extend_from, n)` into `g`.
+fn linkGraph(coll: *Collection, g: *hnsw.Graph, scorer: build_hnsw.Scorer, mode: BuildMode, extend_from: usize, n: usize, threads: usize, opts: build_hnsw.BuildOptions) !void {
     // `m: 0` builds no main graph (Qdrant's multitenant setting): every
     // point is a node with no links, and the payload blocks below are the
     // only edges.
@@ -269,23 +309,17 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
             );
         },
     }
-    try buildPayloadLinks(coll, g, scorer, n, threads);
-    // Reserve all fallible bookkeeping before making either pointer visible.
-    try coll.index.reserveRetired(coll.alloc);
-    const next = if (pending) |st| blk: {
-        const snapshot = try coll.alloc.create(QuantizedIndex);
-        snapshot.* = .{ .graph = g, .store = st };
-        break :blk snapshot;
-    } else null;
+}
 
-    if (@import("builtin").is_test) {
-        if (coll.build_hook) |hook| hook(coll);
-    }
-
-    Interleave.pause(.graph_publish);
+/// Bring the private store up to date with the overwrites the build missed,
+/// make it and `g` the published ones, and settle the index state. `moved`
+/// is how many rows were re-encoded, `due_again` whether ingest already
+/// outran this build.
+fn publishBuilt(coll: *Collection, g: *hnsw.Graph, next: ?*QuantizedIndex, n: usize, widen: []f32) struct { moved: usize, due_again: bool } {
     // Replay into the private store before readers can see it. Writers
     // racing the build recorded every overwrite under this same lock.
     coll.write_lock.lock();
+    defer coll.write_lock.unlock();
     var moved: usize = 0;
     {
         var it = coll.index.overwrite_log.rows.iterator(.{});
@@ -319,25 +353,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     coll.index.buildReady();
     const due_again = needsRebuild(coll);
     invalidateIndex(coll);
-    coll.write_lock.unlock();
-
-    // Published, so the timing is a fact rather than an estimate. `again=true`
-    // says ingest outran this build and the next one is already due, which is
-    // the shape a row like W11 would show if it never returned to a quiet
-    // graph for the whole measurement.
-    if (log_rebuilds) index_log.print(
-        "index: rebuild published points={d} re-encoded={d} ms={d} again={}\n",
-        .{ n, moved, (monotonicNs() -| build_started_ns) / std.time.ns_per_ms, due_again },
-    );
-    if (log_rebuilds) logGraphQuality(coll.alloc, g);
-
-    // Reclaim, now that the replacement is published. Without this the
-    // retired list only ever grew: every rebuild added a graph (and, on a
-    // quantized collection, a store) that lived until the collection was
-    // dropped. If a search is in flight the reclaim is skipped and the drainer
-    // or the next rebuild retries, so this is best-effort by design and never blocks the
-    // build on a reader.
-    _ = reclaimRetired(coll);
+    return .{ .moved = moved, .due_again = due_again };
 }
 
 /// `hnsw_config.full_scan_threshold` in points, Qdrant's integer arithmetic
