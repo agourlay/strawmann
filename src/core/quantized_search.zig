@@ -190,7 +190,7 @@ pub fn searchQuantized(
     // "limit × oversampling", which reads as the whole rule and is not: the
     // walk visits `ef` nodes and scores every one of them, so keeping `limit`
     // throws away work already paid for, and it throws it away *ranked by the
-    // quantized score* — which is the ranking rescoring exists to correct.
+    // quantized score*, which is the ranking rescoring exists to correct.
     //
     // MEASURED, dbpedia-openai-100K (d=1536, cosine), recall@10 at
     // ef=128 against the fp64 oracle:
@@ -220,11 +220,11 @@ pub fn searchQuantized(
     // in fp32 rather than `limit`. It scales with the `ef` the caller chose,
     // who by asking for it has already accepted `ef` nodes of traversal.
     // `oversampling` keeps its meaning for asking for *more* than the walk kept.
-    // The conformance harness's single-client rate — a smoke test, not W6 —
+    // The conformance harness's single-client rate (a smoke test, not W6)
     // fell 40-51% at fixed `ef`. At *equal recall*, which is the comparison
     // §7.4 makes, it is not a cost at all: 0.8873 now comes at ef=32 and
     // 11,323/s, where the old pool could not reach 0.89 at any `ef` and topped
-    // out at 0.8145 and 3,355/s. W6's throughput still has to be measured.
+    // out at 0.8145 and 3,355/s.
     const take = quant_mod.binary.oversampledLimit(limit, qp.oversampling);
     const asked = @max(take, limit);
     const stage1 = @min(if (rescore) @max(asked, ef) else asked, qscratch.candidates.len);
@@ -237,13 +237,13 @@ pub fn searchQuantized(
     const idx = hnsw.Index{ .graph = g, .scorer = .of(&q), .bound = covered };
     // Stage 1 builds its heap in the *caller's* result buffer, which is the
     // whole backing array rather than `storage[0..limit]`. So the caller's
-    // buffer, not `stage1`, is what finally sizes the pool — and a buffer
+    // buffer, not `stage1`, is what finally sizes the pool, and a buffer
     // smaller than `ef` silently walks decisions.md §5's `max(asked, ef)` back
     // toward the `limit`-sized pool that section says we do not use.
     //
     // Asserted on the realised size for that reason: the three predicates that
     // used to sit at the sizing line above were algebraic restatements of it
-    // and could not fire for any input. This one can, and did — an in-tree
+    // and could not fire for any input. This one can, and did: an in-tree
     // caller passed a 64-slot buffer at `ef` 128 and got a pool of 64, which
     // cost recall@10 at ef=256 0.072.
     //
@@ -255,7 +255,7 @@ pub fn searchQuantized(
     // What this pool is and is not evidence for: decisions.md §5 keeps the
     // divergence from Qdrant's `limit`-sized pool because rescoring a walk
     // already taken costs nothing, and §7.4 then refuses the quantized rows a
-    // ratio on *measured recall inequality* — the pool is the cause of that
+    // ratio on *measured recall inequality*: the pool is the cause of that
     // inequality, not the rule. It is not evidence that Qdrant recalls worse:
     // findings 42 measured `--quantization-oversampling 2` closing the gap to
     // 0.9888 against 0.9891, so what its default costs is a default, not a
@@ -496,7 +496,7 @@ test "§6.7: with rescore on, oversampling below ef changes nothing" {
     // The invariant the stage-1 sizing buys: stage 2 rescores what the walk
     // scored, so asking for a pool smaller than `ef` cannot make the answer
     // worse. Before that, oversampling 1 rescored 10 of the 128 nodes visited
-    // and oversampling 4 rescored 40 of them, and the two disagreed — which at
+    // and oversampling 4 rescored 40 of them, and the two disagreed, which at
     // d=1536 was worth ten points of recall@10.
     const dim = 256;
     const n = 1500;

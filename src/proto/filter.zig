@@ -584,8 +584,10 @@ fn readDoubleBound(r: *Reader, wt: wire.WireType) DecodeError!f64 {
 
 /// `Match.text`, `phrase` or `text_any`. The query is checked once here
 /// rather than per point: valid UTF-8, and within the bounds `textMatches`
-/// holds on its stack. A token count under the default tokenizer bounds it
-/// under any index's, since stopwords only drop tokens.
+/// holds on its stack. The count is the default tokenizer's: which index the
+/// field has is not known here, and one that splits further (`code`,
+/// `whitespace`, or a `prefix` index's phrase) can pass 64 on a query this
+/// admits. Such a query matches nothing (docs/backlog.md).
 fn decodeTextMatch(query: []const u8, kind: cfilter.TextKind) DecodeError!cfilter.TextMatch {
     if (!std.unicode.utf8ValidateSlice(query)) return invalidArgument("text match is not valid UTF-8");
     if (query.len > cfilter.max_text_query_bytes)

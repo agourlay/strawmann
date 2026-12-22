@@ -392,6 +392,16 @@ Ranked by what a wrong or missing number costs.
   carry no per-bucket split, so 1130 only confirms the whole row (0.9702
   against 0.9730, 0.73x to 0.96x). It is untouched by the filtered walk and
   most of laion's W16 gap.
+- **Reclaim a text index's stale postings.** Overwriting or deleting a point
+  leaves its postings in place until the index is rebuilt (on load), and from
+  the first one every posting a query walks is checked against its document
+  (src/text/index.zig). A collection whose texts are rewritten grows without
+  bound and scores ever slower.
+- **Refuse a full-text match of more than 64 tokens under the field's own
+  tokenizer.** The decoder counts with the default one, so a query that a
+  `code`, `whitespace` or `prefix` (phrase) index splits into more than 64
+  tokens passes and matches nothing. The index is known only once the filter
+  is bound (`preparePredicate`), which has no way to refuse a request.
 
 ### Waiting on a decision
 
