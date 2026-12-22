@@ -106,14 +106,21 @@ const isa_matrix = [_]IsaTarget{
     },
 };
 
+/// `-Dvisited`: `src/index/visited.zig`'s implementations.
+const VisitedSet = enum { generation, bitmap };
+
+/// `-Dforce-isa`: `dispatch.Tier`, what the build is for, and `sse2`, the
+/// feature's name for the 128-bit tier.
+const ForceIsa = enum { auto, scalar, sse, sse2, avx2, avx512 };
+
 /// Every value surfaced into the source as `@import("build_options")`. The
 /// native build and the eight ISA arms each get their own module, and the
 /// single constructor is what keeps the two option sets from drifting apart.
 const BuildOptions = struct {
     qdrant_version: []const u8,
-    force_isa: []const u8,
+    force_isa: ForceIsa,
     isa_build_name: []const u8,
-    visited_set: []const u8,
+    visited_set: VisitedSet,
     live_insert: bool,
     optimize: std.lang.Optimize,
 };
@@ -121,7 +128,7 @@ const BuildOptions = struct {
 fn buildOptions(b: *std.Build, o: BuildOptions) *std.Build.Module {
     const opts = b.addOptions();
     opts.addOption([]const u8, "qdrant_version", o.qdrant_version);
-    opts.addOption([]const u8, "force_isa", o.force_isa);
+    opts.addOption(ForceIsa, "force_isa", o.force_isa);
     opts.addOption([]const u8, "isa_build_name", o.isa_build_name);
     // §11 open question 3, made measurable rather than argued: the visited set
     // is 4 MB per worker at 1M points as a generation-stamped u32 array, and
@@ -131,7 +138,7 @@ fn buildOptions(b: *std.Build, o: BuildOptions) *std.Build.Module {
     // overhead the visited set dominates at 68% of a quantized row's DRAM
     // traffic and 47% of an fp32 one's. Comptime, so the hot path keeps no
     // branch it did not have before.
-    opts.addOption([]const u8, "visited_set", o.visited_set);
+    opts.addOption(VisitedSet, "visited_set", o.visited_set);
     // Off by default and measured before it is ever on. W11 spends its row
     // scanning the pending tail while a rebuild re-does the whole corpus, and
     // inserting appended points into the live graph is the alternative; what it
@@ -203,10 +210,10 @@ pub fn build(b: *std.Build) void {
     // with AVX-512 fp32 rescore. Mixed configurations are likely optimal on the
     // parts with frequency licensing."
     const force_isa = b.option(
-        []const u8,
+        ForceIsa,
         "force-isa",
-        "Select the dispatch vtable the micro-benchmarks and --probe use (auto|scalar|sse2|avx2|avx512, a typo is a compile error) instead of the build's widest; the query path scores through the kernels compiled for -Dcpu and is not affected",
-    ) orelse "auto";
+        "Select the dispatch vtable the micro-benchmarks and --probe use instead of the build's widest; the query path scores through the kernels compiled for -Dcpu and is not affected",
+    ) orelse .auto;
 
     // Name of the ISA build arm, recorded in every result row per §7.1 so a
     // number can never be quoted without knowing which binary produced it.
@@ -217,10 +224,10 @@ pub fn build(b: *std.Build) void {
     ) orelse "native";
 
     const visited_set = b.option(
-        []const u8,
+        VisitedSet,
         "visited",
-        "Which visited set the search path uses (generation|bitmap). §6.5's default is generation, a stamped u32 array at 4 MB/worker per 1M points; bitmap is 1 bit/point plus a dirty list, 21x smaller and paying a reset proportional to what was visited. §11 open question 3 asks where they cross",
-    ) orelse "generation";
+        "Which visited set the search path uses. §6.5's default is generation, a stamped u32 array at 4 MB/worker per 1M points; bitmap is 1 bit/point plus a dirty list, 21x smaller and paying a reset proportional to what was visited. §11 open question 3 asks where they cross",
+    ) orelse .generation;
 
     const live_insert = b.option(
         bool,
@@ -434,7 +441,7 @@ pub fn build(b: *std.Build) void {
         // one of them failed to compile the moment `main.zig` read it.
         const isa_options_mod = buildOptions(b, .{
             .qdrant_version = qdrant_version,
-            .force_isa = "auto",
+            .force_isa = .auto,
             .isa_build_name = isa.name,
             // The ISA arms vary one thing, the instruction set. They take the
             // run's visited set so a kernel matrix is not also a data-structure

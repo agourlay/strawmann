@@ -46,15 +46,10 @@ const build_options = @import("build_options");
 /// not have before. §6.5 makes `Generation` the default and §11's open question
 /// 3 asks where the two cross; this is what lets a run answer it with two
 /// binaries instead of an argument.
-pub const Selected = if (std.mem.eql(u8, build_options.visited_set, "bitmap"))
-    Bitmap
-else
-    Generation;
-
-/// Either implementation, so the search path need not know which it got.
-pub fn initSelected(alloc: std.mem.Allocator, capacity: usize) !Selected {
-    return Selected.init(alloc, capacity);
-}
+pub const Selected = switch (build_options.visited_set) {
+    .generation => Generation,
+    .bitmap => Bitmap,
+};
 
 /// §6.5's default: a generation-stamped u32 array.
 pub const Generation = struct {

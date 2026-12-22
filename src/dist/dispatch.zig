@@ -321,38 +321,29 @@ fn makeVtable(comptime tier: Tier, comptime L: usize) Vtable {
     };
 }
 
-/// Parse the `-Dforce-isa=` build option into a tier.
+/// The tier `-Dforce-isa=` names (`build.zig` lists the spellings, and refuses
+/// any other).
 ///
 /// "auto" means "whatever this build can execute", which for a `-Dcpu=native`
 /// build is the native width and for a forced-ISA arm is that arm's width.
-pub fn tierFromOption(s: []const u8) ?Tier {
-    if (std.mem.eql(u8, s, "auto")) return compiledMaxTier();
-    // Derived from the enum rather than listed again beside it: a tier added to
-    // `Tier` used to need a line here too, and forgetting it left an arm the
-    // sweep could build but `-Dforce-isa` could not select.
-    inline for (comptime std.enums.values(Tier)) |t| {
-        if (std.mem.eql(u8, s, @tagName(t))) return t;
-    }
-    // `sse2` is what `build.zig` calls the arm, after the ISA feature rather
-    // than after the register width.
-    if (std.mem.eql(u8, s, "sse2")) return .sse;
-    return null;
+pub fn tierFromOption(o: @TypeOf(build_options.force_isa)) Tier {
+    return switch (o) {
+        .auto => compiledMaxTier(),
+        .scalar => .scalar,
+        // `sse2` is the ISA feature's name, rather than the register width's.
+        .sse, .sse2 => .sse,
+        .avx2 => .avx2,
+        .avx512 => .avx512,
+    };
 }
 
-/// The process-wide vtable, resolved once from the build option. A value
-/// `tierFromOption` does not know is a compile error: a mistyped
-/// `-Dforce-isa` used to build the native width without a word.
+/// The process-wide vtable, resolved once from the build option.
 ///
 /// Deliberately a `const` initialised at comptime rather than a mutable global
 /// filled in by an `init()` call: there is no window in which it is unset, no
 /// atomic load on the hot path, and no way for a worker thread to observe a
 /// half-populated table.
-pub const active: Vtable = blk: {
-    const t = tierFromOption(build_options.force_isa) orelse @compileError(
-        "-Dforce-isa=" ++ build_options.force_isa ++ " is not a tier: auto, scalar, sse, sse2, avx2 or avx512",
-    );
-    break :blk vtableFor(t);
-};
+pub const active: Vtable = vtableFor(tierFromOption(build_options.force_isa));
 
 // -------------------------------------------------------------------------
 // Tests
@@ -417,13 +408,14 @@ test "the active vtable resolves and dispatches" {
     }
 }
 
-test "tierFromOption round-trips the documented spellings" {
-    try std.testing.expectEqual(Tier.scalar, tierFromOption("scalar").?);
-    try std.testing.expectEqual(Tier.sse, tierFromOption("sse2").?);
-    try std.testing.expectEqual(Tier.avx2, tierFromOption("avx2").?);
-    try std.testing.expectEqual(Tier.avx512, tierFromOption("avx512").?);
-    try std.testing.expectEqual(compiledMaxTier(), tierFromOption("auto").?);
-    try std.testing.expectEqual(@as(?Tier, null), tierFromOption("avx1024"));
+test "every tier can be forced by name" {
+    const Option = @TypeOf(build_options.force_isa);
+    for (std.enums.values(Tier)) |t| {
+        const o = std.meta.stringToEnum(Option, t.name()) orelse return error.TierNotAnOption;
+        try std.testing.expectEqual(t, tierFromOption(o));
+    }
+    try std.testing.expectEqual(Tier.sse, tierFromOption(.sse2));
+    try std.testing.expectEqual(compiledMaxTier(), tierFromOption(.auto));
 }
 
 test "hostHasAvxFma is stable across calls and matches a fresh probe" {
