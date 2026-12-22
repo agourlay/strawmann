@@ -57,8 +57,13 @@ pub const Region = union(enum) {
     radius: struct { center: Point, meters: f32 },
     polygon: []const u8,
 
-    pub fn decode(field: u32, raw: []const u8) !Region {
-        if (field == 7) {
+    pub const Kind = std.meta.Tag(Region);
+
+    /// A region from its message: `GeoBoundingBox { top_left = 1;
+    /// bottom_right = 2; }`, `GeoRadius { center = 1; float radius = 2; }`
+    /// or `GeoPolygon { exterior = 1; interiors = 2; }`.
+    pub fn decode(kind: Kind, raw: []const u8) !Region {
+        if (kind == .polygon) {
             _ = try polygonContains(raw, .{});
             return .{ .polygon = raw };
         }
@@ -70,7 +75,7 @@ pub const Region = union(enum) {
             const t = try r.tag();
             switch (t.field) {
                 1 => start = try Point.decode(&r),
-                2 => if (field == 5) {
+                2 => if (kind == .radius) {
                     radius = try r.float();
                 } else {
                     end = try Point.decode(&r);
@@ -79,7 +84,7 @@ pub const Region = union(enum) {
             }
         }
         const p = start orelse return error.InvalidArgument;
-        if (field == 4) return .{ .box = .{ .nw = p, .se = end orelse return error.InvalidArgument } };
+        if (kind == .box) return .{ .box = .{ .nw = p, .se = end orelse return error.InvalidArgument } };
         if (!std.math.isFinite(radius) or radius < 0) return error.InvalidArgument;
         return .{ .radius = .{ .center = p, .meters = radius } };
     }
@@ -138,5 +143,5 @@ test "geographic predicates wrap the date line and reject malformed rings" {
     const radius = Region{ .radius = .{ .center = .{}, .meters = 112000 } };
     try std.testing.expect(radius.contains(.{ .lat = 1 }));
     try std.testing.expect(!radius.contains(.{ .lat = 2 }));
-    try std.testing.expectError(error.InvalidArgument, Region.decode(7, "\x0a\x00"));
+    try std.testing.expectError(error.InvalidArgument, Region.decode(.polygon, "\x0a\x00"));
 }

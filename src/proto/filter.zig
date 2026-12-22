@@ -7,6 +7,7 @@ const wire = @import("../wire.zig");
 // The two core files a filter decodes into, not the `payload` facade
 // (which brings the store, the field indexes and their locks with it).
 const value_mod = @import("../core/value.zig");
+const Region = @import("../core/geo.zig").Region;
 const cfilter = @import("../core/filter.zig");
 const formula = @import("../core/formula.zig");
 const text_mod = @import("../text/text.zig");
@@ -442,7 +443,7 @@ fn decodeFieldCondition(r: *Reader) DecodeError!cfilter.Condition {
     var key: ?[]const u8 = null;
     var match: ?cfilter.Match = null;
     // Bounding box, radius and polygon, each its own field.
-    var geo: [3]?cfilter.Match = @splat(null);
+    var geo: [std.enums.values(Region.Kind).len]?cfilter.Match = @splat(null);
     var range: ?value_mod.Range = null;
     var datetime_raw: ?[]const u8 = null;
     var values_count: ?cfilter.ValuesCount = null;
@@ -460,7 +461,14 @@ fn decodeFieldCondition(r: *Reader) DecodeError!cfilter.Condition {
                 var rg = try r.nested();
                 range = try decodeRange(&rg);
             },
-            4, 5, 7 => geo[@min(t.field - 4, 2)] = .{ .geo = @import("../core/geo.zig").Region.decode(t.field, try r.bytes()) catch return invalidArgument("invalid geographic condition") },
+            4, 5, 7 => {
+                const kind: Region.Kind = switch (t.field) {
+                    4 => .box,
+                    5 => .radius,
+                    else => .polygon,
+                };
+                geo[@backingInt(kind)] = .{ .geo = Region.decode(kind, try r.bytes()) catch return invalidArgument("invalid geographic condition") };
+            },
             6 => {
                 var vc = try r.nested();
                 values_count = try decodeValuesCount(&vc);
