@@ -250,9 +250,11 @@ def floor_for(labels: list[str]) -> dict:
         "dataset": (datasets.pop() if len(datasets) == 1 else None),
         #: One machine's spread or none. Arms folded from different environment
         #: hashes cannot share a floor any more than arms from different
-        #: corpora can, so a disagreement resolves to `None` and the floor
-        #: declines to name an environment rather than naming the wrong one.
-        "env_hash": (envs.pop() if len(envs) == 1 else None),
+        #: corpora can. A disagreement is `MIXED_STAMP`, which matches no run's
+        #: hash and so refuses the floor; `None` would read as "predates the
+        #: stamp" and be let through (`compare_licence.env_matches`).
+        "env_hash": (envs.pop() if len(envs) == 1
+                     else MIXED_STAMP if len(envs - {None}) > 1 else None),
         #: Which arms the spread was measured on, as engines rather than
         #: labels: a label is per run (`sm-dbp1m`, `qdrant`) and a spread
         #: belongs to the engine. `measure_noise` records the same thing for

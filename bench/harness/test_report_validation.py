@@ -409,6 +409,15 @@ class ReportValidationTests(ReportCase):
                                        3 * (0.03**2 + 0.04**2) ** 0.5)
                 self.assertEqual(got["dataset"], "dbpedia")
                 self.assertEqual(got["arms"], ["a", "b"])
+                # Two environments are no floor's environment: `None` read as
+                # "predates the stamp" and the floor was used.
+                for lab in ("a", "b"):
+                    p = regression.RESULTS / lab / "noise.json"
+                    p.write_text(_json.dumps({**_json.loads(p.read_text()), "env_hash": lab}))
+                mixed = regression.floor_for(["a", "b"])
+                import compare_licence
+                with mock.patch.object(compare_licence, "env_hash_of", lambda lab: lab):
+                    self.assertFalse(compare_licence.env_matches(mixed, "a", "b"))
                 # A row only one arm measured is not the ratio's spread.
                 (regression.RESULTS / "b" / "noise.json").write_text(_json.dumps(
                     {"rsd": {"W3": 0.04}, "reps": {"W3": 3}, "dataset": "dbpedia"}))
