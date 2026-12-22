@@ -303,6 +303,20 @@ fn reduction_distinguishes_target_operation_phase_and_invariant() {
 }
 
 #[test]
+fn a_raw_tonic_status_is_classified_by_its_code() {
+    use super::runner::{Failure, Phase};
+    let failure = |status| {
+        let e = anyhow::Error::new(status).context(Phase::QueryBatch);
+        Failure::new("qdrant", 0, &Op::Optimize, &e)
+    };
+    let first = failure(tonic::Status::internal("shard 1 of model_ab failed"));
+    let second = failure(tonic::Status::internal("shard 2 of model_cd failed"));
+    assert_eq!(first.class, second.class);
+    assert_eq!(first.violation().as_deref(), Some("rpc Internal"));
+    assert_ne!(first.class, failure(tonic::Status::aborted("x")).class);
+}
+
+#[test]
 fn reduction_preserves_checkpoint_side_probe_and_nested_phase() {
     use super::runner::{Checkpoint, Failure, Phase, Violation};
     let trace = corpus("aux-recreation.json");
