@@ -107,63 +107,14 @@ fn decodeExpression(bytes: []const u8, f: *formula.Formula, depth: usize) Decode
         result = switch (t.field) {
             1 => f.add(.{ .op = .constant, .arg = .{ .constant = try r.float() } }) catch return formulaFull(),
             2 => try decodeVariable(try r.bytes(), f),
-            3 => blk: {
-                if (f.n_conds == cfilter.max_conditions) return unimplemented("more than 16 conditions in a formula");
-                const start = f.conds.must_len;
-                var cond = try r.nested();
-                if (!try decodeCondition(&cond, &f.conds, .must)) return invalidArgument("a formula condition with no variant");
-                f.cond_start[f.n_conds] = @intCast(start);
-                f.cond_len[f.n_conds] = @intCast(f.conds.must_len - start);
-                f.n_conds += 1;
-                break :blk f.add(.{ .op = .condition, .a = f.n_conds - 1 }) catch return formulaFull();
-            },
+            3 => try decodeFormulaCondition(&r, f),
             4 => return unimplemented("geo_distance in a formula"),
             5, 6 => return unimplemented("datetime in a formula"),
-            7, 8, 21, 22 => blk: {
-                var kids: [formula.max_nodes]u16 = undefined;
-                var n: usize = 0;
-                var sub = try r.nested();
-                while (!sub.atEnd()) {
-                    const st = try sub.tag();
-                    if (st.field != 1) {
-                        try sub.skip(st.wire_type);
-                        continue;
-                    }
-                    if (n == kids.len) return formulaFull();
-                    kids[n] = try decodeExpression(try sub.bytes(), f, depth + 1);
-                    n += 1;
-                }
-                if (n == 0) return invalidArgument("a formula operation over a list needs at least one operand");
-                const start = f.addKids(kids[0..n]) catch return formulaFull();
-                const op: formula.Op = switch (t.field) {
-                    7 => .mult,
-                    8 => .sum,
-                    21 => .max,
-                    else => .min,
-                };
-                break :blk f.add(.{ .op = op, .a = start, .b = @intCast(n) }) catch return formulaFull();
-            },
-            9 => blk: {
-                var sub = try r.nested();
-                var left: ?u16 = null;
-                var right: ?u16 = null;
-                var default: ?f32 = null;
-                while (!sub.atEnd()) {
-                    const st = try sub.tag();
-                    switch (st.field) {
-                        1 => left = try decodeExpression(try sub.bytes(), f, depth + 1),
-                        2 => right = try decodeExpression(try sub.bytes(), f, depth + 1),
-                        3 => default = try sub.float(),
-                        else => try sub.skip(st.wire_type),
-                    }
-                }
-                break :blk f.add(.{
-                    .op = .div,
-                    .a = left orelse return invalidArgument("a formula's div needs `left`"),
-                    .b = right orelse return invalidArgument("a formula's div needs `right`"),
-                    .arg = if (default) |d| .{ .div_default = d } else .none,
-                }) catch return formulaFull();
-            },
+            7 => try decodeListOp(&r, f, .mult, depth),
+            8 => try decodeListOp(&r, f, .sum, depth),
+            21 => try decodeListOp(&r, f, .max, depth),
+            22 => try decodeListOp(&r, f, .min, depth),
+            9 => try decodeDiv(&r, f, depth),
             10, 11, 12, 14, 15, 16, 20 => blk: {
                 const child = try decodeExpression(try r.bytes(), f, depth + 1);
                 const op: formula.Op = switch (t.field) {
@@ -177,59 +128,10 @@ fn decodeExpression(bytes: []const u8, f: *formula.Formula, depth: usize) Decode
                 };
                 break :blk f.add(.{ .op = op, .a = child }) catch return formulaFull();
             },
-            13 => blk: {
-                var sub = try r.nested();
-                var base: ?u16 = null;
-                var exponent: ?u16 = null;
-                while (!sub.atEnd()) {
-                    const st = try sub.tag();
-                    switch (st.field) {
-                        1 => base = try decodeExpression(try sub.bytes(), f, depth + 1),
-                        2 => exponent = try decodeExpression(try sub.bytes(), f, depth + 1),
-                        else => try sub.skip(st.wire_type),
-                    }
-                }
-                break :blk f.add(.{
-                    .op = .pow,
-                    .a = base orelse return invalidArgument("a formula's pow needs `base`"),
-                    .b = exponent orelse return invalidArgument("a formula's pow needs `exponent`"),
-                }) catch return formulaFull();
-            },
-            17, 18, 19 => blk: {
-                const op: formula.Op = switch (t.field) {
-                    17 => .exp_decay,
-                    18 => .gauss_decay,
-                    else => .lin_decay,
-                };
-                var sub = try r.nested();
-                var x: ?u16 = null;
-                var target: ?u16 = null;
-                var scale: ?f32 = null;
-                var midpoint: ?f32 = null;
-                while (!sub.atEnd()) {
-                    const st = try sub.tag();
-                    switch (st.field) {
-                        1 => x = try decodeExpression(try sub.bytes(), f, depth + 1),
-                        2 => target = try decodeExpression(try sub.bytes(), f, depth + 1),
-                        3 => scale = try sub.float(),
-                        4 => midpoint = try sub.float(),
-                        else => try sub.skip(st.wire_type),
-                    }
-                }
-                const lambda = formula.decayLambda(op, midpoint, scale) catch |e| return switch (e) {
-                    error.BadMidpoint => invalidArgument(if (op == .lin_decay)
-                        "Linear decay midpoint should be in the range [0.0, 1.0]"
-                    else
-                        "Decay midpoint should be in the range (0.0, 1.0)"),
-                    error.BadScale => invalidArgument("Decay scale should be non-zero positive"),
-                };
-                break :blk f.add(.{
-                    .op = op,
-                    .a = x orelse return invalidArgument("a formula's decay needs `x`"),
-                    .b = target orelse 0,
-                    .arg = .{ .decay = .{ .lambda = lambda, .target = target != null } },
-                }) catch return formulaFull();
-            },
+            13 => try decodePow(&r, f, depth),
+            17 => try decodeDecay(&r, f, .exp_decay, depth),
+            18 => try decodeDecay(&r, f, .gauss_decay, depth),
+            19 => try decodeDecay(&r, f, .lin_decay, depth),
             else => blk: {
                 try r.skip(t.wire_type);
                 break :blk result;
@@ -237,6 +139,110 @@ fn decodeExpression(bytes: []const u8, f: *formula.Formula, depth: usize) Decode
         };
     }
     return result orelse invalidArgument("a formula expression with no variant");
+}
+
+fn decodeFormulaCondition(r: *Reader, f: *formula.Formula) DecodeError!u16 {
+    if (f.n_conds == cfilter.max_conditions) return unimplemented("more than 16 conditions in a formula");
+    const start = f.conds.must_len;
+    var cond = try r.nested();
+    if (!try decodeCondition(&cond, &f.conds, .must)) return invalidArgument("a formula condition with no variant");
+    f.cond_start[f.n_conds] = @intCast(start);
+    f.cond_len[f.n_conds] = @intCast(f.conds.must_len - start);
+    f.n_conds += 1;
+    return f.add(.{ .op = .condition, .a = f.n_conds - 1 }) catch return formulaFull();
+}
+
+/// `MultExpression`, `SumExpression` and the two others over a `repeated
+/// Expression` in field 1.
+fn decodeListOp(r: *Reader, f: *formula.Formula, op: formula.Op, depth: usize) DecodeError!u16 {
+    var kids: [formula.max_nodes]u16 = undefined;
+    var n: usize = 0;
+    var sub = try r.nested();
+    while (!sub.atEnd()) {
+        const st = try sub.tag();
+        if (st.field != 1) {
+            try sub.skip(st.wire_type);
+            continue;
+        }
+        if (n == kids.len) return formulaFull();
+        kids[n] = try decodeExpression(try sub.bytes(), f, depth + 1);
+        n += 1;
+    }
+    if (n == 0) return invalidArgument("a formula operation over a list needs at least one operand");
+    const start = f.addKids(kids[0..n]) catch return formulaFull();
+    return f.add(.{ .op = op, .a = start, .b = @intCast(n) }) catch return formulaFull();
+}
+
+fn decodeDiv(r: *Reader, f: *formula.Formula, depth: usize) DecodeError!u16 {
+    var sub = try r.nested();
+    var left: ?u16 = null;
+    var right: ?u16 = null;
+    var default: ?f32 = null;
+    while (!sub.atEnd()) {
+        const st = try sub.tag();
+        switch (st.field) {
+            1 => left = try decodeExpression(try sub.bytes(), f, depth + 1),
+            2 => right = try decodeExpression(try sub.bytes(), f, depth + 1),
+            3 => default = try sub.float(),
+            else => try sub.skip(st.wire_type),
+        }
+    }
+    return f.add(.{
+        .op = .div,
+        .a = left orelse return invalidArgument("a formula's div needs `left`"),
+        .b = right orelse return invalidArgument("a formula's div needs `right`"),
+        .arg = if (default) |d| .{ .div_default = d } else .none,
+    }) catch return formulaFull();
+}
+
+fn decodePow(r: *Reader, f: *formula.Formula, depth: usize) DecodeError!u16 {
+    var sub = try r.nested();
+    var base: ?u16 = null;
+    var exponent: ?u16 = null;
+    while (!sub.atEnd()) {
+        const st = try sub.tag();
+        switch (st.field) {
+            1 => base = try decodeExpression(try sub.bytes(), f, depth + 1),
+            2 => exponent = try decodeExpression(try sub.bytes(), f, depth + 1),
+            else => try sub.skip(st.wire_type),
+        }
+    }
+    return f.add(.{
+        .op = .pow,
+        .a = base orelse return invalidArgument("a formula's pow needs `base`"),
+        .b = exponent orelse return invalidArgument("a formula's pow needs `exponent`"),
+    }) catch return formulaFull();
+}
+
+fn decodeDecay(r: *Reader, f: *formula.Formula, op: formula.Op, depth: usize) DecodeError!u16 {
+    var sub = try r.nested();
+    var x: ?u16 = null;
+    var target: ?u16 = null;
+    var scale: ?f32 = null;
+    var midpoint: ?f32 = null;
+    while (!sub.atEnd()) {
+        const st = try sub.tag();
+        switch (st.field) {
+            1 => x = try decodeExpression(try sub.bytes(), f, depth + 1),
+            2 => target = try decodeExpression(try sub.bytes(), f, depth + 1),
+            3 => scale = try sub.float(),
+            4 => midpoint = try sub.float(),
+            else => try sub.skip(st.wire_type),
+        }
+    }
+    const lambda = formula.decayLambda(op, midpoint, scale) catch |e| return switch (e) {
+        error.BadMidpoint => invalidArgument(if (op == .lin_decay)
+            "Linear decay midpoint should be in the range [0.0, 1.0]"
+        else
+            "Decay midpoint should be in the range (0.0, 1.0)"),
+        error.BadScale => invalidArgument("Decay scale should be non-zero positive"),
+    };
+    return f.add(.{
+        .op = op,
+        .a = x orelse return invalidArgument("a formula's decay needs `x`"),
+        .b = target orelse 0,
+        .arg = .{ .decay = .{ .lambda = lambda, .target = target != null } },
+    }) catch return formulaFull();
 }
 
 /// `$score`, `$score[i]`, or a payload key, read as the JSON path a
