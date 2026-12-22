@@ -305,6 +305,65 @@ pub(super) enum Mutation {
     UpdateCollection(Box<q::UpdateCollection>),
 }
 
+impl Mutation {
+    /// The same write as one operation of an update batch, if there is one.
+    fn batched(self) -> Option<q::PointsUpdateOperation> {
+        use q::points_update_operation as b;
+        let operation = match self {
+            Self::Upsert(r) => b::Operation::Upsert(b::PointStructList {
+                points: r.points,
+                shard_key_selector: r.shard_key_selector,
+                update_filter: r.update_filter,
+                update_mode: r.update_mode,
+            }),
+            Self::UpdateVectors(r) => b::Operation::UpdateVectors(b::UpdateVectors {
+                points: r.points,
+                shard_key_selector: r.shard_key_selector,
+                update_filter: r.update_filter,
+            }),
+            Self::DeleteVectors(r) => b::Operation::DeleteVectors(b::DeleteVectors {
+                points_selector: r.points_selector,
+                vectors: r.vectors,
+                shard_key_selector: r.shard_key_selector,
+            }),
+            Self::Delete(r) => b::Operation::DeletePoints(b::DeletePoints {
+                points: r.points,
+                shard_key_selector: r.shard_key_selector,
+            }),
+            Self::Merge(r) => b::Operation::SetPayload(b::SetPayload {
+                payload: r.payload,
+                points_selector: r.points_selector,
+                shard_key_selector: r.shard_key_selector,
+                key: r.key,
+            }),
+            Self::Replace(r) => b::Operation::OverwritePayload(b::OverwritePayload {
+                payload: r.payload,
+                points_selector: r.points_selector,
+                shard_key_selector: r.shard_key_selector,
+                key: r.key,
+            }),
+            Self::Remove(r) => b::Operation::DeletePayload(b::DeletePayload {
+                keys: r.keys,
+                points_selector: r.points_selector,
+                shard_key_selector: r.shard_key_selector,
+            }),
+            Self::Clear(r) => b::Operation::ClearPayload(b::ClearPayload {
+                points: r.points,
+                shard_key_selector: r.shard_key_selector,
+            }),
+            Self::Batch(_)
+            | Self::CreateIndex(_)
+            | Self::DropIndex(_)
+            | Self::CreateVector(_)
+            | Self::DropVector(_)
+            | Self::UpdateCollection(_) => return None,
+        };
+        Some(q::PointsUpdateOperation {
+            operation: Some(operation),
+        })
+    }
+}
+
 impl Order {
     fn by(&self, start: Option<i64>) -> q::OrderBy {
         q::OrderBy {
@@ -786,18 +845,36 @@ impl Collection<'_> {
             .then(|| format!("{:?} {:?}", info.status(), info.optimizer_status)))
     }
 
+    /// Send `ops` as one update batch.
+    pub async fn mutate_together(&self, ops: &[Op]) -> Result<()> {
+        let operations = ops
+            .iter()
+            .map(|op| self.requests().mutation(op).batched())
+            .collect::<Option<_>>()
+            .context("a batch holds only writes of points")?;
+        self.update_batch(q::UpdateBatchPoints {
+            collection_name: self.name.into(),
+            wait: Some(true),
+            operations,
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn update_batch(&self, req: q::UpdateBatchPoints) -> Result<()> {
+        let count = req.operations.len();
+        let result = self.client.update_points_batch(req).await?.result;
+        ensure!(
+            result.len() == count && result.iter().all(completed),
+            "batch completion: expected {count} completed operations, got {result:?}"
+        );
+        Ok(())
+    }
+
     pub async fn mutate(&self, op: &Op) -> Result<()> {
         let c = self.client;
         let response = match self.requests().mutation(op) {
-            Mutation::Batch(req) => {
-                let count = req.operations.len();
-                let result = c.update_points_batch(req).await?.result;
-                ensure!(
-                    result.len() == count && result.iter().all(completed),
-                    "batch completion: expected {count} completed operations, got {result:?}"
-                );
-                return Ok(());
-            }
+            Mutation::Batch(req) => return self.update_batch(req).await,
             Mutation::UpdateCollection(r) => {
                 let done = c.update_collection(*r).await?.result;
                 ensure!(done, "collection update not acknowledged");

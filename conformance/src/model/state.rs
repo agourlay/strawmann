@@ -606,6 +606,18 @@ pub struct Dispatch {
 pub struct Race {
     pub clients: Vec<Vec<Op>>,
     pub after: Vec<Row>,
+    /// How many consecutive writes a client sends as one update batch, 0 for
+    /// none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub batch: usize,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Predicate {

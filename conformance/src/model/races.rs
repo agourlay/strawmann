@@ -30,34 +30,92 @@ static CONTESTED: AtomicU32 = AtomicU32::new(0);
 /// Points read during races, and those read while a write was in flight.
 static READS: AtomicU32 = AtomicU32::new(0);
 static MIDWAY: AtomicU32 = AtomicU32::new(0);
+/// Batches of several writes, and those one of the writes stopped.
+static BATCHES: AtomicU32 = AtomicU32::new(0);
+static STOPPED: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn summary() -> String {
     format!(
-        "{} races, {} with overlapping requests, {} whose order changes the result, {} points read meanwhile, {} during a write",
+        "{} races, {} with overlapping requests, {} whose order changes the result, {} points read meanwhile, {} during a write, {} batches, {} stopped by a refusal",
         RAN.load(Relaxed),
         OVERLAPPED.load(Relaxed),
         CONTESTED.load(Relaxed),
         READS.load(Relaxed),
-        MIDWAY.load(Relaxed)
+        MIDWAY.load(Relaxed),
+        BATCHES.load(Relaxed),
+        STOPPED.load(Relaxed)
     )
 }
 
-/// One request as its client saw it. Times count from the start of the race.
+/// One request as its client saw it: one write, or an update batch of several.
+/// Times count from the start of the race.
+#[derive(Debug, Clone)]
+struct Sent<'a> {
+    client: usize,
+    ops: &'a [Op],
+    began: Duration,
+    ended: Duration,
+    /// The gRPC status, `None` for a completed request.
+    status: Option<i32>,
+}
+
+/// One write of a request, with the request's times.
 #[derive(Debug, Clone)]
 struct Call<'a> {
     client: usize,
+    /// Its place among its client's writes.
+    turn: usize,
     op: &'a Op,
     began: Duration,
     ended: Duration,
-    /// The gRPC status, `None` for a completed write.
     status: Option<i32>,
 }
 
 impl Call<'_> {
-    /// `calls` list each client's requests in its own order.
     fn precedes(&self, other: &Self) -> bool {
-        self.ended < other.began || self.client == other.client && self.began < other.began
+        self.ended < other.began || self.client == other.client && self.turn < other.turn
     }
+}
+
+/// The writes that may have run. Both engines apply a batch one operation at a
+/// time, let other clients in between, and stop at the first one refused
+/// without undoing the rest. The answer does not say which one that was, so
+/// every refused batch gives one list per operation.
+fn readings<'a>(sent: &[Sent<'a>]) -> Vec<Vec<Call<'a>>> {
+    let mut lists: Vec<Vec<Call<'a>>> = vec![Vec::new()];
+    for (turn, request) in sent.iter().enumerate() {
+        let last = request.ops.len() - 1;
+        let first = if request.status.is_some() { 0 } else { last };
+        let mut longer = Vec::new();
+        for list in &lists {
+            for stop in first..=last {
+                let ran = request.ops[..=stop].iter().enumerate();
+                let calls = ran.map(|(i, op)| Call {
+                    client: request.client,
+                    // `sent` lists each client's requests in its order.
+                    turn: turn * MOST_WRITES + i,
+                    op,
+                    began: request.began,
+                    ended: request.ended,
+                    status: request.status.filter(|_| i == stop),
+                });
+                longer.push(list.iter().cloned().chain(calls).collect());
+            }
+        }
+        lists = longer;
+    }
+    lists
+}
+
+/// `outcomes` over every reading.
+fn explained(start: &State, readings: &[Vec<Call<'_>>], reads: &[Read]) -> Vec<State> {
+    let mut states = Vec::new();
+    for state in readings.iter().flat_map(|c| outcomes(start, c, reads)) {
+        if !states.contains(&state) {
+            states.push(state);
+        }
+    }
+    states
 }
 
 /// Strawmann answers ABORTED, for the caller to retry, when it is asked to
@@ -237,25 +295,36 @@ fn overlap(calls: &[Call<'_>]) -> bool {
     (1..calls.len()).any(|i| calls[..i].iter().any(|a| pair(a, &calls[i])))
 }
 
+/// A client's writes as the requests it sends. A settings change is not an
+/// update of points, so it goes alone.
+fn requests(ops: &[Op], batch: usize) -> impl Iterator<Item = &[Op]> {
+    ops.chunk_by(|a, b| !matches!(a, Op::Optimize) && !matches!(b, Op::Optimize))
+        .flat_map(move |run| run.chunks(batch.max(1)))
+}
+
 impl Collection<'_> {
-    async fn calls<'a>(
+    async fn send<'a>(
         &self,
         connection: Option<&Qdrant>,
         client: usize,
-        ops: Option<&'a Vec<Op>>,
+        race: &'a Race,
         start: Instant,
-    ) -> Result<Vec<Call<'a>>> {
-        let mut calls = Vec::new();
-        let (Some(connection), Some(ops)) = (connection, ops) else {
-            return Ok(calls);
+    ) -> Result<Vec<Sent<'a>>> {
+        let mut sent = Vec::new();
+        let (Some(connection), Some(ops)) = (connection, race.clients.get(client)) else {
+            return Ok(sent);
         };
         let sender = Collection {
             client: connection,
             ..*self
         };
-        for op in ops {
+        for ops in requests(ops, race.batch) {
             let began = start.elapsed();
-            let result = sender.mutate(op).await;
+            let result = if race.batch > 0 && !matches!(ops, [Op::Optimize]) {
+                sender.mutate_together(ops).await
+            } else {
+                sender.mutate(&ops[0]).await
+            };
             let ended = start.elapsed();
             let status = match result {
                 Ok(()) => None,
@@ -269,15 +338,15 @@ impl Collection<'_> {
                     code
                 }
             };
-            calls.push(Call {
+            sent.push(Sent {
                 client,
-                op,
+                ops,
                 began,
                 ended,
                 status,
             });
         }
-        Ok(calls)
+        Ok(sent)
     }
 
     /// Search the raced points. The rows of the hits may be newer than their
@@ -447,7 +516,7 @@ impl Collection<'_> {
         race: &Race,
     ) -> Result<Option<Error>> {
         let start = Instant::now();
-        let client = |i| self.calls(connections.get(i), i, race.clients.get(i), start);
+        let client = |i| self.send(connections.get(i), i, race, start);
         let ids: Vec<Id> = race.after.iter().map(|r| r.id).collect();
         let done = AtomicBool::new(false);
         let writers = async {
@@ -459,28 +528,35 @@ impl Collection<'_> {
         let ((a, b, c), reads) =
             tokio::join!(writers, self.watch(reader, race, before, start, &done));
         let calls = [a?, b?, c?].concat();
+        let readings = readings(&calls);
         let (reads, mut refused) = reads?;
         // No request reaches the other points, so leave them out of the search.
         let mut raced = before.clone();
         raced.rows.retain(|id, _| ids.contains(id));
         let mut others = before.clone();
         others.rows.retain(|id, _| !ids.contains(id));
-        let states = outcomes(&raced, &calls, &[]);
+        let states = explained(&raced, &readings, &[]);
         let midway = |r: &&Read| calls.iter().any(|c| c.began < r.ended && r.began < c.ended);
         READS.fetch_add(reads.len() as u32, Relaxed);
         MIDWAY.fetch_add(reads.iter().filter(midway).count() as u32, Relaxed);
         RAN.fetch_add(1, Relaxed);
-        OVERLAPPED.fetch_add(u32::from(overlap(&calls)), Relaxed);
+        let batches = calls.iter().filter(|c| c.ops.len() > 1);
+        BATCHES.fetch_add(batches.clone().count() as u32, Relaxed);
+        STOPPED.fetch_add(
+            batches.filter(|c| c.status.is_some()).count() as u32,
+            Relaxed,
+        );
+        OVERLAPPED.fetch_add(u32::from(overlap(&readings[0])), Relaxed);
         CONTESTED.fetch_add(u32::from(states.len() > 1), Relaxed);
         invariant!(
             "race statuses",
             !states.is_empty(),
             "no order gives these statuses: {calls:?}"
         );
-        let watched = outcomes(&raced, &calls, &reads);
+        let watched = explained(&raced, &readings, &reads);
         if watched.is_empty() {
-            let explained = |n: &usize| !outcomes(&raced, &calls, &reads[..*n]).is_empty();
-            let n = (0..reads.len()).take_while(explained).last().unwrap_or(0);
+            let fine = |n: &usize| !explained(&raced, &readings, &reads[..*n]).is_empty();
+            let n = (0..reads.len()).take_while(fine).last().unwrap_or(0);
             invariant!(
                 "race read",
                 false,
@@ -546,6 +622,8 @@ const RACES: u32 = 32;
 /// Requests each client sends: enough that they still collide when one client
 /// starts late.
 const REQUESTS: usize = 5;
+/// More than any client writes in a race, so that `turn` orders its writes.
+const MOST_WRITES: usize = 16;
 
 fn change(g: &mut Generator, state: &State) -> Change {
     let space = [Space::Main, Space::Aux]
@@ -644,6 +722,7 @@ fn duel(g: &mut Generator, state: &State) -> Race {
     Race {
         clients: (0..3).map(|_| client(g)).collect(),
         after: vec![g.row(id, state)],
+        batch: 0,
     }
 }
 
@@ -660,6 +739,7 @@ fn race(g: &mut Generator, state: &State) -> Race {
             .map(|_| (0..REQUESTS).map(|_| request(g, state, &ids)).collect())
             .collect(),
         after: ids.iter().map(|id| g.row(*id, state)).collect(),
+        batch: 0,
     }
 }
 
@@ -702,7 +782,11 @@ pub(super) fn trace(seed: u64, portable: bool) -> Trace {
         if let Some(op) = between.filter(|op| state.valid(op)) {
             push(op, &mut state, ops);
         }
-        push(Op::Race(race(&mut g, &state)), &mut state, ops);
+        let race = Race {
+            batch: [0, 2, 0, 3][i as usize / 2 % 4],
+            ..race(&mut g, &state)
+        };
+        push(Op::Race(race), &mut state, ops);
     }
     trace.capacity = trace.capacity.max(trace.write_rows());
     trace
@@ -741,6 +825,7 @@ mod tests {
     fn call(client: usize, op: &Op, began: u64, ended: u64, status: Option<i32>) -> Call<'_> {
         Call {
             client,
+            turn: began as usize,
             op,
             began: Duration::from_millis(began),
             ended: Duration::from_millis(ended),
@@ -835,6 +920,41 @@ mod tests {
             (payload.tag.as_deref(), payload.rank),
             (Some("blue"), Some(7))
         );
+    }
+
+    #[test]
+    fn a_refused_batch_keeps_what_ran_before_the_refusal() {
+        let delete = [Op::Modify {
+            target: Target::Id(1),
+            change: Change::Delete,
+        }];
+        let edit = merge(1, Payload::default());
+        let ops = [upsert(1, "red"), edit, upsert(1, "blue")];
+        let sent = |ops, client, status| Sent {
+            client,
+            ops,
+            began: Duration::ZERO,
+            ended: Duration::from_millis(9),
+            status,
+        };
+        let run = |sent: &[Sent<'_>]| explained(&State::default(), &readings(sent), &[]);
+        assert_eq!(tags(&run(&[sent(&ops, 0, None)])), [Some("blue")]);
+        // Alone, nothing in it can be refused.
+        assert!(run(&[sent(&ops, 0, Some(5))]).is_empty());
+        // Another client's delete gets in between, and the last write never runs.
+        let raced = [sent(&ops, 0, Some(5)), sent(&delete, 1, None)];
+        assert_eq!(tags(&run(&raced)), [None]);
+        assert_eq!(readings(&raced).len(), 3);
+    }
+
+    #[test]
+    fn a_batch_holds_consecutive_writes_but_no_settings_change() {
+        let red = upsert(1, "red");
+        let ops = [&red, &red, &red, &Op::Optimize, &red].map(Clone::clone);
+        let sizes = |batch| requests(&ops, batch).map(<[Op]>::len).collect::<Vec<_>>();
+        assert_eq!(sizes(0), [1; 5]);
+        assert_eq!(sizes(2), [2, 1, 1, 1]);
+        assert_eq!(sizes(3), [3, 1, 1]);
     }
 
     fn read(seen: Seen, began: u64, ended: u64) -> Read {
@@ -940,6 +1060,7 @@ mod tests {
             Op::Race(Race {
                 clients: vec![vec![a], vec![b]],
                 after: vec![row(1, "red")],
+                batch: 0,
             })
         };
         let filtered = |filter| Op::Modify {

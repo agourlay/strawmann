@@ -132,5 +132,12 @@
     "old": "const max_repeats = 16;",
     "new": "const max_repeats = 0;",
     "bug": "found by the searches during a race"
+  },
+  {
+    "name": "batch-goes-on-after-a-refusal",
+    "file": "src/api/write_batch.zig",
+    "old": "            if (result.result == .failure) return result;",
+    "new": "            if (pass == .check and result.result == .failure) return result;",
+    "bug": "never landed: a batch is only refused midway in a race"
   }
 ]
