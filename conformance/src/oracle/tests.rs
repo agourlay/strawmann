@@ -2,6 +2,15 @@
 
 use super::*;
 
+fn euclid(data: &[f32], dim: usize) -> Corpus<'_> {
+    Corpus {
+        metric: Metric::Euclid,
+        data,
+        n: data.len() / dim,
+        dim,
+    }
+}
+
 mod oracle_tests {
     use super::*;
     use crate::fixtures::gt;
@@ -428,7 +437,7 @@ mod oracle_tests {
         let queries: Vec<f32> = (0..3 * dim).map(|i| (i as f32 * 0.11).cos()).collect();
         let matching: Vec<u32> = (0..n as u32).step_by(3).collect();
         let c = "a in {keyword_0}";
-        let gt = compute_filtered(Metric::Euclid, &base, n, &queries, 3, dim, k, c, &matching);
+        let gt = compute_filtered(&euclid(&base, dim), &queries, 3, k, c, &matching);
         let want = FilteredRequest {
             metric: Metric::Euclid,
             n_base: n,
@@ -472,7 +481,7 @@ mod oracle_tests {
         let queries: Vec<f32> = (0..3 * dim).map(|i| (i % 7) as f32).collect();
         let all: Vec<u32> = (0..n as u32).collect();
         let plain = compute(Metric::Euclid, &base, n, &queries, 3, dim, k);
-        let filtered = compute_filtered(Metric::Euclid, &base, n, &queries, 3, dim, k, "all", &all);
+        let filtered = compute_filtered(&euclid(&base, dim), &queries, 3, k, "all", &all);
         assert_eq!(plain.ids, filtered.ids);
         assert_eq!(plain.scores, filtered.scores);
         assert_eq!(filtered.n_matching, Some(n));
@@ -491,17 +500,7 @@ mod oracle_tests {
         let base: Vec<f32> = (0..n).flat_map(|i| [i as f32, 0.0]).collect();
         let queries = [0.0f32, 0.0];
         let matching: Vec<u32> = (0..n as u32).filter(|i| i % 10 == 9).collect();
-        let gt = compute_filtered(
-            Metric::Euclid,
-            &base,
-            n,
-            &queries,
-            1,
-            dim,
-            k,
-            "i%10==9",
-            &matching,
-        );
+        let gt = compute_filtered(&euclid(&base, dim), &queries, 1, k, "i%10==9", &matching);
         assert_eq!(gt.neighbours(0), &[9, 19, 29]);
         assert_eq!(gt.n_matching, Some(5));
         let plain = compute(Metric::Euclid, &base, n, &queries, 1, dim, k);
@@ -518,17 +517,7 @@ mod oracle_tests {
         let (dim, n, k) = (2usize, 20usize, 5usize);
         let base: Vec<f32> = (0..n).flat_map(|i| [i as f32, 0.0]).collect();
         let queries = [0.0f32, 0.0];
-        let gt = compute_filtered(
-            Metric::Euclid,
-            &base,
-            n,
-            &queries,
-            1,
-            dim,
-            k,
-            "two",
-            &[3u32, 7],
-        );
+        let gt = compute_filtered(&euclid(&base, dim), &queries, 1, k, "two", &[3u32, 7]);
         assert_eq!(gt.n_matching, Some(2));
         assert_eq!(&gt.neighbours(0)[..2], &[3, 7]);
         assert!(gt.neighbours(0)[2..].iter().all(|&i| i == u32::MAX));
@@ -541,17 +530,7 @@ mod oracle_tests {
         let (dim, n, k) = (2usize, 10usize, 3usize);
         let base: Vec<f32> = (0..n).flat_map(|i| [i as f32, 0.0]).collect();
         let queries = [0.0f32, 0.0];
-        let gt = compute_filtered(
-            Metric::Euclid,
-            &base,
-            n,
-            &queries,
-            1,
-            dim,
-            k,
-            "oob",
-            &[1u32, 99, 2],
-        );
+        let gt = compute_filtered(&euclid(&base, dim), &queries, 1, k, "oob", &[1u32, 99, 2]);
         assert_eq!(gt.n_matching, Some(2));
         assert_eq!(&gt.neighbours(0)[..2], &[1, 2]);
     }
@@ -899,9 +878,9 @@ mod gt_diff_classification_tests {
         // holds another query's scores when the one under test starts.
         for j in 0..5 {
             let other: Vec<f32> = (0..dim).map(|i| ((i + j) * 13) as f32).collect();
-            let _ = top_k_into(Metric::Euclid, &base, n, dim, &other, 7, &mut scratch);
+            let _ = top_k_into(&euclid(&base, dim), &other, 7, &mut scratch);
         }
-        let reused = top_k_into(Metric::Euclid, &base, n, dim, &q, 7, &mut scratch);
+        let reused = top_k_into(&euclid(&base, dim), &q, 7, &mut scratch);
         let fresh = top_k(Metric::Euclid, &base, n, dim, &q, 7);
         assert_eq!(reused, fresh);
     }

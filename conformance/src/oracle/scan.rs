@@ -11,6 +11,23 @@ pub struct Neighbour {
     pub score: f64,
 }
 
+/// What is scanned: `n` rows of `dim` values, scored under `metric`.
+#[derive(Clone, Copy)]
+pub struct Corpus<'a> {
+    pub metric: Metric,
+    pub data: &'a [f32],
+    pub n: usize,
+    pub dim: usize,
+}
+
+impl Corpus<'_> {
+    /// Row `i` scored against an already preprocessed `query`.
+    pub fn score(&self, query: &[f32], i: usize) -> f64 {
+        let row = &self.data[i * self.dim..(i + 1) * self.dim];
+        score(self.metric, query, row)
+    }
+}
+
 /// Exact top-k for one query, by exhaustive scan.
 ///
 /// The tie-break is **lowest id wins**, matching §8.7's total order. Without a
@@ -28,8 +45,13 @@ pub fn top_k(
     query: &[f32],
     k: usize,
 ) -> Vec<Neighbour> {
-    let mut scratch = Vec::new();
-    top_k_into(metric, base, n, dim, query, k, &mut scratch)
+    let corpus = Corpus {
+        metric,
+        data: base,
+        n,
+        dim,
+    };
+    top_k_into(&corpus, query, k, &mut Vec::new())
 }
 
 /// `top_k`, reusing the caller's scratch buffer.
@@ -44,25 +66,21 @@ pub fn top_k(
 /// The output is unchanged: the buffer is truncated and refilled, never read
 /// across calls.
 pub fn top_k_into(
-    metric: Metric,
-    base: &[f32],
-    n: usize,
-    dim: usize,
+    corpus: &Corpus,
     query: &[f32],
     k: usize,
     all: &mut Vec<Neighbour>,
 ) -> Vec<Neighbour> {
     all.clear();
-    all.reserve(n);
-    for i in 0..n {
-        let v = &base[i * dim..(i + 1) * dim];
+    all.reserve(corpus.n);
+    for i in 0..corpus.n {
         all.push(Neighbour {
             id: i as u32,
-            score: score(metric, query, v),
+            score: corpus.score(query, i),
         });
     }
 
-    take_k(metric, k, all)
+    take_k(corpus.metric, k, all)
 }
 
 /// `top_k_into` over an explicit id set instead of `0..n`.
@@ -73,15 +91,11 @@ pub fn top_k_into(
 /// unfiltered list is scored against both the wrong ids and the wrong k-th
 /// distance. This is the restricted scan that makes the right one computable.
 ///
-/// Ids at or beyond `n_base` are skipped rather than panicking: the id set
+/// Ids at or beyond the corpus are skipped rather than panicking: the id set
 /// comes from what the engine says it holds, and a condition naming a point
 /// the corpus does not have should cost that point, not the run.
-#[allow(clippy::too_many_arguments)]
 pub fn top_k_of_into(
-    metric: Metric,
-    base: &[f32],
-    n_base: usize,
-    dim: usize,
+    corpus: &Corpus,
     query: &[f32],
     ids: &[u32],
     k: usize,
@@ -91,16 +105,15 @@ pub fn top_k_of_into(
     all.reserve(ids.len());
     for &id in ids {
         let i = id as usize;
-        if i >= n_base {
+        if i >= corpus.n {
             continue;
         }
-        let v = &base[i * dim..(i + 1) * dim];
         all.push(Neighbour {
             id,
-            score: score(metric, query, v),
+            score: corpus.score(query, i),
         });
     }
-    take_k(metric, k, all)
+    take_k(corpus.metric, k, all)
 }
 
 /// The k smallest (or largest) of `all` under §8.7's total order.
@@ -158,7 +171,13 @@ pub fn compute(
     dim: usize,
     k: usize,
 ) -> GroundTruth {
-    compute_over(metric, base, n_base, queries, n_queries, dim, k, None)
+    let corpus = Corpus {
+        metric,
+        data: base,
+        n: n_base,
+        dim,
+    };
+    compute_over(&corpus, queries, n_queries, k, None)
 }
 
 /// `compute`, restricted to the points satisfying a condition.
@@ -168,46 +187,40 @@ pub fn compute(
 /// is that id set, as the engine reports holding it; `condition` is the label
 /// the cache and the row are keyed by.
 ///
-/// `n_base` stays the corpus size, because the ids index into the corpus. What
+/// The truth's `n_base` stays the corpus size, because the ids index into the corpus. What
 /// the condition selected is `n_matching`.
-#[allow(clippy::too_many_arguments)]
 pub fn compute_filtered(
-    metric: Metric,
-    base: &[f32],
-    n_base: usize,
+    corpus: &Corpus,
     queries: &[f32],
     n_queries: usize,
-    dim: usize,
     k: usize,
     condition: &str,
     matching: &[u32],
 ) -> GroundTruth {
-    let mut gt = compute_over(
-        metric,
-        base,
-        n_base,
-        queries,
-        n_queries,
-        dim,
-        k,
-        Some(matching),
-    );
+    let mut gt = compute_over(corpus, queries, n_queries, k, Some(matching));
     gt.condition = Some(condition.to_string());
-    gt.n_matching = Some(matching.iter().filter(|&&i| (i as usize) < n_base).count());
+    gt.n_matching = Some(
+        matching
+            .iter()
+            .filter(|&&i| (i as usize) < corpus.n)
+            .count(),
+    );
     gt
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_over(
-    metric: Metric,
-    base: &[f32],
-    n_base: usize,
+    corpus: &Corpus,
     queries: &[f32],
     n_queries: usize,
-    dim: usize,
     k: usize,
     matching: Option<&[u32]>,
 ) -> GroundTruth {
+    let Corpus {
+        metric,
+        data: base,
+        n: n_base,
+        dim,
+    } = *corpus;
     // §4.3: preprocessing must match what ingest does, or the ground truth is
     // for a different collection than the one under test.
     // Borrowed when no preprocessing is needed, which is three metrics out of
@@ -223,6 +236,11 @@ fn compute_over(
         std::borrow::Cow::Owned(out)
     } else {
         std::borrow::Cow::Borrowed(base)
+    };
+
+    let scanned = Corpus {
+        data: &base_pre,
+        ..*corpus
     };
 
     // Parallel across queries, which is the one axis where it is free: each
@@ -243,8 +261,8 @@ fn compute_over(
         .map_init(Vec::new, |scratch: &mut Vec<Neighbour>, qi| {
             let q = preprocess(metric, &queries[qi * dim..(qi + 1) * dim]);
             let top = match matching {
-                None => top_k_into(metric, &base_pre, n_base, dim, &q, k, scratch),
-                Some(ids) => top_k_of_into(metric, &base_pre, n_base, dim, &q, ids, k, scratch),
+                None => top_k_into(&scanned, &q, k, scratch),
+                Some(ids) => top_k_of_into(&scanned, &q, ids, k, scratch),
             };
             let mut row_ids = Vec::with_capacity(k);
             let mut row_scores = Vec::with_capacity(k);

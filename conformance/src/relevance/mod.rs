@@ -149,6 +149,17 @@ struct Tally {
     unknown_ids: std::collections::HashSet<(usize, usize)>,
 }
 
+/// What a sweep's answers are judged against and how: the truth, the
+/// tolerance, what each query asked for, and the base vectors when the caller
+/// holds them.
+#[derive(Clone, Copy)]
+struct RecallRule<'a> {
+    gt: &'a GroundTruth,
+    eps: &'a Epsilon,
+    limit: usize,
+    rescorer: Option<&'a Rescorer<'a>>,
+}
+
 /// Recall@k for one query, using §4.3's boundary-tie rule.
 ///
 /// Returns `NaN` when the request could not have produced a meaningful value —
@@ -167,17 +178,19 @@ struct Tally {
 ///
 /// A returned id counts once. An engine repeating its best hit `k` times has
 /// found one neighbour, not `k`.
-#[allow(clippy::too_many_arguments)]
 fn recall_one(
-    gt: &GroundTruth,
+    rule: &RecallRule,
     qi: usize,
     returned: &Returned,
     k: usize,
-    eps: &Epsilon,
-    limit: usize,
-    rescorer: Option<&Rescorer>,
     tally: &mut Tally,
 ) -> f64 {
+    let RecallRule {
+        gt,
+        eps,
+        limit,
+        rescorer,
+    } = *rule;
     if k == 0 || k > gt.k || limit < k {
         return f64::NAN;
     }
@@ -339,12 +352,18 @@ pub fn recall_at_10_per_query(
     limit: usize,
     rescorer: Option<&Rescorer>,
 ) -> Vec<f64> {
+    let rule = RecallRule {
+        gt,
+        eps,
+        limit,
+        rescorer,
+    };
     let mut tally = Tally::default();
     results
         .iter()
         .enumerate()
         .take(gt.n_queries)
-        .map(|(qi, r)| recall_one(gt, qi, r, 10, eps, limit, rescorer, &mut tally))
+        .map(|(qi, r)| recall_one(&rule, qi, r, 10, &mut tally))
         .collect()
 }
 
@@ -384,6 +403,12 @@ pub fn evaluate(
     let mut mrde = 0.0;
     let mut mrde_n = 0usize;
     let mut r10_successes = 0.0;
+    let rule = RecallRule {
+        gt,
+        eps,
+        limit,
+        rescorer,
+    };
     let mut tally = Tally::default();
     // Capped by the matching set where there is one: a condition matching 6
     // points cannot fill a 10-slot page, and counting every such query as a
@@ -418,7 +443,7 @@ pub fn evaluate(
             short_lists += 1;
         }
         for (slot, k) in [(0usize, 1usize), (1, 10), (2, 100)] {
-            let v = recall_one(gt, qi, r, k, eps, limit, rescorer, &mut tally);
+            let v = recall_one(&rule, qi, r, k, &mut tally);
             if !v.is_nan() {
                 acc[slot] += v;
                 cnt[slot] += 1;
@@ -762,7 +787,13 @@ mod tests {
         let out = evaluate(&g, &r, &abs_eps(1e-6), 2, None);
         assert_eq!(out.recall_at_1, 1.0);
         let at = |r: &Returned, eps: f64| {
-            recall_one(&g, 0, r, 2, &abs_eps(eps), 2, None, &mut Tally::default())
+            let rule = RecallRule {
+                gt: &g,
+                eps: &abs_eps(eps),
+                limit: 2,
+                rescorer: None,
+            };
+            recall_one(&rule, 0, r, 2, &mut Tally::default())
         };
         // An exact tie is a hit by itself: strict id matching would have
         // scored point 7 a miss, and even ε = 0 does not.

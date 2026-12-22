@@ -26,7 +26,7 @@ use serde_json::Value;
 use std::io::BufRead;
 use std::path::Path;
 
-use crate::oracle::{self, GroundTruth, Metric, Neighbour};
+use crate::oracle::{self, Corpus, GroundTruth, Metric, Neighbour};
 use crate::score::tolerance::Epsilon;
 
 /// The `condition` a dataset-tests truth and sweep carry. Each query has its
@@ -554,23 +554,27 @@ pub fn check_truth(
 ) -> TruthCheck {
     let k = records.iter().map(|r| r.closest_ids.len()).max();
     let k = k.unwrap_or(0);
+    let corpus = Corpus {
+        metric,
+        data: base_pre,
+        n: n_base,
+        dim,
+    };
     let per: Vec<QueryCheck> = records
         .par_iter()
         .enumerate()
         .map_init(Vec::new, |scratch: &mut Vec<Neighbour>, (qi, r)| {
             let q = oracle::preprocess(metric, &r.query);
             let ours = match &r.conditions {
-                None => oracle::top_k_into(metric, base_pre, n_base, dim, &q, k, scratch),
+                None => oracle::top_k_into(&corpus, &q, k, scratch),
                 Some(c) => {
                     let ids: Vec<u32> = (0..n_base as u32)
                         .filter(|&i| payloads.get(i as usize).is_some_and(|p| c.matches(p)))
                         .collect();
-                    oracle::top_k_of_into(metric, base_pre, n_base, dim, &q, &ids, k, scratch)
+                    oracle::top_k_of_into(&corpus, &q, &ids, k, scratch)
                 }
             };
-            judge(
-                metric, base_pre, n_base, dim, payloads, r, qi, &q, &ours, eps,
-            )
+            judge(&corpus, payloads, r, qi, &q, &ours, eps)
         })
         .collect();
     let mut out = TruthCheck {
@@ -592,12 +596,9 @@ pub fn check_truth(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One record's shipped ids against `ours`; `corpus` is preprocessed.
 fn judge(
-    metric: Metric,
-    base_pre: &[f32],
-    n_base: usize,
-    dim: usize,
+    corpus: &Corpus,
     payloads: &[Value],
     r: &TestRecord,
     qi: usize,
@@ -607,7 +608,7 @@ fn judge(
 ) -> QueryCheck {
     let score_of = |id: u32| -> Option<f64> {
         let i = id as usize;
-        (i < n_base).then(|| oracle::score(metric, q, &base_pre[i * dim..(i + 1) * dim]))
+        (i < corpus.n).then(|| corpus.score(q, i))
     };
     let kth = ours.last().map_or(f64::NAN, |n| n.score);
     let tol = eps.absolute_at(kth);

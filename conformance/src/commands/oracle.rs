@@ -289,9 +289,13 @@ pub async fn run_filtered_truth(a: FilteredTruthRun) -> anyhow::Result<()> {
         m.as_str(),
         a.k
     );
-    let gt = oracle::compute_filtered(
-        m, &b.data, b.n, &q.data, q.n, b.dim, a.k, &condition, &matching,
-    );
+    let corpus = oracle::Corpus {
+        metric: m,
+        data: &b.data,
+        n: b.n,
+        dim: b.dim,
+    };
+    let gt = oracle::compute_filtered(&corpus, &q.data, q.n, a.k, &condition, &matching);
     oracle::save(&gt, &a.out)?;
     if let Some(p) = &cached {
         oracle::save(&gt, p)?;
