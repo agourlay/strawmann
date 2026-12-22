@@ -13,6 +13,8 @@ const value_mod = @import("value.zig");
 const Condition = filter_mod.Condition;
 const Field = field_index_mod.Field;
 const Filter = filter_mod.Filter;
+const FlatFilter = filter_mod.FlatFilter;
+const TreeFilter = filter_mod.TreeFilter;
 const KeyElem = value_mod.KeyElem;
 const KeyKinds = filter_mod.KeyKinds;
 const OrderKind = field_index_mod.OrderKind;
@@ -114,13 +116,20 @@ pub const Store = struct {
 
     /// Bind index-specific tokenization and numeric conversions once per filter.
     pub fn bindIndexes(self: *const Store, filter: *Filter) void {
+        switch (filter.*) {
+            .flat => |*f| self.bindFlat(f),
+            .tree => |*t| {
+                self.lockFields();
+                defer self.unlockFields();
+                var steps: [max_path_steps + 1]PathStep = undefined;
+                self.bindGroup(t, 0, t.node_count, &steps, 0);
+            },
+        }
+    }
+
+    pub fn bindFlat(self: *const Store, filter: *FlatFilter) void {
         self.lockFields();
         defer self.unlockFields();
-        if (filter.node_count != 0) {
-            var steps: [max_path_steps + 1]PathStep = undefined;
-            self.bindGroup(filter, 0, filter.node_count, &steps, 0);
-            return;
-        }
         for ([_]struct { []Condition, usize }{
             .{ &filter.must, filter.must_len },
             .{ &filter.must_not, filter.must_not_len },
@@ -159,7 +168,7 @@ pub const Store = struct {
 
     // Nested predicates evaluate relative paths, but their indexes
     // are registered on the full path, including every enclosing array.
-    fn bindGroup(self: *const Store, filter: *Filter, start: u8, end: u8, steps: []PathStep, depth: usize) void {
+    fn bindGroup(self: *const Store, filter: *TreeFilter, start: u8, end: u8, steps: []PathStep, depth: usize) void {
         var i = start;
         while (i < end) {
             const node = filter.nodes[i];
@@ -168,7 +177,7 @@ pub const Store = struct {
                 .group, .minimum => self.bindGroup(filter, i + 1, node.end, steps, depth),
                 .ids, .vector, .slice => {},
                 .nested, .field => |slot| {
-                    const c = &filter.must[slot];
+                    const c = &filter.conditions[slot];
                     const rest = filter.restOf(c.*);
                     const len = depth + 1 + rest.len;
                     if (len > steps.len) continue; // too deep to have an index
@@ -183,7 +192,7 @@ pub const Store = struct {
     }
 
     /// Whether `offset`'s payload satisfies `filter`. Lock-free.
-    pub fn matches(self: *const Store, offset: u32, filter: *const Filter) bool {
+    pub fn matches(self: *const Store, offset: u32, filter: *const FlatFilter) bool {
         return filter.matchesBlob(self.get(offset));
     }
 

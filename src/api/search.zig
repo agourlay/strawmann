@@ -571,7 +571,7 @@ fn sampleOverStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, w
 fn formulaSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, bytes: []const u8, want: usize) Searched {
     var f: core.formula.Formula = .{};
     msg.decodeFormula(bytes, &f) catch |e| return .{ .refused = decodeFailure(e, "malformed formula", "malformed formula") };
-    if (f.conds.needsBinding()) coll.payload.bindIndexes(&f.conds);
+    if (f.conds.needsBinding()) coll.payload.bindFlat(&f.conds);
     if (f.vars.must_len != 0) {
         coll.payload.lockFields();
         defer coll.payload.unlockFields();

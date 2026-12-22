@@ -18,7 +18,7 @@ const parseDatetime = subject.parseDatetime;
 const valueNumber = subject.valueNumber;
 
 const filter_mod = @import("filter.zig");
-const Filter = filter_mod.Filter;
+const FlatFilter = filter_mod.FlatFilter;
 const store_mod = @import("store.zig");
 const Store = store_mod.Store;
 const pt = @import("payload_testing.zig");
@@ -222,7 +222,7 @@ test "an integer, string or bool under the wrong wire type makes the value malfo
         var e: [64]u8 = undefined;
         try store.set(testing.allocator, 0, mapBytes(&m, &.{rawEntry(&e, "x", value)}), 3);
         try testing.expect(!store.matches(0, &keywordFilter("x", "a")));
-        var bf = Filter{};
+        var bf = FlatFilter{};
         try bf.add(.must, .{ .key = "x", .match = .{ .boolean = true } });
         try testing.expect(!store.matches(0, &bf));
         try store.createIndex(testing.allocator, "y", .keyword, 1);
@@ -246,7 +246,7 @@ test "a value setting its oneof twice is its last member for every reader, as pr
     var e: [64]u8 = undefined;
     try store.set(testing.allocator, 0, mapBytes(&m, &.{rawEntry(&e, "x", value)}), 3);
     try testing.expect(!store.matches(0, &keywordFilter("x", "a")));
-    var inf = Filter{};
+    var inf = FlatFilter{};
     try inf.add(.must, .{ .key = "x", .match = .{ .integer = 5 } });
     try testing.expect(store.matches(0, &inf));
 

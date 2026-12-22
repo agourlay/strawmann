@@ -87,20 +87,11 @@ pub fn preparePredicate(ctx: *Context, coll: *core.Collection, request_filter: *
     } else request_filter;
     const bound = coll.id_space.count();
     std.debug.assert(ctx.workspace.filter_bits.len * 64 >= coll.config.capacity);
-    if (f.node_count != 0) {
-        const bits = ctx.workspace.filter_bits[0 .. (bound + 63) / 64];
-        @memset(bits, 0);
-        var selected: usize = 0;
-        for (0..bound) |i| {
-            if (matchesPoint(coll, f, @intCast(i))) {
-                bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-                selected += 1;
-            }
-        }
-        state.bits = .{ .bits = bits, .bound = bound };
-        return .{ .filter = .{ .pred = core.payload.BitsCtx.pred, .ctx = &state.bits }, .selected = selected, .bound = bound };
-    }
-    if (core.payload.select(&coll.payload, f, ctx.workspace.filter_bits, bound)) |sel| {
+    const flat = switch (f.*) {
+        .flat => |*flat| flat,
+        .tree => return preparedTree(ctx, coll, f, state, bound),
+    };
+    if (core.payload.select(&coll.payload, flat, ctx.workspace.filter_bits, bound)) |sel| {
         state.bits = .{ .bits = ctx.workspace.filter_bits, .bound = bound };
         return .{
             .filter = .{ .pred = core.payload.BitsCtx.pred, .ctx = &state.bits },
@@ -108,12 +99,27 @@ pub fn preparePredicate(ctx: *Context, coll: *core.Collection, request_filter: *
             .bound = bound,
         };
     }
-    state.eval = .{ .store = &coll.payload, .filter = f };
+    state.eval = .{ .store = &coll.payload, .filter = flat };
     return .{
         .filter = .{ .pred = core.payload.EvalCtx.pred, .ctx = &state.eval },
         .selected = null,
         .bound = bound,
     };
+}
+
+/// A compound filter reads no posting list: every point is evaluated.
+fn preparedTree(ctx: *Context, coll: *core.Collection, f: *const core.payload.Filter, state: *PredicateState, bound: usize) Prepared {
+    const bits = ctx.workspace.filter_bits[0 .. (bound + 63) / 64];
+    @memset(bits, 0);
+    var selected: usize = 0;
+    for (0..bound) |i| {
+        if (matchesPoint(coll, f, @intCast(i))) {
+            bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            selected += 1;
+        }
+    }
+    state.bits = .{ .bits = bits, .bound = bound };
+    return .{ .filter = .{ .pred = core.payload.BitsCtx.pred, .ctx = &state.bits }, .selected = selected, .bound = bound };
 }
 
 pub fn matchesPoint(coll: *const core.Collection, f: *const core.payload.Filter, off: u32) bool {

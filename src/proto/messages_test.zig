@@ -887,13 +887,13 @@ test "a Filter decodes must/should/must_not by field number, and refuses the res
         try w.endNested(cond);
     }
     const f = try decodeFilter(w.written());
-    try testing.expectEqual(@as(usize, 1), f.must_len);
-    try testing.expectEqualStrings("a", f.must[0].key);
-    try testing.expectEqualStrings("x", f.must[0].match.keyword);
-    try testing.expectEqual(@as(usize, 1), f.must_not_len);
-    try testing.expectEqual(@as(i64, 3), f.must_not[0].match.integer);
-    try testing.expectEqual(@as(usize, 1), f.should_len);
-    try testing.expect(f.should[0].match == .keywords);
+    try testing.expectEqual(@as(usize, 1), f.flat.must_len);
+    try testing.expectEqualStrings("a", f.flat.must[0].key);
+    try testing.expectEqualStrings("x", f.flat.must[0].match.keyword);
+    try testing.expectEqual(@as(usize, 1), f.flat.must_not_len);
+    try testing.expectEqual(@as(i64, 3), f.flat.must_not[0].match.integer);
+    try testing.expectEqual(@as(usize, 1), f.flat.should_len);
+    try testing.expect(f.flat.should[0].match == .keywords);
     // An empty filter is empty.
     try testing.expect((try decodeFilter(&.{})).isEmpty());
 
@@ -911,8 +911,8 @@ test "a Filter decodes must/should/must_not by field number, and refuses the res
         try w2.endNested(fc);
         try w2.endNested(cond);
         const tf = try decodeFilter(w2.written());
-        try testing.expectEqual(tc.kind, tf.must[0].match.text.kind);
-        try testing.expectEqualStrings("hello world", tf.must[0].match.text.query);
+        try testing.expectEqual(tc.kind, tf.flat.must[0].match.text.kind);
+        try testing.expectEqualStrings("hello world", tf.flat.must[0].match.text.query);
     }
     var wt = Writer.init(&buf);
     {
@@ -1013,30 +1013,30 @@ test "a Range decodes each bound by field number, in every clause" {
     try writeRangeCondition(&w, 1, "c", &.{.{ 1, -1 }}, null);
     try writeRangeCondition(&w, 1, "d", &.{}, null);
     const f = try decodeFilter(w.written());
-    try testing.expectEqual(@as(usize, 1), f.must_len);
-    try testing.expectEqual(@as(usize, 1), f.must_not_len);
-    try testing.expectEqual(@as(usize, 2), f.should_len);
+    try testing.expectEqual(@as(usize, 1), f.flat.must_len);
+    try testing.expectEqual(@as(usize, 1), f.flat.must_not_len);
+    try testing.expectEqual(@as(usize, 2), f.flat.should_len);
 
-    const a = f.must[0].match.range;
+    const a = f.flat.must[0].match.range;
     try testing.expectEqual(@as(f64, 1.5), a.lo);
     try testing.expect(a.lo_strict);
     try testing.expect(std.math.isNan(a.hi));
     try testing.expect(!a.contains(1.5) and a.contains(1.6));
 
-    const b = f.must_not[0].match.range;
+    const b = f.flat.must_not[0].match.range;
     try testing.expectEqual(@as(f64, 0), b.lo);
     try testing.expect(!b.lo_strict);
     try testing.expectEqual(@as(f64, 2), b.hi);
     try testing.expect(!b.hi_strict);
     try testing.expect(b.contains(0) and b.contains(2) and !b.contains(-0.1));
 
-    const c = f.should[0].match.range;
+    const c = f.flat.should[0].match.range;
     try testing.expectEqual(@as(f64, -1), c.hi);
     try testing.expect(c.hi_strict);
     try testing.expect(!c.contains(-1) and c.contains(-1.5));
 
     // A range with no bounds admits every number, as Qdrant's.
-    const d = f.should[1].match.range;
+    const d = f.flat.should[1].match.range;
     try testing.expect(d.lo == -std.math.inf(f64) and !d.lo_strict);
     try testing.expect(std.math.isNan(d.hi) and !d.hi_strict);
 
@@ -1050,7 +1050,7 @@ test "a Range decodes each bound by field number, in every clause" {
         try w2.endNested(cond);
     }
     const nested = try decodeFilter(w2.written());
-    try testing.expectEqual(@as(f64, 3), nested.must[0].match.range.hi);
+    try testing.expectEqual(@as(f64, 3), nested.tree.conditions[0].match.range.hi);
 }
 
 test "a FieldCondition with a match and a range keeps both, and a bound must be a double" {
@@ -1058,8 +1058,8 @@ test "a FieldCondition with a match and a range keeps both, and a bound must be 
     var w = Writer.init(&buf);
     try writeRangeCondition(&w, 2, "a", &.{.{ 3, 7 }}, "x");
     const f = try decodeFilter(w.written());
-    try testing.expectEqualStrings("x", f.must[0].match.keyword);
-    try testing.expectEqual(@as(f64, 7), f.must[0].or_match.?.range.lo);
+    try testing.expectEqualStrings("x", f.flat.must[0].match.keyword);
+    try testing.expectEqual(@as(f64, 7), f.flat.must[0].or_match.?.range.lo);
 
     // `lt` sent as a varint is not a double.
     var w2 = Writer.init(&buf);
@@ -1146,11 +1146,11 @@ test "Condition.is_empty decodes as an all-of, Condition.is_null as the FieldCon
     try writeKeyCondition(&w, 3, 5, "b");
     try writeKeyCondition(&w, 1, 2, "c");
     const f = try decodeFilter(w.written());
-    try testing.expectEqualStrings("a", f.must[0].key);
-    try testing.expect(f.must[0].match == .all_empty);
-    try testing.expectEqualStrings("b", f.must_not[0].key);
-    try testing.expect(f.must_not[0].match.is_null);
-    try testing.expect(f.should[0].match == .all_empty);
+    try testing.expectEqualStrings("a", f.flat.must[0].key);
+    try testing.expect(f.flat.must[0].match == .all_empty);
+    try testing.expectEqualStrings("b", f.flat.must_not[0].key);
+    try testing.expect(f.flat.must_not[0].match.is_null);
+    try testing.expect(f.flat.should[0].match == .all_empty);
 
     // An empty key is not a JSON path Qdrant parses.
     var w2 = Writer.init(&buf);
@@ -1167,16 +1167,16 @@ test "a condition key decodes as a JSON path, parsed once into the filter's step
     try writeFieldCondition(&w, 3, "\"d.e\"", .{ .values_count = &.{} });
     try writeKeyCondition(&w, 1, 5, "f[2].\"g h\"[]");
     const f = try decodeFilter(w.written());
-    try testing.expectEqualStrings("a", f.must[0].key);
-    try testing.expectEqual(@as(usize, 1), f.restOf(f.must[0]).len);
-    try testing.expectEqualStrings("b", f.restOf(f.must[0])[0].key);
-    try testing.expectEqualStrings("c", f.must[1].key);
-    try testing.expect(f.restOf(f.must[1])[0] == .wildcard);
+    try testing.expectEqualStrings("a", f.flat.must[0].key);
+    try testing.expectEqual(@as(usize, 1), f.flat.restOf(f.flat.must[0]).len);
+    try testing.expectEqualStrings("b", f.flat.restOf(f.flat.must[0])[0].key);
+    try testing.expectEqualStrings("c", f.flat.must[1].key);
+    try testing.expect(f.flat.restOf(f.flat.must[1])[0] == .wildcard);
     // A quoted key is one top-level key, dot and all.
-    try testing.expectEqualStrings("d.e", f.must_not[0].key);
-    try testing.expectEqual(@as(usize, 0), f.restOf(f.must_not[0]).len);
-    try testing.expectEqualStrings("f", f.should[0].key);
-    const rest = f.restOf(f.should[0]);
+    try testing.expectEqualStrings("d.e", f.flat.must_not[0].key);
+    try testing.expectEqual(@as(usize, 0), f.flat.restOf(f.flat.must_not[0]).len);
+    try testing.expectEqualStrings("f", f.flat.should[0].key);
+    const rest = f.flat.restOf(f.flat.should[0]);
     try testing.expectEqual(@as(usize, 3), rest.len);
     try testing.expectEqual(@as(usize, 2), rest[0].index);
     try testing.expectEqualStrings("g h", rest[1].key);
@@ -1208,18 +1208,18 @@ test "FieldCondition.is_empty, is_null and values_count decode, and override a m
     try writeFieldCondition(&w, 1, "e", .{ .values_count = &.{.{ 1, 1 }}, .is_empty = true, .is_null = true });
     try writeFieldCondition(&w, 1, "f", .{ .is_empty = true, .is_null = true });
     const f = try decodeFilter(w.written());
-    try testing.expectEqual(@as(usize, 2), f.must_len);
-    try testing.expect(f.must[0].match == .is_empty and !f.must[0].match.is_empty);
-    try testing.expect(f.must[1].match == .is_null and f.must[1].match.is_null);
+    try testing.expectEqual(@as(usize, 2), f.flat.must_len);
+    try testing.expect(f.flat.must[0].match == .is_empty and !f.flat.must[0].match.is_empty);
+    try testing.expect(f.flat.must[1].match == .is_null and f.flat.must[1].match.is_null);
     // gt 1, lte 3: counts 2 and 3.
-    const vc = f.must_not[0].match.values_count;
+    const vc = f.flat.must_not[0].match.values_count;
     try testing.expect(!vc.contains(1) and vc.contains(2) and vc.contains(3) and !vc.contains(4));
-    try testing.expect(f.should[0].match == .is_null and !f.should[0].match.is_null);
-    try testing.expect(f.should[0].or_match == null);
+    try testing.expect(f.flat.should[0].match == .is_null and !f.flat.should[0].match.is_null);
+    try testing.expect(f.flat.should[0].or_match == null);
     // lt 1: a count of 0.
-    try testing.expect(f.should[1].match.values_count.contains(0));
-    try testing.expect(!f.should[1].match.values_count.contains(1));
-    try testing.expect(f.should[2].match == .is_empty);
+    try testing.expect(f.flat.should[1].match.values_count.contains(0));
+    try testing.expect(!f.flat.should[1].match.values_count.contains(1));
+    try testing.expect(f.flat.should[2].match == .is_empty);
 
     // A `ValuesCount` bound must be a varint.
     var w2 = Writer.init(&buf);
@@ -1245,8 +1245,8 @@ test "FieldCondition.is_empty, is_null and values_count decode, and override a m
     var w4 = Writer.init(&buf);
     try writeFieldCondition(&w4, 3, "a.b", .{ .values_count = &.{} });
     const f4 = try decodeFilter(w4.written());
-    try testing.expectEqualStrings("a", f4.must_not[0].key);
-    try testing.expectEqualStrings("b", f4.restOf(f4.must_not[0])[0].key);
+    try testing.expectEqualStrings("a", f4.flat.must_not[0].key);
+    try testing.expectEqualStrings("b", f4.flat.restOf(f4.flat.must_not[0])[0].key);
 }
 
 test "FieldCondition.datetime_range decodes its Timestamp bounds, ORs with a match, and yields to a range" {
@@ -1262,7 +1262,7 @@ test "FieldCondition.datetime_range decodes its Timestamp bounds, ORs with a mat
     // (an out-of-range `seconds`).
     try writeFieldCondition(&w, 1, "d", .{ .range_gte = 1, .datetime = &.{.{ 2, std.math.maxInt(i64), 0 }} });
     const f = try decodeFilter(w.written());
-    const dr = f.must[0].match.datetime;
+    const dr = f.flat.must[0].match.datetime;
     try testing.expectEqual(payload.Instant{ .secs = midnight, .micros = 500_000 }, dr.lo);
     try testing.expect(!dr.lo_strict);
     try testing.expectEqual(payload.Instant{ .secs = midnight + 86_400, .micros = 0 }, dr.hi);
@@ -1270,10 +1270,10 @@ test "FieldCondition.datetime_range decodes its Timestamp bounds, ORs with a mat
     try testing.expect(dr.contains(payload.parseDatetime("2024-01-01T00:00:00.5Z").?));
     try testing.expect(!dr.contains(payload.parseDatetime("2024-01-01T00:00:00.499999Z").?));
     try testing.expect(!dr.contains(payload.parseDatetime("2024-01-02").?));
-    try testing.expectEqualStrings("x", f.must_not[0].match.keyword);
-    try testing.expect(f.must_not[0].or_match.?.datetime.lo_strict);
-    try testing.expect(f.should[0].match == .range);
-    try testing.expect(f.should[0].or_match == null);
+    try testing.expectEqualStrings("x", f.flat.must_not[0].match.keyword);
+    try testing.expect(f.flat.must_not[0].or_match.?.datetime.lo_strict);
+    try testing.expect(f.flat.should[0].match == .range);
+    try testing.expect(f.flat.should[0].or_match == null);
 
     // Out of chrono's range, or a leap second off second 59: refused with
     // Qdrant's message.
@@ -1287,7 +1287,7 @@ test "FieldCondition.datetime_range decodes its Timestamp bounds, ORs with a mat
     var w3 = Writer.init(&buf);
     try writeFieldCondition(&w3, 2, "d", .{ .datetime = &.{.{ 4, midnight, -7 }} });
     const g = try decodeFilter(w3.written());
-    try testing.expectEqual(payload.Instant{ .secs = midnight, .micros = 0 }, g.must[0].match.datetime.hi);
+    try testing.expectEqual(payload.Instant{ .secs = midnight, .micros = 0 }, g.flat.must[0].match.datetime.hi);
 }
 
 test "fusion decodes as the enum, a parameterised RRF, or a weighted DBSF" {
@@ -1463,8 +1463,8 @@ test "a FieldCondition ORs its match and geo conditions rather than keeping the 
             try testing.expectError(DecodeError.Unimplemented, decodeFilter(w.written()));
         } else {
             const f = try decodeFilter(w.written());
-            try testing.expectEqualStrings("x", f.must[0].match.keyword);
-            try testing.expect(f.must[0].or_match.? == .geo);
+            try testing.expectEqualStrings("x", f.flat.must[0].match.keyword);
+            try testing.expect(f.flat.must[0].or_match.? == .geo);
         }
     }
 }
@@ -1472,8 +1472,8 @@ test "a FieldCondition ORs its match and geo conditions rather than keeping the 
 test "an empty condition is dropped from a compound filter as from a flat one" {
     // must [ {} ], min_should { [ {} ], 0 }
     const f = try decodeFilter("\x12\x00\x22\x02\x0a\x00");
-    try testing.expectEqual(1, f.node_count);
-    try testing.expectEqual(0, (try decodeFilter("\x12\x00")).node_count);
+    try testing.expectEqual(1, f.tree.node_count);
+    try testing.expect((try decodeFilter("\x12\x00")).isEmpty());
 }
 
 test "oversampling below 1 is refused, as Qdrant validates it" {

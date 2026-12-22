@@ -68,13 +68,13 @@ pub const Formula = struct {
     n_kids: u16 = 0,
     root: u16 = 0,
     /// Payload variables, variable `i` the path of `vars.must[i]`.
-    vars: filter.Filter = .{},
+    vars: filter.FlatFilter = .{},
     // SAFETY: only the first `vars.must_len` entries are read.
     var_names: [filter.max_conditions][]const u8 = undefined,
     var_sources: [filter.max_conditions]@import("formula_value.zig").Source = @splat(.payload),
     var_defaults: [filter.max_conditions]Default = @splat(.none),
     /// Conditions, condition `i` all of `conds.must[cond_start[i]..][0..cond_len[i]]`.
-    conds: filter.Filter = .{},
+    conds: filter.FlatFilter = .{},
     cond_start: [filter.max_conditions]u8 = @splat(0),
     cond_len: [filter.max_conditions]u8 = @splat(0),
     n_conds: u16 = 0,

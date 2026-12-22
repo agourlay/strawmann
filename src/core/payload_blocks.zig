@@ -6,7 +6,7 @@ const Field = @import("field_index.zig").Field;
 const FloatEntry = @import("field_index.zig").FloatEntry;
 const filter_mod = @import("filter.zig");
 const Condition = filter_mod.Condition;
-const Filter = filter_mod.Filter;
+const FlatFilter = filter_mod.FlatFilter;
 const Match = filter_mod.Match;
 const Range = @import("value.zig").Range;
 const Store = @import("store.zig").Store;
@@ -109,7 +109,7 @@ fn emitBlock(
     threshold: usize,
     sink: anytype,
 ) !void {
-    var filter = Filter{};
+    var filter = FlatFilter{};
     try filter.add(.must, c);
     points.clearRetainingCapacity();
     for (candidates) |off| {

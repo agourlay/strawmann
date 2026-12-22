@@ -8,7 +8,7 @@ const Postings = @import("field_index.zig").Postings;
 const microsRange = @import("field_index.zig").microsRange;
 const filter_mod = @import("filter.zig");
 const Condition = filter_mod.Condition;
-const Filter = filter_mod.Filter;
+const FlatFilter = filter_mod.FlatFilter;
 const Match = filter_mod.Match;
 const TextMatch = filter_mod.TextMatch;
 const max_text_query_tokens = filter_mod.max_text_query_tokens;
@@ -25,7 +25,7 @@ const Pick = struct { f: *const Field, c: Condition };
 
 /// The indexed `must` condition with the shortest posting list, if any.
 /// Under the shared lock.
-fn cheapestMust(store: *const Store, filter: *const Filter) ?Pick {
+fn cheapestMust(store: *const Store, filter: *const FlatFilter) ?Pick {
     var best: ?Pick = null;
     var best_len: usize = std.math.maxInt(usize);
     for (filter.musts()) |c| {
@@ -154,7 +154,7 @@ pub fn postingLen(f: *const Field, m: Match) ?usize {
 /// check redundant: a single-condition filter over postings no rewrite
 /// has made stale. Returns null when no `must` condition is
 /// indexed, in which case the caller evaluates blobs directly.
-pub fn select(store: *const Store, filter: *const Filter, bits: []u64, bound: usize) ?Selection {
+pub fn select(store: *const Store, filter: *const FlatFilter, bits: []u64, bound: usize) ?Selection {
     // The lock is the one thing a *reader* mutates, like `SearchGuard`.
     store.lockFields();
     defer store.unlockFields();
@@ -244,7 +244,7 @@ pub fn select(store: *const Store, filter: *const Filter, bits: []u64, bound: us
 
 /// Set the bit of every entry of the sorted index `index` that `r`
 /// admits, through `admit`.
-fn admitRange(store: *const Store, index: anytype, r: anytype, filter: *const Filter, bits: []u64, bound: usize, trusted: bool) void {
+fn admitRange(store: *const Store, index: anytype, r: anytype, filter: *const FlatFilter, bits: []u64, bound: usize, trusted: bool) void {
     for (index.span(r)) |e| admit(store, filter, bits, bound, trusted, e.off);
     for (index.tail.items) |e| {
         if (r.contains(e.v)) admit(store, filter, bits, bound, trusted, e.off);
@@ -253,7 +253,7 @@ fn admitRange(store: *const Store, index: anytype, r: anytype, filter: *const Fi
 
 /// Set `off`'s bit if the filter admits it: a trusted index entry needs
 /// only a published blob, any other is verified against the blob.
-inline fn admit(store: *const Store, filter: *const Filter, bits: []u64, bound: usize, trusted: bool, off: u32) void {
+inline fn admit(store: *const Store, filter: *const FlatFilter, bits: []u64, bound: usize, trusted: bool, off: u32) void {
     if (off >= bound) return;
     const w = off / 64;
     const m = @as(u64, 1) << @intCast(off % 64);
@@ -338,7 +338,7 @@ pub fn testBit(bits: []const u64, node: u32) bool {
 /// Direct evaluation against the blob, for a filter no posting list answers.
 pub const EvalCtx = struct {
     store: *const Store,
-    filter: *const Filter,
+    filter: *const FlatFilter,
 
     pub fn pred(ctx: *const anyopaque, node: u32) bool {
         const self: *const EvalCtx = @ptrCast(@alignCast(ctx));

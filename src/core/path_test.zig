@@ -7,7 +7,7 @@ const parsePath = subject.parsePath;
 
 const DatetimeRange = value_mod.DatetimeRange;
 const filter_mod = @import("filter.zig");
-const Filter = filter_mod.Filter;
+const FlatFilter = filter_mod.FlatFilter;
 const Match = filter_mod.Match;
 const Range = value_mod.Range;
 const store_mod = @import("store.zig");
@@ -65,7 +65,7 @@ test "a JSON path parses as Qdrant's json_path parses it, and nothing else does"
 
 const PathCase = struct {
     path: []const u8,
-    clause: Filter.Clause = .must,
+    clause: filter_mod.Clause = .must,
     match: Match,
     /// Per point of `pathShapes`, `T` where the filter admits it.
     want: *const [14]u8,
@@ -126,7 +126,7 @@ test "a path resolves over nested objects and lists for every condition, as Qdra
     defer store.deinit(testing.allocator);
     for (pathShapes(v), 0..) |p, i| try store.set(testing.allocator, @intCast(i), p, 3);
     for (path_cases) |cs| {
-        var f = Filter{};
+        var f = FlatFilter{};
         try f.addPath(cs.clause, .{ .key = cs.path, .match = cs.match });
         for (cs.want, 0..) |w, off| {
             testing.expectEqual(w == 'T', store.matches(@intCast(off), &f)) catch |e| {
@@ -136,7 +136,7 @@ test "a path resolves over nested objects and lists for every condition, as Qdra
         }
     }
     // A filter holds several paths' steps side by side.
-    var f = Filter{};
+    var f = FlatFilter{};
     try f.addPath(.must, .{ .key = "a[].b", .match = .{ .keyword = "y" } });
     try f.addPath(.must, .{ .key = "a[1].c", .match = .{ .integer = 1 } });
     try f.addPath(.must_not, .{ .key = "a[0].b", .match = .{ .keyword = "x" } });

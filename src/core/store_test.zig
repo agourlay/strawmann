@@ -5,7 +5,7 @@ const field_index_mod = @import("field_index.zig");
 const filter_mod = @import("filter.zig");
 const value_mod = @import("value.zig");
 const BlobIterator = value_mod.BlobIterator;
-const Filter = filter_mod.Filter;
+const FlatFilter = filter_mod.FlatFilter;
 const Kind = field_index_mod.Kind;
 const max_blob = value_mod.max_blob;
 const splitEntry = value_mod.splitEntry;
@@ -181,7 +181,7 @@ test "a full-text match reads an indexed field with the index's tokenizer, and t
 
     // Unindexed: the default tokenizer, no stemming, read from the blobs.
     var unindexed = textFilter("t", "running", .all);
-    store.bindIndexes(&unindexed);
+    store.bindFlat(&unindexed);
     try testing.expect(select(&store, &unindexed, &bits, 8) == null);
     try testing.expect(store.matches(0, &unindexed));
     try testing.expect(!store.matches(1, &unindexed));
@@ -190,14 +190,14 @@ test "a full-text match reads an indexed field with the index's tokenizer, and t
     // Indexed with the English stemmer: "running" is "run", in both sides.
     try store.createTextIndex(testing.allocator, "t", .{ .english_stemmer = true, .scoring = false, .phrase_matching = true }, 8, &deleted);
     var stemmed = textFilter("t", "running", .all);
-    store.bindIndexes(&stemmed);
+    store.bindFlat(&stemmed);
     try testing.expect(stemmed.must[0].reads.text.english_stemmer);
     const sel = select(&store, &stemmed, &bits, 8).?;
     try testing.expectEqual(@as(usize, 3), sel.count);
     for (0..8) |i| try testing.expectEqual(i == 0 or i == 1 or i == 3, testBit(&bits, @intCast(i)));
     // The field `u` is not indexed: the condition binds nothing there.
     var other = textFilter("u", "running", .all);
-    store.bindIndexes(&other);
+    store.bindFlat(&other);
     try testing.expect(other.must[0].reads == .raw);
 
     // `any` reads every token's postings, a phrase the rarest token's, and
@@ -442,9 +442,9 @@ test "SetPayload merges by key and indexes the merged values" {
     }), 3);
     try testing.expect(store.matches(3, &keywordFilter("a", "red")));
     try testing.expect(store.matches(3, &keywordFilter("c", "z")));
-    var f1 = Filter{};
+    var f1 = FlatFilter{};
     try f1.add(.must, .{ .key = "n", .match = .{ .integer = 1 } });
-    var f2 = Filter{};
+    var f2 = FlatFilter{};
     try f2.add(.must, .{ .key = "n", .match = .{ .integer = 2 } });
     try testing.expect(!store.matches(3, &f1));
     try testing.expect(store.matches(3, &f2));
@@ -612,10 +612,10 @@ test "a flat condition on a nested index is answered per element, but for a coun
     }) |case| {
         // Alone, then beside a condition that binds and holds everywhere.
         for ([_]bool{ false, true }) |beside| {
-            var f = Filter{};
+            var f = FlatFilter{};
             try f.addPath(.must, .{ .key = "a[].b", .match = case[0] });
             if (beside) try f.addPath(.must_not, .{ .key = "c", .match = .{ .integer = 7 } });
-            if (f.needsBinding()) store.bindIndexes(&f);
+            if (f.needsBinding()) store.bindFlat(&f);
             for (case[1], 0..) |want, off| try testing.expectEqual(want, store.matches(@intCast(off), &f));
         }
     }
@@ -644,9 +644,9 @@ test "a uuid index compares UUIDs, not their spelling, unless a listed string is
     for ([_]bool{ false, true }) |indexed| {
         if (indexed) try store.createIndex(testing.allocator, "k", .uuid, 4);
         for (cases) |case| {
-            var f = Filter{};
+            var f = FlatFilter{};
             try f.addPath(.must, .{ .key = "k", .match = case[0] });
-            if (f.needsBinding()) store.bindIndexes(&f);
+            if (f.needsBinding()) store.bindFlat(&f);
             for (if (indexed) case[2] else case[1], 0..) |want, off| {
                 try testing.expectEqual(want, store.matches(@intCast(off), &f));
             }
@@ -678,7 +678,7 @@ test "a text match ORed with another condition keeps both on a text index, and n
         for (cases) |case| {
             var f = textFilter("k", "run", .all);
             f.must[0].or_match = case[0];
-            store.bindIndexes(&f);
+            store.bindFlat(&f);
             try testing.expectEqual(indexed, f.must[0].reads == .text);
             for (case[1], 0..) |want, off| try testing.expectEqual(want, store.matches(@intCast(off), &f));
             var bits: [1]u64 = undefined;

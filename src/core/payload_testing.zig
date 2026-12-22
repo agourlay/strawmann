@@ -7,7 +7,7 @@ const std = @import("std");
 const select = @import("payload_select.zig").select;
 
 const filter_mod = @import("filter.zig");
-const Filter = filter_mod.Filter;
+const FlatFilter = filter_mod.FlatFilter;
 const Match = filter_mod.Match;
 const value_mod = @import("value.zig");
 const Range = value_mod.Range;
@@ -61,21 +61,21 @@ pub fn mapBytes(buf: []u8, entries: []const []const u8) []const u8 {
     return w.written();
 }
 
-pub fn keywordFilter(key: []const u8, value: []const u8) Filter {
-    var f = Filter{};
+pub fn keywordFilter(key: []const u8, value: []const u8) FlatFilter {
+    var f = FlatFilter{};
     f.add(.must, .{ .key = key, .match = .{ .keyword = value } }) catch @panic("test filter is full");
     return f;
 }
 
-pub fn textFilter(key: []const u8, query: []const u8, kind: TextKind) Filter {
-    var f = Filter{};
+pub fn textFilter(key: []const u8, query: []const u8, kind: TextKind) FlatFilter {
+    var f = FlatFilter{};
     f.add(.must, .{ .key = key, .match = .{ .text = .{ .query = query, .kind = kind } } }) catch @panic("test filter is full");
     return f;
 }
 
-pub fn boundText(store: *const Store, key: []const u8, query: []const u8, kind: TextKind) Filter {
+pub fn boundText(store: *const Store, key: []const u8, query: []const u8, kind: TextKind) FlatFilter {
     var f = textFilter(key, query, kind);
-    store.bindIndexes(&f);
+    store.bindFlat(&f);
     return f;
 }
 
@@ -123,7 +123,7 @@ pub fn checkSelect(
     bits: []u64,
     bound: usize,
 ) !void {
-    var f = Filter{};
+    var f = FlatFilter{};
     try f.add(.must, .{ .key = key, .match = match });
     for (0..2) |pass| {
         if (pass == 1) try f.add(.must_not, .{ .key = key, .match = not_match });
@@ -141,8 +141,8 @@ pub fn checkSelect(
     }
 }
 
-pub fn rangeFilter(key: []const u8, r: Range) Filter {
-    var f = Filter{};
+pub fn rangeFilter(key: []const u8, r: Range) FlatFilter {
+    var f = FlatFilter{};
     f.add(.must, .{ .key = key, .match = .{ .range = r } }) catch @panic("test filter is full");
     return f;
 }

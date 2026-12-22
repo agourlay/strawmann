@@ -72,9 +72,10 @@ pub fn check(c: *Collection, timeout: ?u64, filter: *const ?Filter, write: bool)
     var f = filter.* orelse return if (tenant) restriction else null;
     if (exceeds(l.filter_max_conditions, conditions(filter))) return "filter_max_conditions exceeded";
     if (tenant or indexed) c.payload.bindIndexes(&f);
-    if (f.node_count > 0) {
-        for (f.nodes[0..f.node_count]) |node| switch (node.test_value) {
-            .nested => |slot| f.must[slot].indexed = true,
+    if (f == .tree) {
+        const t = &f.tree;
+        for (t.nodes[0..t.node_count]) |node| switch (node.test_value) {
+            .nested => |slot| t.conditions[slot].indexed = true,
             .ids => |raw| {
                 var it = msg.RepeatedField.init(raw, 1);
                 var count: usize = 0;
@@ -84,7 +85,7 @@ pub fn check(c: *Collection, timeout: ?u64, filter: *const ?Filter, write: bool)
             else => {},
         };
     }
-    for ([_][]const core.payload.Condition{ f.musts(), f.shoulds(), f.mustNots() }) |clause| {
+    for (f.conditionLists()) |clause| {
         for (clause) |cond| {
             if (indexed and !cond.indexed) return "filter requires a compatible payload index";
             if (exceeds(l.condition_max_size, conditionSize(cond.match))) return "condition_max_size exceeded";
@@ -95,14 +96,17 @@ pub fn check(c: *Collection, timeout: ?u64, filter: *const ?Filter, write: bool)
 }
 
 fn restricted(f: *const Filter) bool {
-    if (f.node_count != 0) {
-        var i: usize = 0;
-        while (i < f.node_count) {
-            const node = f.nodes[i];
-            if (node.clause == .must and node.test_value == .field and isTenant(f.must[node.test_value.field])) return true;
-            i = node.end;
-        }
-    } else for (f.musts()) |cond| if (isTenant(cond)) return true;
+    switch (f.*) {
+        .tree => |*t| {
+            var i: usize = 0;
+            while (i < t.node_count) {
+                const node = t.nodes[i];
+                if (node.clause == .must and node.test_value == .field and isTenant(t.conditions[node.test_value.field])) return true;
+                i = node.end;
+            }
+        },
+        .flat => |*flat| for (flat.musts()) |cond| if (isTenant(cond)) return true,
+    }
     return false;
 }
 
@@ -148,7 +152,10 @@ pub fn storage(c: *Collection, operation: enum { upsert, payload }) ?[]const u8 
 
 pub fn conditions(filter: *const ?Filter) usize {
     const f = if (filter.*) |*f| f else return 0;
-    return if (f.node_count != 0) f.node_count else f.must_len + f.must_not_len + f.should_len;
+    return switch (f.*) {
+        .tree => |*t| t.node_count,
+        .flat => |*flat| flat.must_len + flat.must_not_len + flat.should_len,
+    };
 }
 
 /// Filtered writes use an estimated cardinality. A flat unindexed condition
@@ -160,11 +167,11 @@ pub fn writeCost(c: *Collection, sel: ?msg.PointsSelector) usize {
         .ids => |raw| return @max(1, repeatedCount(raw, 1)),
         .filter => |raw| {
             const f = msg.decodeFilter(raw) catch return 1;
-            if (f.node_count == 0 and f.must_len > 0) {
+            if (f == .flat and f.flat.must_len > 0) {
                 c.payload.lockFields();
                 defer c.payload.unlockFields();
-                const cond = f.must[0];
-                if (c.payload.fieldAt(cond.key, f.restOf(cond))) |field| {
+                const cond = f.flat.must[0];
+                if (c.payload.fieldAt(cond.key, f.flat.restOf(cond))) |field| {
                     if (core.payload.postingLen(field, cond.match)) |n| return @max(1, n);
                 }
             }

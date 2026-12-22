@@ -75,6 +75,7 @@ pub const parsePath = path_mod.parsePath;
 pub const Condition = filter_mod.Condition;
 pub const max_conditions = filter_mod.max_conditions;
 pub const Filter = filter_mod.Filter;
+pub const FlatFilter = filter_mod.FlatFilter;
 pub const KeyElem = value_mod.KeyElem;
 pub const KeyKinds = filter_mod.KeyKinds;
 pub const forEachKeyElem = filter_mod.forEachKeyElem;

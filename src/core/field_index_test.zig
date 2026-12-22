@@ -17,7 +17,7 @@ const SortedIndex = subject.SortedIndex;
 const Field = subject.Field;
 
 const filter_mod = @import("filter.zig");
-const Filter = filter_mod.Filter;
+const FlatFilter = filter_mod.FlatFilter;
 const Match = filter_mod.Match;
 const pt = @import("payload_testing.zig");
 const Num = pt.Num;
@@ -48,7 +48,7 @@ test "an indexed integer range skips fractions and accepts whole doubles while a
     var bits: [1]u64 = undefined;
     try store.set(testing.allocator, 2, mapBytes(&m, &.{entryBytes(&e, "n", value_double, 3.0)}), 3);
     var f = rangeFilter("n", Range.fromBounds(null, null, 2, null));
-    store.bindIndexes(&f);
+    store.bindFlat(&f);
     try testing.expectEqual(2, select(&store, &f, &bits, 3).?.count);
     try testing.expectEqual(@as(u64, 0b110), bits[0]);
     try testing.expect(!store.matches(0, &f));
@@ -63,10 +63,10 @@ test "an indexed integer range skips fractions and accepts whole doubles while a
     try testing.expectEqual(@as(u64, 0b1100), bits[0]);
     // A match on a float field, or a match-or-range condition, reads no
     // entries either.
-    var k = Filter{};
+    var k = FlatFilter{};
     try k.add(.must, .{ .key = "f", .match = .{ .integer = 2 } });
     try testing.expect(select(&store, &k, &bits, 4) == null);
-    var mr = Filter{};
+    var mr = FlatFilter{};
     try mr.add(.must, .{ .key = "f", .match = .{ .integer = 2 }, .or_match = .{ .range = Range{} } });
     try testing.expect(select(&store, &mr, &bits, 4) == null);
     try testing.expectEqual(Kind.float, store.field("f").?.kind());
@@ -285,7 +285,7 @@ test "an index on a nested path holds what a condition on that path reads, and a
     };
     for (sels) |s| {
         for (0..2) |pass| {
-            var f = Filter{};
+            var f = FlatFilter{};
             try f.addPath(.must, .{ .key = s.path, .match = s.match });
             // The second pass verifies every entry, the first trusts them.
             if (pass == 1) try f.addPath(.must_not, .{ .key = "o", .match = .{ .integer = 2 } });

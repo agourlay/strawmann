@@ -24,9 +24,12 @@ const invalidArgument = errs.invalidArgument;
 /// Keep flat filters on the posting-list path. Compound filters preserve
 /// group boundaries so a nested predicate sees a single array element.
 pub fn decodeFilter(bytes: []const u8) DecodeError!cfilter.Filter {
-    var out = cfilter.Filter{};
+    var out: cfilter.Filter = if (try compound(bytes)) .{ .tree = .{} } else .{ .flat = .{} };
     var r = Reader.init(bytes);
-    if (try compound(bytes)) try group(&r, &out, null, 0) else try decodeFilterInto(&r, &out, null);
+    switch (out) {
+        .tree => |*t| try group(&r, t, null, 0),
+        .flat => |*f| try decodeFilterInto(&r, f, null),
+    }
     return out;
 }
 
@@ -271,7 +274,7 @@ fn compound(bytes: []const u8) DecodeError!bool {
     return false;
 }
 
-fn group(r: *Reader, out: *cfilter.Filter, minimum: ?u8, depth: usize) DecodeError!void {
+fn group(r: *Reader, out: *cfilter.TreeFilter, minimum: ?u8, depth: usize) DecodeError!void {
     if (depth > 12) return invalidArgument("filter nesting too deep");
     while (!r.atEnd()) {
         const t = try r.tag();
@@ -285,7 +288,7 @@ fn group(r: *Reader, out: *cfilter.Filter, minimum: ?u8, depth: usize) DecodeErr
                 continue;
             }
         }
-        const clause: cfilter.Filter.Clause = switch (t.field) {
+        const clause: cfilter.Clause = switch (t.field) {
             1 => .should,
             2, 4 => .must,
             3 => .must_not,
@@ -333,17 +336,7 @@ fn group(r: *Reader, out: *cfilter.Filter, minimum: ?u8, depth: usize) DecodeErr
                     if (k.field == 7) {
                         node.test_value = .{ .vector = key };
                     } else {
-                        node.test_value = .{ .nested = @intCast(out.must_len) };
-                        try addKeyed(out, .must, .{ .key = key, .match = .all_empty });
-                        // Nested conditions range over objects one array level
-                        // down. Both "diet" and "diet[]" mean "diet[]".
-                        const path = &out.must[node.test_value.nested].rest;
-                        if (path.len == 0 or out.steps[out.steps_len - 1] != .wildcard) {
-                            if (out.steps_len == out.steps.len) return unimplemented("a filter with more than 32 JSON path steps over its conditions");
-                            out.steps[out.steps_len] = .wildcard;
-                            out.steps_len += 1;
-                            path.len += 1;
-                        }
+                        node.test_value = .{ .nested = out.addArray(key) catch |e| return refuseAdd(e, key) };
                         var child = Reader.init(filter orelse return invalidArgument("missing nested filter"));
                         try group(&child, out, null, depth + 1);
                     }
@@ -363,8 +356,8 @@ fn group(r: *Reader, out: *cfilter.Filter, minimum: ?u8, depth: usize) DecodeErr
                     node.test_value = .{ .slice = slice };
                 },
                 1, 2, 5 => {
-                    node.test_value = .{ .field = @intCast(out.must_len) };
-                    try fieldCondition(&cond, k.field, out, .must);
+                    const c = try fieldCondition(&cond, k.field);
+                    node.test_value = .{ .field = out.addPath(c) catch |e| return refuseAdd(e, c.key) };
                 },
                 else => return unimplemented("unsupported filter condition"),
             }
@@ -374,10 +367,10 @@ fn group(r: *Reader, out: *cfilter.Filter, minimum: ?u8, depth: usize) DecodeErr
     }
 }
 
-fn decodeFilterInto(r: *Reader, out: *cfilter.Filter, forced: ?cfilter.Filter.Clause) DecodeError!void {
+fn decodeFilterInto(r: *Reader, out: *cfilter.FlatFilter, forced: ?cfilter.Clause) DecodeError!void {
     while (!r.atEnd()) {
         const t = try r.tag();
-        const clause: cfilter.Filter.Clause = switch (t.field) {
+        const clause: cfilter.Clause = switch (t.field) {
             1 => .should,
             2 => .must,
             3 => .must_not,
@@ -400,12 +393,12 @@ fn decodeFilterInto(r: *Reader, out: *cfilter.Filter, forced: ?cfilter.Filter.Cl
 
 /// False when the condition holds no variant this build knows. A filter
 /// drops such a condition, as Qdrant does; a formula refuses it.
-fn decodeCondition(r: *Reader, out: *cfilter.Filter, clause: cfilter.Filter.Clause) DecodeError!bool {
+fn decodeCondition(r: *Reader, out: *cfilter.FlatFilter, clause: cfilter.Clause) DecodeError!bool {
     var seen = false;
     while (!r.atEnd()) {
         const t = try r.tag();
         switch (t.field) {
-            1, 2, 5 => try fieldCondition(r, t.field, out, clause),
+            1, 2, 5 => try addKeyed(out, clause, try fieldCondition(r, t.field)),
             3 => return unimplemented("has_id conditions"),
             4 => {
                 if (clause != .must) return unimplemented("a nested Filter under should/must_not");
@@ -530,10 +523,14 @@ fn decodeConditionKey(r: *Reader) DecodeError![]const u8 {
 /// Add a decoded condition, its key read as the JSON path Qdrant reads it
 /// as (`json_path_from_proto`, lib/api/src/conversions/json.rs:44, refusing
 /// what does not parse with its message).
-fn addKeyed(out: *cfilter.Filter, clause: cfilter.Filter.Clause, c: cfilter.Condition) DecodeError!void {
-    out.addPath(clause, c) catch |e| return switch (e) {
+fn addKeyed(out: *cfilter.FlatFilter, clause: cfilter.Clause, c: cfilter.Condition) DecodeError!void {
+    out.addPath(clause, c) catch |e| return refuseAdd(e, c.key);
+}
+
+fn refuseAdd(e: error{ TooManyConditions, InvalidPath, PathTooLong }, key: []const u8) DecodeError {
+    return switch (e) {
         error.TooManyConditions => unimplemented("more than 16 field conditions in one filter clause (a prefetch adds its own to the query's)"),
-        error.InvalidPath => invalidJsonPath(c.key),
+        error.InvalidPath => invalidJsonPath(key),
         error.PathTooLong => unimplemented("a filter with more than 32 JSON path steps over its conditions"),
     };
 }
@@ -685,11 +682,11 @@ test "a text match is counted to its token limit without allocating" {
     try std.testing.expectError(DecodeError.InvalidArgument, decodeTextMatch("\xff", .all));
 }
 
-fn fieldCondition(r: *Reader, field: u32, out: *cfilter.Filter, clause: cfilter.Filter.Clause) DecodeError!void {
+fn fieldCondition(r: *Reader, field: u32) DecodeError!cfilter.Condition {
     switch (field) {
         1 => {
             var fc = try r.nested();
-            try addKeyed(out, clause, try decodeFieldCondition(&fc));
+            return decodeFieldCondition(&fc);
         },
         // `IsEmptyCondition { string key = 1; }` and `IsNullCondition`,
         // the same shape, which Qdrant checks with `check_is_empty` (every
@@ -701,7 +698,7 @@ fn fieldCondition(r: *Reader, field: u32, out: *cfilter.Filter, clause: cfilter.
             var kc = try r.nested();
             const key = try decodeConditionKey(&kc);
             const m: cfilter.Match = if (field == 2) .all_empty else .{ .is_null = true };
-            try addKeyed(out, clause, .{ .key = key, .match = m });
+            return .{ .key = key, .match = m };
         },
         else => unreachable,
     }

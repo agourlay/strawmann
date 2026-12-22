@@ -6,7 +6,7 @@ const Range = value_mod.Range;
 const subject = @import("filter.zig");
 const ValuesCount = subject.ValuesCount;
 const Condition = subject.Condition;
-const Filter = subject.Filter;
+const FlatFilter = subject.FlatFilter;
 const forEachKeyElem = subject.forEachKeyElem;
 const allEmptyAt = subject.allEmptyAt;
 
@@ -53,7 +53,7 @@ test "must, must_not and should evaluate against the blob with Qdrant's semantic
     // Types do not coerce: the integer 42 is not the keyword "42".
     try testing.expect(!store.matches(0, &keywordFilter("n", "42")));
 
-    var f = Filter{};
+    var f = FlatFilter{};
     try f.add(.must, .{ .key = "n", .match = .{ .integer = 42 } });
     try f.add(.must, .{ .key = "b", .match = .{ .boolean = true } });
     try testing.expect(store.matches(0, &f));
@@ -61,17 +61,17 @@ test "must, must_not and should evaluate against the blob with Qdrant's semantic
     try testing.expect(!store.matches(0, &f));
 
     // `should`: at least one when any is given.
-    var s = Filter{};
+    var s = FlatFilter{};
     try s.add(.should, .{ .key = "a", .match = .{ .keyword = "blue" } });
     try testing.expect(!store.matches(0, &s));
     try s.add(.should, .{ .key = "a", .match = .{ .keyword = "red" } });
     try testing.expect(store.matches(0, &s));
 
     // `must_not` alone on an absent key holds; an empty filter admits all.
-    var mn = Filter{};
+    var mn = FlatFilter{};
     try mn.add(.must_not, .{ .key = "zzz", .match = .{ .keyword = "x" } });
     try testing.expect(store.matches(0, &mn));
-    try testing.expect(store.matches(1, &Filter{}));
+    try testing.expect(store.matches(1, &FlatFilter{}));
     try testing.expect(!store.matches(1, &keywordFilter("a", "red")));
 }
 
@@ -102,7 +102,7 @@ test "match_any over a RepeatedStrings and a list-valued field" {
     var rw = wire.Writer.init(&rs);
     try rw.writeStringField(1, "q");
     try rw.writeStringField(1, "x");
-    var f = Filter{};
+    var f = FlatFilter{};
     try f.add(.must, .{ .key = "tags", .match = .{ .keywords = rw.written() } });
     try testing.expect(store.matches(0, &f));
 
@@ -244,19 +244,19 @@ test "a range matches double and integer payloads, any list element, never a mis
     }
     // must_not on a range holds for the missing field and the NaN; should
     // ORs a range with a keyword match.
-    var mn = Filter{};
+    var mn = FlatFilter{};
     try mn.add(.must_not, .{ .key = "x", .match = .{ .range = .{} } });
     for ([_]bool{ false, false, false, true, true, true, true }, 0..) |want, off| {
         try testing.expectEqual(want, store.matches(@intCast(off), &mn));
     }
-    var sh = Filter{};
+    var sh = FlatFilter{};
     try sh.add(.should, .{ .key = "x", .match = .{ .range = Range.fromBounds(null, 5, null, null) } });
     try sh.add(.should, .{ .key = "x", .match = .{ .keyword = "4" } });
     for ([_]bool{ false, false, true, true, false, false, false }, 0..) |want, off| {
         try testing.expectEqual(want, store.matches(@intCast(off), &sh));
     }
     // A FieldCondition with both a match and a range admits either.
-    var both = Filter{};
+    var both = FlatFilter{};
     try both.add(.must, .{ .key = "x", .match = .{ .keyword = "4" }, .or_match = .{ .range = Range.fromBounds(null, null, null, 0.5) } });
     for ([_]bool{ true, false, true, true, false, false, false }, 0..) |want, off| {
         try testing.expectEqual(want, store.matches(@intCast(off), &both));
@@ -297,8 +297,8 @@ fn shapeStore() !Store {
     return store;
 }
 
-fn expectAdmits(store: *const Store, clause: Filter.Clause, c: Condition, want: [shape_values.len + 2]bool) !void {
-    var f = Filter{};
+fn expectAdmits(store: *const Store, clause: subject.Clause, c: Condition, want: [shape_values.len + 2]bool) !void {
+    var f = FlatFilter{};
     try f.add(clause, c);
     for (want, 0..) |w, off| {
         testing.expectEqual(w, store.matches(@intCast(off), &f)) catch |e| {
@@ -338,7 +338,7 @@ test "is_empty, is_null and values_count read a value as Qdrant's checks do, a m
     try expectAdmits(&store, .must_not, .{ .key = "t", .match = .{ .is_empty = true } }, .{ F, F, F, T, T, T, T, T, T, T, T, F, F });
     try expectAdmits(&store, .must_not, .{ .key = "t", .match = .{ .is_null = true } }, .{ F, F, T, F, F, T, T, T, T, T, F, T, T });
     // should ORs a shape condition with a value match.
-    var sh = Filter{};
+    var sh = FlatFilter{};
     try sh.add(.should, .{ .key = "t", .match = .{ .is_null = true } });
     try sh.add(.should, .{ .key = "t", .match = .{ .keyword = "s" } });
     for ([_]bool{ T, T, F, T, T, F, T, F, F, F, T, F, F }, 0..) |want, off| {
@@ -390,7 +390,7 @@ test "a datetime range matches parsed strings and any list element, never a numb
     }
     const midnight = Instant{ .secs = 1_704_067_200, .micros = 0 };
     const last_micro = Instant{ .secs = 1_704_067_199, .micros = 999_999 };
-    const Case = struct { clause: Filter.Clause, r: DatetimeRange, want: [8]bool };
+    const Case = struct { clause: subject.Clause, r: DatetimeRange, want: [8]bool };
     const cases = [_]Case{
         .{ .clause = .must, .r = DatetimeRange.fromBounds(null, null, midnight, null), .want = .{ true, true, true, true, false, false, false, false } },
         .{ .clause = .must, .r = DatetimeRange.fromBounds(null, midnight, null, null), .want = .{ false, false, false, true, false, false, false, false } },
@@ -405,14 +405,14 @@ test "a datetime range matches parsed strings and any list element, never a numb
         .{ .clause = .must_not, .r = DatetimeRange.fromBounds(null, null, midnight, null), .want = .{ false, false, false, false, true, true, true, true } },
     };
     for (cases) |cs| {
-        var f = Filter{};
+        var f = FlatFilter{};
         try f.add(cs.clause, .{ .key = "d", .match = .{ .datetime = cs.r } });
         for (cs.want, 0..) |want, off| {
             try testing.expectEqual(want, store.matches(@intCast(off), &f));
         }
     }
     // A match ORed with a datetime range, as one FieldCondition.
-    var mo = Filter{};
+    var mo = FlatFilter{};
     try mo.add(.must, .{ .key = "d", .match = .{ .keyword = "not a date" }, .or_match = .{ .datetime = DatetimeRange.fromBounds(null, midnight, null, null) } });
     for ([_]bool{ false, false, false, true, true, false, false, false }, 0..) |want, off| {
         try testing.expectEqual(want, store.matches(@intCast(off), &mo));
@@ -421,10 +421,10 @@ test "a datetime range matches parsed strings and any list element, never a numb
     // field: the blobs decide.
     try store.createIndex(testing.allocator, "d", .keyword, 8);
     var bits: [1]u64 = undefined;
-    var sel = Filter{};
+    var sel = FlatFilter{};
     try sel.add(.must, .{ .key = "d", .match = .{ .datetime = .{} } });
     try testing.expect(select(&store, &sel, &bits, 8) == null);
-    var se = Filter{};
+    var se = FlatFilter{};
     try se.add(.must, .{ .key = "d", .match = .{ .is_empty = false } });
     try testing.expect(select(&store, &se, &bits, 8) == null);
 }

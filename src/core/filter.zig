@@ -136,9 +136,9 @@ pub const StepSpan = struct { start: u8 = 0, len: u8 = 0 };
 
 pub const Condition = struct {
     /// The top-level key: the path's first key, unquoted, once the filter
-    /// holds it (`Filter.addPath`).
+    /// holds it (`Paths.keyed`).
     key: []const u8,
-    /// The rest of the path, in `Filter.steps`. Empty for a top-level key,
+    /// The rest of the path, in the filter's `Paths`. Empty for a top-level key,
     /// the common case and the fast one.
     rest: StepSpan = .{},
     match: Match,
@@ -170,11 +170,7 @@ pub const Condition = struct {
 /// allocation on the query path) rather than a list.
 pub const max_conditions = 16;
 
-/// A decoded `Filter { should = 1; must = 2; must_not = 3; }`, borrowed from
-/// the request body it was decoded from.
-///
-/// Semantics are Qdrant's: every `must` holds, no `must_not` holds, and when
-/// `should` is non-empty at least one of them holds.
+/// `SliceCondition`: the points whose id hashes to part `index` of `total`.
 pub const Slice = struct {
     total: u32,
     index: u32,
@@ -197,21 +193,108 @@ pub const Slice = struct {
     }
 };
 
-pub const Filter = struct {
-    /// Preorder for compound filters. end points just past a node's subtree.
-    /// Simple field-only filters keep the posting-list fast path.
-    pub const Node = struct {
-        clause: Clause,
-        end: u8,
-        test_value: union(enum) { group, minimum: u64, field: u8, nested: u8, ids: []const u8, slice: Slice, vector: []const u8 },
-    };
-    pub const Point = struct {
-        id: ids.ExternalId,
-        dense: ?[]const u8,
-        columns: []const @import("columns.zig").Column = &.{},
-        offset: u32 = 0,
-        sparse: ?[]const u8,
-    };
+pub const Clause = enum { must, must_not, should };
+
+/// A filter's path steps, each condition's a `StepSpan` of them. Indexed
+/// rather than sliced so the filter stays a value it is safe to copy.
+const Paths = struct {
+    // SAFETY: only the first `len` entries are read.
+    steps: [max_path_steps]PathStep = undefined,
+    len: usize = 0,
+
+    /// `c` with its key read as Qdrant reads a condition key: a JSON path
+    /// (`json_path_from_proto`, lib/api/src/conversions/json.rs:44), parsed
+    /// once here so that no point re-parses it. The steps borrow the key's
+    /// bytes.
+    fn keyed(self: *Paths, c: Condition) PathError!Condition {
+        const p = try parsePath(c.key, self.steps[self.len..]);
+        var out = c;
+        out.key = p.first;
+        out.rest = .{ .start = @intCast(self.len), .len = @intCast(p.steps) };
+        self.len += p.steps;
+        return out;
+    }
+
+    fn restOf(self: *const Paths, c: Condition) []const PathStep {
+        return self.steps[c.rest.start..][0..c.rest.len];
+    }
+};
+
+/// A filter of field conditions alone. It keeps the posting-list fast path
+/// (`payload_select.select`), and is what a formula stores its conditions
+/// and variables in.
+pub const FlatFilter = struct {
+    // SAFETY: only the first `must_len` entries are read.
+    must: [max_conditions]Condition = undefined,
+    must_len: usize = 0,
+    // SAFETY: only the first `must_not_len` entries are read.
+    must_not: [max_conditions]Condition = undefined,
+    must_not_len: usize = 0,
+    // SAFETY: only the first `should_len` entries are read.
+    should: [max_conditions]Condition = undefined,
+    should_len: usize = 0,
+    paths: Paths = .{},
+
+    pub fn add(self: *FlatFilter, clause: Clause, c: Condition) error{TooManyConditions}!void {
+        const arr, const len = switch (clause) {
+            .must => .{ &self.must, &self.must_len },
+            .must_not => .{ &self.must_not, &self.must_not_len },
+            .should => .{ &self.should, &self.should_len },
+        };
+        if (len.* >= max_conditions) return error.TooManyConditions;
+        arr[len.*] = c;
+        len.* += 1;
+    }
+
+    /// `add`, with `c.key` read as a JSON path (`Paths.keyed`).
+    pub fn addPath(self: *FlatFilter, clause: Clause, c: Condition) (error{TooManyConditions} || PathError)!void {
+        try self.add(clause, try self.paths.keyed(c));
+    }
+
+    /// `c`'s steps after its first key.
+    pub fn restOf(self: *const FlatFilter, c: Condition) []const PathStep {
+        return self.paths.restOf(c);
+    }
+
+    pub fn musts(self: *const FlatFilter) []const Condition {
+        return self.must[0..self.must_len];
+    }
+    pub fn mustNots(self: *const FlatFilter) []const Condition {
+        return self.must_not[0..self.must_not_len];
+    }
+    pub fn shoulds(self: *const FlatFilter) []const Condition {
+        return self.should[0..self.should_len];
+    }
+
+    /// Tokenization and numeric conversion depend on the field's index.
+    pub fn needsBinding(self: *const FlatFilter) bool {
+        return anyNeedsBinding(self.musts()) or anyNeedsBinding(self.mustNots()) or anyNeedsBinding(self.shoulds());
+    }
+
+    /// Whether a framed blob satisfies the filter.
+    pub fn matchesBlob(self: *const FlatFilter, blob: []const u8) bool {
+        for (self.musts()) |c| if (!conditionMatches(blob, c, self.restOf(c))) return false;
+        for (self.mustNots()) |c| if (conditionMatches(blob, c, self.restOf(c))) return false;
+        if (self.should_len > 0) {
+            for (self.shoulds()) |c| if (conditionMatches(blob, c, self.restOf(c))) return true;
+            return false;
+        }
+        return true;
+    }
+};
+
+fn anyNeedsBinding(cs: []const Condition) bool {
+    for (cs) |c| if (c.needsBinding()) return true;
+    return false;
+}
+
+/// A point as a compound filter's conditions see it beside its payload.
+pub const Point = struct {
+    id: ids.ExternalId,
+    dense: ?[]const u8,
+    columns: []const @import("columns.zig").Column = &.{},
+    offset: u32 = 0,
+    sparse: ?[]const u8,
 
     fn hasVector(point: Point, name: []const u8) bool {
         if (point.dense) |dense| if (std.mem.eql(u8, name, dense)) return true;
@@ -219,13 +302,71 @@ pub const Filter = struct {
         for (point.columns) |*c| if (std.mem.eql(u8, name, c.name)) return c.has(point.offset);
         return false;
     }
+};
 
-    pub fn matchesPoint(self: *const Filter, blob: []const u8, point: Point) bool {
-        if (self.node_count == 0) return self.matchesBlob(blob);
+/// A compound filter: groups, nested objects and conditions on the point
+/// itself, its nodes in preorder.
+pub const TreeFilter = struct {
+    // SAFETY: only the first `node_count` nodes are traversed.
+    nodes: [64]Node = undefined,
+    node_count: u8 = 0,
+    /// The `field` nodes' conditions, and the `nested` nodes' paths.
+    // SAFETY: only the first `conditions_len` entries are read.
+    conditions: [max_conditions]Condition = undefined,
+    conditions_len: u8 = 0,
+    paths: Paths = .{},
+
+    pub const Node = struct {
+        clause: Clause,
+        /// Just past the node's subtree.
+        end: u8,
+        test_value: union(enum) {
+            group,
+            minimum: u64,
+            /// A slot of `conditions`, as is `nested`.
+            field: u8,
+            nested: u8,
+            ids: []const u8,
+            slice: Slice,
+            vector: []const u8,
+        },
+    };
+
+    /// Add a condition, its key read as a JSON path (`Paths.keyed`), and
+    /// return its slot.
+    pub fn addPath(self: *TreeFilter, c: Condition) (error{TooManyConditions} || PathError)!u8 {
+        const keyed = try self.paths.keyed(c);
+        if (self.conditions_len >= max_conditions) return error.TooManyConditions;
+        self.conditions[self.conditions_len] = keyed;
+        self.conditions_len += 1;
+        return self.conditions_len - 1;
+    }
+
+    /// `addPath` for a nested filter's array. Nested conditions range over
+    /// objects one array level down: both "diet" and "diet[]" mean "diet[]".
+    pub fn addArray(self: *TreeFilter, key: []const u8) (error{TooManyConditions} || PathError)!u8 {
+        const slot = try self.addPath(.{ .key = key, .match = .all_empty });
+        const span = &self.conditions[slot].rest;
+        const paths = &self.paths;
+        if (span.len == 0 or paths.steps[paths.len - 1] != .wildcard) {
+            if (paths.len == paths.steps.len) return error.PathTooLong;
+            paths.steps[paths.len] = .wildcard;
+            paths.len += 1;
+            span.len += 1;
+        }
+        return slot;
+    }
+
+    /// `c`'s steps after its first key.
+    pub fn restOf(self: *const TreeFilter, c: Condition) []const PathStep {
+        return self.paths.restOf(c);
+    }
+
+    fn matches(self: *const TreeFilter, blob: []const u8, point: Point) bool {
         return self.group(0, self.node_count, .{ .bytes = blob }, point, null);
     }
 
-    fn group(self: *const Filter, start: u8, end: u8, object: Object, point: Point, minimum: ?u64) bool {
+    fn group(self: *const TreeFilter, start: u8, end: u8, object: Object, point: Point, minimum: ?u64) bool {
         var i = start;
         var should: u64 = 0;
         var has_should = false;
@@ -237,10 +378,10 @@ pub const Filter = struct {
                 .minimum => |min| self.group(i, node.end, object, point, min),
                 .slice => |part| !object.nested and part.contains(point.id),
                 .ids => |raw| !object.nested and (containsId(raw, point.id) catch false),
-                .vector => |name| !object.nested and hasVector(point, name),
-                .field => |slot| conditionOn(object, self.must[slot], self.restOf(self.must[slot])),
+                .vector => |name| !object.nested and point.hasVector(name),
+                .field => |slot| conditionOn(object, self.conditions[slot], self.restOf(self.conditions[slot])),
                 .nested => |slot| blk: {
-                    const c = self.must[slot];
+                    const c = self.conditions[slot];
                     var visitor: Nested = .{ .filter = self, .start = i, .end = node.end, .point = point };
                     break :blk object.visit(c.key, self.restOf(c), &visitor);
                 },
@@ -259,7 +400,7 @@ pub const Filter = struct {
     }
 
     const Nested = struct {
-        filter: *const Filter,
+        filter: *const TreeFilter,
         start: u8,
         end: u8,
         point: Point,
@@ -268,87 +409,44 @@ pub const Filter = struct {
             return item == .@"struct" and self.filter.group(self.start, self.end, .{ .bytes = item.@"struct", .nested = true }, self.point, null);
         }
     };
-    // SAFETY: only the first node_count nodes are traversed.
-    nodes: [64]Node = undefined,
-    node_count: u8 = 0,
-    // SAFETY: only the first `must_len` entries are read.
-    must: [max_conditions]Condition = undefined,
-    must_len: usize = 0,
-    // SAFETY: only the first `must_not_len` entries are read.
-    must_not: [max_conditions]Condition = undefined,
-    must_not_len: usize = 0,
-    // SAFETY: only the first `should_len` entries are read.
-    should: [max_conditions]Condition = undefined,
-    should_len: usize = 0,
-    /// Every condition's path steps, each condition's a `StepSpan` of them.
-    /// Indexed rather than sliced so the filter stays a value it is safe to
-    /// copy.
-    // SAFETY: only the first `steps_len` entries are read.
-    steps: [max_path_steps]PathStep = undefined,
-    steps_len: usize = 0,
+};
 
-    pub const Clause = enum { must, must_not, should };
+/// A decoded `Filter { should = 1; must = 2; must_not = 3; }`, borrowed from
+/// the request body it was decoded from.
+///
+/// Semantics are Qdrant's: every `must` holds, no `must_not` holds, and when
+/// `should` is non-empty at least one of them holds.
+pub const Filter = union(enum) {
+    flat: FlatFilter,
+    tree: TreeFilter,
 
-    pub fn add(self: *Filter, clause: Clause, c: Condition) error{TooManyConditions}!void {
-        const arr, const len = switch (clause) {
-            .must => .{ &self.must, &self.must_len },
-            .must_not => .{ &self.must_not, &self.must_not_len },
-            .should => .{ &self.should, &self.should_len },
-        };
-        if (len.* >= max_conditions) return error.TooManyConditions;
-        arr[len.*] = c;
-        len.* += 1;
-    }
-
-    /// `add`, with `c.key` read as Qdrant reads a condition key: a JSON
-    /// path (`json_path_from_proto`, lib/api/src/conversions/json.rs:44),
-    /// parsed once here so that no point re-parses it. The steps borrow the
-    /// key's bytes.
-    pub fn addPath(self: *Filter, clause: Clause, c: Condition) (error{TooManyConditions} || PathError)!void {
-        const p = try parsePath(c.key, self.steps[self.steps_len..]);
-        var keyed = c;
-        keyed.key = p.first;
-        keyed.rest = .{ .start = @intCast(self.steps_len), .len = @intCast(p.steps) };
-        try self.add(clause, keyed);
-        self.steps_len += p.steps;
-    }
-
-    /// `c`'s steps after its first key.
-    pub fn restOf(self: *const Filter, c: Condition) []const PathStep {
-        return self.steps[c.rest.start..][0..c.rest.len];
-    }
-
-    /// Tokenization and numeric conversion depend on the field's index.
     pub fn needsBinding(self: *const Filter) bool {
-        for ([_][]const Condition{ self.musts(), self.mustNots(), self.shoulds() }) |cs| {
-            for (cs) |c| if (c.needsBinding()) return true;
-        }
-        return false;
+        return switch (self.*) {
+            .flat => |*f| f.needsBinding(),
+            .tree => |*t| anyNeedsBinding(t.conditions[0..t.conditions_len]),
+        };
+    }
+
+    /// The field conditions, a flat filter's by clause.
+    pub fn conditionLists(self: *const Filter) [3][]const Condition {
+        return switch (self.*) {
+            .flat => |*f| .{ f.musts(), f.shoulds(), f.mustNots() },
+            .tree => |*t| .{ t.conditions[0..t.conditions_len], &.{}, &.{} },
+        };
     }
 
     pub fn isEmpty(self: *const Filter) bool {
-        return self.node_count == 0 and self.must_len == 0 and self.must_not_len == 0 and self.should_len == 0;
+        return switch (self.*) {
+            .flat => |*f| f.must_len == 0 and f.must_not_len == 0 and f.should_len == 0,
+            .tree => |*t| t.node_count == 0,
+        };
     }
 
-    pub fn musts(self: *const Filter) []const Condition {
-        return self.must[0..self.must_len];
-    }
-    pub fn mustNots(self: *const Filter) []const Condition {
-        return self.must_not[0..self.must_not_len];
-    }
-    pub fn shoulds(self: *const Filter) []const Condition {
-        return self.should[0..self.should_len];
-    }
-
-    /// Whether a framed blob satisfies the filter.
-    pub fn matchesBlob(self: *const Filter, blob: []const u8) bool {
-        for (self.musts()) |c| if (!conditionMatches(blob, c, self.restOf(c))) return false;
-        for (self.mustNots()) |c| if (conditionMatches(blob, c, self.restOf(c))) return false;
-        if (self.should_len > 0) {
-            for (self.shoulds()) |c| if (conditionMatches(blob, c, self.restOf(c))) return true;
-            return false;
-        }
-        return true;
+    pub fn matchesPoint(self: *const Filter, blob: []const u8, point: Point) bool {
+        return switch (self.*) {
+            .flat => |*f| f.matchesBlob(blob),
+            .tree => |*t| t.matches(blob, point),
+        };
     }
 };
 
@@ -519,7 +617,7 @@ pub fn allEmptyAt(blob: []const u8, c: Condition, rest: []const PathStep) bool {
 
 /// Whether `blob` satisfies every condition in `filter.must[start..][0..len]`:
 /// one formula condition, which a nested filter may make several.
-pub fn mustRangeMatches(blob: []const u8, filter: *const Filter, start: usize, len: usize) bool {
+pub fn mustRangeMatches(blob: []const u8, filter: *const FlatFilter, start: usize, len: usize) bool {
     for (filter.must[start..][0..len]) |c| {
         if (!conditionMatches(blob, c, filter.restOf(c))) return false;
     }

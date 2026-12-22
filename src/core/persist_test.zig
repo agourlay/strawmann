@@ -241,7 +241,7 @@ test "§6.4: payloads and the field indexes survive the round-trip" {
     // The index came back as a schema and was rebuilt into postings.
     try testing.expectEqual(@as(usize, 1), reloaded.payload.fields.items.len);
     try testing.expectEqualStrings("a", reloaded.payload.fields.items[0].name);
-    var f = payload_mod.Filter{};
+    var f = payload_mod.FlatFilter{};
     try f.add(.must, .{ .key = "a", .match = .{ .keyword = "k1" } });
     var bits: [1]u64 = undefined;
     const sel = payload_mod.select(&reloaded.payload, &f, &bits, 30).?;
@@ -282,7 +282,7 @@ test "§6.4: a float index survives the round-trip as its kind, rebuilt from the
     try testing.expectEqual(@as(usize, 1), reloaded.payload.fields.items.len);
     try testing.expectEqual(payload_mod.Kind.float, reloaded.payload.fields.items[0].kind());
     try testing.expectEqual(c.payload.fields.items[0].points, reloaded.payload.fields.items[0].points);
-    var f = payload_mod.Filter{};
+    var f = payload_mod.FlatFilter{};
     try f.add(.must, .{ .key = "s", .match = .{ .range = payload_mod.Range.fromBounds(null, 2, null, 9) } });
     var a_bits: [1]u64 = undefined;
     var b_bits: [1]u64 = undefined;
@@ -345,16 +345,16 @@ test "§6.4: a datetime index and a nested-path index survive the round-trip, re
     try testing.expectEqual(payload_mod.Kind.keyword, reloaded.payload.fields.items[1].kind());
     for (c.payload.fields.items, reloaded.payload.fields.items) |a, b| try testing.expectEqual(a.points, b.points);
     const base: i64 = 1_704_067_200;
-    var dt = payload_mod.Filter{};
+    var dt = payload_mod.FlatFilter{};
     try dt.add(.must, .{ .key = "d", .match = .{ .datetime = payload_mod.DatetimeRange.fromBounds(
         .{ .secs = base + 30, .micros = 0 },
         .{ .secs = base + 10, .micros = 0 },
         null,
         null,
     ) } });
-    var nk = payload_mod.Filter{};
+    var nk = payload_mod.FlatFilter{};
     try nk.addPath(.must, .{ .key = "n[].k", .match = .{ .keyword = "k1" } });
-    for ([_]*const payload_mod.Filter{ &dt, &nk }, 0..) |filter, which| {
+    for ([_]*const payload_mod.FlatFilter{ &dt, &nk }, 0..) |filter, which| {
         var a_bits: [1]u64 = undefined;
         var b_bits: [1]u64 = undefined;
         const a = payload_mod.select(&c.payload, filter, &a_bits, 40).?;
