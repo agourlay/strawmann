@@ -9,6 +9,7 @@ const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
 const core = @import("../core/core.zig");
 const dist = @import("../dist/dist.zig");
+const Column = @import("../core/columns.zig").Column;
 const text_mod = @import("../text/text.zig");
 const index = @import("../index/index.zig");
 const wire = proto.wire;
@@ -344,8 +345,15 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
     const query = q.query orelse return refuse(.invalid_argument, "a query is needed to merge prefetch stages");
     const fusion = switch (query) {
         .fusion => |f| f,
-        .formula => |bytes| return formulaSearchOne(ctx, coll, q, bytes, want),
-        .sample => return sampleOverStages(ctx, coll, q, want),
+        .formula => |bytes| {
+            var f: core.formula.Formula = .{};
+            if (prepareFormula(coll, bytes, &f)) |failure| return .{ .refused = failure };
+            return switch (collectStages(ctx, coll, q)) {
+                .ok => |stages| formulaOverStages(ctx, coll, &f, &stages, want),
+                .refused => |r| .{ .refused = r },
+            };
+        },
+        .sample => return sampleOverHits(ctx, distinctStageHits(ctx, coll, q), want),
         .order_by => |ob| return order_mod.orderOverHits(ctx, coll, ob, distinctStageHits(ctx, coll, q), want),
         .examples, .nearest => {
             const hits = switch (distinctStageHits(ctx, coll, q)) {
@@ -367,29 +375,40 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
         },
         .mmr => |m| return mmrSearchOne(ctx, coll, q, m, want),
     };
-    const n = q.prefetch_len;
-    const k: u32 = fusion.k orelse default_rrf_k;
-    if (fusion.kind == .rrf and k == 0) return refuse(.invalid_argument, "RRF `k` must be at least 1");
+    if (checkFusion(&fusion, q.prefetch_len)) |failure| return .{ .refused = failure };
+    return switch (collectStages(ctx, coll, q)) {
+        .ok => |stages| fuse(ctx, &fusion, &stages, want),
+        .refused => |r| .{ .refused = r },
+    };
+}
+
+/// Why `fusion` cannot merge `n` prefetch stages, or null.
+fn checkFusion(fusion: *const msg.Fusion, n: usize) ?QueryFailure {
+    if (fusion.kind == .rrf and fusion.k == 0) return .{ .status = .invalid_argument, .message = "RRF `k` must be at least 1" };
     // Qdrant's `validate_weights_len` (lib/shard/src/query/validation.rs at
     // dee95af44), for either fusion: one weight per prefetch, or none.
-    if (fusion.weightsSlice()) |w| if (w.len != n) {
-        const method = switch (fusion.kind) {
-            .rrf => "RRF",
-            .dbsf => "DBSF",
-        };
-        return refuse(.invalid_argument, std.fmt.bufPrint(&weights_detail, "{s} weights length ({d}) does not match number of prefetches ({d})", .{ method, w.len, n }) catch "fusion weights do not match the prefetches");
+    const w = fusion.weightsSlice() orelse return null;
+    if (w.len == n) return null;
+    const method = switch (fusion.kind) {
+        .rrf => "RRF",
+        .dbsf => "DBSF",
     };
-    const stages = switch (collectStages(ctx, coll, q)) {
-        .ok => |hits| hits,
-        .refused => |r| return .{ .refused = r },
+    return .{
+        .status = .invalid_argument,
+        .message = std.fmt.bufPrint(&weights_detail, "{s} weights length ({d}) does not match number of prefetches ({d})", .{ method, w.len, n }) catch "fusion weights do not match the prefetches",
     };
-    for (0..n) |i| {
+}
+
+/// The best `want` points of `stages`, their scores rewritten in place by
+/// the fusion's rule and summed per point.
+fn fuse(ctx: *Context, fusion: *const msg.Fusion, stages: *const Stages, want: usize) Searched {
+    for (0..stages.len) |i| {
         const ranked = stages.slice(i);
-        // Checked above: one weight per stage, or none and every stage 1.
+        // `checkFusion`: one weight per stage, or none and every stage 1.
         const weight: f32 = if (fusion.weightsSlice()) |w| w[i] else 1.0;
         switch (fusion.kind) {
             .rrf => for (ranked, 0..) |*c, pos| {
-                c.score = rrfPositionScore(pos, k, weight);
+                c.score = rrfPositionScore(pos, fusion.k orelse default_rrf_k, weight);
             },
             .dbsf => {
                 dbsfNormalise(ranked);
@@ -412,12 +431,27 @@ fn fusedSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, wan
     return .{ .ok = top.finish() };
 }
 
+/// What a query's prefetch stages returned, one ranking after the other.
 const Stages = struct {
     hits: []index.Candidate,
+    len: usize,
     starts: [msg.max_prefetch + 1]usize = @splat(0),
 
     fn slice(self: *const Stages, i: usize) []index.Candidate {
         return self.hits[self.starts[i]..self.starts[i + 1]];
+    }
+
+    /// Every point the stages returned, once each, sorted by id, in place.
+    fn distinct(self: *const Stages) []index.Candidate {
+        const all = self.hits;
+        sortById(all);
+        var n: usize = 0;
+        for (all, 0..) |c, i| {
+            if (i > 0 and c.id == all[i - 1].id) continue;
+            all[n] = c;
+            n += 1;
+        }
+        return all[0..n];
     }
 };
 
@@ -445,7 +479,7 @@ fn collectStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Refu
         ctx.workspace.prefetch_filter = null;
     };
 
-    var stages: Stages = .{ .hits = buf };
+    var stages: Stages = .{ .hits = buf, .len = q.prefetch_len };
     var total: usize = 0;
     for (queries, 0..) |*query, i| {
         const stage = switch (runStage(ctx, coll, q, query)) {
@@ -514,18 +548,10 @@ fn sortById(c: []index.Candidate) void {
 /// Every point `q`'s prefetch stages return, once each, sorted by id, in
 /// the fusion buffer: what `sample` and `order_by` over stages read.
 fn distinctStageHits(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Searched {
-    const all = switch (collectStages(ctx, coll, q)) {
-        .ok => |stages| stages.hits,
-        .refused => |r| return .{ .refused = r },
+    return switch (collectStages(ctx, coll, q)) {
+        .ok => |stages| .{ .ok = stages.distinct() },
+        .refused => |r| .{ .refused = r },
     };
-    sortById(all);
-    var distinct: usize = 0;
-    for (all, 0..) |c, i| {
-        if (i > 0 and c.id == all[i - 1].id) continue;
-        all[distinct] = c;
-        distinct += 1;
-    }
-    return .{ .ok = all[0..distinct] };
 }
 
 /// Qdrant's `sample: random` (`scroll_randomly`): up to `limit + offset`
@@ -544,10 +570,10 @@ fn sampleSearchOne(ctx: *Context, coll: *core.Collection, filter_opt: ?core.payl
 
 /// `sample: random` over prefetch stages: Qdrant samples the points the
 /// stages returned (a scroll filtered to their ids), each once, scored 1.
-fn sampleOverStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) Searched {
+fn sampleOverHits(ctx: *Context, stage_hits: Searched, want: usize) Searched {
     const ws = &ctx.workspace;
     ws.ensureSample(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
-    const all = switch (distinctStageHits(ctx, coll, q)) {
+    const all = switch (stage_hits) {
         .ok => |h| h,
         .refused => |r| return .{ .refused = r },
     };
@@ -563,33 +589,34 @@ fn sampleOverStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, w
     return .{ .ok = ws.results[0..n] };
 }
 
-/// A formula over the points its prefetch stages return
-/// (`core/formula.zig`): each point once, scored by the expression over its
-/// stage scores (as each stage reports them) and its payload. A point the
-/// formula cannot score fails the query, as in Qdrant.
-fn formulaSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, bytes: []const u8, want: usize) Searched {
-    var f: core.formula.Formula = .{};
-    msg.decodeFormula(bytes, &f) catch |e| return .{ .refused = decodeFailure(e, "malformed formula", "malformed formula") };
+/// Decode a formula and bind its conditions and variables to the
+/// collection's payload indexes. Why it was refused, or null.
+fn prepareFormula(coll: *core.Collection, bytes: []const u8, f: *core.formula.Formula) ?QueryFailure {
+    msg.decodeFormula(bytes, f) catch |e| return decodeFailure(e, "malformed formula", "malformed formula");
     if (f.conds.needsBinding()) coll.payload.bindFlat(&f.conds);
     if (f.vars.must_len != 0) {
         coll.payload.lockFields();
         defer coll.payload.unlockFields();
         for (f.var_names[0..f.vars.must_len], 0..) |name, i| {
             const field = coll.payload.field(name) orelse {
-                if (coll.config.strict_enabled == true and coll.config.limits.unindexed_filtering_retrieve == false) return refuse(.invalid_argument, "formula expression requires an indexed field");
+                if (coll.config.strict_enabled == true and coll.config.limits.unindexed_filtering_retrieve == false) return .{ .status = .invalid_argument, .message = "formula expression requires an indexed field" };
                 continue;
             };
             f.var_sources[i] = core.formula.Source.fromField(field);
         }
     }
-    const stages = switch (collectStages(ctx, coll, q)) {
-        .ok => |hits| hits,
-        .refused => |r| return .{ .refused = r },
-    };
+    return null;
+}
+
+/// A formula over the points its prefetch stages return
+/// (`core/formula.zig`): each point once, scored by the expression over its
+/// stage scores (as each stage reports them) and its payload. A point the
+/// formula cannot score fails the query, as in Qdrant.
+fn formulaOverStages(ctx: *Context, coll: *core.Collection, f: *const core.formula.Formula, stages: *const Stages, want: usize) Searched {
     const buf = stages.hits;
     const total = buf.len;
     var stage_of: [msg.max_prefetch * Workspace.max_limit]u8 = undefined;
-    for (0..q.prefetch_len) |i| @memset(stage_of[stages.starts[i]..stages.starts[i + 1]], @intCast(i));
+    for (0..stages.len) |i| @memset(stage_of[stages.starts[i]..stages.starts[i + 1]], @intCast(i));
     // Grouped by point; a stable sort keeps each point's stages in order.
     var order: [msg.max_prefetch * Workspace.max_limit]u32 = undefined;
     for (order[0..total], 0..) |*o, k| o.* = @intCast(k);
@@ -608,7 +635,7 @@ fn formulaSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, b
             if (scores[stage_of[k]] == null) scores[stage_of[k]] = buf[k].score;
         }
         var detail: []const u8 = "";
-        const s = core.formula.score(&f, .{ .blob = coll.payload.get(id), .scores = &scores }, &detail) catch |e| {
+        const s = core.formula.score(f, .{ .blob = coll.payload.get(id), .scores = &scores }, &detail) catch |e| {
             return refuse(.invalid_argument, formulaFailure(e, detail));
         };
         top.push(.{ .id = id, .score = s });
@@ -628,6 +655,21 @@ fn formulaFailure(e: core.formula.EvalError, detail: []const u8) []const u8 {
     } catch "the formula could not score a point";
 }
 
+/// `Mmr` over the nearest points, which are searched here.
+fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: msg.Mmr, want: usize) Searched {
+    const mmr = switch (Mmr.init(coll, q, m, want)) {
+        .ok => |v| v,
+        .refused => |r| return .{ .refused = r },
+    };
+    var stage = q;
+    stage.query = .{ .nearest = m.nearest };
+    stage.offset = 0;
+    return switch (searchOne(ctx, coll, stage, mmr.candidates)) {
+        .ok => |hits| mmr.pick(ctx, coll, hits, want),
+        .refused => |r| .{ .refused = r },
+    };
+}
+
 /// Maximal marginal relevance, as Qdrant's `maximal_marginal_relevance`
 /// (lib/shard/src/query/mmr/mod.rs at dee95af44): the `candidates_limit`
 /// nearest (the requested page depth by default), then greedily the one with
@@ -637,81 +679,93 @@ fn formulaFailure(e: core.formula.EvalError, detail: []const u8) []const u8 {
 /// in the metric's internal score. Ties go to the last candidate in
 /// Qdrant's order, which moves the last remaining candidate into a picked
 /// one's place. Each point keeps its nearest score.
-fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: msg.Mmr, want: usize) Searched {
-    const name = q.using orelse "";
-    const space = coll.vectorColumn(name) orelse return reply_mod.refuse(.invalid_argument, "Wrong input: Not existing vector name");
-    const column = if (space == .extra) &coll.extra[space.extra] else null;
-    if (space == .dense and coll.multi != null) return refuse(.unimplemented, "MMR over a multivector");
-    if (q.score_threshold != null) return refuse(.unimplemented, "score_threshold with an MMR query");
-    const sparse = space.isSparse(coll);
-    if (m.nearest != .id and (m.nearest == .sparse) != sparse) return refuse(.invalid_argument, "MMR query vector type mismatch");
-    const diversity: f32 = m.diversity orelse 0.5;
-    if (!(diversity >= 0 and diversity <= 1)) return refuse(.invalid_argument, "MMR diversity must be in [0, 1]");
-    const lambda = 1.0 - diversity;
-    const cands_want: usize = if (m.candidates_limit) |limit| limit else want;
-    if (cands_want > Workspace.max_limit) return refuse(.invalid_argument, "MMR candidates_limit past the page bound");
-    var stage = q;
-    stage.query = .{ .nearest = m.nearest };
-    stage.offset = 0;
-    const hits = switch (searchOne(ctx, coll, stage, cands_want)) {
-        .ok => |h| h,
-        .refused => |r| return .{ .refused = r },
-    };
-    const n = hits.len;
-    if (n < 2 or want == 0) return .{ .ok = hits[0..@min(n, want)] };
-    const buf = ctx.workspace.ensureMmr(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
-    // `buf[0..n]` the candidates, `buf[n..2n]` each one's best similarity
-    // to the picks so far, `remaining` Qdrant's index set.
-    const cands = buf[0..n];
-    @memcpy(cands, hits);
-    const max_sim = buf[n .. 2 * n];
-    var remaining: [Workspace.max_limit]u16 = undefined;
-    for (remaining[0..n], 0..) |*r, k| r.* = @intCast(k);
-    var n_rem = n;
-    const out = ctx.workspace.results;
-    // Rerank in the same vector space used for candidate selection.
-    // Extra rows can be freed on replacement. Take the lock before the
-    // guard, because the first overwrite waits for unversioned readers.
-    if (column != null or sparse) coll.write_lock.lock();
-    defer if (column != null or sparse) coll.write_lock.unlock();
-    const guard = core.collection.SearchGuard.begin(coll);
-    defer guard.end();
-    if (column) |col| {
-        for (cands) |c| if (!col.has(c.id)) return refuse(.aborted, "vector removed during MMR");
+const Mmr = struct {
+    column: ?*Column,
+    sparse: bool,
+    lambda: f32,
+    /// How many of the nearest points to pick from.
+    candidates: usize,
+
+    fn init(coll: *core.Collection, q: msg.QueryPoints, m: msg.Mmr, want: usize) Refusable(Mmr) {
+        const name = q.using orelse "";
+        const space = coll.vectorColumn(name) orelse return no(.invalid_argument, "Wrong input: Not existing vector name");
+        const column = if (space == .extra) &coll.extra[space.extra] else null;
+        if (space == .dense and coll.multi != null) return no(.unimplemented, "MMR over a multivector");
+        if (q.score_threshold != null) return no(.unimplemented, "score_threshold with an MMR query");
+        const sparse = space.isSparse(coll);
+        if (m.nearest != .id and (m.nearest == .sparse) != sparse) return no(.invalid_argument, "MMR query vector type mismatch");
+        const diversity: f32 = m.diversity orelse 0.5;
+        if (!(diversity >= 0 and diversity <= 1)) return no(.invalid_argument, "MMR diversity must be in [0, 1]");
+        const candidates: usize = if (m.candidates_limit) |limit| limit else want;
+        if (candidates > Workspace.max_limit) return no(.invalid_argument, "MMR candidates_limit past the page bound");
+        return .{ .ok = .{ .column = column, .sparse = sparse, .lambda = 1.0 - diversity, .candidates = candidates } };
     }
-    var picked: usize = 0;
-    while (picked < want and n_rem > 0) {
-        var best_pos: usize = 0;
-        var best: f32 = -std.math.inf(f32);
-        for (remaining[0..n_rem], 0..) |c, pos| {
-            const v = if (picked == 0) cands[c].score else lambda * cands[c].score - (1.0 - lambda) * max_sim[c].score;
-            if (v >= best) {
-                best = v;
-                best_pos = pos;
+
+    fn no(status: reply_mod.Status, message: []const u8) Refusable(Mmr) {
+        return .{ .refused = .{ .status = status, .message = message } };
+    }
+
+    /// Pick `want` of `hits`, the nearest points in rank order.
+    fn pick(self: *const Mmr, ctx: *Context, coll: *core.Collection, hits: []index.Candidate, want: usize) Searched {
+        const column = self.column;
+        const sparse = self.sparse;
+        const lambda = self.lambda;
+        const n = hits.len;
+        if (n < 2 or want == 0) return .{ .ok = hits[0..@min(n, want)] };
+        const buf = ctx.workspace.ensureMmr(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
+        // `buf[0..n]` the candidates, `buf[n..2n]` each one's best similarity
+        // to the picks so far, `remaining` Qdrant's index set.
+        const cands = buf[0..n];
+        @memcpy(cands, hits);
+        const max_sim = buf[n .. 2 * n];
+        var remaining: [Workspace.max_limit]u16 = undefined;
+        for (remaining[0..n], 0..) |*r, k| r.* = @intCast(k);
+        var n_rem = n;
+        const out = ctx.workspace.results;
+        // Rerank in the same vector space used for candidate selection.
+        // Extra rows can be freed on replacement. Take the lock before the
+        // guard, because the first overwrite waits for unversioned readers.
+        if (column != null or sparse) coll.write_lock.lock();
+        defer if (column != null or sparse) coll.write_lock.unlock();
+        const guard = core.collection.SearchGuard.begin(coll);
+        defer guard.end();
+        if (column) |col| {
+            for (cands) |c| if (!col.has(c.id)) return refuse(.aborted, "vector removed during MMR");
+        }
+        var picked: usize = 0;
+        while (picked < want and n_rem > 0) {
+            var best_pos: usize = 0;
+            var best: f32 = -std.math.inf(f32);
+            for (remaining[0..n_rem], 0..) |c, pos| {
+                const v = if (picked == 0) cands[c].score else lambda * cands[c].score - (1.0 - lambda) * max_sim[c].score;
+                if (v >= best) {
+                    best = v;
+                    best_pos = pos;
+                }
+            }
+            const chosen = remaining[best_pos];
+            remaining[best_pos] = remaining[n_rem - 1];
+            n_rem -= 1;
+            out[picked] = cands[chosen];
+            picked += 1;
+            for (remaining[0..n_rem]) |c| {
+                const a = cands[c].id;
+                const b = cands[chosen].id;
+                const sim = if (sparse)
+                    core.sparse.dot(
+                        if (column) |col| col.rows[a].sparse else coll.sparse.?.vectors[a],
+                        if (column) |col| col.rows[b].sparse else coll.sparse.?.vectors[b],
+                    ) orelse 0
+                else if (column) |col|
+                    col.kind.dense.similarity(col.rows[a].dense, col.rows[b].dense)
+                else
+                    core.collection.scoreStored(coll, a, b);
+                if (picked == 1 or sim > max_sim[c].score) max_sim[c].score = sim;
             }
         }
-        const chosen = remaining[best_pos];
-        remaining[best_pos] = remaining[n_rem - 1];
-        n_rem -= 1;
-        out[picked] = cands[chosen];
-        picked += 1;
-        for (remaining[0..n_rem]) |c| {
-            const a = cands[c].id;
-            const b = cands[chosen].id;
-            const sim = if (sparse)
-                core.sparse.dot(
-                    if (column) |col| col.rows[a].sparse else coll.sparse.?.vectors[a],
-                    if (column) |col| col.rows[b].sparse else coll.sparse.?.vectors[b],
-                ) orelse 0
-            else if (column) |col|
-                col.kind.dense.similarity(col.rows[a].dense, col.rows[b].dense)
-            else
-                core.collection.scoreStored(coll, a, b);
-            if (picked == 1 or sim > max_sim[c].score) max_sim[c].score = sim;
-        }
+        return .{ .ok = out[0..picked] };
     }
-    return .{ .ok = out[0..picked] };
-}
+};
 
 /// A sparse query over the sparse space `using` names (`core/sparse.zig`):
 /// exact, as Qdrant's inverted index is, over the points `filter_opt` admits.
