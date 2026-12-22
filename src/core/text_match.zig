@@ -24,6 +24,14 @@ pub const TextMatch = struct {
     /// phrase never spanning two), where unindexed each string is matched
     /// alone (`ValueChecker` per element).
     indexed: bool = false,
+
+    /// The query's tokens as a field tokenizing by `opts` is asked for them:
+    /// a phrase is split as a document is, the rest as a filter's query.
+    pub fn queryTokens(self: TextMatch, gpa: std.mem.Allocator, opts: text.tokenizer.Options) text.tokenizer.TokenIterator {
+        var it = text.tokenizer.TokenIterator.init(gpa, opts, self.query);
+        it.mode = if (self.kind == .phrase) .phrase else .query;
+        return it;
+    }
 };
 
 /// The most tokens a full-text match's query may have: they are a bitmask
@@ -55,8 +63,7 @@ pub const TextMatcher = struct {
         // SAFETY: an allocator's backing store, written before it is read.
         var scratch: [2048]u8 = undefined;
         var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
-        var it = text.tokenizer.TokenIterator.init(bfa.allocator(), tm.opts, tm.query);
-        it.mode = if (tm.kind == .phrase) .phrase else .query;
+        var it = tm.queryTokens(bfa.allocator(), tm.opts);
         defer it.deinit();
         var used: usize = 0;
         var n: usize = 0;
