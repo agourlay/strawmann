@@ -288,15 +288,18 @@ fn buildTurbo(alloc: std.mem.Allocator, src: Source, capacity: usize, bits: quan
     const write_scratch = alloc.alloc(f64, model.scratchLen()) catch return Error.OutOfMemory;
     errdefer alloc.free(write_scratch);
     var store = Store.Turbo{ .model = model, .codes = codes.data, .map = codes.map, .row_bytes = row_bytes, .scalars = scalars, .write_scratch = write_scratch };
-    try encodeAllTurbo(alloc, &store, src, opts.threads);
+    try encodeRows(alloc, TurboEncoder{ .store = &store }, src, opts.threads, 4_096, model.scratchLen());
     return .{ .turbo = store };
 }
 
-/// Every row of `src` into `store`, in contiguous ranges over up to `threads`
-/// threads: a row's codes are a pure function of it and the model.
-fn encodeAllTurbo(alloc: std.mem.Allocator, store: *Store.Turbo, src: Source, threads: usize) Error!void {
+/// Every row of `src` through `encoder.encode(n, row, scratch)`, in contiguous
+/// ranges over up to `threads` threads when the source can be read from
+/// several at once (`Source.row_into`) and has `min_threaded` rows. A row's
+/// codes are a pure function of it, so they do not depend on the split.
+/// `scratch` is `scratch_len` f64s of the calling thread's own.
+fn encodeRows(alloc: std.mem.Allocator, encoder: anytype, src: Source, threads: usize, min_threaded: usize, scratch_len: usize) Error!void {
     const Task = struct {
-        store: *Store.Turbo,
+        encoder: @TypeOf(encoder),
         src: Source,
         widen: []f32,
         scratch: []f64,
@@ -308,30 +311,46 @@ fn encodeAllTurbo(alloc: std.mem.Allocator, store: *Store.Turbo, src: Source, th
             while (n < self.hi) : (n += 1) {
                 const off: u32 = @intCast(n);
                 const v = if (self.src.row_into) |ri| ri(self.src.ctx, off, self.widen) else self.src.row(self.src.ctx, off);
-                const dst = self.store.codes[n * self.store.row_bytes ..][0..self.store.row_bytes];
-                self.store.scalars[n] = self.store.model.encode(v, dst, self.scratch);
+                self.encoder.encode(n, v, self.scratch);
             }
         }
     };
-    const t = if (src.row_into == null or src.count < 4_096) 1 else @max(1, @min(threads, 64));
-    const sl = store.model.scratchLen();
+    const t = if (src.row_into == null or src.count < min_threaded) 1 else @max(1, @min(threads, 64));
     const tasks = alloc.alloc(Task, t) catch return Error.OutOfMemory;
     defer alloc.free(tasks);
     const widen = alloc.alloc(f32, t * src.dim) catch return Error.OutOfMemory;
     defer alloc.free(widen);
-    const scratch = alloc.alloc(f64, t * sl) catch return Error.OutOfMemory;
+    const scratch = alloc.alloc(f64, t * scratch_len) catch return Error.OutOfMemory;
     defer alloc.free(scratch);
     const per = (src.count + t - 1) / t;
     for (tasks, 0..) |*task, i| task.* = .{
-        .store = store,
+        .encoder = encoder,
         .src = src,
         .widen = widen[i * src.dim ..][0..src.dim],
-        .scratch = scratch[i * sl ..][0..sl],
+        .scratch = scratch[i * scratch_len ..][0..scratch_len],
         .lo = @min(i * per, src.count),
         .hi = @min((i + 1) * per, src.count),
     };
     try parallel.runTasks(Task, alloc, tasks, Task.run);
 }
+
+const TurboEncoder = struct {
+    store: *Store.Turbo,
+
+    fn encode(self: TurboEncoder, n: usize, v: []const f32, scratch: []f64) void {
+        const dst = self.store.codes[n * self.store.row_bytes ..][0..self.store.row_bytes];
+        self.store.scalars[n] = self.store.model.encode(v, dst, scratch);
+    }
+};
+
+const ProductEncoder = struct {
+    cb: *const quant.pq.Codebook,
+    codes: []u8,
+
+    fn encode(self: ProductEncoder, n: usize, v: []const f32, _: []f64) void {
+        quant.pq.encode(self.cb, self.codes[n * self.cb.m ..][0..self.cb.m], v);
+    }
+};
 
 fn sampleStride(count: usize) usize {
     return @max(1, count / train_sample);
@@ -445,61 +464,10 @@ fn buildProduct(alloc: std.mem.Allocator, src: Source, capacity: usize, cr: quan
 
     const codes = try allocCodes(alloc, u8, capacity * cb.m, opts);
     errdefer freeCodes(alloc, u8, codes.data, codes.map);
-    try encodeAllProduct(alloc, &cb, codes.data, src, threads);
-    return .{ .product = .{ .codebook = cb, .codes = codes.data, .map = codes.map } };
-}
-
-/// Encode every row of `src` into `codes`, over up to `threads` threads when
-/// the source can be read from several at once (`Source.row_into`), in
-/// contiguous row ranges. Row `n` is encoded from its own vector by a
-/// deterministic function, so the codes do not depend on the split.
-fn encodeAllProduct(alloc: std.mem.Allocator, cb: *const quant.pq.Codebook, codes: []u8, src: Source, threads: usize) Error!void {
-    const Task = struct {
-        cb: *const quant.pq.Codebook,
-        codes: []u8,
-        src: Source,
-        scratch: []f32,
-        lo: usize,
-        hi: usize,
-
-        fn run(self: *@This()) void {
-            var n = self.lo;
-            while (n < self.hi) : (n += 1) {
-                const off: u32 = @intCast(n);
-                const v = if (self.src.row_into) |ri| ri(self.src.ctx, off, self.scratch) else self.src.row(self.src.ctx, off);
-                quant.pq.encode(self.cb, self.codes[n * self.cb.m ..][0..self.cb.m], v);
-            }
-        }
-    };
     // Rows are cheap enough that under a few tens of thousands one thread is
-    // faster than spawning; and without `row_into` the source is not known
-    // to be safe to read concurrently.
-    const t = if (src.row_into == null or src.count < 32_768) 1 else @max(1, @min(threads, 64));
-    if (t == 1) {
-        var one = Task{ .cb = cb, .codes = codes, .src = src, .scratch = &.{}, .lo = 0, .hi = src.count };
-        if (src.row_into != null) {
-            one.scratch = alloc.alloc(f32, src.dim) catch return Error.OutOfMemory;
-        }
-        defer if (one.scratch.len > 0) alloc.free(one.scratch);
-        one.run();
-        return;
-    }
-    const tasks = alloc.alloc(Task, t) catch return Error.OutOfMemory;
-    defer alloc.free(tasks);
-    const scratch = alloc.alloc(f32, t * src.dim) catch return Error.OutOfMemory;
-    defer alloc.free(scratch);
-    const per = (src.count + t - 1) / t;
-    for (tasks, 0..) |*task, i| {
-        task.* = .{
-            .cb = cb,
-            .codes = codes,
-            .src = src,
-            .scratch = scratch[i * src.dim ..][0..src.dim],
-            .lo = @min(i * per, src.count),
-            .hi = @min((i + 1) * per, src.count),
-        };
-    }
-    try parallel.runTasks(Task, alloc, tasks, Task.run);
+    // faster than spawning.
+    try encodeRows(alloc, ProductEncoder{ .cb = &cb, .codes = codes.data }, src, threads, 32_768, 0);
+    return .{ .product = .{ .codebook = cb, .codes = codes.data, .map = codes.map } };
 }
 
 // =========================================================================
@@ -747,7 +715,7 @@ const TestSource = struct {
 test "a product store is bit-identical whatever the thread count (§8.7)" {
     // Training is one k-means per subspace and encoding is one row at a time
     // from its own vector, so neither may depend on how they were split
-    // across threads. 40,000 rows clears `encodeAllProduct`'s serial cutoff.
+    // across threads. 40,000 rows clears the serial cutoff of `buildProduct`.
     // Small subspaces keep the Debug-mode k-means affordable.
     const dim = 8;
     const n = 40_000;
@@ -945,6 +913,24 @@ test "building over an empty collection does not fault" {
         var store = try buildWith(testing.allocator, m, src.source(), 4, .{});
         defer store.deinit(testing.allocator);
     }
+}
+
+test "a turbo store is identical whatever the thread count" {
+    const dim = 16;
+    const n = 5_000; // past the count the encoder threads at
+    const data = try testing.allocator.alloc(f32, n * dim);
+    defer testing.allocator.free(data);
+    var prng = std.Random.DefaultPrng.init(0x7b0);
+    for (data) |*x| x.* = prng.random().floatNorm(f32);
+    const ts = TestSource{ .data = data, .dim = dim, .n = n };
+    var src = ts.source();
+    src.row_into = TestSource.rowInto;
+    var serial = try buildWith(testing.allocator, .{ .turbo = .b4 }, src, n, .{ .threads = 1 });
+    defer serial.deinit(testing.allocator);
+    var threaded = try buildWith(testing.allocator, .{ .turbo = .b4 }, src, n, .{ .threads = 5 });
+    defer threaded.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, serial.turbo.codes, threaded.turbo.codes);
+    try testing.expectEqualSlices(quant.turbo.Scalars, serial.turbo.scalars, threaded.turbo.scalars);
 }
 
 test "codes follow Qdrant's placement rule: memory, then always_ram, then the vectors" {
