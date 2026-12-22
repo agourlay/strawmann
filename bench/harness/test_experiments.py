@@ -174,6 +174,21 @@ class IdenticalInvocationTests(unittest.TestCase):
         # Different offered loads are different configurations.
         self.assertFalse(any("W4-sat50" in g for g in groups))
 
+    def test_rows_whose_request_is_in_their_spec_are_not_one_configuration(self):
+        """W15-sat and W15-b0 send the same flags and differ in the request
+        config: scifact 1130's W15-b0 (rsd 0.19) gave W15-sat a +-57% band."""
+        old = self.w.CTX.DATASET
+        self.addCleanup(self.w.use_dataset, old)
+        self.w.use_dataset("scifact")
+        self.assertEqual(self.w.identical_invocations(), [])
+        self.w.use_dataset(old)
+        with mock.patch.object(self.w.CTX, "FEATURES", tuple(
+                f for f in self.w.FEATURE_TABLES if f not in self.w.BFB_LACKS)):
+            grouped = {i for g in self.w.identical_invocations() for i in g}
+            feature = {r.id for r in self.w.table() if r.feature is not None}
+        self.assertTrue(feature)
+        self.assertEqual(grouped & feature, set())
+
     def test_the_group_takes_its_widest_spread(self):
         """0925's Qdrant: W12-sel1 at 0.9% and its twin at 7.4%, so the base
         row cleared a band its twin did not."""

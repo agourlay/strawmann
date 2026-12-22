@@ -718,7 +718,9 @@ def identical_invocations() -> list[list[str]]:
     (1.12x against parity), because each row's band came from its own
     spread and one Qdrant pass dipped on only one of them. The open-loop arms
     share their arguments too and are not one configuration: `rps_fraction`
-    is in the key.
+    is in the key. So is `spec`, which is where a config-path row (W15, W16,
+    the feature rows) keeps its request: without it every saturating W15 row
+    was one configuration, and scifact 1130's W15-b0 gave W15-sat its band.
     """
     groups: dict[tuple, list[str]] = {}
     for w in table():
@@ -726,7 +728,7 @@ def identical_invocations() -> list[list[str]]:
             continue
         key = (tuple(str(a) for a in w.args), w.query_collection, w.query_strategy,
                tuple(str(a) for a in (w.background or ())), w.keyword_filter,
-               w.rps_fraction)
+               w.rps_fraction, w.spec)
         groups.setdefault(key, []).append(w.id)
     return [ids for ids in groups.values() if len(ids) > 1]
 
