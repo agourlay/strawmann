@@ -801,7 +801,7 @@ fn ioMain(server: *Server, index: usize) void {
 
 /// The connection has been quiet past its timeout and may be closed without
 /// dropping anything: before the preface there is nothing to drop; after it,
-/// no stream may be open or half-assembled, and nothing may be owed.
+/// it must be `drained`.
 fn idleExpired(c: *const Connection, now: u64, config: Config) bool {
     if (c.state == .closing) return false;
     if (!c.h2c.preface_seen or !c.h2c.settings_seen) {
@@ -810,17 +810,18 @@ fn idleExpired(c: *const Connection, now: u64, config: Config) bool {
     }
     const quiet_ms = (now -| c.last_active_ns) / std.time.ns_per_ms;
     if (config.idle_timeout_ms == 0 or quiet_ms < config.idle_timeout_ms) return false;
+    return drained(c);
+}
+
+/// Nothing left to receive or deliver: no stream open or half-assembled, no
+/// request in flight, no response parked, and the write buffer fully flushed.
+/// Only then may a GOAWAY'd connection close: the peer may still be uploading
+/// on a stream it opened before the GOAWAY, and expects its response.
+fn drained(c: *const Connection) bool {
     if (c.h2c.pending != null) return false;
     for (c.h2c.streams[0..c.h2c.usable_streams]) |*st| {
         if (st.state != .idle) return false;
     }
-    return drained(c);
-}
-
-/// Nothing left to deliver: no request in flight, no response parked, and
-/// the write buffer fully flushed. Only then may a GOAWAY'd connection close
-/// without dropping a response the peer is waiting for.
-fn drained(c: *const Connection) bool {
     if (c.inflight.load(.acquire) != 0) return false;
     if (c.out.len > c.out_sent) return false;
     for (c.scratch[0..c.h2c.usable_streams]) |*sc| {
@@ -1608,6 +1609,37 @@ test "a client GOAWAY still gets its in-flight response, and new streams are ref
     }
     try testing.expect(saw_rst3);
     try testing.expect(ended1);
+}
+
+test "a client GOAWAY waits for the body of a stream already open" {
+    const s = try startTestServer(emptyOkDispatch);
+    defer {
+        s.srv.stop();
+        s.srv.deinit();
+    }
+    var cl = try RawClient.connect(s.port);
+    defer cl.close();
+
+    var hb: [128]u8 = undefined;
+    var ob: [256]u8 = undefined;
+    var out = h2.OutBuf.init(&ob);
+    const hn = try hpack.Encoder.writeHeader(&hb, ":path", "/a");
+    try out.frame(.headers, h2.Flags.end_headers, 1, hb[0..hn]);
+    try cl.writeAll(out.written());
+    try cl.sendGoaway(1);
+    // Longer than the I/O thread's 50 ms wait, so it has looked at the
+    // connection at least once with only the open stream left.
+    var ts = linux.timespec{ .sec = 0, .nsec = 150 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
+
+    out.reset();
+    try out.frame(.data, h2.Flags.end_stream, 1, &.{ 0, 0, 0, 0, 0 });
+    try cl.writeAll(out.written());
+    _ = try cl.expectFrame(1, .headers);
+    const trailers = try cl.expectFrame(1, .headers);
+    try testing.expect(trailers.header.hasFlag(h2.Flags.end_stream));
+    // Answered: now the connection closes.
+    while (try cl.readFrame()) |_| {}
 }
 
 /// Parks its request until `GatedDispatch.open` is set, so a test can order
