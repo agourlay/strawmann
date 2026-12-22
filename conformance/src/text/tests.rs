@@ -1,3 +1,4 @@
+use super::files::checksum_bytes;
 use super::*;
 
 fn outcome(tier: &'static str, engine: TierEngine, pass: bool) -> TierOutcome {
