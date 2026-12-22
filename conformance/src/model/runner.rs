@@ -194,6 +194,7 @@ impl Target<'_> {
             .await
             .with_context(|| format!("{} create {name}", self.label()))?;
         let mut clients = BTreeMap::new();
+        let mut racers = Vec::new();
         let mut state = trace.initial();
         let mut failure = None;
         for (at, op) in trace.ops.iter().enumerate() {
@@ -206,8 +207,18 @@ impl Target<'_> {
                 failure = Some(Failure::new(self.label(), at, op, &e));
                 break;
             }
+            let result = if let Op::Race(race) = op {
+                while racers.len() < race.clients.len() {
+                    racers.push(session.connection()?);
+                }
+                collection.check_race(&racers, &state, race).await
+            } else {
+                Ok(())
+            };
             state.apply(op);
-            let result = if matches!(op, Op::Restart) {
+            let result = if result.is_err() {
+                result
+            } else if matches!(op, Op::Restart) {
                 self.restart(&collection).await.context(Phase::Restart)
             } else {
                 Ok(())
@@ -220,6 +231,8 @@ impl Target<'_> {
                 session
                     .dispatch(&mut clients, &collection, &state, event)
                     .await
+            } else if matches!(op, Op::Race(_)) {
+                collection.observe(&state, op).await
             } else {
                 collection.check(&state, op).await
             };

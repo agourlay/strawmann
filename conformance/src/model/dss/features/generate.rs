@@ -54,7 +54,7 @@ pub(super) fn label(op: &Op) -> &'static str {
             missing: Some(_), ..
         } => "query_error",
         Op::QueryBatch { .. } => "fanout",
-        Op::Rebuild { .. } | Op::Dispatch(_) => unreachable!("not a single RPC"),
+        Op::Rebuild { .. } | Op::Dispatch(_) | Op::Race(_) => unreachable!("not a single RPC"),
     }
 }
 

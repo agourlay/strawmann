@@ -167,7 +167,9 @@ pub fn summarize(trace: &Trace) -> Coverage {
             Op::Optimize => stats.optimizations += 1,
             Op::Quantize { .. } => stats.quantizations += 1,
             Op::Restart => stats.restarts += 1,
-            Op::Modify { .. }
+            // Which rows its filters hit depends on the order.
+            Op::Race(_)
+            | Op::Modify { .. }
             | Op::Vector { .. }
             | Op::Get { .. }
             | Op::RankIndex { .. }

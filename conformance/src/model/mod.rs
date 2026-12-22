@@ -12,6 +12,7 @@ mod generate_fields;
 mod observations;
 mod order;
 mod queries;
+mod races;
 mod raw;
 mod rebuild;
 mod reduce;
@@ -61,6 +62,9 @@ pub struct Args {
     /// Run one deterministic scenario or the whole directed suite.
     #[arg(long, conflicts_with_all = ["seed", "steps", "seeds", "replay"])]
     scenario: Option<scenarios::Case>,
+    /// Run only the histories in which several clients write at once.
+    #[arg(long, conflicts_with_all = ["replay", "scenario", "simulate", "dss", "steps"])]
+    races: bool,
     /// Run a two-client schedule generated from this seed.
     #[arg(long, conflicts_with_all = ["seed", "steps", "seeds", "replay", "scenario"])]
     simulate: Option<u64>,

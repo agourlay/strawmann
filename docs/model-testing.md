@@ -188,6 +188,7 @@ Each generated history also picks a storage for the main vector, stepping throug
 | Formula | The score, plus 3 for a tag, plus the rank or its default, over the rows a prefetch kept. The higher is better, whatever the metric. Generation extends the prefetch to include tied scores, as for reranking. | As above |
 | Recommendations | All three strategies, with vectors and stored points as examples, whose own rows are left out. Only under the dot product, over vectors kept as sent. | As above |
 | Raw requests | Step 15 of every 16. A valid write or read followed by bytes that make it unreadable: a wrong or unknown wire type, a cut field, field 0, an overlong number, a name that is not UTF-8. It must be refused, and no row may change. One in six is instead a formula over a slice, which an engine may answer or report as unsupported. | [raw.rs](../conformance/src/model/raw.rs) checks that each kind of damage alone suffices |
+| Races | A history of its own per seed: 32 rounds in which two or three clients each send five writes at once to one to three points. See [below](#races). |
 
 [fields.rs](../conformance/src/model/fields.rs) states what each typed condition matches, from Qdrant's payload checker and what each of its indexes stores. An index can change an answer, since it holds only the values it can decode: `1.0` equals the integer 1 only under an integer index, and an `except` under a keyword index no longer admits a number, and a text index reads the strings of an array as one document. Beside any index a second one records emptiness and nulls, for all the values a path reaches at once. A condition of two parts (a `match` or a range, or a circle) matches when either does. At the Qdrant pin an index that serves one part answers for both, so a comparison run generates them on unindexed fields only. It also merges no null while a point has no payload: Qdrant then stores the null, where it otherwise removes the key. Its histories therefore differ from those of the same seeds without `--qdrant`. Nested indexes (one document per array element) are absent, since the pinned client cannot request them.
 
@@ -199,9 +200,23 @@ A trace stores the actual reads. Replay accepts one to eight valid read operatio
 
 The CI run saves diagnostics in `conformance/target/model-failures/`. For a directed failure use the scenario and revision in its manifest to rerun the case. Only trace failures have a JSON history and automatic reduction.
 
+## Races
+
+The engine picks the order of requests that overlap, so a race has no single right answer. The runner records when each request was sent and answered and the status it got. It then computes every state that some order can leave: one that keeps each client's own order, never puts a request before one that had already been answered, and gives every request its status. The raced points read back afterwards must match one of these states. The points outside the race must be unchanged, and the indexes and vectors must agree with the rows. Only the final state is checked: reads during a race are not generated yet, and neither are update batches, which Qdrant applies as separate operations.
+
+Every request of a race is limited to its points, filtered ones by an ID condition. Once checked, the runner overwrites each point with a row stored in the trace (`after`), because the rest of the history was generated without knowing the outcome. In half the races all clients change one point's tag, or change the point if it has a certain tag, and each writes its own rank, so the row tells which request came last.
+
+Some requests send the settings of Optimize, so that segments are rebuilt during the race. Strawmann may answer those with ABORTED, for the caller to retry, while other requests use the collection.
+
+`--races` runs only these histories. The summary line counts the races whose requests overlapped and those whose order changed the result. A race depends on timing, so a replay can pass. The error text holds every request with its times and status, and the rows that were read.
+
+```sh
+cargo run --locked -- model --races --seeds 20
+```
+
 ## Mutants: measuring the tester
 
-[model-mutants.json](../conformance/model-mutants.json) lists small edits that each put a fixed bug back, plus one control that every campaign must catch. `scripts/model_mutants.py` applies each to a copy of the source, builds it and runs the simulator and the live campaign on it, after checking that the unchanged source passes. It prints which stage caught each one. An entry with a `missed` field says why the campaigns cannot catch it yet. The script exits with 1 when a mutant was missed without one, or caught despite it.
+[model-mutants.json](../conformance/model-mutants.json) lists small edits that each put a fixed bug back, plus one control that every campaign must catch and one bug that only a race shows. `scripts/model_mutants.py` applies each to a copy of the source, builds it and runs the simulator and the live campaign on it, after checking that the unchanged source passes. It prints which stage caught each one. An entry with a `missed` field says why the campaigns cannot catch it yet. The script exits with 1 when a mutant was missed without one, or caught despite it.
 
 ```sh
 scripts/model_mutants.py --only 'geo|uuid'

@@ -39,6 +39,16 @@ impl Trace {
                 Op::Dispatch(_) => unreachable!(),
                 Op::Write { rows, .. } => rows.len(),
                 Op::Batch { .. } => 1,
+                Op::Race(race) => {
+                    let written = |op: &Op| {
+                        if let Op::Write { rows, .. } = op {
+                            rows.len()
+                        } else {
+                            0
+                        }
+                    };
+                    race.after.len() + race.clients.iter().flatten().map(written).sum::<usize>()
+                }
                 Op::Reject { .. }
                 | Op::RejectBatch { .. }
                 | Op::Modify { .. }

@@ -28,7 +28,7 @@ impl Generator {
         }
     }
 
-    fn with_fields(seed: u64) -> Self {
+    pub(super) fn with_fields(seed: u64) -> Self {
         Self {
             typed: Some(ChaCha8Rng::seed_from_u64(seed ^ 0xF1E1D)),
             ..Self::new(seed)
@@ -55,7 +55,7 @@ impl Generator {
     fn coin(&mut self) -> bool {
         self.rng.random()
     }
-    fn vector(&mut self, state: &State, space: Space) -> Vector {
+    pub(super) fn vector(&mut self, state: &State, space: Space) -> Vector {
         let mut dense = || std::array::from_fn(|_| self.rng.random_range(-4..=4));
         match space {
             Space::Sparse => Vector::Sparse {
@@ -69,7 +69,7 @@ impl Generator {
     fn tag(&mut self) -> String {
         ["red", "rose", "blue", "绿"][self.rng.random_range(0..4)].into()
     }
-    fn payload(&mut self) -> Payload {
+    pub(super) fn payload(&mut self) -> Payload {
         let tag = self.coin().then(|| self.tag());
         let rank = (tag.is_none() || self.coin()).then(|| self.rng.random_range(-3..=4));
         let mut payload = Payload {
@@ -82,7 +82,7 @@ impl Generator {
         }
         payload
     }
-    fn row(&mut self, id: Id, state: &State) -> Row {
+    pub(super) fn row(&mut self, id: Id, state: &State) -> Row {
         let mut row = Row {
             id,
             payload: self.payload(),
@@ -118,7 +118,7 @@ impl Generator {
             Space::Main
         }
     }
-    fn leaf(&mut self, state: &State) -> Predicate {
+    pub(super) fn leaf(&mut self, state: &State) -> Predicate {
         let mut tag = self.tag();
         if self.coin()
             && !state.rows.is_empty()
@@ -501,7 +501,7 @@ fn turned_off(rng: &mut ChaCha8Rng) -> u32 {
 
 // Do not consume any random draws to construct the checkpoint. Each probe
 // is serialized so reduction keeps the original query even if a row changes.
-fn checkpoint(state: &State) -> Op {
+pub(super) fn checkpoint(state: &State) -> Op {
     let mut probes = vec![Op::Select {
         filter: Predicate::Prefix("r".into()),
         page: 3,
@@ -589,8 +589,8 @@ pub fn storage(seed: u64, layout: Layout, metric: Metric) -> Storage {
     }
 }
 
-/// `portable` keeps to what the pinned Qdrant answers as Strawmann does.
-pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
+/// An empty history with the layout, metric, storage and graph of `seed`.
+pub(super) fn profile(seed: u64) -> Trace {
     let (layout, metric) = match seed % 7 {
         0 => (Layout::Dense, Metric::Dot),
         1 => (Layout::Dense, Metric::Manhattan),
@@ -603,15 +603,29 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
     let storage = storage(seed, layout, metric);
     // Coprime with the profiles and the storages, so it meets all of them.
     let graph = seed % 3 == 1 && matches!(layout, Layout::Dense | Layout::Hybrid);
+    Trace {
+        version: 1,
+        seed,
+        metric,
+        layout,
+        storage,
+        graph,
+        capacity: 256,
+        ops: Vec::new(),
+    }
+}
+
+/// `portable` keeps to what the pinned Qdrant answers as Strawmann does.
+pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
+    let mut trace = profile(seed);
+    let (metric, graph) = (trace.metric, trace.graph);
     let mut g = Generator::with_fields(seed);
     // Independent draws keep extra observations from perturbing later mutations.
     let mut reads = Generator::with_fields(!seed);
     let mut extra = Generator::with_fields(seed ^ 0xE57A);
     let mut state = State {
-        layout,
-        storage,
         portable,
-        ..State::default()
+        ..trace.initial()
     };
     let mut ops = Vec::new();
     // Alternate small histories with a wider initial population. Include
@@ -755,6 +769,7 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
             | Op::Modify { .. }
             | Op::Reject { .. }
             | Op::Dispatch(_)
+            | Op::Race(_)
             | Op::RejectBatch { .. }
             | Op::Get { .. }
             | Op::Index { enabled: false }
@@ -777,16 +792,7 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
         state.apply(&op);
         ops.push(op);
     }
-    let mut trace = Trace {
-        version: 1,
-        seed,
-        metric,
-        layout,
-        storage,
-        graph,
-        capacity: 256,
-        ops,
-    };
+    trace.ops = ops;
     // Deleted IDs can leave physical tombstones. Keep the reservation fixed
     // even after reduction drops writes or shrinks a batch.
     trace.capacity = trace.capacity.max(trace.write_rows());

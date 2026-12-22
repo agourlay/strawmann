@@ -3,7 +3,7 @@ use super::artifacts::write_manifest;
 use super::divergence::{self, Ledger};
 use super::runner::Target;
 use super::trace::Trace;
-use super::{Args, coverage, generate, reduce, reference, scenarios, simulation};
+use super::{Args, coverage, generate, races, reduce, reference, scenarios, simulation};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 use std::fs;
@@ -245,8 +245,12 @@ pub(super) async fn run(args: Args) -> Result<()> {
     )?;
     let campaign = Campaign { args, ledger };
     let args = &campaign.args;
-    campaign.run_corpus(&root).await?;
-    let directed = scenarios::run(args, scenarios::Case::All).await;
+    let directed = if args.races {
+        Ok(())
+    } else {
+        campaign.run_corpus(&root).await?;
+        scenarios::run(args, scenarios::Case::All).await
+    };
     if let Err(e) = &directed {
         eprintln!("Directed scenarios failed: {e:#}");
     }
@@ -265,13 +269,16 @@ pub(super) async fn run(args: Args) -> Result<()> {
         };
         seed = next;
         ran += 1;
-        for (kind, trace) in [
+        let races = ("races", races::trace(seed, args.qdrant.is_some()));
+        let sequential = [
             ("simulation", simulation::trace(seed)),
             (
                 "history",
                 generate::trace(seed, args.steps, args.qdrant.is_some()),
             ),
-        ] {
+        ];
+        let sequential = sequential.into_iter().filter(|_| !args.races);
+        for (kind, trace) in sequential.chain([races]) {
             ensure!(trace.valid(), "invalid {kind} at seed {seed}");
             println!("{kind} seed {seed}");
             if let Err(error) = campaign.run_trace(&trace).await {
@@ -283,6 +290,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
             }
         }
     }
+    println!("{}", races::summary());
     println!(
         "ran seeds {}..={seed} ({ran} seeds) in {:.0?}, {} known Qdrant divergences",
         args.seed,

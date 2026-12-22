@@ -728,7 +728,7 @@ impl Requests<'_> {
             Op::Quantize { storage } => {
                 Mutation::UpdateCollection(Box::new(quantize(self.name, *storage)))
             }
-            Op::Dispatch(_) => unreachable!("dispatch handled by runner"),
+            Op::Dispatch(_) | Op::Race(_) => unreachable!("handled by the runner"),
             Op::Order(_)
             | Op::Rerank { .. }
             | Op::Get { .. }

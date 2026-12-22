@@ -597,10 +597,83 @@ pub struct Dispatch {
     pub action: Box<Op>,
 }
 
+/// Requests from several clients at once, each client's in turn. They touch
+/// only the points of `after`, whose rows are written once the outcome has been
+/// checked: which outcome it was is the server's choice, and the rest of the
+/// history was generated without knowing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Race {
+    pub clients: Vec<Vec<Op>>,
+    pub after: Vec<Row>,
+}
+
+impl Predicate {
+    /// `self` on the given points only.
+    pub fn within(self, ids: Vec<Id>) -> Self {
+        Self::MinShould {
+            minimum: 2,
+            conditions: vec![Self::Ids(ids), self],
+        }
+    }
+
+    /// The points `within` limits a filter to, none for any other filter.
+    fn confined_to(&self) -> &[Id] {
+        if let Self::MinShould {
+            minimum: 2,
+            conditions,
+        } = self
+            && let [Self::Ids(ids), _] = &conditions[..]
+        {
+            ids
+        } else {
+            &[]
+        }
+    }
+}
+
+impl Race {
+    fn valid(&self, state: &State) -> bool {
+        let raced = |id: &Id| self.after.iter().any(|r| r.id == *id);
+        let contained = |op: &Op| {
+            if let Op::Write { rows, .. } = op {
+                rows.iter().all(|r| raced(&r.id)) && state.valid(op)
+            } else if let Op::Vector { id, space, value } = op {
+                // The point may be gone by then, which is NOT_FOUND.
+                raced(id) && state.active(*space) && state.layout.accepts(*space, *value)
+            } else if let Op::Modify { target, change } = op {
+                // Any order can leave a point without a payload.
+                let stored_null = matches!(change, Change::Merge(p) if p.has_null());
+                let ids = match target {
+                    Target::Id(id) => std::slice::from_ref(id),
+                    Target::Filter(filter) => filter.confined_to(),
+                };
+                !(state.portable && stored_null)
+                    && !ids.is_empty()
+                    && ids.iter().all(raced)
+                    && state.valid(op)
+            } else {
+                matches!(op, Op::Optimize)
+            }
+        };
+        let after = Op::Write {
+            mode: Mode::Upsert,
+            rows: self.after.clone(),
+        };
+        let calls: usize = self.clients.iter().map(Vec::len).sum();
+        (2..=3).contains(&self.clients.len())
+            && calls <= 15
+            && self.clients.iter().all(|c| !c.is_empty())
+            && self.clients.iter().flatten().all(contained)
+            && state.valid(&after)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Dispatch(Dispatch),
+    Race(Race),
     Write {
         mode: Mode,
         rows: Vec<Row>,
@@ -729,6 +802,8 @@ pub enum Kind {
     Restart,
     /// A row change from a simulated client, with its delivery.
     Dispatch,
+    /// Row changes from several clients at once.
+    Race,
 }
 
 impl Op {
@@ -758,6 +833,7 @@ impl Op {
             Self::Rebuild { .. } => Kind::Rebuild,
             Self::Restart => Kind::Restart,
             Self::Dispatch(_) => Kind::Dispatch,
+            Self::Race(_) => Kind::Race,
         }
     }
 
@@ -793,6 +869,32 @@ impl Op {
 }
 
 impl State {
+    /// The gRPC status an operation must be refused with. A delete of a missing
+    /// point succeeds. Payload and vector edits by ID require an existing
+    /// point, even when the edit is empty.
+    pub fn refusal(&self, op: &Op) -> Option<i32> {
+        const INVALID_ARGUMENT: i32 = 3;
+        const NOT_FOUND: i32 = 5;
+        let edited = if let Op::Modify {
+            target: Target::Id(id),
+            change,
+        } = op
+        {
+            (!matches!(change, Change::Delete)).then_some(id)
+        } else if let Op::Vector { id, .. } = op {
+            Some(id)
+        } else {
+            None
+        };
+        if op.kind() == Kind::Refused {
+            Some(INVALID_ARGUMENT)
+        } else {
+            edited
+                .is_some_and(|id| !self.rows.contains_key(id))
+                .then_some(NOT_FOUND)
+        }
+    }
+
     pub fn active(&self, s: Space) -> bool {
         match s {
             Space::Main => self.layout != Layout::Vectorless,
@@ -812,6 +914,7 @@ impl State {
         let valid_filter = |f: &Predicate| f.valid(self, 0);
         match op {
             Op::Dispatch(event) => event.action.kind() == Kind::Rows && self.valid(&event.action),
+            Op::Race(race) => race.valid(self),
             Op::Optimize | Op::Restart => true,
             Op::Quantize { storage } => {
                 self.storage.requantizable()
@@ -944,6 +1047,11 @@ impl State {
                     if mode.accepts(old, &self.field_indexes) {
                         self.rows.insert(row.id, self.kept(row));
                     }
+                }
+            }
+            Op::Race(race) => {
+                for row in &race.after {
+                    self.rows.insert(row.id, self.kept(row));
                 }
             }
             Op::Batch { row, rank, mark } => {
