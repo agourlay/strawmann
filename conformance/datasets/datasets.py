@@ -16,11 +16,11 @@ then `datasets` under the `[paths]` table of
 `$STRAWMANN_CACHE/datasets`, itself defaulting to
 `${XDG_CACHE_HOME:-~/.cache}/strawmann`.
 
-That is `bench/harness/paths.py`'s rule, and this is a deliberate second
-copy of it: the script is stdlib-only and standalone by design, so it runs
-on a fresh clone with no `bench/` on the path. The *rule* is the contract,
-not the module, and `bench/harness/test_paths.py` asserts the two copies resolve the
-same root from the same inputs rather than trusting that they do.
+That is `bench/harness/paths.py`'s rule. Both read the config file and pick a
+root through `bench/harness/path_config.py`, which is stdlib-only, so this
+script runs on a fresh clone before `uv sync`; the order of the sources is
+spelled in each, and `bench/harness/test_paths.py` asserts that the two resolve
+the same root from the same inputs.
 
 `--data-dir` exports `$STRAWMANN_DATA` for anything this process spawns, and
 exists so a directory can be *shared*. These corpora are large and public:
@@ -288,15 +288,17 @@ def survey(d: Dataset, root: Path, check_digest: bool = True) -> list[FileState]
 
 
 def to_fetch(states: list[FileState], root: Path) -> list[File]:
-    """The files `fetch` must transfer, with any wrong-digest file removed.
+    """The files `fetch` must transfer, with any unusable file removed.
 
     A file of the right size and the wrong digest has to go first: `curl
     --continue-at -` resumes from its full length, fetches nothing, and the
-    digest fails again on every run.
+    digest fails again on every run. One longer than the pinned size is no
+    partial transfer either: the resume starts past the end and fails.
     """
     for s in states:
-        if s.wrong_digest:
-            s.file.local(root).unlink(missing_ok=True)
+        p = s.file.local(root)
+        if s.wrong_digest or (p.exists() and p.stat().st_size > s.file.bytes):
+            p.unlink(missing_ok=True)
     return [s.file for s in states if not s.present]
 
 
@@ -490,6 +492,7 @@ def cmd_verify(args) -> int:
     bad = missing = 0
     for d in ds:
         st = survey(d, DATA_ROOT)
+        before = bad + missing
         for s in st:
             if s.wrong_digest:
                 print(f"  {RED}!!{OFF} {d.name}/{s.file.path}: right size, WRONG digest",
@@ -504,7 +507,7 @@ def cmd_verify(args) -> int:
                       f"(run `datasets.py extract {d.name}`)")
                 missing += 1
         n_ok = sum(1 for s in st if s.present)
-        mark = GREEN + "ok" + OFF if n_ok == len(st) and not bad else RED + "incomplete" + OFF
+        mark = RED + "incomplete" + OFF if bad + missing > before else GREEN + "ok" + OFF
         print(f"  {d.name:<{w}} {n_ok}/{len(st)} files  {mark}")
     if bad or missing:
         print(f"\n{bad} corrupt, {missing} missing", file=sys.stderr)
@@ -559,8 +562,10 @@ def cmd_fetch(args) -> int:
         total += d.total_bytes
         todo += to_fetch(survey(d, DATA_ROOT), DATA_ROOT)
     if not todo:
+        # Not the end of it: a `--no-extract` fetch, or an extraction that
+        # failed, leaves the archive present and nothing unpacked.
         print(f"all {human(total)} present and verified")
-        return 0
+        return cmd_extract(args) if not args.no_extract else 0
     print(f"fetching {len(todo)} file(s), {human(sum(f.bytes for f in todo))} "
           f"to go -> {DATA_ROOT}")
     for i, f in enumerate(todo, 1):
@@ -570,7 +575,7 @@ def cmd_fetch(args) -> int:
 
 
 def cmd_extract(args) -> int:
-    n = 0
+    n = absent = 0
     for d in load(args.datasets or None):
         ex = d.raw.get("extract")
         if not ex:
@@ -583,6 +588,7 @@ def cmd_extract(args) -> int:
         archive = next((f for f in d.files if f.role == "archive"), None)
         if archive is None or not archive.local(DATA_ROOT).exists():
             print(f"  {d.name}: archive not fetched yet", file=sys.stderr)
+            absent += 1
             continue
         src = archive.local(DATA_ROOT)
         print(f"  extracting {d.name}/{archive.path} -> {root}")
@@ -606,7 +612,9 @@ def cmd_extract(args) -> int:
                 return 1
         n += 1
     print(f"extracted {n} archive(s)" if n else "nothing to extract")
-    return 0
+    # Asked for by name and not done is a failure; a sweep over every dataset
+    # skips the ones nobody fetched.
+    return 1 if absent and args.datasets else 0
 
 
 def cmd_bfb_config(args) -> int:
@@ -843,7 +851,7 @@ def beir_to_text(corpus: list[str], queries: list[str], qrels: list[str],
 
 
 def cmd_convert_beir(args) -> int:
-    n = 0
+    n = absent = 0
     for d in load(args.datasets or None):
         if d.format != "beir":
             if args.datasets:
@@ -855,16 +863,13 @@ def cmd_convert_beir(args) -> int:
         need = ("base", "queries", "qrels")
         if any(r not in by_role or not by_role[r].exists() for r in need):
             print(f"  {d.name}: not extracted yet (datasets.py fetch {d.name})", file=sys.stderr)
+            absent += 1
             continue
         corpus, texts, ids, qrels = beir_to_text(
             *(by_role[r].read_text(encoding="utf-8").splitlines() for r in need),
             dangling=frozenset(d.raw.get("qrels_dangling", [])))
-        out = DATA_ROOT / d.name / TEXT_DIR
-        out.mkdir(parents=True, exist_ok=True)
-        for name, lines in (("corpus.jsonl", corpus), ("queries.txt", texts),
-                            ("queries.ids", ids), ("qrels.tsv", qrels)):
-            (out / name).write_text("".join(f"{x}\n" for x in lines), encoding="utf-8")
-        write_bfb_text(DATA_ROOT / d.name / BFB_DIR, corpus)
+        # Counted before anything is written: files left by a refused
+        # conversion read as a converted corpus.
         if d.n and len(corpus) != d.n:
             print(f"  {RED}!!{OFF} {d.name}: {len(corpus)} documents, descriptor says {d.n}",
                   file=sys.stderr)
@@ -873,11 +878,80 @@ def cmd_convert_beir(args) -> int:
             print(f"  {RED}!!{OFF} {d.name}: {len(texts)} judged queries, descriptor says "
                   f"{d.n_queries}", file=sys.stderr)
             return 1
+        out = DATA_ROOT / d.name / TEXT_DIR
+        out.mkdir(parents=True, exist_ok=True)
+        for name, lines in (("corpus.jsonl", corpus), ("queries.txt", texts),
+                            ("queries.ids", ids), ("qrels.tsv", qrels)):
+            (out / name).write_text("".join(f"{x}\n" for x in lines), encoding="utf-8")
+        write_bfb_text(DATA_ROOT / d.name / BFB_DIR, corpus)
         print(f"  {d.name}: {len(corpus):,} documents, {len(texts):,} queries, "
               f"{len(qrels):,} judgements -> {out}")
         n += 1
     print(f"converted {n} corpus(es)" if n else "nothing to convert")
-    return 0
+    return 1 if absent and args.datasets else 0
+
+
+def check_archive_commands() -> None:
+    """`fetch`, `verify`, `extract` and `convert-beir` over two small archives
+    under a temporary root, with their descriptor in place of ours."""
+    import contextlib
+    import io
+    import tempfile
+    from unittest import mock
+
+    members = {"corpus.jsonl": ('{"_id": "d", "text": "t"}\n', "base"),
+               "queries.jsonl": ('{"_id": "q", "text": "t"}\n', "queries"),
+               "qrels.tsv": ("q\td\t1\n", "qrels")}
+
+    def pack(root: Path, name: str, n: int) -> Dataset:
+        (root / name).mkdir()
+        path = root / name / "a.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            for member, (body, _) in members.items():
+                z.writestr(member, body)
+        return Dataset({
+            "name": name, "status": "available", "format": "beir", "n": n,
+            "files": [{"path": "a.zip", "link": "", "bytes": path.stat().st_size,
+                       "sha256": digest(path), "role": "archive"}],
+            "extract": {"kind": "zip", "members": [
+                {"path": m, "bytes": len(body), "role": role}
+                for m, (body, role) in members.items()]}})
+
+    def run(cmd, *names: str) -> tuple[int, str]:
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            rc = cmd(argparse.Namespace(datasets=list(names), no_extract=False))
+        return rc, said.getvalue()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        # `two` holds one document and its descriptor says 9.
+        ds = [pack(root, "one", 1), pack(root, "two", 9)]
+        with mock.patch.multiple(
+                sys.modules[__name__], DATA_ROOT=root,
+                load=lambda names=None: [d for d in ds if not names or d.name in names]), \
+                mock.patch.object(shutil, "which", lambda _: "curl"):
+            assert run(cmd_convert_beir, "one")[0] == 1, "named and not extracted is a failure"
+            assert run(cmd_convert_beir)[0] == 0, "a sweep skips what nobody fetched"
+            rc, said = run(cmd_verify)
+            assert rc == 1 and said.count("incomplete") == 2, "an unpacked archive is part of ok"
+            rc, _ = run(cmd_fetch)
+            assert rc == 0 and (root / "one/corpus.jsonl").exists(), \
+                "archives already present are still extracted"
+            assert run(cmd_convert_beir, "one")[0] == 0
+            assert (root / "one" / TEXT_DIR / "corpus.jsonl").exists()
+            assert run(cmd_convert_beir, "two")[0] == 1, "a count the descriptor denies"
+            assert not (root / "two" / TEXT_DIR).exists(), "and nothing is left behind"
+            blob = bytearray((root / "one/a.zip").read_bytes())
+            blob[0] ^= 1
+            (root / "one/a.zip").write_bytes(blob)
+            rc, said = run(cmd_verify)
+            assert rc == 1 and said.count("incomplete") == 1, \
+                f"one corrupt dataset does not mark the next: {said}"
+            (root / "one/a.zip").unlink()
+            (root / "one/corpus.jsonl").unlink()
+            assert run(cmd_extract, "one")[0] == 1, "named, with no archive to unpack"
+            assert run(cmd_extract)[0] == 0
 
 
 def cmd_self_test(args) -> int:
@@ -958,13 +1032,18 @@ def cmd_self_test(args) -> int:
 
         # Right size, wrong digest: removed before the transfer, or curl's
         # resume would fetch nothing. A good file is left alone.
-        good, bad = (File("one", n, "", 4, "0" * 64) for n in ("good", "bad"))
-        (root / "one" / "good").write_bytes(b"g" * 4)
-        (root / "one" / "bad").write_bytes(b"b" * 4)
-        todo = to_fetch([FileState(good, True, False), FileState(bad, False, True)], root)
-        assert todo == [bad], "only the corrupt file is fetched"
+        good, bad, long, part = (File("one", n, "", 4, "0" * 64)
+                                 for n in ("good", "bad", "long", "part"))
+        for f, size in ((good, 4), (bad, 4), (long, 5), (part, 3)):
+            f.local(root).write_bytes(b"x" * size)
+        todo = to_fetch([FileState(good, True, False), FileState(bad, False, True),
+                         FileState(long, False, False), FileState(part, False, False)], root)
+        assert todo == [bad, long, part], "every file but the good one is fetched"
         assert not bad.local(root).exists(), "and it is gone before curl sees it"
+        assert not long.local(root).exists(), "as is one longer than the pinned size"
         assert good.local(root).exists(), "a present file is not touched"
+        assert part.local(root).exists(), "a partial transfer is resumed, not restarted"
+    check_archive_commands()
 
     # The descriptor itself: `check.py` calls this the consistency gate, so the
     # claims it makes about every entry are asserted rather than assumed.
@@ -1119,14 +1198,6 @@ def main(argv: list[str]) -> int:
         # subcommand should still list X rather than the default root.
         args = ap.parse_args([*argv[1:], "list"])
     use_data_dir(getattr(args, "data_dir", None))
-    if not hasattr(args, "fast"):
-        args.fast = False
-    if not hasattr(args, "json"):
-        args.json = False
-    if not hasattr(args, "no_extract"):
-        args.no_extract = False
-    if not hasattr(args, "link"):
-        args.link = False
     return {"list": cmd_list, "info": cmd_info, "verify": cmd_verify,
             "fetch": cmd_fetch, "extract": cmd_extract,
             "bfb-config": cmd_bfb_config, "add": cmd_add,
