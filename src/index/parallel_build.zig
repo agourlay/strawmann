@@ -263,7 +263,9 @@ pub fn extendParallel(
     // and the eviction order follows the threads', so a build can leave nodes
     // nothing points at, invisible at any `ef`, and a different set each time
     // (findings 34). One walk and a handful of edges; see `repairUnreachable`.
-    const repaired = repairUnreachable(alloc, graph) catch 0;
+    // Out of memory fails the build, like the workers' own: it can stop on an
+    // eviction it has not yet checked.
+    const repaired = try repairUnreachable(alloc, graph);
 
     return .{
         .threads = spawned,
@@ -289,7 +291,8 @@ pub fn extendParallel(
 ///   * the entry point is not moved. The builders' own entry word is private
 ///     to this call, and promoting through it would bypass
 ///     `Graph.publishEntry`, the one store a reader may race. A node drawn above
-///     `max_level` keeps its lists and the next rebuild promotes it; at a
+///     `max_level` keeps its lists until a whole rebuild promotes it (an
+///     extension copies the entry point as it is); at a
 ///     tail of 10% of the graph, which a rebuild takes over (`rebuild_ratio`),
 ///     that is a draw of order 1/n per node;
 ///   * nothing is repaired afterwards. `repairUnreachable` walks the whole

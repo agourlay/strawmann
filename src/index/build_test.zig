@@ -492,6 +492,20 @@ test "a permuted insertion order builds a graph that is just as good" {
     try testing.expect(@abs(recalls[0] - recalls[1]) < 0.05);
 }
 
+test "every allocation a build makes fails the build, the repair pass's included" {
+    const n = 40;
+    var corpus = try Corpus.init(testing.allocator, n, 4, 0x88, .euclid);
+    defer corpus.deinit(testing.allocator);
+    const build = struct {
+        fn run(alloc: std.mem.Allocator, c: *const Corpus) !void {
+            var g = try Graph.init(testing.allocator, Params.fromM(4, 16, 11), n);
+            defer g.deinit();
+            _ = try buildParallel(alloc, &g, c.scorer(), n, 1);
+        }
+    }.run;
+    try testing.checkAllAllocationFailures(testing.allocator, build, .{@as(*const Corpus, &corpus)});
+}
+
 test "parallel build produces a searchable graph with good recall" {
     const n = 3000;
     const dim = 24;
