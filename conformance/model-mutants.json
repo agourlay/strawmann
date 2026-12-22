@@ -1,0 +1,100 @@
+[
+  {
+    "name": "control-insert-only-overwrites",
+    "file": "src/api/points.zig",
+    "old": "    if (mode == .insert_only) return .validate_only;",
+    "new": "",
+    "bug": "control: not a bug that shipped, one any campaign must catch"
+  },
+  {
+    "name": "text-match-drops-ored-condition",
+    "file": "src/core/filter.zig",
+    "old": "        var other = ConditionVisitor{ .match = c.or_match orelse return false };",
+    "new": "        if (true) return false;\n        var other = ConditionVisitor{ .match = c.or_match orelse return false };",
+    "bug": "466437e"
+  },
+  {
+    "name": "geo-replaces-ored-match",
+    "file": "src/proto/filter.zig",
+    "old": "    for ([_]?cfilter.Match{ match, geo[0], geo[1], geo[2], ranged }) |part| {",
+    "new": "    for ([_]?cfilter.Match{ if (geo[0] == null and geo[1] == null) match else null, geo[0], geo[1], geo[2], ranged }) |part| {",
+    "bug": "c31a331"
+  },
+  {
+    "name": "order-start-exact-past-2p53",
+    "file": "src/core/order.zig",
+    "old": "            .int => |x| bounds.start = .{ .float = @floatFromInt(x) },",
+    "new": "            .int => {},",
+    "bug": "2114297"
+  },
+  {
+    "name": "except-ignores-nested-list",
+    "file": "src/core/filter.zig",
+    "old": "fn notExcepted(",
+    "new": "fn notExcepted(d: value_mod.Decoded, m: Match, reads: Reads) bool {\n    return d != .list and notExceptedValue(d, m, reads);\n}\n\nfn notExceptedValue(",
+    "bug": "3c8cb60"
+  },
+  {
+    "name": "nested-index-counts-per-element",
+    "file": "src/core/store.zig",
+    "old": "        c.per_element = f.nested and c.match != .values_count;",
+    "new": "        c.per_element = f.nested;",
+    "bug": "e4dcf08"
+  },
+  {
+    "name": "uuid-index-compares-spelling",
+    "file": "src/core/store.zig",
+    "old": "            .uuid => if (filter_mod.listsUuids(c.match)) .uuid else .raw,",
+    "new": "            .uuid => .raw,",
+    "bug": "804b930"
+  },
+  {
+    "name": "extension-relinks-vacuumed-points",
+    "file": "src/core/published_index.zig",
+    "old": "            if (off < n and (off >= extend_from or self.unlinked.isSet(off))) left_out.set(off);",
+    "new": "            if (off < n and off >= extend_from) left_out.set(off);",
+    "bug": "2c3498d"
+  },
+  {
+    "name": "revived-point-never-relinked",
+    "file": "src/core/published_index.zig",
+    "old": "        if (self.revived_unlinked.load(.acquire) != 0) return true;",
+    "new": "",
+    "bug": "e7df89b"
+  },
+  {
+    "name": "drainer-forgets-tombstones",
+    "file": "src/core/published_index.zig",
+    "old": "        _ = self.deleted_since_build.fetchAdd(linked_dead, .release);",
+    "new": "        if (linked_dead == std.math.maxInt(usize)) _ = self.deleted_since_build.fetchAdd(linked_dead, .release);",
+    "bug": "f589954"
+  },
+  {
+    "name": "overwrite-codes-from-raw-input",
+    "file": "src/core/point_write.zig",
+    "old": "            const stored = if (c.multi != null) flat else if (mutation == .overwrite) vec else flat[0..0];",
+    "new": "            const stored = if (c.multi != null) flat else flat[0..0];",
+    "bug": "7fac2ee"
+  },
+  {
+    "name": "update-batch-counts-any-wire-type",
+    "file": "src/api/write_batch.zig",
+    "old": "                    if (t.wire_type != .length_delimited) return error.InvalidWireType;",
+    "new": "",
+    "bug": "6d295e1"
+  },
+  {
+    "name": "slice-in-formula-is-unreachable",
+    "file": "src/proto/filter.zig",
+    "old": "            8 => return unimplemented(\"slice conditions in a formula\"),",
+    "new": "            8 => unreachable,",
+    "bug": "ce7c1aa"
+  },
+  {
+    "name": "groups-default-limit-3",
+    "file": "src/proto/queries.zig",
+    "old": "        var out: QueryPointGroups = .{ .query = .{ .limit = 10 } };",
+    "new": "        var out: QueryPointGroups = .{ .query = .{ .limit = 3 } };",
+    "bug": "821d178"
+  }
+]

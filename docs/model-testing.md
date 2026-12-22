@@ -175,10 +175,13 @@ Each generated history also picks a storage for the main vector, stepping throug
 | Generated check | What the model predicts | Regression |
 | --- | --- | --- |
 | Ordered reads | Query and Scroll agree with the ranked rows. Scroll resumes inclusively at the last value with prior IDs excluded. Equal ranks can arrive in either order. Dropping the range index must disable ordering. | [Ties across pages](../conformance/model-corpus/ordered-batch.json) |
+| Typed fields | A row carries up to two of seven typed payload fields: numbers, keywords, texts, datetimes, places, UUIDs and a list of objects. Values include integers past 2^53, integral floats, nulls, empty and nested lists, long strings and values of another type. A quarter of all conditions, and one read in sixteen, test such a field: any `match` kind, ranges, datetime ranges, circles, boxes, value counts, emptiness and nulls. A field's index comes and goes every 16 operations. | [An `except` under three indexes](../conformance/model-corpus/except-indexed.json) |
 | Dependent writes | One batch upserts a row, sets its rank, marks rows selected by rank, then removes the rank from marked rows. The model evaluates each filter on the result of earlier operations. | [Overlapping filters](../conformance/model-corpus/ordered-batch.json) |
 | Reranking | The first stage chooses candidates before the second vector scores them. A candidate missing the second vector consumes a first-stage place. Generation extends the cutoff to include tied scores. Reduction rejects changes that split a tie there. | [Sparse to dense](../conformance/model-corpus/rerank.json) |
 | Query errors | The default policy rejects the whole batch. Per-query mode preserves all successful slots. A missing point reports its ID. A missing named vector on a live point produces a distinct error without an ID. | [Delete, restore and delete again](../conformance/model-corpus/batch-vector-lifecycle.json) |
 | Optimize | Steps 40 and 104 of every 128 send `default_segment_number: 1`, `indexing_threshold: 1`, `deleted_threshold: 0` and `vacuum_min_vector_number: 100`, then wait for Green, reading every row and the count on each 50 ms poll, so the reads overlap the optimizer swapping segments. The settings stay, so later writes keep starting optimizations that overlap the operations after them. Rows are unchanged. Every fourth seed starts with 112 rows (over 1 KB of vectors), so Qdrant holds an immutable indexed segment and later writes leave outdated copies in it. An exact facet follows when the keyword index exists. Strawmann vacuums after any deletion. | [Zero threshold, no deletions](../conformance/model-corpus/optimize-zero-threshold.json) |
+
+[fields.rs](../conformance/src/model/fields.rs) states what each typed condition matches, from Qdrant's payload checker and what each of its indexes stores. An index can change an answer, since it holds only the values it can decode: `1.0` equals the integer 1 only under an integer index, and an `except` under a keyword index no longer admits a number. A condition of two parts (a `match` or a range, or a circle) matches when either does. At the Qdrant pin an index that serves one part answers for both, so a comparison run generates them on unindexed fields only. It also merges no null while a point has no payload: Qdrant then stores the null, where it otherwise removes the key. Its histories therefore differ from those of the same seeds without `--qdrant`. Nested indexes (one document per array element) are absent, since the pinned client cannot request them.
 
 The [named vector recreation history](../conformance/model-corpus/aux-recreation.json) combines all three reads in a rebuild after deleting and recreating an auxiliary vector. It checks that old values stay absent even when the name is reused.
 
@@ -187,6 +190,16 @@ The coverage summary counts rows returned by ordered scroll, page boundaries spl
 A trace stores the actual reads. Replay accepts one to eight valid read operations per checkpoint and rejects nested rebuilds or mutations. Shrinking can remove earlier operations while keeping the failing probe and its position fixed. It first runs the failure three times. A failure that repeats only two times in three (a race) gives each candidate up to three trials, one time in three up to six, so a candidate that keeps the cause is rarely dropped by bad luck. Every trial counts toward `--shrink-attempts`. See [the replay and reduction rules](spec.md#stateful-grpc-model-testing).
 
 The CI run saves diagnostics in `conformance/target/model-failures/`. For a directed failure use the scenario and revision in its manifest to rerun the case. Only trace failures have a JSON history and automatic reduction.
+
+## Mutants: measuring the tester
+
+[model-mutants.json](../conformance/model-mutants.json) lists small edits that each put a fixed bug back, plus one control that every campaign must catch. `scripts/model_mutants.py` applies each to a copy of the source, builds it and runs the simulator and the live campaign on it, after checking that the unchanged source passes. It prints which stage caught each one, and exits with 1 when any was missed.
+
+```sh
+scripts/model_mutants.py --only 'geo|uuid'
+```
+
+It is not part of the gate. Run it after changing the generator, and add a mutant when a bug that the tester missed is fixed. When the code a mutant edits moves, `scripts-unit` fails until its text is updated.
 
 ## Qdrant comparison
 
