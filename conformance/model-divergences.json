@@ -14,7 +14,8 @@
   {
     "ops": [
       "facet",
-      "order"
+      "order",
+      "race"
     ],
     "violation": "rpc InvalidArgument",
     "qdrant": "https://github.com/qdrant/qdrant/pull/12291"

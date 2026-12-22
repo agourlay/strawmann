@@ -8,6 +8,7 @@ use super::rpc::id;
 use super::state::{Id, Layout, Metric, Predicate, Row, Search, Space, State, Storage, Vector};
 use anyhow::{Context, Result};
 use qdrant_client::qdrant as q;
+use std::collections::HashMap;
 
 // Integer dot products and sparse values are exact. Allow rounding only
 // where the metric requires normalization or a square root.
@@ -52,14 +53,8 @@ fn check_vector(
 }
 
 // Decode responses without calling the write-side point or payload encoders.
-pub(super) fn check_row(
-    row: &Row,
-    got: q::RetrievedPoint,
-    metric: Metric,
-    storage: Storage,
-) -> Result<()> {
+pub(super) fn check_payload(row: &Row, mut fields: HashMap<String, q::Value>) -> Result<()> {
     let key = row.id;
-    let mut fields = got.payload;
     let take = |v: Option<q::Value>| v.map(|v| v.kind);
     let tag = take(fields.remove("tag"));
     invariant!(
@@ -105,6 +100,17 @@ pub(super) fn check_row(
         fields.is_empty(),
         "slot {key} got {fields:?}"
     );
+    Ok(())
+}
+
+pub(super) fn check_row(
+    row: &Row,
+    got: q::RetrievedPoint,
+    metric: Metric,
+    storage: Storage,
+) -> Result<()> {
+    let key = row.id;
+    check_payload(row, got.payload)?;
     let mut vectors = match got.vectors.and_then(|v| v.vectors_options) {
         Some(q::vectors_output::VectorsOptions::Vectors(m)) => m.vectors,
         None if row.vectors.is_empty() => return Ok(()),

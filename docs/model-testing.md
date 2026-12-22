@@ -202,13 +202,15 @@ The CI run saves diagnostics in `conformance/target/model-failures/`. For a dire
 
 ## Races
 
-The engine picks the order of requests that overlap, so a race has no single right answer. The runner records when each request was sent and answered and the status it got. It then computes every state that some order can leave: one that keeps each client's own order, never puts a request before one that had already been answered, and gives every request its status. The raced points read back afterwards must match one of these states. The points outside the race must be unchanged, and the indexes and vectors must agree with the rows. Only the final state is checked: reads during a race are not generated yet, and neither are update batches, which Qdrant applies as separate operations.
+The engine picks the order of requests that overlap, so a race has no single right answer. The runner records when each request was sent and answered and the status it got. It then computes every state that some order can leave: one that keeps each client's own order, never puts a request before one that had already been answered, and gives every request its status. The raced points read back afterwards must match one of these states. The points outside the race must be unchanged, and the indexes and vectors must agree with the rows. Update batches are not generated yet, because Qdrant applies them as separate operations.
+
+While the clients write, one more connection keeps reading the raced points: whole rows, payloads alone, a scroll filtered on a tag (ordered by rank when that index exists), and a filtered count of one point. The same order of the writes must also explain every read. A write answered before a read was sent must be visible, and a later read of a point may not go back to an older state. Each point is checked alone: neither engine promises that a read of several points sees them all at one moment. Searches are not read during races yet. A refused ordered scroll does not stop the race: it is reported after it, so that the list of [known Qdrant divergences](#qdrant-comparison) can apply.
 
 Every request of a race is limited to its points, filtered ones by an ID condition. Once checked, the runner overwrites each point with a row stored in the trace (`after`), because the rest of the history was generated without knowing the outcome. In half the races all clients change one point's tag, or change the point if it has a certain tag, and each writes its own rank, so the row tells which request came last.
 
 Some requests send the settings of Optimize, so that segments are rebuilt during the race. Strawmann may answer those with ABORTED, for the caller to retry, while other requests use the collection.
 
-`--races` runs only these histories. The summary line counts the races whose requests overlapped and those whose order changed the result. A race depends on timing, so a replay can pass. The error text holds every request with its times and status, and the rows that were read.
+`--races` runs only these histories. The summary line counts the races whose requests overlapped and those whose order changed the result. A race depends on timing, so a replay can pass. The error text holds every request with its times and status, and the rows that were read. For a read that no order explains, it names the first such read and the earlier reads of that point.
 
 ```sh
 cargo run --locked -- model --races --seeds 20
@@ -216,7 +218,7 @@ cargo run --locked -- model --races --seeds 20
 
 ## Mutants: measuring the tester
 
-[model-mutants.json](../conformance/model-mutants.json) lists small edits that each put a fixed bug back, plus one control that every campaign must catch and one bug that only a race shows. `scripts/model_mutants.py` applies each to a copy of the source, builds it and runs the simulator and the live campaign on it, after checking that the unchanged source passes. It prints which stage caught each one. An entry with a `missed` field says why the campaigns cannot catch it yet. The script exits with 1 when a mutant was missed without one, or caught despite it.
+[model-mutants.json](../conformance/model-mutants.json) lists small edits that each put a fixed bug back, plus one control that every campaign must catch and bugs that only a race shows. `scripts/model_mutants.py` applies each to a copy of the source, builds it and runs the simulator and the live campaign on it, after checking that the unchanged source passes. It prints which stage caught each one. An entry with a `missed` field says why the campaigns cannot catch it yet. The script exits with 1 when a mutant was missed without one, or caught despite it.
 
 ```sh
 scripts/model_mutants.py --only 'geo|uuid'

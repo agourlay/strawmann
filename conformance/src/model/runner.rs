@@ -207,11 +207,14 @@ impl Target<'_> {
                 failure = Some(Failure::new(self.label(), at, op, &e));
                 break;
             }
+            let mut refused = None;
             let result = if let Op::Race(race) = op {
-                while racers.len() < race.clients.len() {
+                // One more for the reader.
+                while racers.len() <= race.clients.len() {
                     racers.push(session.connection()?);
                 }
-                collection.check_race(&racers, &state, race).await
+                let race = collection.check_race(&racers, &state, race).await;
+                race.map(|read| refused = read)
             } else {
                 Ok(())
             };
@@ -227,7 +230,9 @@ impl Target<'_> {
                 failure = Some(Failure::new(self.label(), at, op, &e));
                 break;
             }
-            let result = if let Op::Dispatch(event) = op {
+            let result = if let Some(read) = refused {
+                Err(read)
+            } else if let Op::Dispatch(event) = op {
                 session
                     .dispatch(&mut clients, &collection, &state, event)
                     .await

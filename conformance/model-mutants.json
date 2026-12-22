@@ -104,5 +104,26 @@
     "old": "        coll.write_lock.lock();\n        defer coll.write_lock.unlock();\n        if (filter.needsBinding()) coll.payload.bindIndexes(&filter);\n        var offsets: std.ArrayList(u32) = .empty;\n        defer offsets.deinit(coll.alloc);\n        for (0..coll.id_space.count()) |i| {\n            const off: u32 = @intCast(i);\n            if (coll.deleted.isSet(off) or !predicate.matchesPoint(coll, &filter, off)) continue;\n            switch (mutation) {\n                .delete => removed = coll.deleteLocked(coll.id_space.external(off)) or removed,\n                .remove_vectors => |mask| coll.removeVectorsLocked(off, mask),\n                .merge => offsets.append(coll.alloc, off) catch return err(req, .resource_exhausted, \"selector allocation failed\"),\n            }\n        }\n        if (mutation == .merge) {\n            if (applyPatch(req, coll, offsets.items, mutation.merge)) |failure| return failure;\n        }",
     "new": "        if (mutation != .merge) coll.write_lock.lock();\n        defer coll.write_lock.unlock();\n        if (filter.needsBinding()) coll.payload.bindIndexes(&filter);\n        var offsets: std.ArrayList(u32) = .empty;\n        defer offsets.deinit(coll.alloc);\n        for (0..coll.id_space.count()) |i| {\n            const off: u32 = @intCast(i);\n            if (coll.deleted.isSet(off) or !predicate.matchesPoint(coll, &filter, off)) continue;\n            switch (mutation) {\n                .delete => removed = coll.deleteLocked(coll.id_space.external(off)) or removed,\n                .remove_vectors => |mask| coll.removeVectorsLocked(off, mask),\n                .merge => offsets.append(coll.alloc, off) catch return err(req, .resource_exhausted, \"selector allocation failed\"),\n            }\n        }\n        if (mutation == .merge) {\n            coll.write_lock.lock();\n            if (applyPatch(req, coll, offsets.items, mutation.merge)) |failure| return failure;\n        }",
     "bug": "never landed: only the race histories can catch it"
+  },
+  {
+    "name": "scroll-answers-rows-its-filter-lost",
+    "file": "src/api/output.zig",
+    "old": "    if (!stands(coll, off, choice)) return;",
+    "new": "    if (coll.deleted.isSet(off)) return;",
+    "bug": "found by the reads during a race"
+  },
+  {
+    "name": "ordered-scroll-answers-a-stale-value",
+    "file": "src/api/scroll.zig",
+    "old": "            if (!core.order.holds(coll, &self.plan.order, self.plan.kind, row.off, row.value)) return error.Moved;\n",
+    "new": "",
+    "bug": "found by the reads during a race"
+  },
+  {
+    "name": "rows-read-without-the-lock",
+    "file": "src/api/output.zig",
+    "old": "    const locked = vectors.requested or choice != null;",
+    "new": "    const locked = false;",
+    "bug": "never landed: only a read during a race can catch it"
   }
 ]

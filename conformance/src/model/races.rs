@@ -1,20 +1,23 @@
 //! Several clients change the same few points at once. The engine picks the
 //! order, so the check is that some order explains it: one that keeps each
 //! client's own order and never puts a request before one that had already
-//! been answered, gives every request the status it got, and leaves the rows
-//! read back afterwards.
+//! been answered, gives every request the status it got, leaves the rows
+//! read back afterwards, and passes through everything a reader saw meanwhile.
 use super::failure::{Phase, Violation, invariant};
 use super::generate::{self, Generator};
 use super::generate_fields;
-use super::response::check_row;
+use super::response::{check_payload, check_row};
 use super::rpc::{Collection, id};
-use super::state::{Change, Id, Mode, Op, Payload, Predicate, Race, Row, Space, State, Target};
+use super::state::{
+    Change, Direction, Id, Metric, Mode, Op, Order, Payload, Predicate, Race, Row, Space, State,
+    Storage, Target,
+};
 use super::trace::Trace;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Error, Result, ensure};
 use qdrant_client::{Qdrant, QdrantError, qdrant as q};
 use rand::RngExt;
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// How many races ran, in how many two clients' requests overlapped, and in
@@ -23,13 +26,18 @@ use std::time::{Duration, Instant};
 static RAN: AtomicU32 = AtomicU32::new(0);
 static OVERLAPPED: AtomicU32 = AtomicU32::new(0);
 static CONTESTED: AtomicU32 = AtomicU32::new(0);
+/// Points read during races, and those read while a write was in flight.
+static READS: AtomicU32 = AtomicU32::new(0);
+static MIDWAY: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn summary() -> String {
     format!(
-        "{} races, {} with overlapping requests, {} whose order changes the result",
+        "{} races, {} with overlapping requests, {} whose order changes the result, {} points read meanwhile, {} during a write",
         RAN.load(Relaxed),
         OVERLAPPED.load(Relaxed),
-        CONTESTED.load(Relaxed)
+        CONTESTED.load(Relaxed),
+        READS.load(Relaxed),
+        MIDWAY.load(Relaxed)
     )
 }
 
@@ -58,13 +66,100 @@ fn busy(call: &Call<'_>) -> bool {
     call.status == Some(ABORTED) && matches!(call.op, Op::Optimize)
 }
 
-/// Every state an allowed order of `calls` leaves, with the statuses they got.
-/// Orders that put the same requests first and agree on the state so far are
-/// followed once, so what counts is the states, not the orders.
-fn outcomes(start: &State, calls: &[Call<'_>]) -> Vec<State> {
-    let mut reached = BTreeMap::from([(0u32, vec![start.clone()])]);
+/// What one read said about one point.
+#[derive(Debug, Clone)]
+enum Seen {
+    Row(Option<q::RetrievedPoint>),
+    Payload(Option<q::RetrievedPoint>),
+    /// The point as a scroll filtered on this tag returned it.
+    Tagged(&'static str, Option<q::RetrievedPoint>),
+    /// The same, from a scroll ordered by rank, which skips a point without one.
+    Ranked(&'static str, Option<q::RetrievedPoint>),
+    /// Whether a count filtered on this tag included the point.
+    Counted(&'static str, bool),
+}
+
+/// One point of one read. Neither engine promises that a read of several
+/// points sees all of them at one moment, so each point stands alone.
+#[derive(Debug, Clone)]
+struct Read {
+    point: Id,
+    seen: Seen,
+    metric: Metric,
+    storage: Storage,
+    began: Duration,
+    ended: Duration,
+}
+
+impl Read {
+    fn explained_by(&self, state: &State) -> bool {
+        let row = state.rows.get(&self.point);
+        let tagged = |tag: &str| row.filter(|r| r.payload.tag.as_deref() == Some(tag));
+        let whole = |row: Option<&Row>, got: &Option<q::RetrievedPoint>| match (row, got) {
+            (Some(row), Some(r)) => check_row(row, r.clone(), self.metric, self.storage).is_ok(),
+            (row, got) => row.is_none() && got.is_none(),
+        };
+        match &self.seen {
+            Seen::Row(got) => whole(row, got),
+            Seen::Payload(got) => match (row, got) {
+                (Some(row), Some(r)) => check_payload(row, r.payload.clone()).is_ok(),
+                (row, got) => row.is_none() && got.is_none(),
+            },
+            Seen::Tagged(tag, got) => whole(tagged(tag), got),
+            Seen::Ranked(tag, got) => {
+                let ranked = tagged(tag).filter(|r| r.payload.rank.is_some());
+                let value = got.as_ref().and_then(|r| r.order_value?.variant);
+                whole(ranked, got)
+                    && value
+                        == ranked
+                            .and_then(|r| r.payload.rank)
+                            .map(q::order_value::Variant::Int)
+            }
+            Seen::Counted(tag, counted) => tagged(tag).is_some() == *counted,
+        }
+    }
+}
+
+/// The reads done so far, one bit each.
+type Done = u128;
+
+/// Do every read that may come next and that `state` explains. A read changes
+/// nothing, so doing it as early as possible never rules an order out.
+fn read_all(
+    state: &State,
+    calls: &[Call<'_>],
+    pending: u32,
+    reads: &[Read],
+    mut done: Done,
+) -> Done {
+    for (i, read) in reads.iter().enumerate() {
+        let waits = calls
+            .iter()
+            .enumerate()
+            .any(|(j, call)| pending & (1 << j) != 0 && call.ended < read.began);
+        // One reader, so its reads of a point are in order. Reads of two
+        // points are not: a write changes one point after the other.
+        let behind = reads[..i]
+            .iter()
+            .enumerate()
+            .any(|(j, r)| r.point == read.point && done & (1 << j) == 0);
+        if done & (1 << i) == 0 && !waits && !behind && read.explained_by(state) {
+            done |= 1 << i;
+        }
+    }
+    done
+}
+
+/// Every state an allowed order of `calls` leaves, with the statuses they got
+/// and the `reads` explained on the way. Orders that put the same requests
+/// first, agree on the state so far and explain the same reads are followed
+/// once, so what counts is the states, not the orders.
+fn outcomes(start: &State, calls: &[Call<'_>], reads: &[Read]) -> Vec<State> {
+    let all = (1u32 << calls.len()) - 1;
+    let first = read_all(start, calls, all, reads, 0);
+    let mut reached = BTreeMap::from([(0u32, vec![(start.clone(), first)])]);
     for _ in calls {
-        let mut next: BTreeMap<u32, Vec<State>> = BTreeMap::new();
+        let mut next: BTreeMap<u32, Vec<(State, Done)>> = BTreeMap::new();
         for (done, states) in reached {
             let pending = |i: usize| done & (1 << i) == 0;
             for (i, call) in calls.iter().enumerate().filter(|(i, _)| pending(*i)) {
@@ -72,24 +167,37 @@ fn outcomes(start: &State, calls: &[Call<'_>]) -> Vec<State> {
                 if others.any(|(j, other)| j != i && pending(j) && other.precedes(call)) {
                     continue;
                 }
-                for state in &states {
+                for (state, read) in &states {
                     if !busy(call) && state.refusal(call.op) != call.status {
+                        continue;
+                    }
+                    let mut late = reads.iter().enumerate();
+                    if late.any(|(j, r)| read & (1 << j) == 0 && r.ended < call.began) {
                         continue;
                     }
                     let mut after = state.clone();
                     if call.status.is_none() {
                         after.apply(call.op);
                     }
-                    let found = next.entry(done | 1 << i).or_default();
-                    if !found.contains(&after) {
-                        found.push(after);
+                    let done = done | 1 << i;
+                    let read = read_all(&after, calls, all & !done, reads, *read);
+                    let found = next.entry(done).or_default();
+                    if !found.iter().any(|(s, r)| *r == read && *s == after) {
+                        found.push((after, read));
                     }
                 }
             }
         }
         reached = next;
     }
-    reached.into_values().flatten().collect()
+    let every = |read: Done| read.count_ones() as usize == reads.len();
+    let mut states = Vec::new();
+    for (state, read) in reached.into_values().flatten() {
+        if every(read) && !states.contains(&state) {
+            states.push(state);
+        }
+    }
+    states
 }
 
 fn overlap(calls: &[Call<'_>]) -> bool {
@@ -140,25 +248,120 @@ impl Collection<'_> {
         Ok(calls)
     }
 
+    /// Read the raced points over and over until the writers are `done`. Also
+    /// answers the first refusal of an ordered scroll, which Qdrant may give
+    /// while it optimizes: the race goes on, and the ledger judges it.
+    async fn watch(
+        &self,
+        connection: &Qdrant,
+        ids: &[Id],
+        ranked: bool,
+        start: Instant,
+        done: &AtomicBool,
+    ) -> Result<(Vec<Read>, Option<Error>)> {
+        let mut reads: Vec<Read> = Vec::new();
+        let mut refused = None;
+        let points: Vec<_> = ids.iter().map(|i| id(*i)).collect();
+        // A race is over after a few reads, so each starts elsewhere in the
+        // cycle of eight.
+        for turn in RAN.load(Relaxed) as usize * 5.. {
+            if done.load(Relaxed) || reads.len() + ids.len() > Done::BITS as usize {
+                break;
+            }
+            let tag = ["red", "blue"][turn / 4 % 2];
+            let filter = |ids: &[Id]| Predicate::Tag(tag.into()).within(ids.to_vec());
+            let began = start.elapsed();
+            let read = |point, seen| Read {
+                point,
+                seen,
+                metric: self.metric,
+                storage: self.storage,
+                began,
+                ended: start.elapsed(),
+            };
+            if turn % 4 == 3 {
+                let point = ids[turn / 4 % ids.len()];
+                let request = self.requests().count(Some(&filter(&[point])));
+                let count = connection.count(request).await?.result.map(|r| r.count);
+                invariant!(
+                    "race count",
+                    matches!(count, Some(0 | 1)),
+                    "a count of one point answered {count:?}"
+                );
+                reads.push(read(point, Seen::Counted(tag, count == Some(1))));
+                continue;
+            }
+            let records = if turn % 4 == 2 && ranked {
+                let order = Order {
+                    direction: Direction::Asc,
+                    start: None,
+                    filter: Some(filter(ids)),
+                    page: 10,
+                };
+                let request = self.requests().order_scroll(&order, None, &BTreeSet::new());
+                match connection.scroll(request).await {
+                    Ok(page) => page.result,
+                    Err(e) => {
+                        refused = refused.or(Some(e.into()));
+                        continue;
+                    }
+                }
+            } else if turn % 4 == 2 {
+                let request = self.requests().scroll(Some(&filter(ids)), 10);
+                connection.scroll(request).await?.result
+            } else {
+                let request = q::GetPointsBuilder::new(self.name, points.clone())
+                    .with_payload(true)
+                    .with_vectors(turn % 4 == 0);
+                connection.get_points(request).await?.result
+            };
+            for point in ids {
+                let got = records.iter().find(|r| r.id == Some(id(*point))).cloned();
+                let seen = match turn % 4 {
+                    0 => Seen::Row(got),
+                    1 => Seen::Payload(got),
+                    _ if ranked => Seen::Ranked(tag, got),
+                    _ => Seen::Tagged(tag, got),
+                };
+                reads.push(read(*point, seen));
+            }
+        }
+        Ok((reads, refused))
+    }
+
     /// `before` is the state the race starts from. The caller applies the
-    /// operation, which leaves the rows of `after`.
+    /// operation, which leaves the rows of `after`. Answers a refused read.
     pub(super) async fn check_race(
         &self,
         connections: &[Qdrant],
         before: &State,
         race: &Race,
-    ) -> Result<()> {
+    ) -> Result<Option<Error>> {
         let start = Instant::now();
         let client = |i| self.calls(connections.get(i), i, race.clients.get(i), start);
-        let (a, b, c) = tokio::join!(client(0), client(1), client(2));
-        let calls = [a?, b?, c?].concat();
         let ids: Vec<Id> = race.after.iter().map(|r| r.id).collect();
+        let done = AtomicBool::new(false);
+        let writers = async {
+            let ended = tokio::join!(client(0), client(1), client(2));
+            done.store(true, Relaxed);
+            ended
+        };
+        let reader = connections.last().context("a race needs connections")?;
+        let ((a, b, c), reads) = tokio::join!(
+            writers,
+            self.watch(reader, &ids, before.rank_index, start, &done)
+        );
+        let calls = [a?, b?, c?].concat();
+        let (reads, refused) = reads?;
         // No request reaches the other points, so leave them out of the search.
         let mut raced = before.clone();
         raced.rows.retain(|id, _| ids.contains(id));
         let mut others = before.clone();
         others.rows.retain(|id, _| !ids.contains(id));
-        let states = outcomes(&raced, &calls);
+        let states = outcomes(&raced, &calls, &[]);
+        let midway = |r: &&Read| calls.iter().any(|c| c.began < r.ended && r.began < c.ended);
+        READS.fetch_add(reads.len() as u32, Relaxed);
+        MIDWAY.fetch_add(reads.iter().filter(midway).count() as u32, Relaxed);
         RAN.fetch_add(1, Relaxed);
         OVERLAPPED.fetch_add(u32::from(overlap(&calls)), Relaxed);
         CONTESTED.fetch_add(u32::from(states.len() > 1), Relaxed);
@@ -167,6 +370,22 @@ impl Collection<'_> {
             !states.is_empty(),
             "no order gives these statuses: {calls:?}"
         );
+        let watched = outcomes(&raced, &calls, &reads);
+        if watched.is_empty() {
+            let explained = |n: &usize| !outcomes(&raced, &calls, &reads[..*n]).is_empty();
+            let n = (0..reads.len()).take_while(explained).last().unwrap_or(0);
+            invariant!(
+                "race read",
+                false,
+                "no order explains {:?} after the {n} reads before it. Same point: {:?}. Writes: {calls:?}",
+                reads[n],
+                reads[..n]
+                    .iter()
+                    .filter(|r| r.point == reads[n].point)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let states = watched;
         let points: Vec<_> = ids.iter().map(|i| id(*i)).collect();
         let request = q::GetPointsBuilder::new(self.name, points)
             .with_payload(true)
@@ -210,7 +429,8 @@ impl Collection<'_> {
             rows: race.after.clone(),
         })
         .await
-        .context(Phase::Mutation)
+        .context(Phase::Mutation)?;
+        Ok(refused)
     }
 }
 
@@ -434,7 +654,7 @@ mod tests {
         let ended = |second| {
             let calls = [call(0, &red, 0, 5, None), call(1, &blue, second, 9, None)];
             assert_eq!(overlap(&calls), second < 5);
-            outcomes(&State::default(), &calls)
+            outcomes(&State::default(), &calls, &[])
         };
         assert_eq!(tags(&ended(3)), [Some("red"), Some("blue")]);
         assert_eq!(tags(&ended(6)), [Some("blue")]);
@@ -460,7 +680,7 @@ mod tests {
                 call(0, &delete, 2, 9, None),
                 call(1, &edit, 2, 9, status),
             ];
-            outcomes(&State::default(), &calls)
+            outcomes(&State::default(), &calls, &[])
         };
         // Accepted before the delete or refused after it, but gone either way.
         assert_eq!(tags(&run(None)), [None]);
@@ -472,10 +692,13 @@ mod tests {
             call(0, &write, 0, 5, None),
             call(1, &Op::Optimize, 0, 5, Some(10)),
         ];
-        assert_eq!(tags(&outcomes(&State::default(), &calls)), [Some("red")]);
+        assert_eq!(
+            tags(&outcomes(&State::default(), &calls, &[])),
+            [Some("red")]
+        );
         // The point was there for as long as the edit ran.
         let calls = [call(0, &write, 0, 1, None), call(1, &edit, 2, 3, Some(5))];
-        assert!(outcomes(&State::default(), &calls).is_empty());
+        assert!(outcomes(&State::default(), &calls, &[]).is_empty());
     }
 
     #[test]
@@ -497,7 +720,7 @@ mod tests {
             },
         );
         let calls = [call(0, &tag, 0, 9, None), call(1, &rank, 0, 9, None)];
-        let states = outcomes(&start, &calls);
+        let states = outcomes(&start, &calls, &[]);
         assert_eq!(states.len(), 1);
         let payload = &states[0].rows[&1].payload;
         assert_eq!(
@@ -506,13 +729,61 @@ mod tests {
         );
     }
 
+    fn read(seen: Seen, began: u64, ended: u64) -> Read {
+        let [began, ended] = [began, ended].map(Duration::from_millis);
+        Read {
+            point: 1,
+            seen,
+            metric: Metric::Dot,
+            storage: Storage::Float32,
+            began,
+            ended,
+        }
+    }
+
+    #[test]
+    fn reads_must_follow_one_order_of_the_writes() {
+        let (red, blue) = (upsert(1, "red"), upsert(1, "blue"));
+        let calls = [call(0, &red, 0, 20, None), call(1, &blue, 0, 20, None)];
+        let is = |tag, at| read(Seen::Counted(tag, true), at, at + 1);
+        let run = |reads: &[Read]| outcomes(&State::default(), &calls, reads);
+        // Seeing one of them says nothing about which came last, seeing both does.
+        assert_eq!(tags(&run(&[is("red", 1)])), [Some("red"), Some("blue")]);
+        assert_eq!(tags(&run(&[is("red", 1), is("blue", 3)])), [Some("blue")]);
+        // The first is back after the second replaced it.
+        assert!(run(&[is("red", 1), is("blue", 3), is("red", 5)]).is_empty());
+        // Gone again, though nothing deletes it.
+        let gone = read(Seen::Counted("red", false), 3, 4);
+        assert_eq!(tags(&run(&[is("red", 1), gone.clone()])), [Some("blue")]);
+        let missing = read(Seen::Row(None), 3, 4);
+        assert!(run(&[is("red", 1), missing.clone()]).is_empty());
+        // A row the filter does not admit, and a payload no write left.
+        let point = |tag: Option<&str>| q::RetrievedPoint {
+            id: Some(id(1)),
+            payload: tag.map(|t| ("tag".into(), t.into())).into_iter().collect(),
+            ..q::RetrievedPoint::default()
+        };
+        assert!(run(&[read(Seen::Tagged("red", Some(point(Some("blue")))), 1, 2)]).is_empty());
+        assert!(run(&[read(Seen::Payload(Some(point(None))), 1, 2)]).is_empty());
+        assert_eq!(
+            run(&[read(Seen::Payload(Some(point(Some("red")))), 1, 2)]).len(),
+            2
+        );
+        // An answered write must be seen, and one not yet sent must not.
+        let calls = [call(0, &red, 2, 5, None), call(0, &blue, 8, 9, None)];
+        let run = |reads: &[Read]| outcomes(&State::default(), &calls, reads);
+        assert!(run(&[read(Seen::Row(None), 6, 7)]).is_empty());
+        assert!(run(&[is("blue", 6)]).is_empty());
+        assert_eq!(run(&[read(Seen::Row(None), 0, 1), is("red", 6)]).len(), 1);
+    }
+
     #[test]
     fn many_overlapping_requests_are_judged_by_their_states() {
         let ops: Vec<_> = ["red", "blue"].map(|t| upsert(1, t)).into();
         let calls: Vec<_> = (0..15)
             .map(|i| call(i % 3, &ops[i % 2], i as u64, 90 + i as u64, None))
             .collect();
-        assert_eq!(outcomes(&State::default(), &calls).len(), 2);
+        assert_eq!(outcomes(&State::default(), &calls, &[]).len(), 2);
     }
 
     #[test]
