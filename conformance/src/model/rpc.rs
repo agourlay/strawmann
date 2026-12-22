@@ -1,11 +1,11 @@
 //! One gRPC encoding for both targets. All mutations wait for completion.
 use super::state::{
-    Change, Id, Input, Layout, Metric, Mode, Op, Payload, Predicate, Row, Search, Space, Storage,
-    Target, Vector,
+    Change, Direction, Id, Input, Layout, Metric, Mode, Op, Order, Payload, Predicate, Row, Search,
+    Space, Storage, Target, Vector,
 };
 use anyhow::{Context, Result, ensure};
 use qdrant_client::{Qdrant, qdrant as q};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub struct Collection<'a> {
     pub client: &'a Qdrant,
@@ -149,6 +149,10 @@ pub(super) fn point(r: &Row) -> q::PointStruct {
     }
 }
 
+pub(super) fn completed(r: &q::UpdateResult) -> bool {
+    r.status() == q::UpdateStatus::Completed
+}
+
 pub(super) struct Requests<'a> {
     pub name: &'a str,
     pub metric: Metric,
@@ -173,7 +177,119 @@ pub(super) enum Mutation {
     UpdateCollection(Box<q::UpdateCollection>),
 }
 
+impl Order {
+    fn by(&self, start: Option<i16>) -> q::OrderBy {
+        q::OrderBy {
+            key: "rank".into(),
+            direction: Some(match self.direction {
+                Direction::Asc => q::Direction::Asc,
+                Direction::Desc => q::Direction::Desc,
+            } as i32),
+            start_from: start.map(|v| q::StartFrom {
+                value: Some(q::start_from::Value::Integer(v.into())),
+            }),
+        }
+    }
+}
+
+/// The reads the live runner and the server simulation both send.
 impl Requests<'_> {
+    pub fn scroll(&self, pred: Option<&Predicate>, page: u8) -> q::ScrollPointsBuilder {
+        let req = q::ScrollPointsBuilder::new(self.name)
+            .with_payload(true)
+            .with_vectors(true)
+            .limit(page.into());
+        match pred {
+            Some(pred) => req.filter(filter(pred)),
+            None => req,
+        }
+    }
+
+    /// `seen` are the rows earlier pages returned: ordered scroll has no ID
+    /// cursor, so the next page excludes them.
+    pub fn order_scroll(
+        &self,
+        order: &Order,
+        start: Option<i16>,
+        seen: &BTreeSet<Id>,
+    ) -> q::ScrollPoints {
+        let req = self.scroll(None, order.page).order_by(order.by(start));
+        let mut conditions = order.filter.as_ref().map(filter).unwrap_or_default();
+        if !seen.is_empty() {
+            conditions
+                .must_not
+                .push(q::Condition::has_id(seen.iter().copied().map(id)));
+        }
+        if order.filter.is_some() || !seen.is_empty() {
+            req.filter(conditions).build()
+        } else {
+            req.build()
+        }
+    }
+
+    pub fn order_query(&self, order: &Order) -> q::QueryPoints {
+        let mut req = q::QueryPointsBuilder::new(self.name)
+            .query(q::Query::new_order_by(order.by(order.start)))
+            .with_payload(true)
+            .with_vectors(true)
+            .limit(order.page.into());
+        if let Some(pred) = &order.filter {
+            req = req.filter(filter(pred));
+        }
+        req.build()
+    }
+
+    pub fn count(&self, pred: Option<&Predicate>) -> q::CountPoints {
+        let mut req = q::CountPointsBuilder::new(self.name).exact(true);
+        if let Some(pred) = pred {
+            req = req.filter(filter(pred));
+        }
+        req.build()
+    }
+
+    pub fn facet(&self, pred: Option<&Predicate>, limit: u8) -> q::FacetCounts {
+        q::FacetCounts {
+            collection_name: self.name.into(),
+            key: "tag".into(),
+            filter: pred.map(filter),
+            limit: Some(limit.into()),
+            exact: Some(true),
+            ..Default::default()
+        }
+    }
+
+    /// The caller chooses the payload.
+    pub fn get(&self, key: Id, missing: Id, space: Space) -> q::GetPointsBuilder {
+        q::GetPointsBuilder::new(self.name, [id(missing), id(key)]).with_vectors(
+            q::VectorsSelector {
+                names: vec![space.name().into()],
+            },
+        )
+    }
+
+    pub fn rerank(&self, prefetch: &Search, rescore: &Search) -> q::QueryPoints {
+        let first = self.query(prefetch);
+        let mut req = self.query(rescore);
+        req.prefetch.push(q::PrefetchQuery {
+            query: first.query,
+            using: first.using,
+            params: first.params,
+            filter: first.filter,
+            score_threshold: first.score_threshold,
+            limit: first.limit,
+            ..Default::default()
+        });
+        req
+    }
+
+    pub fn query_batch(&self, searches: &[Search]) -> q::QueryBatchPoints {
+        q::QueryBatchPoints {
+            collection_name: self.name.into(),
+            query_points: searches.iter().map(|s| self.query(s)).collect(),
+            ..Default::default()
+        }
+    }
+
     pub fn query(&self, search: &Search) -> q::QueryPoints {
         let input = match search.query {
             Input::Vector(v) => query_input(v),
@@ -483,9 +599,6 @@ impl Collection<'_> {
             storage: self.storage,
         }
     }
-    pub fn query(&self, search: &Search) -> q::QueryPoints {
-        self.requests().query(search)
-    }
     pub async fn create(&self) -> Result<()> {
         ensure!(
             self.client
@@ -520,10 +633,7 @@ impl Collection<'_> {
                 let count = req.operations.len();
                 let result = c.update_points_batch(req).await?.result;
                 ensure!(
-                    result.len() == count
-                        && result
-                            .iter()
-                            .all(|r| r.status() == q::UpdateStatus::Completed),
+                    result.len() == count && result.iter().all(completed),
                     "batch completion: expected {count} completed operations, got {result:?}"
                 );
                 return Ok(());
@@ -547,10 +657,7 @@ impl Collection<'_> {
             Mutation::DropVector(r) => c.delete_vector_name(r).await?,
         };
         ensure!(
-            response
-                .result
-                .as_ref()
-                .is_some_and(|r| r.status() == q::UpdateStatus::Completed),
+            response.result.as_ref().is_some_and(completed),
             "incomplete write: {:?}",
             response.result
         );

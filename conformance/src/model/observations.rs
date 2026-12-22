@@ -28,6 +28,16 @@ impl Metric {
             Self::Euclid | Self::Manhattan => false,
         }
     }
+
+    pub fn best_first(self, scores: &mut [(Id, f32)]) {
+        scores.sort_by(|a, b| {
+            if self.higher_is_better() {
+                b.1.total_cmp(&a.1)
+            } else {
+                a.1.total_cmp(&b.1)
+            }
+        });
+    }
 }
 
 impl Search {

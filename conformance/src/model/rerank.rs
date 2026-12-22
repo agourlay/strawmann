@@ -1,25 +1,15 @@
 //! A prefetch cutoff determines eligibility before the final scoring pass.
 //! Keep whole tie groups at the cutoff so the candidate set is unambiguous.
+use super::response::check_hits;
 use super::rpc::Collection;
 use super::state::{Id, Metric, Search, State};
 use anyhow::Result;
-use qdrant_client::qdrant as q;
 use std::collections::BTreeSet;
-
-pub(super) fn best_first(metric: Metric, scores: &mut [(Id, f32)]) {
-    scores.sort_by(|a, b| {
-        if metric.higher_is_better() {
-            b.1.total_cmp(&a.1)
-        } else {
-            a.1.total_cmp(&b.1)
-        }
-    });
-}
 
 impl Search {
     fn candidates(&self, state: &State, metric: Metric) -> Vec<(Id, f32)> {
         let mut scores = self.scores(state, metric);
-        best_first(metric, &mut scores);
+        metric.best_first(&mut scores);
         scores
     }
 
@@ -54,26 +44,14 @@ impl Collection<'_> {
         prefetch: &Search,
         rescore: &Search,
     ) -> Result<()> {
-        let request = rerank(self.query(prefetch), self.query(rescore));
+        let request = self.requests().rerank(prefetch, rescore);
         let hits = self.client.query(request).await?.result;
-        self.check_hits(
+        check_hits(
+            self.metric,
             state,
             rescore,
             prefetch.reranked(state, self.metric, rescore),
             hits,
         )
     }
-}
-
-pub(super) fn rerank(first: q::QueryPoints, mut request: q::QueryPoints) -> q::QueryPoints {
-    request.prefetch.push(q::PrefetchQuery {
-        query: first.query,
-        using: first.using,
-        params: first.params,
-        filter: first.filter,
-        score_threshold: first.score_threshold,
-        limit: first.limit,
-        ..Default::default()
-    });
-    request
 }

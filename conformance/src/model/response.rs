@@ -142,7 +142,7 @@ pub(super) fn check_top(
     limit: usize,
     got: &[q::ScoredPoint],
 ) -> Result<Vec<Id>> {
-    super::rerank::best_first(metric, &mut scores);
+    metric.best_first(&mut scores);
     let count = scores.len().saturating_sub(offset).min(limit);
     invariant!(
         "query length",

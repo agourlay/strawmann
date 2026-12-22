@@ -3,7 +3,7 @@ use super::*;
 use crate::model::{
     batch, order,
     response::{check_facets, check_hits, check_row},
-    rpc::id,
+    rpc::{completed, id},
     scenarios,
 };
 use anyhow::{Context, Result, ensure};
@@ -185,11 +185,11 @@ impl Models {
                     ..dense()
                 };
                 let mut eligible = first.reranked(state, Metric::Dot, &middle);
-                eligible.sort_by(|a, b| b.1.total_cmp(&a.1));
+                Metric::Dot.best_first(&mut eligible);
                 eligible.truncate(2);
                 let mut winners = dense().scores(state, Metric::Dot);
                 winners.retain(|(id, _)| eligible.iter().any(|(k, _)| k == id));
-                winners.sort_by(|a, b| b.1.total_cmp(&a.1));
+                Metric::Dot.best_first(&mut winners);
                 let groups = q::QueryGroupsResponse::decode(bytes)?
                     .result
                     .context("missing groups")?
@@ -212,7 +212,7 @@ impl Models {
             Probe::Fusion(f) => {
                 let branches = [dense(), sparse()].map(|s| {
                     let mut scores = s.scores(state, Metric::Dot);
-                    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    Metric::Dot.best_first(&mut scores);
                     scores
                         .into_iter()
                         .take(3)
@@ -268,17 +268,15 @@ impl Models {
                 let out = q::UpdateBatchResponse::decode(bytes)?;
                 ensure!(
                     out.result.len() == if mark.is_some() { 4 } else { 2 }
-                        && out
-                            .result
-                            .iter()
-                            .all(|r| r.status() == q::UpdateStatus::Completed),
+                        && out.result.iter().all(completed),
                     "partial batch"
                 );
             }
             Probe::Live(_) | Probe::Corpus(_) => ensure!(
                 q::PointsOperationResponse::decode(bytes)?
                     .result
-                    .is_some_and(|r| r.status() == q::UpdateStatus::Completed),
+                    .as_ref()
+                    .is_some_and(completed),
                 "mutation incomplete"
             ),
         }

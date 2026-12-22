@@ -2,7 +2,7 @@
 //! and exclude all rows already returned, including earlier pages of a tie.
 use super::failure::{Phase, Violation, invariant, status};
 use super::response::check_row;
-use super::rpc::{Collection, filter, id};
+use super::rpc::{Collection, id};
 use super::state::{Direction, Id, Metric, Order, State};
 use anyhow::{Context, Result};
 use qdrant_client::qdrant as q;
@@ -26,19 +26,6 @@ impl Order {
             rows.reverse();
         }
         rows
-    }
-
-    pub(super) fn request(&self, start: Option<i16>) -> q::OrderBy {
-        q::OrderBy {
-            key: "rank".into(),
-            direction: Some(match self.direction {
-                Direction::Asc => q::Direction::Asc,
-                Direction::Desc => q::Direction::Desc,
-            } as i32),
-            start_from: start.map(|v| q::StartFrom {
-                value: Some(q::start_from::Value::Integer(v.into())),
-            }),
-        }
     }
 }
 
@@ -108,15 +95,8 @@ impl Collection<'_> {
             seen: BTreeSet::new(),
         };
         let limit = usize::from(order.page);
-        let mut request = q::QueryPointsBuilder::new(self.name)
-            .query(q::Query::new_order_by(order.request(order.start)))
-            .with_payload(true)
-            .with_vectors(true)
-            .limit(order.page.into());
-        if let Some(pred) = &order.filter {
-            request = request.filter(filter(pred));
-        }
-        let result = self.client.query(request).await;
+        let requests = self.requests();
+        let result = self.client.query(requests.order_query(order)).await;
         if state.rank_index {
             let points = result
                 .context(Phase::OrderQuery)?
@@ -137,20 +117,7 @@ impl Collection<'_> {
         rows.seen.clear();
         let mut start = order.start;
         loop {
-            let mut request = q::ScrollPointsBuilder::new(self.name)
-                .order_by(order.request(start))
-                .limit(order.page.into())
-                .with_payload(true)
-                .with_vectors(true);
-            let mut conditions = order.filter.as_ref().map(filter).unwrap_or_default();
-            if !rows.seen.is_empty() {
-                conditions
-                    .must_not
-                    .push(q::Condition::has_id(rows.seen.iter().copied().map(id)));
-            }
-            if order.filter.is_some() || !rows.seen.is_empty() {
-                request = request.filter(conditions);
-            }
+            let request = requests.order_scroll(order, start, &rows.seen);
             let page = self.client.scroll(request).await;
             if !state.rank_index {
                 return status(page, 3).context(Phase::OrderScroll);

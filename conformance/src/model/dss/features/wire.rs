@@ -1,8 +1,8 @@
 use super::stable::Shape;
 use super::*;
 use crate::model::{
-    batch, rerank,
-    rpc::{Mutation, filter, id},
+    batch,
+    rpc::{Mutation, id},
 };
 use prost::Message;
 use qdrant_client::qdrant as q;
@@ -151,85 +151,44 @@ impl Probe {
                 limit,
                 offset,
             } => {
-                let mut req = q::ScrollPointsBuilder::new(name)
-                    .limit((*limit).into())
-                    .with_payload(true)
-                    .with_vectors(true);
-                if let Some(pred) = pred {
-                    req = req.filter(filter(pred));
-                }
+                let mut req = schema.scroll(pred.as_ref(), *limit);
                 if let Some(k) = offset {
                     req = req.offset(id(*k));
                 }
                 ("scroll", req.build().encode_to_vec())
             }
-            Self::Count(f) => (
-                "count",
-                q::CountPointsBuilder::new(name)
-                    .exact(true)
-                    .filter(filter(f))
-                    .build()
-                    .encode_to_vec(),
-            ),
+            Self::Count(f) => ("count", schema.count(Some(f)).encode_to_vec()),
             Self::Live(Op::Get {
                 id: key,
                 missing,
                 space,
             }) => (
                 "get",
-                q::GetPointsBuilder::new(name, [id(*missing), id(*key)])
+                schema
+                    .get(*key, *missing, *space)
                     .with_payload(true)
-                    .with_vectors(q::VectorsSelector {
-                        names: vec![space.name().into()],
-                    })
                     .build()
                     .encode_to_vec(),
             ),
             Self::Live(Op::Facet {
                 filter: pred,
                 limit,
-            }) => (
-                "facet",
-                q::FacetCounts {
-                    collection_name: name.into(),
-                    key: "tag".into(),
-                    filter: pred.as_ref().map(filter),
-                    limit: Some((*limit).into()),
-                    exact: Some(true),
-                    ..Default::default()
-                }
-                .encode_to_vec(),
+            }) => ("facet", schema.facet(pred.as_ref(), *limit).encode_to_vec()),
+            Self::Live(Op::Order(o)) => (
+                "scroll",
+                schema
+                    .order_scroll(o, o.start, &Default::default())
+                    .encode_to_vec(),
             ),
-            Self::Live(Op::Order(o)) => {
-                let mut req = q::ScrollPointsBuilder::new(name)
-                    .order_by(o.request(o.start))
-                    .limit(o.page.into())
-                    .with_payload(true)
-                    .with_vectors(true);
-                if let Some(f) = &o.filter {
-                    req = req.filter(filter(f));
-                }
-                ("scroll", req.build().encode_to_vec())
-            }
             Self::Live(Op::Search(s)) => query(schema.query(s)),
-            Self::Live(Op::Rerank { prefetch, rescore }) => query(rerank::rerank(
-                schema.query(prefetch),
-                schema.query(rescore),
-            )),
+            Self::Live(Op::Rerank { prefetch, rescore }) => query(schema.rerank(prefetch, rescore)),
             Self::Live(Op::QueryBatch { searches, missing }) => {
-                let queries = searches.iter().map(|s| schema.query(s)).collect();
-                match missing {
-                    Some(m) => ("query_batch", batch::fail_query(name, queries, *m)),
-                    None => (
-                        "query_batch",
-                        q::QueryBatchPoints {
-                            collection_name: name.into(),
-                            query_points: queries,
-                            ..Default::default()
-                        }
-                        .encode_to_vec(),
-                    ),
-                }
+                let req = schema.query_batch(searches);
+                let bytes = match missing {
+                    Some(m) => batch::fail_query(name, req.query_points, *m),
+                    None => req.encode_to_vec(),
+                };
+                ("query_batch", bytes)
             }
             Self::Live(op) | Self::Corpus(op) => encode(schema.mutation(op)),
         }

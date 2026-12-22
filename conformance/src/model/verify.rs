@@ -1,7 +1,7 @@
 //! The reads that check one operation on a live collection.
 use super::failure::{Phase, Violation, invariant};
 use super::response::{check_approximate, check_facets, check_hits, check_row, check_schema};
-use super::rpc::{Collection, filter, id};
+use super::rpc::{Collection, id};
 use super::state::{Change, Id, MissingQuery, Op, Predicate, Search, Space, State, Target};
 use anyhow::{Context, Result, ensure};
 use qdrant_client::qdrant as q;
@@ -11,13 +11,7 @@ impl Collection<'_> {
         let mut rows = state.selected(pred);
         // Even slots encode numbers. UUID slots follow the numbers.
         rows.sort_by_key(|r| (r.id % 2, r.id));
-        let mut request = q::ScrollPointsBuilder::new(self.name)
-            .with_payload(true)
-            .with_vectors(true)
-            .limit(page.into());
-        if let Some(f) = pred {
-            request = request.filter(filter(f));
-        }
+        let mut request = self.requests().scroll(pred, page);
         let mut rest = rows.as_slice();
         loop {
             let result = self.client.scroll(request.clone()).await?;
@@ -60,16 +54,7 @@ impl Collection<'_> {
         search: &Search,
         hits: Vec<q::ScoredPoint>,
     ) -> Result<()> {
-        self.check_hits(state, search, search.scores(state, self.metric), hits)
-    }
-
-    pub(super) fn check_hits(
-        &self,
-        state: &State,
-        search: &Search,
-        scores: Vec<(Id, f32)>,
-        hits: Vec<q::ScoredPoint>,
-    ) -> Result<()> {
+        let scores = search.scores(state, self.metric);
         check_hits(self.metric, state, search, scores, hits)
     }
 
@@ -79,16 +64,12 @@ impl Collection<'_> {
         searches: &[Search],
         missing: Option<MissingQuery>,
     ) -> Result<()> {
-        let queries = searches.iter().map(|search| self.query(search)).collect();
+        let request = self.requests().query_batch(searches);
         let results = if let Some(m) = missing {
-            super::batch::with_missing(self.client, self.name, queries, m).await?
+            super::batch::with_missing(self.client, self.name, request.query_points, m).await?
         } else {
             self.client
-                .query_batch(q::QueryBatchPoints {
-                    collection_name: self.name.into(),
-                    query_points: queries,
-                    ..Default::default()
-                })
+                .query_batch(request)
                 .await
                 .context(Phase::QueryBatch)?
                 .result
@@ -114,27 +95,16 @@ impl Collection<'_> {
     async fn facet(&self, state: &State, pred: Option<&Predicate>, limit: u8) -> Result<()> {
         let hits = self
             .client
-            .facet(q::FacetCounts {
-                collection_name: self.name.into(),
-                key: "tag".into(),
-                filter: pred.map(filter),
-                limit: Some(limit.into()),
-                exact: Some(true),
-                ..Default::default()
-            })
+            .facet(self.requests().facet(pred, limit))
             .await?
             .hits;
         check_facets(state, pred, limit, &hits)
     }
 
     async fn count(&self, state: &State, pred: Option<&Predicate>) -> Result<()> {
-        let mut req = q::CountPointsBuilder::new(self.name).exact(true);
-        if let Some(f) = pred {
-            req = req.filter(filter(f));
-        }
         let count = self
             .client
-            .count(req)
+            .count(self.requests().count(pred))
             .await?
             .result
             .context("missing count")?
@@ -149,13 +119,12 @@ impl Collection<'_> {
     }
 
     async fn get(&self, state: &State, key: Id, missing: Id, space: Space) -> Result<()> {
-        let request = q::GetPointsBuilder::new(self.name, [id(missing), id(key)])
-            .with_payload(q::PayloadIncludeSelector {
-                fields: vec!["tag".into()],
-            })
-            .with_vectors(q::VectorsSelector {
-                names: vec![space.name().into()],
-            });
+        let request =
+            self.requests()
+                .get(key, missing, space)
+                .with_payload(q::PayloadIncludeSelector {
+                    fields: vec!["tag".into()],
+                });
         let mut records = self.client.get_points(request).await?.result;
         invariant!(
             "get membership",
@@ -231,7 +200,7 @@ impl Collection<'_> {
             Op::Search(search) => {
                 let hits = self
                     .client
-                    .query(self.query(search))
+                    .query(self.requests().query(search))
                     .await
                     .context(Phase::Search)?
                     .result;
