@@ -445,3 +445,38 @@ test "e2e: vector names follow Qdrant's rules, and a missing example names the v
     try testing.expectEqual(Status.not_found, resp.status);
     try testing.expectEqualStrings("Vector with name \"v\" for point not found", resp.message);
 }
+
+test "e2e: Update refuses a config as Create does" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    // Manhattan is Distance 4.
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 4), .ok);
+    // Each field body goes at Update's number and at Create's.
+    const cases = .{
+        // hnsw_config { m: 1 }, { memory: 9 }, { memory: Cold }.
+        .{ "\x2a", "\x22", "\x02\x08\x01", Status.invalid_argument },
+        .{ "\x2a", "\x22", "\x02\x40\x09", Status.invalid_argument },
+        .{ "\x2a", "\x22", "\x02\x40\x01", Status.failed_precondition },
+        // optimizers_config { deleted_threshold: 2.0 }.
+        .{ "\x12", "\x32", "\x09\x09\x00\x00\x00\x00\x00\x00\x00\x40", Status.invalid_argument },
+        // quantization_config scalar { memory: Cold } and { memory: 9 }.
+        .{ "\x3a", "\x72", "\x04\x0a\x02\x20\x01", Status.failed_precondition },
+        .{ "\x3a", "\x72", "\x04\x0a\x02\x20\x09", Status.invalid_argument },
+    };
+    inline for (cases) |case| {
+        const updated = try c.call("/qdrant.Collections/Update", "\x0a\x01x" ++ case[0] ++ case[2], &out);
+        try testing.expectEqual(case[3], updated.status);
+        var said: [256]u8 = undefined;
+        const reason = try std.fmt.bufPrint(&said, "{s}", .{updated.message});
+        var w = wire.Writer.init(&buf);
+        w.pos = (try client.buildCreateCollection(&buf, "y", 2, 4)).len;
+        try w.raw(case[1] ++ case[2]);
+        const created = try c.call("/qdrant.Collections/Create", w.written(), &out);
+        try testing.expectEqual(case[3], created.status);
+        try testing.expectEqualStrings(reason, created.message);
+    }
+}

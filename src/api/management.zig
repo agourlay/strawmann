@@ -231,6 +231,8 @@ const Patch = struct {
     timeout: ?u64 = null,
     metadata: bool = false,
     rebuild: bool = false,
+    /// The graph's `Memory` as sent, for `validateConfig`.
+    graph_memory: i32 = 0,
 
     fn decode(self: *Patch, body: []const u8) !void {
         var r = wire.Reader.init(body);
@@ -326,10 +328,7 @@ const Patch = struct {
             };
         }
         if (self.quant) |q| {
-            if (q.mode == .turbo and self.cfg.metric == .manhattan) return unsupported("TurboQuant with Manhattan distance");
-            if (q.memory != 0 and Placement.fromProto(q.memory) == null) return invalid("invalid quantization memory");
             self.cfg.codes_placement = core.quantized.codesPlacement(q.memory, q.always_ram, self.cfg.placement);
-            if (q.mode != .none and self.cfg.codes_placement.isMapped() and self.cfg.dir == null) return unsupported("mapped quantization requires --data-dir");
             self.rebuild = true;
         }
     }
@@ -337,11 +336,8 @@ const Patch = struct {
     fn graph(self: *Patch, raw: wire.Reader) !void {
         var r = raw;
         const h = try msg.HnswConfigDiff.decode(&r);
-        if (h.memory != 0 and Placement.fromProto(h.memory) == null) return invalid("invalid graph memory");
-        if (Placement.resolve(h.memory, h.on_disk)) |p| {
-            if (p.isMapped() and self.cfg.dir == null) return unsupported("mapped graph requires --data-dir");
-            self.cfg.graph_placement = p;
-        }
+        if (h.memory != 0) self.graph_memory = h.memory;
+        if (Placement.resolve(h.memory, h.on_disk)) |p| self.cfg.graph_placement = p;
         if (h.m) |m| self.cfg.hnsw_m = std.math.cast(usize, m) orelse return invalid("invalid m");
         if (h.ef_construct) |ef| self.cfg.hnsw_ef_construct = std.math.cast(usize, ef) orelse return invalid("invalid ef_construct");
         if (h.payload_m) |m| self.cfg.hnsw_payload_m = std.math.cast(usize, m) orelse return invalid("invalid payload_m");
@@ -381,12 +377,7 @@ fn applyPatch(ctx: *Context, req: *const server.Request, name: []const u8, body:
     var patch = Patch{ .cfg = c.config };
     patch.decode(body) catch |e| return reply.decodeErr(req, e);
     const cfg = &patch.cfg;
-    if (collections.validateIndex(req, .{
-        .hnsw_m = cfg.hnsw_m,
-        .hnsw_ef_construct = cfg.hnsw_ef_construct,
-        .hnsw_payload_m = cfg.hnsw_payload_m,
-        .multivector_comparator = if (cfg.multivector) 0 else null,
-    }, patch.quant orelse .{}, cfg.placement)) |failure| return failure;
+    if (collections.validateConfig(req, cfg, .{ .quant = patch.quant orelse .{}, .graph_memory = patch.graph_memory })) |failure| return failure;
     if (exclusive(c, req, patch.timeout, busy)) |failure| return failure;
     var meta: std.ArrayList(u8) = .empty;
     defer meta.deinit(c.alloc);

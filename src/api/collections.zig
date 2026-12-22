@@ -100,10 +100,9 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     if (p.size > ctx.engine.max_dim) {
         return err(req, .invalid_argument, "vector size exceeds this server's --max-dim");
     }
-    // SAFETY: resolvePlacement initializes both fields before returning success.
-    var placements: Placements = undefined;
-    if (resolvePlacement(ctx, req, name, p, &placements)) |failure| return failure;
-    const placement = placements.vectors;
+    // SAFETY: resolvePlacement initializes it before returning success.
+    var placement: storage.Placement = undefined;
+    if (resolvePlacement(ctx, req, name, p, &placement)) |failure| return failure;
     const metric = dist.Metric.fromProto(p.distance) orelse
         return err(req, .invalid_argument, "unknown or unset distance metric");
 
@@ -142,23 +141,53 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         msg.decodeQuantizationConfig(raw) catch |e| return decodeErr(req, e)
     else
         .{};
-    // Qdrant scores TurboQuant's Manhattan by dequantising and inverse-
-    // rotating every candidate; that path is not implemented, and accepting
-    // the collection would leave a build that fails on every attempt.
-    if (qspec.mode == .turbo and metric == .manhattan) {
-        return err(req, .unimplemented, "quantization_config.turbo with Manhattan distance is not implemented");
-    }
     // Where the codes live, by Qdrant's rule (`quantized.codesPlacement`):
     // beside a cold arena they are cold unless asked otherwise.
-    if (qspec.memory != 0 and storage.Placement.fromProto(qspec.memory) == null) {
-        return err(req, .invalid_argument, "unknown quantization_config memory value; expected Cold, Cached or Pinned");
-    }
     const codes_placement = core.quantized.codesPlacement(qspec.memory, qspec.always_ram, placement);
-    if (qspec.mode != .none and codes_placement.isMapped() and ctx.engine.data_dir == null) {
-        return err(req, .failed_precondition, "cached or cold quantized codes (quantization_config memory) need a file to map; start the server with --data-dir <path>");
-    }
-
-    if (validateIndex(req, p, qspec, placement)) |failure| return failure;
+    var cfg = core.Config{
+        .extra = cc.extra[0..cc.extra_len],
+        .dim = @intCast(p.size),
+        .has_dense = cc.params != null,
+        .metric = metric,
+        .datatype = datatype,
+        .capacity = ctx.engine.default_capacity,
+        .huge_pages = ctx.engine.huge_pages,
+        .placement = placement,
+        // The graph's links, under the same three placements as the arena
+        // and Qdrant's `GraphLinksResidency`: `Cold` maps them unpopulated,
+        // `Cached` populated, `Pinned` on the heap (`collection.mapGraph`).
+        // Unstated is pinned, the engine's default, whatever the vectors'
+        // placement.
+        .graph_placement = storage.Placement.resolve(p.hnsw_memory, p.hnsw_on_disk) orelse .pinned,
+        .codes_placement = codes_placement,
+        .quant_on_vector = p.quantization_on_vector,
+        .dir = ctx.engine.data_dir,
+        // Saturated, so that `validateConfig` refuses what does not fit.
+        .hnsw_m = if (p.hnsw_m) |m| std.math.lossyCast(usize, m) else 16,
+        .deleted_threshold = cc.deleted_threshold,
+        .vacuum_min_vector_number = @intCast(@min(cc.vacuum_min_vector_number, @as(u64, std.math.maxInt(usize)))),
+        .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| std.math.lossyCast(usize, e) else 100,
+        .hnsw_payload_m = if (p.hnsw_payload_m) |m| std.math.lossyCast(usize, m) else null,
+        .rescoring = cc.rescoring,
+        .limits = cc.strict.limits,
+        .strict_enabled = cc.strict.enabled,
+        .max_query_limit = cc.strict.max_query_limit,
+        .dense_name = cc.dense_name,
+        .dense_map = cc.dense_map,
+        .sparse_datatype = cc.sparse_datatype,
+        .sparse_name = cc.sparse_name,
+        .sparse_modifier = if (cc.sparse_idf) .idf else .none,
+        .multivector = p.multivector_comparator != null,
+        // Absent means Qdrant's default; a u64 on the wire, saturated rather
+        // than trapped on a 32-bit host.
+        .hnsw_full_scan_threshold_kb = if (p.hnsw_full_scan_threshold) |t|
+            @intCast(@min(t, @as(u64, std.math.maxInt(usize))))
+        else
+            core.collection.default_full_scan_threshold_kb,
+    };
+    if (p.multivector_comparator) |comparator| if (comparator != 0)
+        return err(req, .invalid_argument, "unknown multivector comparator; expected MaxSim");
+    if (validateConfig(req, &cfg, .{ .quant = qspec, .graph_memory = p.hnsw_memory })) |failure| return failure;
     // Metadata uses the same map<string, Value> encoding as a point's
     // payload. Keep only the entries, even if other fields separate them.
     var metadata: std.ArrayList(u8) = .empty;
@@ -184,51 +213,11 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     if (metadata.items.len + entry_count + names_len + 1024 > budget)
         return err(req, .resource_exhausted, "collection config exceeds the response budget");
 
-    const cfg = core.Config{
-        .extra = cc.extra[0..cc.extra_len],
-        .dim = @intCast(p.size),
-        .has_dense = cc.params != null,
-        .metric = metric,
-        .datatype = datatype,
-        .capacity = ctx.engine.default_capacity,
-        .huge_pages = ctx.engine.huge_pages,
-        .placement = placement,
-        .graph_placement = placements.graph,
-        .codes_placement = codes_placement,
-        .quant_on_vector = p.quantization_on_vector,
-        .dir = ctx.engine.data_dir,
-        .hnsw_m = if (p.hnsw_m) |m| @intCast(m) else 16,
-        .deleted_threshold = cc.deleted_threshold,
-        .vacuum_min_vector_number = @intCast(@min(cc.vacuum_min_vector_number, @as(u64, std.math.maxInt(usize)))),
-        .hnsw_ef_construct = if (p.hnsw_ef_construct) |e| @intCast(e) else 100,
-        .hnsw_payload_m = if (p.hnsw_payload_m) |m| @intCast(m) else null,
-        .metadata = metadata.items,
-        .rescoring = cc.rescoring,
-        .limits = cc.strict.limits,
-        .strict_enabled = cc.strict.enabled,
-        .max_query_limit = cc.strict.max_query_limit,
-        .dense_name = cc.dense_name,
-        .dense_map = cc.dense_map,
-        .sparse_datatype = cc.sparse_datatype,
-        .sparse_name = cc.sparse_name,
-        .sparse_modifier = if (cc.sparse_idf) .idf else .none,
-        .multivector = p.multivector_comparator != null,
-        // Absent means Qdrant's default; a u64 on the wire, saturated rather
-        // than trapped on a 32-bit host.
-        .hnsw_full_scan_threshold_kb = if (p.hnsw_full_scan_threshold) |t|
-            @intCast(@min(t, @as(u64, std.math.maxInt(usize))))
-        else
-            core.collection.default_full_scan_threshold_kb,
-    };
+    cfg.metadata = metadata.items;
     return publishCollection(ctx, req, out, name, cfg, qspec);
 }
 
-const Placements = struct {
-    vectors: storage.Placement,
-    graph: storage.Placement,
-};
-
-fn resolvePlacement(ctx: *Context, req: *const server.Request, name: []const u8, p: msg.VectorParams, result: *Placements) ?server.Completion {
+fn resolvePlacement(ctx: *Context, req: *const server.Request, name: []const u8, p: msg.VectorParams, result: *storage.Placement) ?server.Completion {
     // §5.5's residency, as Qdrant's `VectorParams.memory` (with the deprecated
     // `on_disk` still honoured behind it). This used to be a flat refusal
     // naming §1, which conflated two different things: §1's non-goal is
@@ -255,28 +244,39 @@ fn resolvePlacement(ctx: *Context, req: *const server.Request, name: []const u8,
     }
     if (placement.isMapped()) if (arenaNameError(name)) |m| return err(req, .invalid_argument, m);
 
-    // The graph's links, under the same three placements as the arena and
-    // Qdrant's `GraphLinksResidency`: `Cold` maps them unpopulated, `Cached`
-    // populated, `Pinned` on the heap (`collection.mapGraph`). Unstated is
-    // pinned, the engine's default, whatever the vectors' placement.
-    if (p.hnsw_memory != 0 and storage.Placement.fromProto(p.hnsw_memory) == null) {
-        return err(req, .invalid_argument, "unknown hnsw_config.memory value; expected Cold, Cached or Pinned");
-    }
-    const graph_placement = storage.Placement.resolve(p.hnsw_memory, p.hnsw_on_disk) orelse .pinned;
-    if (graph_placement.isMapped() and ctx.engine.data_dir == null) {
-        return err(req, .failed_precondition, "a cached or cold graph (hnsw_config.memory / on_disk) needs a file to map; start the server with --data-dir <path>");
-    }
-
-    result.* = .{ .vectors = placement, .graph = graph_placement };
+    result.* = placement;
     return null;
 }
 
-pub fn validateIndex(req: *const server.Request, p: msg.VectorParams, qspec: msg.QuantSpec, placement: storage.Placement) ?server.Completion {
+/// What Create and Update both refuse, checked on the config either would
+/// store. `sent` is what the config does not keep: the quantization asked
+/// for, none when the request leaves it alone, and the graph's `Memory`.
+pub fn validateConfig(req: *const server.Request, cfg: *const core.Config, sent: struct { quant: msg.QuantSpec = .{}, graph_memory: i32 = 0 }) ?server.Completion {
+    const qspec = sent.quant;
+    // Qdrant scores TurboQuant's Manhattan by dequantising and inverse-
+    // rotating every candidate; that path is not implemented, and accepting
+    // the collection would leave a build that fails on every attempt.
+    if (qspec.mode == .turbo and cfg.metric == .manhattan) {
+        return err(req, .unimplemented, "quantization_config.turbo with Manhattan distance is not implemented");
+    }
+    if (qspec.memory != 0 and storage.Placement.fromProto(qspec.memory) == null) {
+        return err(req, .invalid_argument, "unknown quantization_config memory value; expected Cold, Cached or Pinned");
+    }
+    if (qspec.mode != .none and cfg.codes_placement.isMapped() and cfg.dir == null) {
+        return err(req, .failed_precondition, "cached or cold quantized codes (quantization_config memory) need a file to map; start the server with --data-dir <path>");
+    }
+
+    if (sent.graph_memory != 0 and storage.Placement.fromProto(sent.graph_memory) == null) {
+        return err(req, .invalid_argument, "unknown hnsw_config.memory value; expected Cold, Cached or Pinned");
+    }
+    if (cfg.graph_placement.isMapped() and cfg.dir == null) {
+        return err(req, .failed_precondition, "a cached or cold graph (hnsw_config.memory / on_disk) needs a file to map; start the server with --data-dir <path>");
+    }
+
     // MaxSim stores datatype-rounded sub-vectors in a resident arena.
-    if (p.multivector_comparator) |c| {
-        if (c != 0) return err(req, .invalid_argument, "unknown multivector comparator; expected MaxSim");
+    if (cfg.multivector) {
         if (qspec.mode != .none) return err(req, .unimplemented, "quantization of multivectors");
-        if (placement == .cold) return err(req, .unimplemented, "multivector placement cold: the sub-vectors are always in RAM");
+        if (cfg.placement == .cold) return err(req, .unimplemented, "multivector placement cold: the sub-vectors are always in RAM");
     }
 
     // §6.5 builds the graph with `M` neighbours per upper level and `2M` on
@@ -288,22 +288,19 @@ pub fn validateIndex(req: *const server.Request, p: msg.VectorParams, qspec: msg
     // guard downstream fails the build (`builder.layoutUpperLevels`).
     // 0 builds no main graph, Qdrant's multitenant setting: the payload
     // blocks (`payload_m`) are the only links.
-    if (p.hnsw_m) |m| {
-        if (m != 0 and (m < 4 or m > 512)) {
-            return err(req, .invalid_argument, "hnsw_config.m must be 0 or between 4 and 512");
-        }
+    const m = cfg.hnsw_m;
+    if (m != 0 and (m < 4 or m > 512)) {
+        return err(req, .invalid_argument, "hnsw_config.m must be 0 or between 4 and 512");
     }
     // `payload_m` 0 builds no block (Qdrant's rule); otherwise the bounds
     // of `m`, for the same arena reason.
-    if (p.hnsw_payload_m) |m| {
-        if (m != 0 and (m < 4 or m > 512)) {
+    if (cfg.hnsw_payload_m) |pm| {
+        if (pm != 0 and (pm < 4 or pm > 512)) {
             return err(req, .invalid_argument, "hnsw_config.payload_m must be 0 or between 4 and 512");
         }
     }
-    if (p.hnsw_ef_construct) |e| {
-        if (e == 0 or e > 65536) {
-            return err(req, .invalid_argument, "hnsw_config.ef_construct must be between 1 and 65536");
-        }
+    if (cfg.hnsw_ef_construct == 0 or cfg.hnsw_ef_construct > 65536) {
+        return err(req, .invalid_argument, "hnsw_config.ef_construct must be between 1 and 65536");
     }
 
     return null;
