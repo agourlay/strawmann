@@ -568,22 +568,36 @@ pub struct State {
     pub aux: bool,
 }
 
+/// What an operation does to a collection. Lists of operations elsewhere are
+/// written in these terms, so a new operation is placed once, here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Changes rows. Only these can be delivered late, twice or never.
+    Rows,
+    /// A write the server must refuse, leaving the rows alone.
+    Refused,
+    /// Creates or drops an index or a vector name.
+    Schema,
+    /// Has the engine rebuild segments. No row changes.
+    Segments,
+    /// One read, checked against the model's rows.
+    Read,
+    /// Reads of this collection and of a fresh copy.
+    Rebuild,
+    Restart,
+    /// A row change from a simulated client, with its delivery.
+    Dispatch,
+}
+
 impl Op {
-    /// Whether running the operation sends a write to the collection.
-    pub fn mutates(&self) -> bool {
+    pub fn kind(&self) -> Kind {
         match self {
-            Self::Dispatch(_)
-            | Self::Write { .. }
-            | Self::Batch { .. }
-            | Self::Modify { .. }
-            | Self::Vector { .. }
-            | Self::RejectBatch { .. }
-            | Self::Reject { .. }
-            | Self::RankIndex { .. }
-            | Self::Index { .. }
-            | Self::Aux { .. }
-            | Self::Optimize
-            | Self::Quantize { .. } => true,
+            Self::Write { .. } | Self::Batch { .. } | Self::Modify { .. } | Self::Vector { .. } => {
+                Kind::Rows
+            }
+            Self::Reject { .. } | Self::RejectBatch { .. } => Kind::Refused,
+            Self::RankIndex { .. } | Self::Index { .. } | Self::Aux { .. } => Kind::Schema,
+            Self::Optimize | Self::Quantize { .. } => Kind::Segments,
             Self::Get { .. }
             | Self::Order(_)
             | Self::Rerank { .. }
@@ -591,10 +605,16 @@ impl Op {
             | Self::Search(_)
             | Self::Approximate(_)
             | Self::QueryBatch { .. }
-            | Self::Facet { .. }
-            | Self::Rebuild { .. }
-            | Self::Restart => false,
+            | Self::Facet { .. } => Kind::Read,
+            Self::Rebuild { .. } => Kind::Rebuild,
+            Self::Restart => Kind::Restart,
+            Self::Dispatch(_) => Kind::Dispatch,
         }
+    }
+
+    /// Whether the operation only observes the collection.
+    pub fn observes(&self) -> bool {
+        matches!(self.kind(), Kind::Read | Kind::Rebuild)
     }
 
     pub fn delivered(&self) -> Option<&Self> {
@@ -636,12 +656,7 @@ impl State {
         };
         let valid_filter = |f: &Predicate| f.valid(self, 0);
         match op {
-            Op::Dispatch(event) => {
-                matches!(
-                    *event.action,
-                    Op::Write { .. } | Op::Modify { .. } | Op::Batch { .. } | Op::Vector { .. }
-                ) && self.valid(&event.action)
-            }
+            Op::Dispatch(event) => event.action.kind() == Kind::Rows && self.valid(&event.action),
             Op::Optimize | Op::Restart => true,
             Op::Quantize { storage } => {
                 self.storage.requantizable()
@@ -701,16 +716,10 @@ impl State {
             Op::Rebuild { probes } => {
                 (1..=8).contains(&probes.len())
                     && probes.iter().all(|probe| {
-                        matches!(
-                            probe,
-                            Op::Order(_)
-                                | Op::Rerank { .. }
-                                | Op::Search(_)
-                                | Op::QueryBatch { .. }
-                                | Op::Get { .. }
-                                | Op::Select { .. }
-                                | Op::Facet { .. }
-                        ) && self.valid(probe)
+                        // Generated checkpoints hold no approximate search.
+                        probe.kind() == Kind::Read
+                            && !matches!(probe, Op::Approximate(_))
+                            && self.valid(probe)
                     })
             }
             Op::Facet { filter, limit } => {

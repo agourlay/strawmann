@@ -10,7 +10,8 @@ use crate::model::{
     rpc::Requests,
     scenarios::fusion::Fusion,
     state::{
-        Change, Id, Input, Layout, Metric, Op, Predicate, Search, Space, State, Target, Vector,
+        Change, Id, Input, Kind, Layout, Metric, Op, Predicate, Search, Space, State, Target,
+        Vector,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -107,16 +108,11 @@ impl Models {
             Probe::Create => !main,
             Probe::CreateCorpus => !corpus,
             Probe::Live(op) => {
-                main && !matches!(
-                    op,
-                    Op::Rebuild { .. }
-                        | Op::Dispatch(_)
-                        | Op::Select { .. }
-                        | Op::Approximate(_)
-                        | Op::Optimize
-                        | Op::Quantize { .. }
-                        | Op::Restart
-                ) && self.main.valid(op)
+                main && matches!(
+                    op.kind(),
+                    Kind::Rows | Kind::Refused | Kind::Schema | Kind::Read
+                ) && !matches!(op, Op::Select { .. } | Op::Approximate(_))
+                    && self.main.valid(op)
                     && op.unambiguous(&self.main, Metric::Dot)
             }
             Probe::Corpus(op) => {

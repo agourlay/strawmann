@@ -129,21 +129,12 @@ impl Builder<'_> {
             self.pages(Some(filter), page);
             return;
         }
-        let mutation = !matches!(
-            op,
-            Op::Search(_)
-                | Op::Facet { .. }
-                | Op::Get { .. }
-                | Op::Rerank { .. }
-                | Op::Order(_)
-                | Op::QueryBatch { .. }
-        );
-        let schema = matches!(op, Op::Index { .. } | Op::RankIndex { .. } | Op::Aux { .. });
+        let kind = op.kind();
         self.push(Probe::Live(op));
-        if schema {
+        if kind == Kind::Schema {
             self.push(Probe::Schema);
         }
-        if mutation {
+        if kind != Kind::Read {
             self.pages(None, 64);
         }
     }

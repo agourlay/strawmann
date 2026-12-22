@@ -131,20 +131,7 @@ pub async fn shrink(
     // Drop them together only if the same failure still occurs.
     let mut candidate = best.clone();
     let trigger = candidate.ops.pop().unwrap();
-    candidate.ops.retain(|op| {
-        !matches!(
-            op,
-            Op::Order(_)
-                | Op::Rerank { .. }
-                | Op::Select { .. }
-                | Op::Get { .. }
-                | Op::Rebuild { .. }
-                | Op::Facet { .. }
-                | Op::Search(_)
-                | Op::Approximate(_)
-                | Op::QueryBatch { .. }
-        )
-    });
+    candidate.ops.retain(|op| !op.observes());
     candidate.ops.push(trigger);
     // With just one trial left, try the trigger alone first.
     if budget > 1 && candidate != best && candidate.valid() {

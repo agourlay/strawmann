@@ -2,7 +2,7 @@
 use super::failure::{Phase, Violation, invariant};
 use super::response::{check_approximate, check_facets, check_hits, check_row, check_schema};
 use super::rpc::{Collection, id};
-use super::state::{Change, Id, MissingQuery, Op, Predicate, Search, Space, State, Target};
+use super::state::{Change, Id, Kind, MissingQuery, Op, Predicate, Search, Space, State, Target};
 use anyhow::{Context, Result, ensure};
 use qdrant_client::qdrant as q;
 
@@ -141,7 +141,7 @@ impl Collection<'_> {
     pub(super) async fn check_mutation(&self, state: &State, op: &Op) -> Result<()> {
         // A delete of a missing point succeeds. Payload and vector edits
         // by ID require an existing point, even when the edit is empty.
-        let expected_error = if matches!(op, Op::Reject { .. } | Op::RejectBatch { .. }) {
+        let expected_error = if op.kind() == Kind::Refused {
             Some(3) // INVALID_ARGUMENT
         } else if let Op::Modify {
             target: Target::Id(key),
@@ -179,8 +179,12 @@ impl Collection<'_> {
     }
 
     pub async fn check(&self, state: &State, op: &Op) -> Result<()> {
-        if op.mutates() {
-            self.check_mutation(state, op).await?;
+        match op.kind() {
+            Kind::Rows | Kind::Refused | Kind::Schema | Kind::Segments => {
+                self.check_mutation(state, op).await?;
+            }
+            Kind::Read | Kind::Rebuild | Kind::Restart => {}
+            Kind::Dispatch => unreachable!("dispatch handled by runner"),
         }
         if matches!(op, Op::Optimize) {
             self.settle(state).await?;
