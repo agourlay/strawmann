@@ -142,14 +142,7 @@ pub fn repairUnreachable(alloc: std.mem.Allocator, g: *Graph) !usize {
         // honest as the pass goes. Only in-edges from reachable nodes count:
         // one from an orphan the pass cannot link would keep nothing
         // reachable.
-        @memset(in_deg, 0);
-        for (0..n) |i| {
-            if (!seen[i]) continue;
-            for (g.level0Slice(@intCast(i))) |nb| {
-                if (nb == empty_neighbour) break;
-                if (nb < n) in_deg[nb] += 1;
-            }
-        }
+        countInDegree(g, seen, in_deg);
 
         // A donor must itself be reachable, or the edge links one orphan to
         // another and neither becomes findable. Orphans are repaired in id
@@ -254,6 +247,18 @@ fn reflood(alloc: std.mem.Allocator, g: *const Graph, seen: []bool, queue: *std.
     try flood(alloc, g, 0, seen, queue);
 }
 
+/// Each node's level-0 in-edges, from the nodes in `from` or from all.
+fn countInDegree(g: *const Graph, from: ?[]const bool, in_deg: []u32) void {
+    @memset(in_deg, 0);
+    for (0..g.count) |i| {
+        if (from) |f| if (!f[i]) continue;
+        for (g.level0Slice(@intCast(i))) |nb| {
+            if (nb == empty_neighbour) break;
+            if (nb < g.count) in_deg[nb] += 1;
+        }
+    }
+}
+
 /// Nodes reachable at level 0, following out-edges, from every node the
 /// descent can land on (`descentSeeds`).
 ///
@@ -269,13 +274,10 @@ pub fn reachability(alloc: std.mem.Allocator, g: *const Graph) !struct {
     const n = g.count;
     const seen = try alloc.alloc(bool, n);
     defer alloc.free(seen);
-    @memset(seen, false);
 
     var queue = std.ArrayList(u32).empty;
     defer queue.deinit(alloc);
-
-    try descentSeeds(alloc, g, seen, &queue);
-    try flood(alloc, g, 0, seen, &queue);
+    try reflood(alloc, g, seen, &queue);
 
     var reachable: usize = 0;
     for (seen) |s| reachable += @intFromBool(s);
@@ -284,13 +286,7 @@ pub fn reachability(alloc: std.mem.Allocator, g: *const Graph) !struct {
     // "reachable but only through a long path".
     const in_deg = try alloc.alloc(u32, n);
     defer alloc.free(in_deg);
-    @memset(in_deg, 0);
-    for (0..n) |i| {
-        for (g.level0Slice(@intCast(i))) |nb| {
-            if (nb == empty_neighbour) break;
-            if (nb < n) in_deg[nb] += 1;
-        }
-    }
+    countInDegree(g, null, in_deg);
     var zero: usize = 0;
     var orphan_with_edges: usize = 0;
     for (0..n) |i| {
