@@ -122,7 +122,7 @@ pub const Store = struct {
                 self.lockFields();
                 defer self.unlockFields();
                 var steps: [max_path_steps + 1]PathStep = undefined;
-                self.bindGroup(t, 0, t.node_count, &steps, 0);
+                self.bindGroup(t, 0, t.node_count, &steps, 0, .indexes);
             },
         }
     }
@@ -167,15 +167,44 @@ pub const Store = struct {
         };
     }
 
+    /// What answers a condition: the index on its field, or the payload even
+    /// when there is one.
+    const Source = enum { indexes, payload };
+
+    /// Whether Qdrant answers a whole nested filter from its indexes: each
+    /// condition needs one of the elements of this array (`element_filter`,
+    /// struct_payload_index/read_view/nested.rs). No index counts values.
+    fn servesElements(self: *const Store, filter: *const TreeFilter, start: u8, end: u8, steps: []PathStep, depth: usize) bool {
+        for (steps[1 .. depth - 1]) |step| if (step != .key) return false; // one array level
+        for (filter.nodes[start..end]) |node| switch (node.test_value) {
+            .group, .minimum, .ids, .vector, .slice => {},
+            .nested => return false,
+            .field => |slot| {
+                var c = filter.conditions[slot];
+                const rest = filter.restOf(c);
+                const len = depth + 1 + rest.len;
+                if (len > steps.len) return false;
+                steps[depth] = .{ .key = c.key };
+                @memcpy(steps[depth + 1 .. len], rest);
+                self.bindField(&c, steps[0].key, steps[1..len]);
+                // A keyword index does look for a part of a string.
+                if (!c.per_element) return false;
+                const part = c.match == .substring and self.fieldAt(steps[0].key, steps[1..len]).?.index == .keyword;
+                if (!c.indexed and !part) return false;
+            },
+        };
+        return true;
+    }
+
     // Nested predicates evaluate relative paths, but their indexes
     // are registered on the full path, including every enclosing array.
-    fn bindGroup(self: *const Store, filter: *TreeFilter, start: u8, end: u8, steps: []PathStep, depth: usize) void {
+    fn bindGroup(self: *const Store, filter: *TreeFilter, start: u8, end: u8, steps: []PathStep, depth: usize, source: Source) void {
         var i = start;
         while (i < end) {
             const node = filter.nodes[i];
             defer i = node.end;
             switch (node.test_value) {
-                .group, .minimum => self.bindGroup(filter, i + 1, node.end, steps, depth),
+                .group, .minimum => self.bindGroup(filter, i + 1, node.end, steps, depth, source),
                 .ids, .vector, .slice => {},
                 .nested, .field => |slot| {
                     const c = &filter.conditions[slot];
@@ -185,8 +214,16 @@ pub const Store = struct {
                     steps[depth] = .{ .key = c.key };
                     @memcpy(steps[depth + 1 .. len], rest);
                     if (node.test_value == .nested) {
-                        self.bindGroup(filter, i + 1, node.end, steps, len);
-                    } else self.bindField(c, steps[0].key, steps[1..len]);
+                        const whole = depth == 0 and self.servesElements(filter, i + 1, node.end, steps, len);
+                        self.bindGroup(filter, i + 1, node.end, steps, len, if (whole) .indexes else .payload);
+                        continue;
+                    }
+                    self.bindField(c, steps[0].key, steps[1..len]);
+                    if (source == .payload) {
+                        c.from_payload = true;
+                        // A text index tokenizes what the payload holds, too.
+                        if (c.reads != .text) c.reads = .raw;
+                    }
                 },
             }
         }

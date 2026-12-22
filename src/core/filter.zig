@@ -155,6 +155,8 @@ pub const Condition = struct {
     tenant: bool = false,
     /// Answered on each element of the array its nested index covers.
     per_element: bool = false,
+    /// In a nested filter no index serves whole, so the payload answers.
+    from_payload: bool = false,
 
     pub fn needsBinding(self: Condition) bool {
         return switch (self.match) {
@@ -472,8 +474,16 @@ const Object = struct {
         return if (self.nested) path_mod.visitStruct(self.bytes, key, rest, visitor) else visitPath(self.bytes, key, rest, visitor);
     }
 };
+/// Just past the step into an array of objects, null without one.
+fn arrayEnd(rest: []const PathStep) ?usize {
+    for (rest, 1..) |step, end| {
+        if (step == .wildcard) return if (end < rest.len and rest[end] == .key) end else null;
+    }
+    return null;
+}
+
 fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
-    if (c.per_element and !object.nested and rest.len >= 2 and rest[0] == .wildcard and rest[1] == .key) {
+    if (c.per_element and !object.nested) if (arrayEnd(rest)) |end| {
         const Element = struct {
             condition: Condition,
             steps: []const PathStep,
@@ -482,11 +492,11 @@ fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
                 return d == .@"struct" and conditionOn(.{ .bytes = d.@"struct", .nested = true }, self.condition, self.steps);
             }
         };
-        var v = Element{ .condition = c, .steps = rest[2..] };
-        v.condition.key = rest[1].key;
+        var v = Element{ .condition = c, .steps = rest[end + 1 ..] };
+        v.condition.key = rest[end].key;
         v.condition.per_element = false;
-        return object.visit(c.key, rest[0..1], &v);
-    }
+        return object.visit(c.key, rest[0..end], &v);
+    };
     if (c.match == .all_empty) {
         // Every value empty: no value is not.
         var v = ConditionVisitor{ .match = .{ .is_empty = false } };
@@ -494,7 +504,7 @@ fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
     }
     // Qdrant's null index has one answer for all the values a path reaches,
     // where the payload check admits a point on any one of them.
-    if (c.indexed) switch (c.match) {
+    if (c.indexed and !c.from_payload) switch (c.match) {
         .is_empty, .is_null => {
             const want = if (c.match == .is_empty) c.match.is_empty else c.match.is_null;
             // One value that is not empty, or one that is null, settles it.

@@ -736,3 +736,47 @@ test "a text match ORed with another condition keeps both on a text index, and n
         }
     }
 }
+
+test "a nested index below an object answers per element too" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    var store = try Store.init(testing.allocator, 1);
+    defer store.deinit(testing.allocator);
+    const list = v.list(&.{ v.obj(&.{.{ "c", v.int(1) }}), v.obj(&.{}) });
+    try store.set(testing.allocator, 0, v.payload(&.{.{ "a", v.obj(&.{.{ "b", list }}) }}), 3);
+    try store.createScopedIndex(testing.allocator, "a.b[].c", .{ .kind = .integer, .nested = true }, 1, null);
+    var f = FlatFilter{};
+    try f.addPath(.must, .{ .key = "a.b[].c", .match = .{ .is_empty = true } });
+    store.bindFlat(&f);
+    try testing.expect(store.matches(0, &f));
+}
+
+test "a nested filter reads an index only when one of elements serves all of it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    const blob = v.payload(&.{.{ "a", v.list(&.{v.obj(&.{.{ "b", v.dbl(1.0) }})}) }});
+    const one = filter_mod.Match{ .integer = 1 };
+    const filled = filter_mod.Match{ .is_empty = false };
+    const single = filter_mod.Match{ .values_count = filter_mod.ValuesCount.fromBounds(2, null, null, null) };
+    // 1.0 is the integer 1 to an integer index alone.
+    for ([_]struct { nested: bool, beside: filter_mod.Match, want: bool }{
+        .{ .nested = true, .beside = filled, .want = true },
+        .{ .nested = true, .beside = single, .want = false },
+        .{ .nested = false, .beside = filled, .want = false },
+    }) |case| {
+        var store = try Store.init(testing.allocator, 1);
+        defer store.deinit(testing.allocator);
+        try store.set(testing.allocator, 0, blob, 3);
+        try store.createScopedIndex(testing.allocator, "a[].b", .{ .kind = .integer, .nested = case.nested }, 1, null);
+        var t = filter_mod.TreeFilter{ .node_count = 3 };
+        t.nodes[0] = .{ .clause = .must, .end = 3, .test_value = .{ .nested = try t.addArray("a") } };
+        t.nodes[1] = .{ .clause = .must, .end = 2, .test_value = .{ .field = try t.addPath(.{ .key = "b", .match = one }) } };
+        t.nodes[2] = .{ .clause = .must, .end = 3, .test_value = .{ .field = try t.addPath(.{ .key = "b", .match = case.beside }) } };
+        var f = filter_mod.Filter{ .tree = t };
+        store.bindIndexes(&f);
+        // SAFETY: a nested filter reads nothing of the point itself.
+        try testing.expectEqual(case.want, f.matchesPoint(store.get(0), undefined));
+    }
+}
