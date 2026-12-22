@@ -50,10 +50,8 @@ use commands::oracle::{
     FilteredTruthRun, GtDiffRun, OracleRun, run_filtered_truth, run_gt_diff, run_oracle,
 };
 use commands::relevance::{RelevanceRun, run_relevance};
-use commands::text::{
-    Bm25TruthRun, TextDifferRun, TextRelevanceRun, run_bm25_truth, run_text_differ,
-    run_text_relevance,
-};
+use commands::text::{Bm25TruthRun, TextRelevanceRun, run_bm25_truth, run_text_relevance};
+use commands::text_differ::{TextDifferRun, run_text_differ};
 use commands::text_fixtures::{
     StemVocabularyRun, TokenSampleRun, UnicodeTablesRun, run_stem_vocabulary, run_token_sample,
     run_unicode_tables,
