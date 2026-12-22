@@ -253,7 +253,7 @@ def run_sessions(args, out: Path, binaries: dict[str, Path], rows: list[dict]) -
     flags = {a.name: list(a.flags) for a in args.arms}
     uri = f"http://localhost:{PORT}"
     workers = fullrun.provenance.workers_for(args.server_cpus)
-    recall_failed: list[str] = []
+    failed: list[str] = []
     for rep, commit in plan([a.name for a in args.arms], args.reps):
         fullrun.say(f"{commit} rep {rep}")
         log = out / f"{worktree_dir(commit).name}-r{rep}" / "server.log"
@@ -268,6 +268,9 @@ def run_sessions(args, out: Path, binaries: dict[str, Path], rows: list[dict]) -
                 row = measure(table[wid], uri, out, commit, rep)
                 row["drain"] = drain_lines(log)[-3:]
                 rows.append(row)
+                if row.get("status") != workloads.Status.ok:
+                    # The summary's medians are over the reps that measured.
+                    failed.append(f"{commit} rep {rep} {wid}: {row.get('status')}")
             # After the rows, so the sweep never sits inside a measurement.
             if args.recall_tests and rep == 1:
                 rc = subprocess.run(recall_argv(args.tag, commit, uri), check=False).returncode
@@ -275,11 +278,13 @@ def run_sessions(args, out: Path, binaries: dict[str, Path], rows: list[dict]) -
                     # Measuring goes on, but the A/B does not exit 0 on it:
                     # the summary's recall line for this arm is missing.
                     print(f"!! {commit}: the W16 recall sweep exited {rc}", file=sys.stderr)
-                    recall_failed.append(commit)
+                    failed.append(f"{commit}: W16 recall sweep")
 
         if ab_common.session(engine, table[args.upload], uri, log.parent, body):
             return 1
-    return 1 if recall_failed else 0
+    if failed:
+        print("!! not measured, so not in the summary:\n  " + "\n  ".join(failed), file=sys.stderr)
+    return 1 if failed else 0
 
 
 def write_summary(out: Path, rows: list[dict], commits: list[str],

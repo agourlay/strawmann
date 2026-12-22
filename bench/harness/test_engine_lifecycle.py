@@ -309,7 +309,7 @@ class CommitAbRecallRcTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(ab.ab_common, "session",
                                   lambda engine, up, uri, d, body: body() or 0), \
-                mock.patch.object(ab, "measure", lambda *a: {}), \
+                mock.patch.object(ab, "measure", lambda *a: {"status": "ok"}), \
                 mock.patch.object(ab, "drain_lines", lambda log: []), \
                 mock.patch.object(ab.fullrun, "settle", lambda *a: None), \
                 mock.patch.object(ab.fullrun, "say", lambda *a: None), \
@@ -321,6 +321,26 @@ class CommitAbRecallRcTests(unittest.TestCase):
         self.assertEqual(len(ran), 2)       # both arms swept, after the failure too
         self.assertEqual(rc, 1)
         self.assertIn("recall sweep exited 1", err.getvalue())
+
+    def test_a_row_that_did_not_measure_fails_the_ab_and_is_named(self):
+        """The summary's medians drop it, so an arm of 2 reps read as one of 3."""
+        ab = importlib.import_module("commit_ab")
+        args = types.SimpleNamespace(
+            arms=[ab.Arm("a", "/x/strawmann")], server_cpus="4-11", reps=2, rows=["W4"],
+            recall_tests=False, tag="t", upload="W2")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ab.ab_common, "session",
+                                  lambda engine, up, uri, d, body: body() or 0), \
+                mock.patch.object(ab, "measure", lambda w, uri, out, commit, rep:
+                                  {"status": "ok" if rep == 1 else "FAILED"}), \
+                mock.patch.object(ab, "drain_lines", lambda log: []), \
+                mock.patch.object(ab.fullrun, "settle", lambda *a: None), \
+                mock.patch.object(ab.fullrun, "say", lambda *a: None), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = ab.run_sessions(args, Path(tmp), {"a": Path("/x")}, [])
+        self.assertEqual(rc, 1)
+        self.assertIn("a rep 2 W4: FAILED", err.getvalue())
+        self.assertNotIn("rep 1", err.getvalue())
 
 
 class DriverDefaultsTests(unittest.TestCase):
