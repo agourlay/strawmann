@@ -363,6 +363,49 @@ pub const Client = struct {
         saw_end_stream: bool,
     };
 
+    /// A frame of a stream `readResponse` is not reading: whether to keep it
+    /// for the call that will. `flags` is its flags byte in the buffer.
+    fn keepForOther(self: *Client, fh: h2.FrameHeader, flags: *u8) !bool {
+        if (self.wasReset(fh.stream_id)) {
+            // A response that beat our RST_STREAM to the server:
+            // legal, dropped, and accounted for.
+            self.late_cancelled += 1;
+            if (fh.frame_type == .data and fh.flags & conn_released == 0) {
+                self.conn_window -= fh.length;
+                try self.releaseCapacity(0, fh.length);
+            }
+            return false;
+        }
+        // Another stream's DATA, kept for a later read: its
+        // connection window goes back now, because it has been
+        // received, and only its stream window waits for the read.
+        // Held back, two responses read one after the other
+        // through a 64 KiB connection window deadlocked about one
+        // run in seven: the server spent the window on the second
+        // stream, the client kept those frames while it read the
+        // first, and the first's remaining DATA could never be sent.
+        if (fh.frame_type == .data and fh.flags & conn_released == 0) {
+            self.conn_window -= fh.length;
+            if (self.conn_window < 0) return error.FlowControlError;
+            try self.releaseConnection(fh.length);
+            flags.* |= conn_released;
+        }
+        return true;
+    }
+
+    /// The gRPC status and message a header block carries, if it does.
+    fn readStatus(self: *Client, block: []const u8, status: *grpc.Status, msg_buf: []u8, msg_len: *usize) !void {
+        for (try self.dec.decode(block)) |hd| {
+            if (std.mem.eql(u8, hd.name, "grpc-status")) {
+                status.* = @fromBackingInt(@intCast(try std.fmt.parseInt(u32, hd.value, 10)));
+            } else if (std.mem.eql(u8, hd.name, "grpc-message")) {
+                // Decode, as a real client does. `§` is two non-ASCII bytes, so
+                // every message citing a spec section arrives percent-encoded.
+                msg_len.* = grpc.percentDecode(msg_buf, hd.value).len;
+            }
+        }
+    }
+
     pub fn readResponse(self: *Client, sid: u31, out: []u8) !Response {
         var r = Response{
             .status = .unknown,
@@ -396,32 +439,10 @@ pub const Client = struct {
                 if (fh.frame_type == .goaway) return error.Goaway;
 
                 if (fh.stream_id != 0 and fh.stream_id != sid) {
-                    if (self.wasReset(fh.stream_id)) {
-                        // A response that beat our RST_STREAM to the server:
-                        // legal, dropped, and accounted for.
-                        self.late_cancelled += 1;
-                        if (fh.frame_type == .data and fh.flags & conn_released == 0) {
-                            self.conn_window -= fh.length;
-                            try self.releaseCapacity(0, fh.length);
-                        }
-                        continue;
+                    if (try self.keepForOther(fh, &self.buf[frame_start + 4])) {
+                        std.mem.copyForwards(u8, self.buf[keep..][0..total], self.buf[frame_start..pos]);
+                        keep += total;
                     }
-                    // Another stream's DATA, kept for a later read: its
-                    // connection window goes back now, because it has been
-                    // received, and only its stream window waits for the read.
-                    // Held back, two responses read one after the other
-                    // through a 64 KiB connection window deadlocked about one
-                    // run in seven: the server spent the window on the second
-                    // stream, the client kept those frames while it read the
-                    // first, and the first's remaining DATA could never be sent.
-                    if (fh.frame_type == .data and fh.flags & conn_released == 0) {
-                        self.conn_window -= fh.length;
-                        if (self.conn_window < 0) return error.FlowControlError;
-                        try self.releaseConnection(fh.length);
-                        self.buf[frame_start + 4] |= conn_released;
-                    }
-                    std.mem.copyForwards(u8, self.buf[keep..][0..total], self.buf[frame_start..pos]);
-                    keep += total;
                     continue;
                 }
                 if (fh.frame_type == .rst_stream and fh.stream_id == sid) return error.StreamReset;
@@ -446,18 +467,7 @@ pub const Client = struct {
                 switch (fh.frame_type) {
                     .headers => {
                         r.headers_frames += 1;
-                        const hdrs = try self.dec.decode(payload);
-                        for (hdrs) |hd| {
-                            if (std.mem.eql(u8, hd.name, "grpc-status")) {
-                                r.status = @fromBackingInt(@intCast(try std.fmt.parseInt(u32, hd.value, 10)));
-                            } else if (std.mem.eql(u8, hd.name, "grpc-message")) {
-                                // Decode, as a real client does. `§` is two
-                                // non-ASCII bytes, so every message citing a
-                                // spec section arrives percent-encoded.
-                                const dec = grpc.percentDecode(&msg_buf, hd.value);
-                                msg_len = dec.len;
-                            }
-                        }
+                        try self.readStatus(payload, &r.status, &msg_buf, &msg_len);
                     },
                     .data => {
                         r.data_frames += 1;

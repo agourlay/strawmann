@@ -87,14 +87,9 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     var r = wire.Reader.init(body);
     const cc = msg.CreateCollection.decode(&r) catch |e| return decodeErr(req, e);
     const name = cc.name;
-    if (collectionNameError(name)) |m| return err(req, .invalid_argument, m);
+    if (createNamesError(&cc)) |m| return err(req, .invalid_argument, m);
     // A vectorless collection needs only the internal offset and payload
     // stores. Its placeholder row is never exposed or searched.
-    for ([_][]const u8{ cc.dense_name, cc.sparse_name orelse "" }) |n| {
-        if (vectorNameError(n)) |m| return err(req, .invalid_argument, m);
-    }
-    if (cc.sparse_name) |n| if (n.len == 0) return err(req, .invalid_argument, "sparse vector name cannot be empty");
-    for (cc.extra[0..cc.extra_len]) |spec| if (vectorNameError(spec.name)) |m| return err(req, .invalid_argument, m);
     const p = cc.vectorParams() orelse msg.VectorParams{ .size = 1, .distance = 3, .hnsw_m = 0 };
     if (p.size == 0) return err(req, .invalid_argument, "vector size must be non-zero");
     if (p.size > ctx.engine.max_dim) {
@@ -141,18 +136,62 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         msg.decodeQuantizationConfig(raw) catch |e| return decodeErr(req, e)
     else
         .{};
+    var cfg = configFrom(ctx, &cc, p, .{ .metric = metric, .datatype = datatype, .placement = placement, .quant = qspec });
+    if (p.multivector_comparator) |comparator| if (comparator != 0)
+        return err(req, .invalid_argument, "unknown multivector comparator; expected MaxSim");
+    if (validateConfig(req, &cfg, .{ .quant = qspec, .graph_memory = p.hnsw_memory })) |failure| return failure;
+    var metadata: std.ArrayList(u8) = .empty;
+    defer metadata.deinit(ctx.engine.alloc);
+    const entry_count = if (cc.has_metadata) readMetadata(ctx.engine.alloc, body, &metadata) catch |e| return switch (e) {
+        error.OutOfMemory => err(req, .resource_exhausted, "out of memory storing collection metadata"),
+        else => decodeErr(req, e),
+    } else 0;
+    // Budget all names and metadata for Collections/Get. Each extra map
+    // entry needs at most 32 bytes beyond its name for framing and params.
+    var names_len = cc.dense_name.len + if (cc.sparse_name) |sn| sn.len else 0;
+    for (cc.extra[0..cc.extra_len]) |spec| {
+        if (spec.kind == .dense and spec.kind.dense.dim > ctx.engine.max_dim) return err(req, .invalid_argument, "vector size exceeds --max-dim");
+        names_len += spec.name.len + 32;
+    }
+    const budget = @min(out.available().len, (1 << 21) - 1);
+    if (metadata.items.len + entry_count + names_len + 1024 > budget)
+        return err(req, .resource_exhausted, "collection config exceeds the response budget");
+
+    cfg.metadata = metadata.items;
+    return publishCollection(ctx, req, out, name, cfg, qspec);
+}
+
+/// Why a name in `cc`, the collection's or one of its vectors', is refused.
+fn createNamesError(cc: *const msg.CreateCollection) ?[]const u8 {
+    if (collectionNameError(cc.name)) |m| return m;
+    for ([_][]const u8{ cc.dense_name, cc.sparse_name orelse "" }) |n| {
+        if (vectorNameError(n)) |m| return m;
+    }
+    if (cc.sparse_name) |n| if (n.len == 0) return "sparse vector name cannot be empty";
+    for (cc.extra[0..cc.extra_len]) |spec| if (vectorNameError(spec.name)) |m| return m;
+    return null;
+}
+
+/// The config `cc` asks for, `p` its dense vector's params and `as` what the
+/// request's enums resolved to. It borrows `cc`'s names and lists.
+fn configFrom(ctx: *const Context, cc: *const msg.CreateCollection, p: msg.VectorParams, as: struct {
+    metric: dist.Metric,
+    datatype: dist.Datatype,
+    placement: storage.Placement,
+    quant: msg.QuantSpec,
+}) core.Config {
     // Where the codes live, by Qdrant's rule (`quantized.codesPlacement`):
     // beside a cold arena they are cold unless asked otherwise.
-    const codes_placement = core.quantized.codesPlacement(qspec.memory, qspec.always_ram, placement);
-    var cfg = core.Config{
+    const codes_placement = core.quantized.codesPlacement(as.quant.memory, as.quant.always_ram, as.placement);
+    return .{
         .extra = cc.extra[0..cc.extra_len],
         .dim = @intCast(p.size),
         .has_dense = cc.params != null,
-        .metric = metric,
-        .datatype = datatype,
+        .metric = as.metric,
+        .datatype = as.datatype,
         .capacity = ctx.engine.default_capacity,
         .huge_pages = ctx.engine.huge_pages,
-        .placement = placement,
+        .placement = as.placement,
         // The graph's links, under the same three placements as the arena
         // and Qdrant's `GraphLinksResidency`: `Cold` maps them unpopulated,
         // `Cached` populated, `Pinned` on the heap (`collection.mapGraph`).
@@ -185,36 +224,20 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
         else
             core.collection.default_full_scan_threshold_kb,
     };
-    if (p.multivector_comparator) |comparator| if (comparator != 0)
-        return err(req, .invalid_argument, "unknown multivector comparator; expected MaxSim");
-    if (validateConfig(req, &cfg, .{ .quant = qspec, .graph_memory = p.hnsw_memory })) |failure| return failure;
-    // Metadata uses the same map<string, Value> encoding as a point's
-    // payload. Keep only the entries, even if other fields separate them.
-    var metadata: std.ArrayList(u8) = .empty;
-    defer metadata.deinit(ctx.engine.alloc);
-    var entry_count: usize = 0;
-    if (cc.has_metadata) {
-        var entries = core.payload.WireEntries.init(body, msg.CreateCollection.metadata_field);
-        while (entries.next() catch |e| return decodeErr(req, e)) |entry| {
-            msg.validateEntry(entry) catch |e| return decodeErr(req, e);
-            core.payload.frameInto(&metadata, ctx.engine.alloc, entry) catch
-                return err(req, .resource_exhausted, "out of memory storing collection metadata");
-            entry_count += 1;
-        }
-    }
-    // Budget all names and metadata for Collections/Get. Each extra map
-    // entry needs at most 32 bytes beyond its name for framing and params.
-    var names_len = cc.dense_name.len + if (cc.sparse_name) |sn| sn.len else 0;
-    for (cc.extra[0..cc.extra_len]) |spec| {
-        if (spec.kind == .dense and spec.kind.dense.dim > ctx.engine.max_dim) return err(req, .invalid_argument, "vector size exceeds --max-dim");
-        names_len += spec.name.len + 32;
-    }
-    const budget = @min(out.available().len, (1 << 21) - 1);
-    if (metadata.items.len + entry_count + names_len + 1024 > budget)
-        return err(req, .resource_exhausted, "collection config exceeds the response budget");
+}
 
-    cfg.metadata = metadata.items;
-    return publishCollection(ctx, req, out, name, cfg, qspec);
+/// Collection metadata uses the same map<string, Value> encoding as a
+/// point's payload. Keep only the entries, even if other fields separate
+/// them, and return how many there are.
+fn readMetadata(alloc: std.mem.Allocator, body: []const u8, metadata: *std.ArrayList(u8)) !usize {
+    var count: usize = 0;
+    var entries = core.payload.WireEntries.init(body, msg.CreateCollection.metadata_field);
+    while (try entries.next()) |entry| {
+        try msg.validateEntry(entry);
+        try core.payload.frameInto(metadata, alloc, entry);
+        count += 1;
+    }
+    return count;
 }
 
 fn resolvePlacement(ctx: *Context, req: *const server.Request, name: []const u8, p: msg.VectorParams, result: *storage.Placement) ?server.Completion {
