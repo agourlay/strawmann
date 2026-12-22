@@ -2,7 +2,7 @@
 //!
 //! | mode | encoding | distance | notes |
 //! |---|---|---|---|
-//! | `scalar` | int8, global quantile bounds (bfb uses 0.99) | VNNI `vpdpbusd` where available, else `vpmaddubsw`+`vpmaddwd` | symmetric (query also quantized) and asymmetric variants, both measured |
+//! | `scalar` | int8, global quantile bounds (bfb uses 0.99) | VNNI `vpdpbusd` where available, else widened to i32 | symmetric (query also quantized) served; the asymmetric kernels measured (`bench-micro`) |
 //!
 //! §5.2 places SQ8 at the interesting point of the memory curve: 768 B/vector
 //! at d=768 is **12 cache lines, which exactly saturates the fill buffers**.
@@ -29,7 +29,7 @@
 //! | | strawmann | Qdrant 1.19 (`lib/quantization/src/encoded_vectors_u8.rs`) |
 //! |---|---|---|
 //! | levels | 256: `alpha = (hi − lo) / 255`, codes 0..255 | 127: `alpha = (hi − lo) / 127`, codes 0..127 (an `i8`-safe range) |
-//! | query side | `SymmetricQuery`: the query is quantized once with the same bounds and stage 1 is integer (`vpdpbusd`), which is what the store serves; `AsymmetricQuery` keeps the query in fp32 and is the measured alternative | query is quantized with the same bounds, so both sides carry quantization error |
+//! | query side | `SymmetricQuery`: the query is quantized once with the same bounds and stage 1 is integer (`vpdpbusd`), which is what the store serves; `AsymmetricQuery` keeps the query in fp32 and is the reference its tests compare to | query is quantized with the same bounds, so both sides carry quantization error |
 //! | bounds | Qdrant's rule, ported (`train`): `⌊vectors·(1−q)/2⌋` *values* off each end of the pooled sample, then the range of the rest | `quantile.rs::find_quantile_interval`: the same, so the bounds are effectively min/max |
 //!
 //! The bounds were the order statistics at `0.5%`/`99.5%` of the *values*
@@ -211,9 +211,10 @@ pub fn decode(params: Params, dst: []f32, codes: []const u8) void {
     for (dst, codes) |*d, c| d.* = params.dequantize(c);
 }
 
-/// Per-query state for the asymmetric path.
+/// Per-query state for the asymmetric path, the tests' reference for the
+/// served one. `bench-micro` times the two kernels under it.
 ///
-/// §6.7 wants both variants measured. Asymmetric keeps the query in fp32, so
+/// Asymmetric keeps the query in fp32, so
 /// it carries no query-side quantization error at all, often the better
 /// accuracy/speed trade at low `ef`, where the rescore stage of §5.3 dominates
 /// and shaving code-side error matters more than shaving cycles.
@@ -232,14 +233,6 @@ const AsymmetricQuery = struct {
     pub fn dot(self: AsymmetricQuery, query: []const f32, codes: []const u8) f32 {
         const raw = dist.dot_i8.f32u8_native.call(query, codes);
         return self.params.lo * self.query_sum + self.params.alpha * raw;
-    }
-
-    /// `−Σ|qᵢ−xᵢ|` against the reconstruction.
-    ///
-    /// §8.3 gives Manhattan its own internal similarity; reusing the Euclid arm
-    /// would return a squared L2 distance under an L1 label.
-    pub fn manhattan(self: AsymmetricQuery, query: []const f32, codes: []const u8) f32 {
-        return dist.dot_i8.manhattan_f32u8_native.call(query, codes, self.params.affine());
     }
 
     /// `−Σ(qᵢ−xᵢ)²` against the reconstruction.
@@ -745,19 +738,22 @@ test "the quantized Manhattan score is L1, not squared L2" {
 
     var codes: [dim]u8 = undefined;
     encode(params, &codes, &v);
-    const aq = AsymmetricQuery.init(params, &q);
+    const st = RowStats.of(&codes);
+    var signed: [dim]i8 = undefined;
+    var unsigned: [dim]u8 = undefined;
+    const sq = SymmetricQuery.init(params, &signed, &unsigned, &q);
 
-    // Against the reconstruction, computed independently.
+    // Against the two reconstructions, computed independently.
     var want_l1: f32 = 0;
     var want_l2: f32 = 0;
-    for (q, codes) |qi, c| {
-        const d = qi - params.dequantize(c);
+    for (unsigned, codes) |qc, c| {
+        const d = params.dequantize(qc) - params.dequantize(c);
         want_l1 += @abs(d);
         want_l2 += d * d;
     }
 
-    try testing.expectApproxEqAbs(-want_l1, aq.manhattan(&q, &codes), 1e-3);
-    try testing.expectApproxEqAbs(-want_l2, aq.euclid(&q, &codes), 1e-3);
+    try testing.expectApproxEqAbs(-want_l1, sq.manhattan(&codes), 1e-3);
+    try testing.expectApproxEqAbs(-want_l2, sq.euclid(&codes, st), 1e-3);
 
     // And the two are genuinely different quantities: at d=64 with unit-scale
     // components the L1 sum is several times the L2 sum, so returning one for
@@ -765,7 +761,7 @@ test "the quantized Manhattan score is L1, not squared L2" {
     try testing.expect(@abs(want_l1 - want_l2) > 1.0);
 }
 
-test "symmetric query agrees with the asymmetric one to the quantisation step, all three metrics" {
+test "symmetric query agrees with the asymmetric one to the quantisation step" {
     // Both are approximations of the fp32 value; the difference between them
     // is the query's own quantisation, at most half a step per component.
     // The point pinned: same sign convention, same scale, so stage 1 can use
@@ -811,8 +807,6 @@ test "symmetric query agrees with the asymmetric one to the quantisation step, a
         // more. The dot is judged on the scale of its terms.
         const l2 = @abs(asym.euclid(q, &codes));
         try testing.expect(@abs(sym.euclid(&codes, st) - asym.euclid(q, &codes)) <= 0.05 * l2);
-        const l1 = @abs(asym.manhattan(q, &codes));
-        try testing.expect(@abs(sym.manhattan(&codes) - asym.manhattan(q, &codes)) <= 0.05 * l1);
         const dot_scale: f32 = @as(f32, @floatFromInt(dim)) * (p.lo * p.lo + 1.0);
         try testing.expect(@abs(sym.dot(&codes, st) - asym.dot(q, &codes)) <= 0.02 * dot_scale);
         worst_l2 = @max(worst_l2, @abs(sym.euclid(&codes, st) - asym.euclid(q, &codes)));

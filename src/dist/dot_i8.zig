@@ -22,11 +22,10 @@
 //!
 //! So `dotU8I8`, unsigned data codes against signed query codes, is the
 //! primitive that maps to one instruction, and the SQ8 layer in `quant/` is
-//! built on top of it. `dotU8` (u8 × u8) is also provided because the
-//! *symmetric* variant of §6.7 needs it, but it cannot use `vpdpbusd` directly
-//! and its cost should be expected to sit closer to the AVX2 row even on a VNNI
-//! part. Both are measured; §6.7 asks for "symmetric (query also quantized) and
-//! asymmetric variants, both measured".
+//! built on top of it: its symmetric query is biased into `i8`
+//! (`quant.scalar.SymmetricQuery`). `dotU8` (u8 × u8) serves `uint8` storage,
+//! where both sides are stored rows. It cannot use `vpdpbusd` directly and its
+//! cost should be expected to sit closer to the AVX2 row even on a VNNI part.
 //!
 //! ## Why this kernel has an explicit `vpdpbusd`, and the others do not
 //!
@@ -150,9 +149,8 @@ pub fn DotU8I8(comptime L: usize) type {
 
 /// `Σ a[i] · b[i]` over unsigned × unsigned bytes, accumulating in u32.
 ///
-/// The symmetric SQ8 variant of §6.7. Cannot use `vpdpbusd` (see the module
-/// doc), so on a VNNI part this should be expected to cost roughly what the
-/// AVX2 row costs, and confirming that is the point of measuring it.
+/// `uint8` storage's dot. Cannot use `vpdpbusd` (see the module doc), so on a
+/// VNNI part this should be expected to cost roughly what the AVX2 row costs.
 pub fn DotU8(comptime L: usize) type {
     comptime std.debug.assert(std.math.isPowerOfTwo(L));
 
@@ -381,48 +379,7 @@ pub fn EuclidF32U8(comptime L: usize, comptime NACC: usize) type {
     };
 }
 
-/// `-Σ |qᵢ - (lo + α·cᵢ)|` over an fp32 query and u8 codes.
-pub fn ManhattanF32U8(comptime L: usize, comptime NACC: usize) type {
-    comptime std.debug.assert(std.math.isPowerOfTwo(L));
-    comptime std.debug.assert(std.math.isPowerOfTwo(NACC));
-
-    return struct {
-        pub const lanes = L;
-        pub const accumulators = NACC;
-
-        const V = @Vector(L, f32);
-        const B = @Vector(L, u8);
-
-        const Op = struct {
-            pub const Total = f32;
-
-            a: Affine,
-            lov: V,
-            av: V,
-
-            pub inline fn step(op: Op, acc: V, q: *const [L]f32, c: *const [L]u8) V {
-                @setFloatMode(.optimized);
-                const qv: V = q.*;
-                const cb: B = c.*;
-                const cv: V = @floatFromInt(cb);
-                return acc + @abs(qv - common.mulAdd(V, op.av, cv, op.lov));
-            }
-
-            pub inline fn tail(op: Op, s: f32, q: *const f32, c: *const u8) f32 {
-                @setFloatMode(.optimized);
-                return s + @abs(q.* - (op.a.lo + op.a.alpha * @as(f32, @floatFromInt(c.*))));
-            }
-        };
-
-        pub fn call(q: []const f32, c: []const u8, a: Affine) f32 {
-            const op = Op{ .a = a, .lov = @splat(a.lo), .av = @splat(a.alpha) };
-            return -common.accumulate(L, NACC, V, q, c, op);
-        }
-    };
-}
-
 pub const euclid_f32u8_native = EuclidF32U8(common.nativeLanes(f32), common.default_accumulators);
-pub const manhattan_f32u8_native = ManhattanF32U8(common.nativeLanes(f32), common.default_accumulators);
 
 pub const u8i8_native = DotU8I8(common.nativeLanes(u8));
 
@@ -486,12 +443,6 @@ fn refEuclidF32U8(q: []const f32, c: []const u8, aff: Affine) f32 {
         const d = x - (aff.lo + aff.alpha * @as(f32, @floatFromInt(y)));
         t += d * d;
     }
-    return -t;
-}
-
-fn refManhattanF32U8(q: []const f32, c: []const u8, aff: Affine) f32 {
-    var t: f32 = 0;
-    for (q, c) |x, y| t += @abs(x - (aff.lo + aff.alpha * @as(f32, @floatFromInt(y))));
     return -t;
 }
 
@@ -607,7 +558,7 @@ test "f32xu8 asymmetric dot matches the reference" {
     );
 }
 
-test "all three int kernels agree on non-negative signed input" {
+test "both int dot kernels agree on non-negative signed input" {
     // Where the ranges overlap (b in [0,127]) the u8×i8 and u8×u8 kernels must
     // produce identical results. A disagreement means one of them is
     // mis-widening.
@@ -645,15 +596,14 @@ test "u8 euclid is zero against itself and never positive" {
     try std.testing.expect(euclid_u8_native.call(&v, &w) < 0);
 }
 
-test "the asymmetric SQ8 euclid and manhattan kernels match their scalar form" {
-    // These replaced scalar loops, so the bar is that they compute the same
+test "the asymmetric SQ8 euclid kernel matches its scalar form" {
+    // It replaced a scalar loop, so the bar is that it computes the same
     // quantity. Not bit-identical: the vector path uses four accumulators and
     // a tree reduction, exactly as the `dot` arm beside it always has.
     const aff = Affine{ .lo = -1.25, .alpha = 0.0098 };
     const dims = [_]usize{ 1, 5, 16, 33, 128, 768 };
     const tol = kernel_test.Tolerance{ .rel = 1e-5 };
     try kernel_test.expectMatches(f32, u8, .{euclid_f32u8_native}, refEuclidF32U8, tol, 0xc0de, &dims, .{aff});
-    try kernel_test.expectMatches(f32, u8, .{manhattan_f32u8_native}, refManhattanF32U8, tol, 0xc0de, &dims, .{aff});
 }
 
 test "an exact reconstruction scores zero distance" {
@@ -667,7 +617,6 @@ test "an exact reconstruction scores zero distance" {
         x.* = aff.lo + aff.alpha * @as(f32, @floatFromInt(i * 3));
     }
     try std.testing.expectEqual(@as(f32, 0), euclid_f32u8_native.call(&q, &c, aff));
-    try std.testing.expectEqual(@as(f32, 0), manhattan_f32u8_native.call(&q, &c, aff));
 }
 
 test "max_safe_dim per kernel is exactly the arithmetic bound of its accumulator" {
