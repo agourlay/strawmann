@@ -257,7 +257,7 @@ pub const IdSpace = struct {
     /// `count()`: the moment an offset is inside it, a search may score that
     /// row and a build may wire it into the graph. Bumping `next` here, before
     /// the caller has written the vector, left a window where both read a row
-    /// that is still zeroed — a point permanently mis-wired into the graph
+    /// that is still zeroed: a point permanently mis-wired into the graph
     /// from a zero vector, with no error anywhere. The caller writes the row
     /// and then calls `publish`.
     ///
