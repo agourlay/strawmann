@@ -452,9 +452,14 @@ pub const Collection = struct {
     /// Offsets a build left out of its graph (`hnsw.Graph.left_out`): every
     /// one is a tombstone, and nothing links to it. An upsert of the point
     /// moves it to a fresh offset at the tail instead of reviving the old one
-    /// in place, where no search would reach it. Never cleared: moving is
-    /// correct for any tombstone, and a reload sets every one (`persist`).
+    /// in place, where no search would reach it (`revived_unlinked` when there
+    /// is no tail left). Moving is correct for any tombstone, and a reload
+    /// sets every one (`persist`).
     unlinked: std.bit_set.Dynamic,
+    /// `unlinked` points a full collection had to revive in place: live, and
+    /// neither in the graph nor in the tail. One is enough to make a rebuild
+    /// due, as no search finds it before that. Written under `write_lock`.
+    revived_unlinked: std.atomic.Value(usize) = .init(0),
     /// Rows overwritten while a build is running, one bit per offset.
     ///
     /// The builder reads the arena over tens of seconds and publishes at the
@@ -875,7 +880,9 @@ pub const Collection = struct {
         if (self.deleted.isSet(off)) {
             self.deleted.unset(off);
             // `delete` counted it only if the graph links it.
-            if (off < self.graph_count.load(.acquire) and !self.unlinked.isSet(off) and
+            if (self.unlinked.isSet(off)) {
+                _ = self.revived_unlinked.fetchAdd(1, .release);
+            } else if (off < self.graph_count.load(.acquire) and
                 self.deleted_since_build.load(.acquire) > 0)
                 _ = self.deleted_since_build.fetchSub(1, .release);
         }
@@ -959,8 +966,11 @@ pub const Collection = struct {
         if (self.deleted.isSet(off)) return false;
         self.deleted.set(off);
         self.deleted.publish(self.id_space.count());
-        if (off < self.graph_count.load(.acquire) and !self.unlinked.isSet(off))
+        if (self.unlinked.isSet(off)) {
+            _ = self.revived_unlinked.fetchSub(1, .release);
+        } else if (off < self.graph_count.load(.acquire)) {
             _ = self.deleted_since_build.fetchAdd(1, .release);
+        }
         // BM25's statistics are exact: a deleted point leaves N and df now,
         // not at a rebuild (decisions.md, the deletions gap).
         self.payload.forgetPoint(off);
@@ -1247,6 +1257,7 @@ pub fn needsRebuild(coll: *const Collection) bool {
     if (covered_n == 0) return total > 0;
     std.debug.assert(covered_n <= total);
     if (vacuumDue(coll)) return true;
+    if (coll.revived_unlinked.load(.acquire) != 0) return true;
     const overwritten = coll.overwritten_since_build.load(.acquire);
     if (total <= covered_n and overwritten == 0) return false;
     const pending: f64 = @floatFromInt(total - covered_n + overwritten);

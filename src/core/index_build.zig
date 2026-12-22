@@ -229,6 +229,8 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         // A vacuum is a whole rebuild: the copy would keep every tombstone
         // it links.
         if (vacuumDue(coll)) break :blk 0;
+        // Nor would it link a point an earlier vacuum left out.
+        if (coll.revived_unlinked.load(.acquire) != 0) break :blk 0;
         if (old_g.count == 0 or old_g.count >= n) break :blk 0;
         if (!std.meta.eql(old_g.params, g.params)) break :blk 0;
         if (old_g.capacity != g.capacity) break :blk 0;
@@ -363,6 +365,13 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
             if (off < n and !coll.unlinked.isSet(off)) linked_dead += 1;
         }
         coll.deleted_since_build.store(linked_dead, .release);
+        // Left out by this build, and revived in place while it ran.
+        var revived: usize = 0;
+        var left = coll.unlinked.iterator(.{});
+        while (left.next()) |off| {
+            if (!coll.deleted.isSet(off)) revived += 1;
+        }
+        coll.revived_unlinked.store(revived, .release);
     }
 
     // Publish first, *then* ask whether ingest already outran this graph.

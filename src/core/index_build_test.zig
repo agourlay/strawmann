@@ -372,9 +372,16 @@ test "a point the vacuum left out is revived in place at full capacity, and the 
     try testing.expect(!c.deleted.isSet(0));
     try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
     try testing.expectEqual(@as(usize, n / 2 + 1), c.count());
+    // No search reaches it, so that build is due now, unless it goes again.
+    try testing.expect(needsRebuild(&c));
+    try testing.expectEqual(.yellow, c.status());
+    try testing.expect(c.delete(.{ .num = 0 }));
+    try testing.expectEqual(@as(usize, 0), c.revived_unlinked.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), try c.upsert(.{ .num = 0 }, &v));
 
     // The next build is a whole one, links it, and it is no longer unlinked.
     try buildIndex(&c, .parallel, 2);
+    try testing.expect(!needsRebuild(&c));
     try testing.expect(!c.unlinked.isSet(0));
     try testing.expect(c.unlinked.isSet(1));
     var scratch = try hnsw.Index.Scratch.init(testing.allocator, n, 64);
@@ -383,6 +390,30 @@ test "a point the vacuum left out is revived in place at full capacity, and the 
     var got = heap.TopK.init(&gb, 1);
     search(&c, &v, 64, .approximate, &scratch, &got);
     try testing.expectEqual(@as(u32, 0), got.items[0].id);
+}
+
+test "a point left out by a build and revived in place while it runs makes another due" {
+    const n = 200;
+    var c = try makeCollection(8, .euclid, n);
+    defer c.deinit();
+    c.config.vacuum_min_vector_number = 10;
+    var prng = std.Random.DefaultPrng.init(0x7b0);
+    try tu.upsertRandom(&c, prng.random(), 8, 0, n);
+    try buildIndex(&c, .parallel, 2);
+    for (0..n / 2) |i| _ = c.delete(.{ .num = i });
+    c.build_hook = struct {
+        fn revive(coll: *Collection) void {
+            var v = [_]f32{ 9, 9, 9, 9, 9, 9, 9, 9 };
+            _ = coll.upsert(.{ .num = 0 }, &v) catch unreachable;
+        }
+    }.revive;
+    try buildIndex(&c, .parallel, 2); // the vacuum
+    c.build_hook = null;
+    try testing.expectEqual(@as(usize, 1), c.revived_unlinked.load(.acquire));
+    try testing.expect(needsRebuild(&c));
+    try buildIndex(&c, .parallel, 2);
+    try testing.expect(!needsRebuild(&c));
+    try testing.expect(!c.unlinked.isSet(0));
 }
 
 test "an extension after a vacuum does not count the tombstones the vacuum left out" {

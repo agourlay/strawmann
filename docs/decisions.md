@@ -3054,7 +3054,10 @@ The eighth of the ten features put in scope on 2026-12-11.
   point (`hnsw.Graph.left_out`). An upsert of a point a rebuild left out
   moves it to a fresh offset at the tail, where the tail scan and the
   drainer cover it, as Qdrant's appendable segment does; in place it would
-  be live and unreachable. A point deleted after the build is still linked
+  be live and unreachable. At full capacity there is no fresh offset, so it
+  is revived in place, and that alone makes a rebuild due: the collection is
+  Yellow and the point is not found until the rebuild publishes
+  (`revived_unlinked`). A point deleted after the build is still linked
   and revives in place, as before. A reload treats every tombstone as left
   out, since moving one is correct either way.
 - **What is not reclaimed.** A deleted point's vector, payload and offset
