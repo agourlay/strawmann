@@ -163,7 +163,7 @@ pub fn layoutUpperLevels(g: *Graph, from: usize, count: usize, level_keys: ?[]co
 /// Three properties make it safe, and all three are tested rather than argued:
 ///
 ///   * a reader never sees an invalid id. `linkBack` publishes a pruned row as
-///     a prefix write then `@memset(list[kept..], empty)`, so a concurrent
+///     a prefix write then the empties (`Builder.writeList`), so a concurrent
 ///     reader can observe a *shorter* row and expand fewer neighbours, which
 ///     costs recall and not correctness ("searches against a graph being
 ///     mutated see only valid ids").
@@ -411,8 +411,7 @@ pub const Builder = struct {
                 // that no list in the graph ever passes through an
                 // all-empty state under a reader (see `linkBack`).
                 std.debug.assert(list[0] == empty_neighbour);
-                for (selected[0..n_sel], 0..) |s, k| list[k] = s;
-                @memset(list[n_sel..], empty_neighbour);
+                writeList(list, selected[0..n_sel]);
             }
 
             ep = next_ep.id;
@@ -482,7 +481,7 @@ pub const Builder = struct {
         const list = g.neighbours(from, level);
         // Before the scan below, which is what consumes the invariant. Placed
         // after the write instead, it could never fire: the prune branch is
-        // reached only when the list is entirely full, so its `@memset` makes
+        // reached only when the list is entirely full, so its `writeList` makes
         // the property true by construction. A hole punched by another writer
         // reaches *this* scan, which stops at it, fills it with `to` and
         // returns -- leaving the duplicate it was checking for further down
@@ -523,8 +522,16 @@ pub const Builder = struct {
         );
         // In place, tail last: same invariant as `insertOne`, an unlocked
         // reader sees a stale-but-valid list, never an empty one.
-        for (self.link_selected[0..kept], 0..) |s, k| list[k] = s;
-        @memset(list[kept..], empty_neighbour);
+        writeList(list, self.link_selected[0..kept]);
+    }
+
+    /// Replace `list` under readers that take no lock: ids first, empties
+    /// after, each slot in one store. A `@memset` may write bytes: the
+    /// self-hosted Debug backend's does, and a reader found half an id. The
+    /// unit tests use LLVM, so the live graph histories are what cover this.
+    fn writeList(list: []u32, ids: []const u32) void {
+        for (list[0..ids.len], ids) |*slot, id| @atomicStore(u32, slot, id, .monotonic);
+        for (list[ids.len..]) |*slot| @atomicStore(u32, slot, empty_neighbour, .monotonic);
     }
 
     /// Empty slots form a suffix, for a caller holding this node's lock.
@@ -534,8 +541,8 @@ pub const Builder = struct {
     /// leave the duplicate it was checking for further down the list.
     ///
     /// Deliberately *not* a claim about what a concurrent reader sees. The
-    /// writers publish a new list as a prefix write followed by
-    /// `@memset(list[kept..], empty)`, so mid-memset the row genuinely reads
+    /// writers publish a new list as a prefix write followed by the empties
+    /// (`writeList`), so in between the row genuinely reads
     /// `[new0, new1, empty, old3]`, and the unlocked descents and layer
     /// searches (`hnsw.Walk`) can observe exactly that: they break at the first
     /// empty and expand a shorter row, which is the connectivity loss this
