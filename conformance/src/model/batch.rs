@@ -1,8 +1,7 @@
 //! The pinned Rust client does not yet expose BatchErrorMode or BatchResult.error.
 //! Use its existing prost types for all fields except the two missing extensions.
+use super::failure::{Phase, Violation, status};
 use super::rpc::id;
-use super::runner::status;
-use super::runner::{Phase, Violation};
 use super::state::{MissingKind, MissingQuery};
 use anyhow::{Context, Result, ensure};
 use prost::Message;

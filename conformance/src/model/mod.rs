@@ -3,6 +3,7 @@ mod batch;
 mod coverage;
 mod divergence;
 mod dss;
+mod failure;
 mod generate;
 mod observations;
 mod order;

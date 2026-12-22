@@ -326,7 +326,7 @@ impl History {
                 };
                 if let Err(error) = result {
                     let cause = error
-                        .downcast_ref::<super::runner::Violation>()
+                        .downcast_ref::<super::failure::Violation>()
                         .map_or_else(|| error.root_cause().to_string(), |v| v.0.into());
                     let operation = match &call.request {
                         Request::Upsert(_) => "Upsert".to_string(),

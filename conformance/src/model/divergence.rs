@@ -14,7 +14,7 @@
 //! reads must pass. Strawmann must still pass the whole history. Nothing proves
 //! a class fixed, so remove its entry by hand once the pin carries the fix.
 
-use super::runner::Failure;
+use super::failure::Failure;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,7 +149,7 @@ pub fn confirm(entry: &Entry, qdrant: Option<&Failure>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::runner::Violation;
+    use super::super::failure::Violation;
     use super::super::state::Op;
     use super::*;
 
@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn a_class_covers_the_same_read_inside_a_rebuild() {
-        use super::super::runner::Checkpoint;
+        use super::super::failure::Checkpoint;
         let class = r##"[{"ops":["facet"],"violation":"facet length","qdrant":"#3"}]"##;
         let ledger = Ledger::parse(class, &corpus()).unwrap();
         let read = Op::Facet {

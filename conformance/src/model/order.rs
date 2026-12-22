@@ -1,9 +1,9 @@
 //! Ordered scroll has no ID cursor. Resume inclusively at the last value
 //! and exclude all rows already returned, including earlier pages of a tie.
+use super::failure::{Phase, Violation, invariant, status};
 use super::rpc::{Collection, filter, id};
-use super::runner::{Phase, Violation, status};
 use super::state::{Direction, Id, Metric, Order, State};
-use super::verify::{check_row, invariant};
+use super::verify::check_row;
 use anyhow::{Context, Result};
 use qdrant_client::qdrant as q;
 use std::collections::BTreeSet;

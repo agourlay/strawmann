@@ -271,7 +271,7 @@ fn vector_shapes_and_search_scores() {
 
 #[test]
 fn reduction_distinguishes_target_operation_phase_and_invariant() {
-    use super::runner::{Failure, Phase, Violation};
+    use super::failure::{Failure, Phase, Violation};
     let op = Op::Index { enabled: true };
     let classify = |op: &Op, stage: Phase, field: &'static str, target: &'static str, slot: u8| {
         let e = anyhow::anyhow!("slot {slot}")
@@ -304,7 +304,7 @@ fn reduction_distinguishes_target_operation_phase_and_invariant() {
 
 #[test]
 fn a_raw_tonic_status_is_classified_by_its_code() {
-    use super::runner::{Failure, Phase};
+    use super::failure::{Failure, Phase};
     let failure = |status| {
         let e = anyhow::Error::new(status).context(Phase::QueryBatch);
         Failure::new("qdrant", 0, &Op::Optimize, &e)
@@ -318,7 +318,7 @@ fn a_raw_tonic_status_is_classified_by_its_code() {
 
 #[test]
 fn reduction_preserves_checkpoint_side_probe_and_nested_phase() {
-    use super::runner::{Checkpoint, Failure, Phase, Violation};
+    use super::failure::{Checkpoint, Failure, Phase, Violation};
     let trace = corpus("aux-recreation.json");
     let op = trace.ops.last().unwrap();
     let classify = |checkpoint, phase, field| {
@@ -1028,7 +1028,7 @@ fn reported_storage_must_match_the_model() {
 fn a_stale_index_does_not_hide_wrong_vector_storage() {
     use super::state::{Layout, Metric, Storage};
     use super::verify::check_schema;
-    use super::{rpc::Requests, runner::Violation};
+    use super::{failure::Violation, rpc::Requests};
     use qdrant_client::qdrant as q;
     let state = State::default();
     let info = |storage| {

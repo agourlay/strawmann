@@ -1,23 +1,13 @@
 //! Compare complete pages, including cursor boundaries, and check exact top-k
 //! without requiring any particular order among points tied at the cutoff.
+use super::failure::{Phase, Violation, invariant};
 use super::rpc::{Collection, filter, id};
-use super::runner::{Phase, Violation};
 use super::state::{
     Change, Id, Layout, Metric, MissingQuery, Op, Predicate, Row, Search, Space, State, Storage,
     Target, Vector,
 };
 use anyhow::{Context, Result, ensure};
 use qdrant_client::qdrant as q;
-
-macro_rules! invariant {
-    ($name:literal,$condition:expr,$($msg:tt)*) => {
-        if !$condition {
-            return Err(anyhow::anyhow!($($msg)*).context(Violation($name)));
-        }
-    };
-}
-
-pub(super) use invariant;
 
 // Integer dot products and sparse values are exact. Allow rounding only
 // where the metric requires normalization or a square root.
@@ -456,7 +446,7 @@ impl Collection<'_> {
             if actual != Some(code) {
                 return Err(
                     anyhow::anyhow!("expected gRPC {code} got {actual:?}: {result:?}")
-                        .context(super::runner::StatusMismatch(code, actual))
+                        .context(super::failure::StatusMismatch(code, actual))
                         .context(Phase::Mutation),
                 );
             }

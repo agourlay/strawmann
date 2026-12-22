@@ -8,7 +8,8 @@ mod queries;
 pub(super) mod vectors;
 
 use super::Args;
-use super::runner::{Session, Target, status};
+use super::failure::status;
+use super::runner::{Session, Target};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use qdrant_client::{Qdrant, qdrant as q};

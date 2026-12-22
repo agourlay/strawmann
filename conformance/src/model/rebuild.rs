@@ -1,8 +1,8 @@
 //! Materialize the oracle's live rows without any of the original mutation
 //! history. Both collections must independently satisfy every recorded read.
 use super::{
+    failure::Checkpoint,
     rpc::Collection,
-    runner::Checkpoint,
     state::{Mode, Op, State},
 };
 use anyhow::{Context, Result, ensure};
