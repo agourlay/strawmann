@@ -421,23 +421,31 @@ pub const Index = struct {
         self.state.store(.ready, .release);
     }
 
-    /// Which tombstones the restored graph links. Not recorded, but readable:
-    /// a point a vacuum left out has an empty level-0 row
-    /// (`build.BuildOptions.left_out`), and any other node of a graph of two or more
-    /// has a neighbour. A linked tombstone is what the next vacuum drops
+    /// Which of the `total` restored points the restored graph links. Not
+    /// recorded, but readable: a point a vacuum left out has an empty level-0
+    /// row (`BuildOptions.left_out`), and any other node of a graph of two or
+    /// more has a neighbour. A linked tombstone is what the next vacuum drops
     /// (`deleted_since_build`) and revives in place on an upsert; every other
-    /// one is `unlinked`, as the build that left it out recorded.
-    pub fn restoreUnlinked(self: *Index, deleted: *const Tombstones) void {
+    /// one is `unlinked`, as the build that left it out recorded. A live point
+    /// without a row was revived in place at full capacity and saved before
+    /// the rebuild that would have linked it (`revived_unlinked`).
+    pub fn restoreUnlinked(self: *Index, deleted: *const Tombstones, total: usize) void {
         var linked_dead: usize = 0;
-        var it = deleted.bits.iterator(.{});
-        while (it.next()) |off| {
-            const linked = if (self.graph) |g|
-                off < g.count and g.params.m0 > 0 and g.level0Slice(@intCast(off))[0] != hnsw.empty_neighbour
+        var revived: usize = 0;
+        for (0..total) |off| {
+            const row: enum { linked, empty, none } = if (self.graph) |g|
+                if (off >= g.count or g.params.m0 == 0) .none else if (g.level0Slice(@intCast(off))[0] != hnsw.empty_neighbour) .linked else .empty
             else
-                false;
-            if (linked) linked_dead += 1 else self.unlinked.set(off);
+                .none;
+            if (deleted.isSet(off)) {
+                if (row == .linked) linked_dead += 1 else self.unlinked.set(off);
+            } else if (row == .empty and self.graph.?.count > 1) {
+                self.unlinked.set(off);
+                revived += 1;
+            }
         }
         self.deleted_since_build.store(linked_dead, .release);
+        self.revived_unlinked.store(revived, .release);
     }
 
     /// `[from, to)` is about to be linked by the drainer.

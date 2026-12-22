@@ -111,6 +111,36 @@ test "§6.4: a tombstone the reloaded graph links counts toward the next vacuum"
     try testing.expectEqual(@as(u32, 3), try reloaded.upsert(.{ .num = 3 }, &v));
 }
 
+test "a point revived in place at full capacity and saved before its rebuild is still due one" {
+    const n = 40;
+    var c = try makeCollection(4, .euclid, n);
+    defer c.deinit();
+    c.config.vacuum_min_vector_number = 10;
+    var v = [_]f32{ 0, 0, 0, 1 };
+    for (0..n) |i| {
+        v[0] = @floatFromInt(i);
+        _ = try c.upsert(.{ .num = i }, &v);
+    }
+    try buildIndex(&c, .serial, 1);
+    for (0..n / 2) |i| _ = c.delete(.{ .num = i });
+    try buildIndex(&c, .serial, 1); // the vacuum
+    c.config.vacuum_min_vector_number = 1000; // the default, which `save` asks for
+    v[0] = 3;
+    try testing.expectEqual(@as(u32, 3), try c.upsert(.{ .num = 3 }, &v));
+
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "revived");
+    try save(&c, dir);
+    var reloaded = try load(testing.allocator, "test", dir, .pinned);
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(usize, 1), reloaded.index.revived_unlinked.load(.acquire));
+    try testing.expect(collection.needsRebuild(&reloaded));
+    try testing.expectEqual(.yellow, reloaded.status());
+    // Deleted again before the rebuild, it is due none.
+    try testing.expect(reloaded.delete(.{ .num = 3 }));
+    try testing.expect(!collection.needsRebuild(&reloaded));
+}
+
 test "§6.4: a collection round-trips through save and load" {
     const dim = 32;
     const n = 500;

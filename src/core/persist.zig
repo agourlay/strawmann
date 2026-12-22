@@ -779,7 +779,7 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
     try readPayload(&coll, dir, vh);
     try readSchema(&coll, dir, n);
     try readGraph(&coll, dir, vh);
-    coll.index.restoreUnlinked(&coll.deleted);
+    coll.index.restoreUnlinked(&coll.deleted, n);
     return coll;
 }
 
