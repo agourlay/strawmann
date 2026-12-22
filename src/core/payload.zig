@@ -80,6 +80,7 @@ pub const forEachKeyElem = filter_mod.forEachKeyElem;
 pub const allEmptyAt = filter_mod.allEmptyAt;
 pub const OrderKind = field_index_mod.OrderKind;
 pub const OrderValue = value_mod.OrderValue;
+pub const orderedCmp = value_mod.orderedCmp;
 pub const OrderKey = field_index_mod.OrderKey;
 pub const forEachOrderValue = field_index_mod.forEachOrderValue;
 pub const MicrosEntry = field_index_mod.MicrosEntry;

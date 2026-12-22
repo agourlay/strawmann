@@ -492,27 +492,15 @@ pub const Run = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
-const wire = @import("../wire.zig");
 
-/// `{ k: <value> }` as a stored blob, the value a string, an integer, or a
-/// list of them.
 const test_values = @import("payload_testing.zig");
 const TestValue = test_values.TestValue;
-const writeValue = test_values.writeValue;
 
+/// Store `{ k: v }` at `off`, or a payload without `k` when null.
 fn setKey(store: *payload.Store, off: u32, v: ?TestValue) !void {
-    var ebuf: [256]u8 = undefined;
-    var w = wire.Writer.init(&ebuf);
-    try w.writeStringField(1, if (v == null) "other" else "k");
-    const val = try w.beginNested(2, 2);
-    try writeValue(&w, v orelse .{ .i = 0 });
-    try w.endNested(val);
-    var mbuf: [300]u8 = undefined;
-    var mw = wire.Writer.init(&mbuf);
-    const e = try mw.beginNested(3, 2);
-    try mw.raw(w.written());
-    try mw.endNested(e);
-    try store.set(testing.allocator, off, mw.written(), 3);
+    var buf: [256]u8 = undefined;
+    const entry = try test_values.oneEntry(&buf, if (v == null) "other" else "k", v orelse .{ .i = 0 });
+    try store.set(testing.allocator, off, entry, 3);
 }
 
 /// Drive a run where each round returns the admitted points best first,

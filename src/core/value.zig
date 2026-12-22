@@ -119,7 +119,7 @@ pub fn Bounded(comptime T: type, comptime order: fn (T, T) std.math.Order, compt
 }
 
 /// `OrderedFloat`'s order: NaN equal to NaN and above everything else.
-fn orderedCmp(a: f64, b: f64) std.math.Order {
+pub fn orderedCmp(a: f64, b: f64) std.math.Order {
     if (std.math.isNan(a)) return if (std.math.isNan(b)) .eq else .gt;
     if (std.math.isNan(b)) return .lt;
     return std.math.order(a, b);

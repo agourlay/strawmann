@@ -278,3 +278,15 @@ pub fn writeValue(w: *wire.Writer, v: TestValue) !void {
         },
     }
 }
+
+/// A payload map of the one entry `{ key: v }`, tagged as field 3.
+pub fn oneEntry(buf: []u8, key: []const u8, v: TestValue) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    const e = try w.beginNested(3, 2);
+    try w.writeStringField(entry_key, key);
+    const val = try w.beginNested(entry_value, 2);
+    try writeValue(&w, v);
+    try w.endNested(val);
+    try w.endNested(e);
+    return w.written();
+}

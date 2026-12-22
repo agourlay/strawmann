@@ -49,16 +49,9 @@ pub fn cmp(a: Value, b: Value) std.math.Order {
         },
         .float => |x| switch (b) {
             .int => |y| cmpIntFloat(y, x).invert(),
-            .float => |y| cmpFloat(x, y),
+            .float => |y| payload.orderedCmp(x, y),
         },
     };
-}
-
-fn cmpFloat(x: f64, y: f64) std.math.Order {
-    const xn = std.math.isNan(x);
-    const yn = std.math.isNan(y);
-    if (xn or yn) return std.math.order(@intFromBool(xn), @intFromBool(yn));
-    return std.math.order(x, y);
 }
 
 fn cmpIntFloat(i: i64, f: f64) std.math.Order {
@@ -308,26 +301,14 @@ const Stream = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
-const wire = @import("../wire.zig");
 
 const test_values = @import("payload_testing.zig");
 const TestValue = test_values.TestValue;
-const writeValue = test_values.writeValue;
 
 fn put(c: *Collection, id: u64, v: TestValue) !void {
-    var ebuf: [256]u8 = undefined;
-    var w = wire.Writer.init(&ebuf);
-    try w.writeStringField(1, "k");
-    const val = try w.beginNested(2, 2);
-    try writeValue(&w, v);
-    try w.endNested(val);
-    var mbuf: [300]u8 = undefined;
-    var mw = wire.Writer.init(&mbuf);
-    const e = try mw.beginNested(3, 2);
-    try mw.raw(w.written());
-    try mw.endNested(e);
+    var buf: [256]u8 = undefined;
     var vec = [_]f32{ 1, 0, 0, 0 };
-    _ = try c.upsertWithPayload(.{ .num = id }, &vec, mw.written(), 3);
+    _ = try c.upsertWithPayload(.{ .num = id }, &vec, try test_values.oneEntry(&buf, "k", v), 3);
 }
 
 /// Both plans' rows, which must agree, as `(id, value)` pairs.
