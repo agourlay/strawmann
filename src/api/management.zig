@@ -110,7 +110,7 @@ const Change = struct {
                 3 => result.name = try r.bytes(),
                 4, 5, 6, 7 => {
                     if (t.field == timeout_field) {
-                        result.opts.timeout = try queries.readTimeout(&r);
+                        result.opts.timeout = try r.varint();
                     } else if (t.field == timeout_field + 1) {
                         var order = try r.nested();
                         while (!order.atEnd()) {
