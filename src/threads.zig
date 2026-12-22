@@ -49,6 +49,44 @@ pub fn cpuSet(cpus: []const usize) linux.cpu_set_t {
     return set;
 }
 
+/// The most CPUs an affinity mask can name.
+pub const max_cpus = @bitSizeOf(linux.cpu_set_t);
+
+/// The CPUs the calling thread may run on, ascending: neither every CPU of
+/// the host (a container, `taskset`, `isolcpus`) nor always 0 to n. Empty
+/// when the kernel does not say.
+pub fn allowedCpus(out: *[max_cpus]usize) []const usize {
+    var set: linux.cpu_set_t = std.mem.zeroes(linux.cpu_set_t);
+    if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &set)) != .SUCCESS) return out[0..0];
+    const bits_per_elem = @bitSizeOf(@TypeOf(set[0]));
+    var n: usize = 0;
+    for (0..max_cpus) |cpu| {
+        if ((set[cpu / bits_per_elem] >> @intCast(cpu % bits_per_elem)) & 1 == 0) continue;
+        out[n] = cpu;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+test "allowedCpus reads back the mask a thread was pinned to" {
+    const Probe = struct {
+        buf: [max_cpus]usize = undefined,
+        got: []const usize = &.{},
+        fn run(self: *@This(), cpu: usize) void {
+            pinToCpu(cpu);
+            self.got = allowedCpus(&self.buf);
+        }
+    };
+    var buf: [max_cpus]usize = undefined;
+    const all = allowedCpus(&buf);
+    try std.testing.expect(all.len > 0);
+    const last = all[all.len - 1];
+    var probe: Probe = .{};
+    const t = try std.Thread.spawn(.{}, Probe.run, .{ &probe, last });
+    t.join();
+    try std.testing.expectEqualSlices(usize, &.{last}, probe.got);
+}
+
 /// The nice value an index build runs at: Qdrant's, 9. Its
 /// `linux_low_thread_priority` (applied to every HNSW build thread in
 /// `hnsw/build.rs`) asks thread-priority 3.1.1 for `Crossplatform(25)`, which

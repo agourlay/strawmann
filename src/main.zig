@@ -292,7 +292,8 @@ const Options = struct {
     default_placement: core.storage.Placement = .pinned,
     /// The CPUs `--pin` may use, as a list like `4-11` or `0,2,4-6`.
     ///
-    /// Without it, pinning takes CPUs `0..io_threads+workers`, which assumes
+    /// Without it, pinning takes the first `io_threads + workers` CPUs the
+    /// process may use, which assumes
     /// every core is the same core. On a heterogeneous part it is not: the
     /// development host is 4 Zen5 cores at 5.16 GHz sharing 16 MiB of L3 and 8
     /// Zen5c cores at 3.29 GHz sharing 8 MiB, so `--pin --workers 8` put three
@@ -385,7 +386,8 @@ fn usage(w: *Io.Writer) !void {
         \\                       the others are A/B arms)
         \\  --pin                pin threads to cores   (§6.3, §7.1)
         \\  --cpus <list>        which cpus --pin may use, e.g. 4-11 or 0,2,4-6
-        \\                       (default 0..; name them on a heterogeneous part)
+        \\                       (default the process's own, lowest first;
+        \\                       name them on a heterogeneous part)
         \\  --no-huge-pages      disable 2 MiB arena pages (§5.5 A/B arm)
         \\  --no-bandwidth-probe skip the startup memory-bandwidth measurement
         \\  --probe              report host capability and exit, binding no port
@@ -555,7 +557,20 @@ fn parseOptions(args: []const [:0]const u8, w: *Io.Writer) !?Options {
         return error.BadArgument;
     };
 
+    if (opts.cpus != null and !opts.pin) {
+        try w.print("error: --cpus names the CPUs --pin may use; pass --pin with it\n", .{});
+        try w.flush();
+        return error.BadArgument;
+    }
+
     return opts;
+}
+
+test "--cpus without --pin is refused, since it would pin nothing" {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.BadArgument, parseOptions(&.{ "strawmann", "--cpus", "0-3" }, &w));
+    try std.testing.expect((try parseOptions(&.{ "strawmann", "--cpus", "0-3", "--pin" }, &w)).?.pin);
 }
 
 fn printProbe(w: *Io.Writer, gpa: std.mem.Allocator, bandwidth: bool) !void {
@@ -656,9 +671,6 @@ pub fn main(init: std.process.Init) !void {
     // §6.3 / §7.1: pinning is explicit and declared. Workers take the low
     // CPUs of the pool, one each; I/O threads take the spare ones.
     //
-    // The CPU pool `--pin` draws from. `--cpus` names it explicitly; without
-    // it the pool is 0.. as before, which is only correct when every core is
-    // interchangeable.
     // The budget is the *workers*. I/O threads take spare cores when there are
     // any and otherwise share a worker's, which is a change from requiring one
     // core per thread and is worth a paragraph.
@@ -675,42 +687,27 @@ pub fn main(init: std.process.Init) !void {
     // remove. The distinction this draws is between a busy thread and an idle
     // one. Workers still get a core each and are still refused if they cannot;
     // the I/O thread, which is measurably not busy, doubles up.
-    const want = opts.io_threads + opts.workers;
-    const pool = try gpa.alloc(usize, @max(want, opts.workers));
-    defer gpa.free(pool);
-    var n_cpus: usize = pool.len;
-    if (opts.cpus) |spec| {
-        n_cpus = parseCpuList(spec, pool) catch {
-            try w.print("error: --cpus must be a list like 4-11 or 0,2,4-6\n", .{});
-            try w.flush();
-            return error.BadArgument;
-        };
-        if (n_cpus < opts.workers) {
-            try w.print("error: --cpus lists {d} cpu(s) but --workers {d} needs one each\n", .{ n_cpus, opts.workers });
-            try w.flush();
-            return error.BadArgument;
-        }
-    } else {
-        for (pool, 0..) |*c, k| c.* = k;
-    }
+    //
+    // Both buffers outlive the server: `engine.build_cpus` and the threads'
+    // pins point into them.
+    var allowed_buf: [strawmann.threads.max_cpus]usize = undefined;
+    var cpus_buf: [strawmann.threads.max_cpus]usize = undefined;
+    const cpus = if (opts.pin)
+        try cpuPool(opts, strawmann.threads.allowedCpus(&allowed_buf), &cpus_buf, w)
+    else
+        &.{};
 
     // Workers first, one core each. I/O threads take whatever is left over,
     // and wrap onto the workers' cores when nothing is: with `--workers 8
     // --io-threads 1` on eight cores the I/O thread shares the first worker's,
     // which costs that worker its 14% and buys the other seven a full core.
-    const layout = cpuLayout(pool[0..n_cpus], opts.workers, opts.io_threads);
-    const worker_cpus = layout.workers;
-    const io_cpus = layout.io;
-    const io_shares = layout.io_shares;
+    const layout: ?CpuLayout = if (opts.pin) cpuLayout(cpus, opts.workers, opts.io_threads) else null;
 
     // §6.5 builds on "all cores", which means the set this server was given,
     // not the single core of whichever worker happened to handle the upsert
-    // that triggered the build. `pool` outlives the server: it is freed by the
-    // `defer` above, on the way out of `main`, after `srv.run` has returned.
-    // `pool[0..n_cpus]`, not `pool`: with `--cpus` naming fewer CPUs than
-    // io_threads + workers the tail of `pool` is uninitialised, and a garbage
-    // value under 1024 quietly added a CPU to the build's affinity mask.
-    if (opts.pin) engine.build_cpus = pool[0..n_cpus];
+    // that triggered the build. All of `--cpus`, including the CPUs past
+    // `io_threads + workers` that no serving thread is pinned to.
+    if (opts.pin) engine.build_cpus = cpus;
 
     var srv = try net.server.Server.init(gpa, .{
         .addr = addr,
@@ -719,8 +716,8 @@ pub fn main(init: std.process.Init) !void {
         .streams_per_conn = opts.streams_per_conn,
         .connections_per_io = opts.connections_per_io,
         .idle_timeout_ms = @as(u64, opts.idle_timeout_s) * 1000,
-        .pin_io = if (opts.pin) io_cpus else null,
-        .pin_workers = if (opts.pin) worker_cpus else null,
+        .pin_io = if (layout) |l| l.io else null,
+        .pin_workers = if (layout) |l| l.workers else null,
     }, dispatchToWorker, @ptrCast(contexts.ptr));
     defer srv.deinit();
     // §7.1: counters an operator can actually read. `connections_refused > 0`
@@ -762,14 +759,14 @@ pub fn main(init: std.process.Init) !void {
     } else {
         try w.print("  timeouts               : preface {d} ms; idle {d} s (--idle-timeout)\n", .{ serverDefault(.preface_timeout_ms), opts.idle_timeout_s });
     }
-    if (opts.pin) {
+    if (layout) |l| {
         // Whether the I/O thread has a core to itself is a property of the
         // measurement, not a detail: findings 36 is entirely about the
         // difference, so §7.1's "every knob printed at startup" covers it.
         try w.print("  pinning                : io {any}{s} workers {any}\n", .{
-            io_cpus,
-            if (io_shares) " (shared with a worker)" else "",
-            worker_cpus,
+            l.io,
+            if (l.io_shares) " (shared with a worker)" else "",
+            l.workers,
         });
     } else {
         try w.print("  pinning                : false\n", .{});
@@ -862,6 +859,59 @@ fn dispatchToWorker(ctx: *anyopaque, worker: usize, req: *const net.server.Reque
     return api.handle(@ptrCast(&contexts[worker]), req, out);
 }
 
+/// The CPUs `--pin` may use: every one `--cpus` lists, or, without it, as many
+/// of `allowed` (the process's own affinity) as there are threads. A worker
+/// without a CPU of its own is refused, since pinning it to a CPU the host
+/// lacks leaves it unpinned under a banner that says otherwise.
+fn cpuPool(opts: Options, allowed: []const usize, out: []usize, w: *Io.Writer) ![]const usize {
+    const spec = opts.cpus orelse {
+        if (allowed.len < opts.workers) {
+            try w.print("error: --pin gives each worker a CPU, but this process may run on {d} and --workers is {d}\n", .{ allowed.len, opts.workers });
+            try w.flush();
+            return error.BadArgument;
+        }
+        return allowed[0..@min(allowed.len, opts.io_threads +| opts.workers)];
+    };
+    const n = parseCpuList(spec, out) catch {
+        try w.print("error: --cpus must be a list like 4-11 or 0,2,4-6, of at most {d} CPUs, got '{s}'\n", .{ out.len, spec });
+        try w.flush();
+        return error.BadArgument;
+    };
+    for (out[0..n]) |cpu| if (cpu >= strawmann.threads.max_cpus) {
+        try w.print("error: --cpus names CPU {d}, past the last one a thread can be pinned to ({d})\n", .{ cpu, strawmann.threads.max_cpus - 1 });
+        try w.flush();
+        return error.BadArgument;
+    };
+    if (n < opts.workers) {
+        try w.print("error: --cpus lists {d} cpu(s) but --workers {d} needs one each\n", .{ n, opts.workers });
+        try w.flush();
+        return error.BadArgument;
+    }
+    return out[0..n];
+}
+
+test "cpuPool keeps all of --cpus, and names no CPU the process may not use" {
+    var msg: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&msg);
+    var out: [16]usize = undefined;
+    const allowed = [_]usize{ 0, 2, 3 };
+
+    // More CPUs than threads: the build runs on the rest too.
+    const listed = try cpuPool(.{ .pin = true, .workers = 2, .cpus = "4-11" }, &allowed, &out, &w);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 5, 6, 7, 8, 9, 10, 11 }, listed);
+    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 2, .cpus = "4" }, &allowed, &out, &w));
+    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 2, .cpus = "0-16" }, &allowed, &out, &w));
+    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 1, .cpus = "5000" }, &allowed, &out, &w));
+
+    // Without a list: the affinity mask, one per thread, and the I/O thread
+    // shares a worker's CPU when none is spare.
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, try cpuPool(.{ .pin = true, .workers = 1 }, &allowed, &out, &w));
+    const full = try cpuPool(.{ .pin = true, .workers = 3 }, &allowed, &out, &w);
+    try std.testing.expectEqualSlices(usize, &allowed, full);
+    try std.testing.expect(cpuLayout(full, 3, 1).io_shares);
+    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 4 }, &allowed, &out, &w));
+}
+
 const CpuLayout = struct { workers: []const usize, io: []const usize, io_shares: bool };
 
 /// Splits `cpus` (at least `workers` long) between the threads: a CPU per
@@ -901,7 +951,8 @@ test "cpuLayout gives I/O threads the spare CPUs, else the workers', never past 
 
 /// Parse a Linux-style CPU list — `4-11`, `0,2,4-6` — into `out`.
 ///
-/// Returns how many CPUs were written. The same spelling `isolcpus` and
+/// Returns how many CPUs were written; a list `out` cannot hold is an error,
+/// since dropping its tail would leave CPUs the operator named unused. The same spelling `isolcpus` and
 /// `taskset -c` use, so the server can be given the very string the kernel
 /// cmdline was given rather than a translation of it.
 fn parseCpuList(spec: []const u8, out: []usize) !usize {
@@ -916,12 +967,12 @@ fn parseCpuList(spec: []const u8, out: []usize) !usize {
             if (hi < lo) return error.BadRange;
             var c = lo;
             while (c <= hi) : (c += 1) {
-                if (n == out.len) return n; // the pool is full; the rest is spare
+                if (n == out.len) return error.TooManyCpus;
                 out[n] = c;
                 n += 1;
             }
         } else {
-            if (n == out.len) return n;
+            if (n == out.len) return error.TooManyCpus;
             out[n] = try std.fmt.parseInt(usize, p, 10);
             n += 1;
         }
@@ -939,10 +990,8 @@ test "parseCpuList understands the spelling isolcpus uses" {
     try std.testing.expectEqual(@as(usize, 5), try parseCpuList("0,2,4-6", &buf));
     try std.testing.expectEqualSlices(usize, &.{ 0, 2, 4, 5, 6 }, buf[0..5]);
 
-    // A pool smaller than the list stops rather than writing past it; the
-    // caller checks the count against what it needs.
     var small: [3]usize = undefined;
-    try std.testing.expectEqual(@as(usize, 3), try parseCpuList("4-11", &small));
+    try std.testing.expectError(error.TooManyCpus, parseCpuList("4-11", &small));
 
     try std.testing.expectError(error.BadRange, parseCpuList("11-4", &buf));
     try std.testing.expectError(error.InvalidCharacter, parseCpuList("a-b", &buf));
