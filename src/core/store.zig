@@ -224,7 +224,11 @@ pub const Store = struct {
             .substring => false,
             else => true,
         };
-        if (f.index == .integer) c.integer_mode = f.index.integer.mode;
+        c.reads = switch (f.index) {
+            .integer => |ix| .{ .integer = ix.mode },
+            .uuid => if (filter_mod.listsUuids(c.match)) .uuid else .raw,
+            else => .raw,
+        };
         if (f.index == .text and c.match == .text) {
             c.match.text.opts = f.index.text.opts;
             c.match.text.indexed = true;
@@ -700,7 +704,7 @@ pub const Store = struct {
                     const list = e.value_ptr.list.items;
                     if (list.len < t or list.len > max_size) continue;
                     const match = @unionInit(Match, @tagName(kind), e.key_ptr.*);
-                    try self.emitBlock(alloc, &points, list, .{ .key = f.first, .match = match, .integer_mode = if (kind == .integer) ix.mode else null }, t, sink);
+                    try self.emitBlock(alloc, &points, list, .{ .key = f.first, .match = match, .reads = if (kind == .integer) .{ .integer = ix.mode } else .raw }, t, sink);
                 }
             },
             .float => |*fi| {

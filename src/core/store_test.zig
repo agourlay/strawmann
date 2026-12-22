@@ -618,3 +618,36 @@ test "a flat condition on a nested index is answered per element, but for a coun
         }
     }
 }
+
+test "a uuid index compares UUIDs, not their spelling, unless a listed string is none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    var store = try Store.init(testing.allocator, 4);
+    defer store.deinit(testing.allocator);
+    const lower = "5c4704cd-9098-4c78-a401-ac7d3f26735f";
+    const upper = "{5C4704CD-9098-4C78-A401-AC7D3F26735F}";
+    const other = "00000000-0000-4000-8000-000000000001";
+    for ([_][]const u8{ lower, "5C4704CD90984C78A401AC7D3F26735F", other, "red" }, 0..) |s, i| {
+        try store.set(testing.allocator, @intCast(i), v.payload(&.{.{ "k", v.str(s) }}), 3);
+    }
+    const cases = [_]struct { filter_mod.Match, [4]bool, [4]bool }{
+        // The condition, its answer unindexed, its answer indexed.
+        .{ .{ .keyword = upper }, @splat(false), .{ true, true, false, false } },
+        .{ .{ .keyword = "red" }, .{ false, false, false, true }, .{ false, false, false, true } },
+        .{ .{ .keywords = v.wrap(1, upper) }, @splat(false), .{ true, true, false, false } },
+        .{ .{ .except_keywords = v.wrap(1, upper) }, @splat(true), .{ false, false, true, true } },
+        .{ .{ .keywords = "\x0a\x03red\x0a\x24" ++ lower }, .{ true, false, false, true }, .{ true, false, false, true } },
+    };
+    for ([_]bool{ false, true }) |indexed| {
+        if (indexed) try store.createIndex(testing.allocator, "k", .uuid, 4);
+        for (cases) |case| {
+            var f = Filter{};
+            try f.addPath(.must, .{ .key = "k", .match = case[0] });
+            if (f.needsBinding()) store.bindIndexes(&f);
+            for (if (indexed) case[2] else case[1], 0..) |want, off| {
+                try testing.expectEqual(want, store.matches(@intCast(off), &f));
+            }
+        }
+    }
+}

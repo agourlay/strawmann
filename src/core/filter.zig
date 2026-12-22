@@ -203,6 +203,31 @@ pub const ValuesCount = struct {
     }
 };
 
+/// How the field's index reads the values a condition compares.
+pub const Reads = union(enum) {
+    /// As stored: no index, or one that keeps values as they are.
+    raw,
+    integer: value_mod.IntegerMode,
+    /// Strings that are UUIDs compare as such, whatever their spelling. Only
+    /// when every string the condition lists is one (`listsUuids`): Qdrant's
+    /// uuid index declines any other and the payload answers.
+    uuid,
+};
+
+/// Whether `m` compares strings, every one of them a UUID.
+pub fn listsUuids(m: Match) bool {
+    switch (m) {
+        .keyword => |k| return ids.parseUuidLenient(k) != null,
+        .keywords, .except_keywords => |list| {
+            var it = RepeatedStrings.init(list);
+            var n: usize = 0;
+            while (it.next() catch return false) |s| : (n += 1) if (ids.parseUuidLenient(s) == null) return false;
+            return n > 0;
+        },
+        else => return false,
+    }
+}
+
 /// A condition's steps after its first key, as a span of its filter's.
 pub const StepSpan = struct { start: u8 = 0, len: u8 = 0 };
 
@@ -220,7 +245,7 @@ pub const Condition = struct {
     /// Only a `range` or a `datetime_range`. Rare enough that no index
     /// answers it; `cheapestMust` passes over it and the blobs decide.
     or_match: ?Match = null,
-    integer_mode: ?value_mod.IntegerMode = null,
+    reads: Reads = .raw,
 
     indexed: bool = false,
     tenant: bool = false,
@@ -230,6 +255,9 @@ pub const Condition = struct {
     pub fn needsBinding(self: Condition) bool {
         return switch (self.match) {
             .text, .integer, .integers, .range, .is_empty, .all_empty, .is_null => true,
+            // A string that is no UUID reads alike under every index, and
+            // most are not: they skip the copy of the filter binding takes.
+            .keyword, .keywords, .except_keywords => listsUuids(self.match),
             else => self.or_match != null and self.or_match.? == .range,
         };
     }
@@ -466,7 +494,7 @@ fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
         v.m.init(c.match.text);
         return object.visit(c.key, rest, &v);
     }
-    var v = ConditionVisitor{ .match = c.match, .or_match = c.or_match, .integer_mode = c.integer_mode };
+    var v = ConditionVisitor{ .match = c.match, .or_match = c.or_match, .reads = c.reads };
     if (object.visit(c.key, rest, &v)) return true;
     return !v.present and missingMatches(c.match);
 }
@@ -489,13 +517,13 @@ const IndexedTextVisitor = struct {
 const ConditionVisitor = struct {
     match: Match,
     or_match: ?Match = null,
-    integer_mode: ?value_mod.IntegerMode = null,
+    reads: Reads = .raw,
     present: bool = false,
 
     pub fn visit(self: *ConditionVisitor, value: []const u8) bool {
         self.present = true;
-        if (valueMatches(value, self.match, self.integer_mode)) return true;
-        if (self.or_match) |m| if (valueMatches(value, m, self.integer_mode)) return true;
+        if (valueMatches(value, self.match, self.reads)) return true;
+        if (self.or_match) |m| if (valueMatches(value, m, self.reads)) return true;
         return false;
     }
 };
@@ -516,7 +544,7 @@ fn missingMatches(m: Match) bool {
 /// conditions look at the whole value instead: Qdrant's
 /// `FieldCondition::check` tests them on the value before (and instead of)
 /// the per-element `_check`.
-fn valueMatches(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) bool {
+fn valueMatches(value: []const u8, m: Match, reads: Reads) bool {
     switch (m) {
         .values_count, .is_empty, .is_null => {
             const s = valueShape(value) orelse return false;
@@ -527,25 +555,25 @@ fn valueMatches(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) bool 
                 else => unreachable,
             };
         },
-        .except_keywords, .except_integers => return exceptMatches(value, m) catch false,
-        else => return valueMatchesAt(value, m, mode),
+        .except_keywords, .except_integers => return exceptMatches(value, m, reads == .uuid) catch false,
+        else => return valueMatchesAt(value, m, reads),
     }
 }
 
 /// Whether a value, or an element of a list, is none of the excepted ones: a
 /// null is not, and anything of another type is, a list in a list included.
-fn exceptMatches(value: []const u8, m: Match) wire.Error!bool {
+fn exceptMatches(value: []const u8, m: Match, uuids: bool) wire.Error!bool {
     const top = try decode(value);
-    if (top != .list) return notExcepted(top, m);
+    if (top != .list) return notExcepted(top, m, uuids);
     var it = Elems.init(top.list);
-    while (try it.next()) |elem| if (notExcepted(try decode(elem), m)) return true;
+    while (try it.next()) |elem| if (notExcepted(try decode(elem), m, uuids)) return true;
     return false;
 }
 
-fn notExcepted(d: value_mod.Decoded, m: Match) bool {
+fn notExcepted(d: value_mod.Decoded, m: Match, uuids: bool) bool {
     return switch (d) {
         .null => false,
-        .string => |s| m != .except_keywords or !repeatedStringsContain(m.except_keywords, s),
+        .string => |s| m != .except_keywords or !repeatedStringsContain(m.except_keywords, s, uuids),
         .integer => |v| m != .except_integers or !repeatedIntegersContain(m.except_integers, v),
         else => true,
     };
@@ -595,10 +623,11 @@ pub fn mustRangeMatches(blob: []const u8, filter: *const Filter, start: usize, l
 /// Whether one of a `Value`'s scalars matches, a list's elements each one
 /// (`Scalars`), so a multi-valued keyword field (`["a", "b"]`) matches
 /// either. A malformed value matches nothing past the fault.
-fn valueMatchesAt(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) bool {
-    const indexed = if (mode) |cap| switch (m) {
-        .integer, .integers => cap != .range_only,
-        .range => cap != .lookup_only,
+fn valueMatchesAt(value: []const u8, m: Match, reads: Reads) bool {
+    const uuids = reads == .uuid;
+    const indexed = if (reads == .integer) switch (m) {
+        .integer, .integers => reads.integer != .range_only,
+        .range => reads.integer != .lookup_only,
         else => false,
     } else false;
     var it = Scalars.init(value) catch return false;
@@ -612,8 +641,8 @@ fn valueMatchesAt(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) boo
             .string => |s| switch (m) {
                 .prefix => |part| if (std.mem.startsWith(u8, s, part)) return true,
                 .substring => |part| if (std.mem.indexOf(u8, s, part) != null) return true,
-                .keyword => |k| if (std.mem.eql(u8, s, k)) return true,
-                .keywords => |list| if (repeatedStringsContain(list, s)) return true,
+                .keyword => |k| if (sameString(k, s, uuids)) return true,
+                .keywords => |list| if (repeatedStringsContain(list, s, uuids)) return true,
                 // `Range<DateTimePayloadType>::check_match`: a string
                 // that does not parse is no match.
                 .datetime => |dr| if (parseDatetime(s)) |v| if (dr.contains(v)) return true,
@@ -641,9 +670,16 @@ fn valueMatchesAt(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) boo
     return false;
 }
 
-fn repeatedStringsContain(list: []const u8, s: []const u8) bool {
+fn sameString(a: []const u8, b: []const u8, uuids: bool) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (!uuids) return false;
+    const x = ids.parseUuidLenient(a) orelse return false;
+    return x.eql(ids.parseUuidLenient(b) orelse return false);
+}
+
+fn repeatedStringsContain(list: []const u8, s: []const u8, uuids: bool) bool {
     var it = RepeatedStrings.init(list);
-    while (it.next() catch return false) |x| if (std.mem.eql(u8, x, s)) return true;
+    while (it.next() catch return false) |x| if (sameString(x, s, uuids)) return true;
     return false;
 }
 
