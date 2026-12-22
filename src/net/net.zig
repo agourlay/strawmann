@@ -29,9 +29,11 @@ test {
     _ = server;
     // Reached only through `server`: named, or a file nothing in a test build
     // happens to use would drop its tests without a word.
+    _ = @import("connection.zig");
     _ = @import("queue.zig");
     _ = @import("signals.zig");
     _ = @import("sockets.zig");
+    _ = @import("worker.zig");
     // §8.8's protocol fuzzing: tests only, and the one place `net` reaches
     // `proto` and `core`, so referenced here rather than exported.
     _ = @import("fuzz.zig");

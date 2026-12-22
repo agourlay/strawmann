@@ -32,184 +32,28 @@ const linux = std.os.linux;
 
 const h2 = @import("h2.zig");
 const grpc = @import("grpc.zig");
+const connection = @import("connection.zig");
+const worker_mod = @import("worker.zig");
 
-/// A unit of work handed to the worker pool.
-pub const Request = struct {
-    conn: *Connection,
-    stream_idx: usize,
-    stream_id: u31,
-    path: []const u8,
-    body: []const u8,
-    /// `nowNs()` when the I/O thread enqueued the request, which is when the
-    /// server *received* it. The reported `time` runs from here.
-    ///
-    /// It used to be stamped at dequeue, so the reported time was execution
-    /// only and excluded whatever the request spent in the worker queue. §2
-    /// wants `time` "measured honestly at the RPC boundary", and the boundary
-    /// is arrival: a saturated worker pool is server-side latency the client
-    /// experiences and Qdrant's `time` (a `Instant::now()` taken in the tonic
-    /// handler before the request is dispatched) includes its own queueing.
-    /// Reporting execution only made a queue-bound run look faster than it
-    /// was, on the one number bfb takes on trust.
-    started_ns: u64 = 0,
-    /// A sub-request of a fanned-out batch (`api/batch.zig` `BatchJob`): the
-    /// handler runs one query of the job and returns a detached completion;
-    /// the job's last finisher completes the parent stream. Null for an
-    /// ordinary request. Opaque here: the server moves work between workers
-    /// and knows nothing about what a batch is.
-    job: ?*anyopaque = null,
-    sub: u32 = 0,
-};
+pub const Request = connection.Request;
+pub const Completion = connection.Completion;
+pub const HandlerFn = connection.HandlerFn;
+pub const ResponseBuf = connection.ResponseBuf;
+pub const Connection = connection.Connection;
+pub const IoThread = connection.IoThread;
+pub const submit_capacity = connection.submit_capacity;
+pub const complete_capacity = connection.complete_capacity;
+const StreamScratch = connection.StreamScratch;
 
-/// A finished request, routed back to the owning I/O thread.
-pub const Completion = struct {
-    conn: *Connection,
-    stream_idx: usize,
-    stream_id: u31,
-    result: union(enum) {
-        /// The last batch worker will post a separate completion.
-        detached,
-        success: struct {
-            body: []const u8 = "",
-            // Health has no timing, Scroll uses field 3 and other RPCs use 2.
-            time_field: ?u4 = 2,
-        },
-        failure: struct { status: grpc.Status, message: []const u8 },
-    },
-};
-
-/// The handler a server is constructed with. Runs on a worker thread;
-/// `worker` is that thread's index, below `Config.worker_threads`, so a
-/// handler can keep per-worker state without a thread-local.
-pub const HandlerFn = *const fn (ctx: *anyopaque, worker: usize, req: *const Request, out: *ResponseBuf) Completion;
-
-/// Scratch space a handler writes its response into.
-pub const ResponseBuf = struct {
-    buf: []u8,
-    len: usize = 0,
-
-    pub fn available(self: *const ResponseBuf) []u8 {
-        return self.buf[self.len..];
-    }
-
-    pub fn commit(self: *ResponseBuf, n: usize) []const u8 {
-        // Committing more than was written hands the caller a slice over
-        // whatever the previous response left in the buffer, which goes out on
-        // the wire as trailing garbage.
-        std.debug.assert(self.len + n <= self.buf.len);
-        const s = self.buf[self.len..][0..n];
-        self.len += n;
-        return s;
-    }
-
-    pub fn reset(self: *ResponseBuf) void {
-        self.len = 0;
-    }
-};
+pub const executeRequest = worker_mod.executeRequest;
+pub const completeDetached = worker_mod.completeDetached;
+pub const responseArena = worker_mod.responseArena;
+pub const requestSpare = worker_mod.requestSpare;
+pub const submitSub = worker_mod.submitSub;
+const notify = worker_mod.notify;
 
 const queue_mod = @import("queue.zig");
 pub const Queue = queue_mod.Queue;
-pub const submit_capacity = 1024;
-pub const complete_capacity = 1024;
-
-/// Per-connection state owned by one I/O thread.
-pub const Connection = struct {
-    fd: linux.fd_t = -1,
-    state: enum { free, open, closing } = .free,
-
-    // SAFETY: set when the slot accepts a connection, valid until the slot is freed.
-    h2c: h2.Connection = undefined,
-
-    /// Read buffer, compacted as frames are consumed.
-    in: []u8 = &.{},
-    in_len: usize = 0,
-
-    /// Output frames, flushed once per epoll wakeup (§6.1's writev batching).
-    out_backing: []u8 = &.{},
-    // SAFETY: set when the slot accepts a connection, valid until the slot is freed.
-    out: h2.OutBuf = undefined,
-    /// Bytes already written from `out`, for partial-write resumption.
-    out_sent: usize = 0,
-
-    /// Per-stream request and response scratch. Indexed by stream slot, so two
-    /// concurrent requests on one connection never share a buffer.
-    scratch: []StreamScratch = &.{},
-    /// The request halves of `scratch`, in the shape `h2.Connection.init` wants.
-    stream_bufs: [][]u8 = &.{},
-
-    /// Requests dispatched but not yet completed. The connection cannot be
-    /// closed while this is non-zero, or a worker would write into freed
-    /// buffers.
-    inflight: std.atomic.Value(u32) = .{ .raw = 0 },
-    /// Input parsing is suspended because `out` is down to its control-frame
-    /// headroom. Every inbound frame may have to be answered (SETTINGS ack,
-    /// PING ack, WINDOW_UPDATE top-up), and an answer that could not be
-    /// written used to be mapped to a PROTOCOL_ERROR GOAWAY. Instead the
-    /// reader stops, EPOLLIN interest is dropped so the kernel holds the
-    /// bytes, and `ioMain` resumes parsing once the buffer has been flushed.
-    paused: bool = false,
-    /// When the peer last sent a byte or a stream of its completed
-    /// (`monotonicNs`), or when the slot accepted it. What `idleExpired`
-    /// measures quiet from.
-    last_active_ns: u64 = 0,
-    /// When the slot accepted the connection. The preface timeout counts
-    /// from here, not from the last byte: a peer trickling one byte every
-    /// few seconds would otherwise hold the slot for as long as it liked.
-    accepted_ns: u64 = 0,
-
-    /// Owning I/O thread's completion queue, so a worker knows where to send
-    /// the result back.
-    // SAFETY: set when the slot accepts a connection, valid until the slot is freed.
-    owner: *IoThread = undefined,
-};
-
-/// One I/O thread: an epoll set, its connections, and its completion queue.
-pub const IoThread = struct {
-    index: usize,
-    epfd: linux.fd_t = -1,
-    listen_fd: linux.fd_t = -1,
-    event_fd: linux.fd_t = -1,
-
-    conns: []Connection = &.{},
-    completions: Queue(Completion, complete_capacity) = .{},
-
-    // SAFETY: set by the server before the thread starts.
-    submit: *Queue(Request, submit_capacity) = undefined,
-
-    /// Counters for the stats line the server prints as it stops.
-    stats: Stats = .{},
-
-    pub const Stats = struct {
-        accepted: u64 = 0,
-        /// Connections turned away because every slot was busy.
-        ///
-        /// Counted because the refusal is otherwise invisible: the fd is closed
-        /// before the HTTP/2 preface, so the client sees a bare transport error
-        /// with no status and no message. W4 failed this way for an entire
-        /// benchmark run, `-c 8` against 8 slots, where the client's own
-        /// health-check channel needed a ninth, and the only symptom was
-        /// `Unknown error transport error MetadataMap {}`.
-        connections_refused: u64 = 0,
-        requests: u64 = 0,
-        bytes_in: u64 = 0,
-        bytes_out: u64 = 0,
-        /// Requests refused because the submit queue was full. A non-zero value
-        /// means the worker pool is the bottleneck, which is a finding rather
-        /// than an error.
-        submit_full: u64 = 0,
-        /// Times a reader was paused on a full write buffer (see
-        /// `Connection.paused`). Exposed so a slow-reader test can check the
-        /// pause path was actually taken rather than assume it.
-        pauses: u64 = 0,
-    };
-};
-
-/// Notify an I/O thread that a completion is waiting.
-fn notify(event_fd: linux.fd_t) void {
-    const one: u64 = 1;
-    _ = sys.write(event_fd, std.mem.asBytes(&one)) catch {};
-}
-
 const sockets_mod = @import("sockets.zig");
 pub const StopSignals = @import("signals.zig").StopSignals;
 pub const sys = sockets_mod.sys;
@@ -279,23 +123,7 @@ pub const Config = struct {
     pin_workers: ?[]const usize = null,
 };
 
-/// Per-stream scratch, owned by the connection so a completion's `body` stays
-/// valid until the response has been written.
-///
-/// A shared per-connection or per-worker arena would be a use-after-free the
-/// moment two requests are in flight on one connection, which is the *normal*
-/// case under `-c 1 -p 64`.
-const StreamScratch = struct {
-    request: []u8 = &.{},
-    response: []u8 = &.{},
-    /// The response being written for this slot, if any. Owned by the I/O
-    /// thread from the moment a completion is drained (or an error is decided
-    /// on the I/O thread) until the trailers are out.
-    resp: PendingResponse = .{},
-};
-
 const response_writer = @import("response.zig");
-const PendingResponse = response_writer.PendingResponse;
 const queueResponse = response_writer.queueResponse;
 const resumePending = response_writer.resumePending;
 
@@ -520,135 +348,8 @@ fn workerMain(server: *Server, index: usize) void {
         if (index < cpus.len) pinToCpu(cpus[index]);
     }
     while (server.submit.pop()) |req| {
-        if (executeRequest(server, index, req)) |completion| publish(completion);
+        if (executeRequest(server.handler, server.ctx, index, req)) |completion| worker_mod.publish(completion);
     }
-}
-
-/// One dequeued request. All returned slices belong to this stream, so the
-/// worker can safely yield before publishing. Detached jobs publish later.
-pub fn executeRequest(server: *Server, index: usize, req: Request) ?Completion {
-    var rb = responseArena(&req);
-    var r = req;
-    if (r.started_ns == 0) r.started_ns = nowNs();
-    var completion = server.handler(server.ctx, index, &r, &rb);
-    if (completion.result == .detached) return null;
-    completion.conn = req.conn;
-    completion.stream_idx = req.stream_idx;
-    completion.stream_id = req.stream_id;
-    return prepareCompletion(&rb, completion, r.started_ns);
-}
-
-/// Complete a stream from a handler that returned `detached`: the same
-/// timing, `time` field and hand-off to the I/O thread an ordinary completion
-/// gets from the worker loop, invoked by whichever worker finished the last
-/// piece of the work. `rb` must be the stream's own response arena
-/// (`responseArena`), with the body already committed into it.
-pub fn completeDetached(req: *const Request, rb: *ResponseBuf, completion_in: Completion) void {
-    var completion = completion_in;
-    completion.conn = req.conn;
-    completion.stream_idx = req.stream_idx;
-    completion.stream_id = req.stream_id;
-    std.debug.assert(completion.result != .detached);
-    publish(prepareCompletion(rb, completion, req.started_ns));
-}
-
-/// The stream's response arena, for a handler completing a stream later than
-/// the call that dispatched it (`completeDetached`). The worker loop builds
-/// the same view for the synchronous path.
-pub fn responseArena(req: *const Request) ResponseBuf {
-    return .{ .buf = req.conn.scratch[req.stream_idx].response };
-}
-
-/// The bytes of the stream's request buffer after the body: free until the
-/// stream completes, since the body was the last thing written there and the
-/// slot is held until its completion is drained (a second `.request` for a
-/// dispatched slot is refused, `h2.zig`). A handler may use them as scratch
-/// that has to outlive its own call, which is what a batch fanned out across
-/// workers needs and what §6.3's no-allocation-on-the-query-path rule leaves
-/// no other room for. 64-byte aligned, so any struct fits.
-pub fn requestSpare(req: *const Request) []align(64) u8 {
-    const buf = req.conn.scratch[req.stream_idx].request;
-    const base = @intFromPtr(buf.ptr);
-    const body_end = @intFromPtr(req.body.ptr) + req.body.len;
-    std.debug.assert(body_end >= base and body_end <= base + buf.len);
-    const start = std.mem.alignForward(usize, body_end, 64);
-    if (start >= base + buf.len) return &.{};
-    const off = start - base;
-    return @alignCast(buf[off..]);
-}
-
-/// Hand a sub-request to the worker pool: the same queue the I/O threads
-/// submit to, so a sub-request queues behind whatever is already waiting and
-/// no worker is reserved for it. False when the queue is full or closed; the
-/// caller runs the piece itself then, so a batch never depends on the push.
-pub fn submitSub(req: *const Request, sub: Request) bool {
-    return req.conn.owner.submit.push(sub);
-}
-
-/// Time, `time` field, hand-off. Shared by the worker loop and
-/// `completeDetached`; see the comments inline for why each part is here.
-fn prepareCompletion(rb: *ResponseBuf, completion_in: Completion, started_ns: u64) Completion {
-    var completion = completion_in;
-    // §2: `time` must be "measured honestly at the RPC boundary". From
-    // arrival on the I/O thread to the end of the handler: queueing plus
-    // execution, which is what the client's server-side latency is. The
-    // response write is not included, and neither is it in Qdrant's.
-    switch (completion.result) {
-        .detached => unreachable,
-        .failure => |*failure| failure.message = ownMessage(rb, failure.message),
-        .success => |*success| if (success.time_field) |field| {
-            const tail = rb.available();
-            if (tail.len < 9) {
-                completion.result = .{ .failure = .{
-                    .status = .resource_exhausted,
-                    .message = "response too large for timing field: request fewer results or omit payloads",
-                } };
-            } else {
-                const body = success.body;
-                std.debug.assert(body.len == 0 or @intFromPtr(body.ptr) + body.len == @intFromPtr(tail.ptr));
-                tail[0] = (@as(u8, field) << 3) | 1;
-                std.mem.writeInt(u64, tail[1..9], @bitCast(elapsedSince(started_ns)), .little);
-                const appended = rb.commit(9);
-                success.body = if (body.len == 0) appended else body.ptr[0 .. body.len + 9];
-            }
-        },
-    }
-    return completion;
-}
-
-fn publish(completion: Completion) void {
-    const conn = completion.conn;
-    while (!conn.owner.completions.push(completion)) {
-        std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
-    }
-    if (!@import("../sysinfo.zig").simulation) notify(conn.owner.event_fd);
-}
-
-/// `message`, in the stream's arena `rb`: as is when it is already there,
-/// copied otherwise, cut to what the arena has left.
-fn ownMessage(rb: *ResponseBuf, message: []const u8) []const u8 {
-    const base = @intFromPtr(rb.buf.ptr);
-    const at = @intFromPtr(message.ptr);
-    if (message.len == 0 or (at >= base and at + message.len <= base + rb.buf.len)) return message;
-    const n = @min(message.len, rb.available().len);
-    @memcpy(rb.available()[0..n], message[0..n]);
-    return rb.commit(n);
-}
-
-test "a refusal's message is the stream's own, not the worker's scratch it was built in" {
-    const t = try testing.allocator.create(IoThread);
-    defer testing.allocator.destroy(t);
-    t.* = .{ .index = 0 };
-    var conn: Connection = .{ .owner = t };
-    var arena: [64]u8 = undefined;
-    var rb = ResponseBuf{ .buf = &arena };
-    var scratch = "Invalid json path: 'a['".*;
-    publish(prepareCompletion(&rb, .{ .conn = &conn, .stream_idx = 0, .stream_id = 1, .result = .{ .failure = .{ .status = .invalid_argument, .message = &scratch } } }, nowNs()));
-    // The worker's next request reuses its scratch before the I/O thread
-    // writes the trailers.
-    @memset(&scratch, 'x');
-    const cm = t.completions.tryPop().?;
-    try testing.expectEqualStrings("Invalid json path: 'a['", cm.result.failure.message);
 }
 
 /// The `SETTINGS_MAX_FRAME_SIZE` a connection advertises: what the read
@@ -661,13 +362,6 @@ pub fn advertisedMaxFrame(read_buffer: usize) u32 {
 }
 
 const nowNs = @import("../sysinfo.zig").monotonicNs;
-
-/// Seconds since a `nowNs()` stamp, saturating at zero for a stamp that
-/// somehow post-dates now.
-fn elapsedSince(started_ns: u64) f64 {
-    const now = nowNs();
-    return @as(f64, @floatFromInt(now -| started_ns)) / 1e9;
-}
 
 fn ioMain(server: *Server, index: usize) void {
     const t = &server.io[index];
@@ -1206,28 +900,6 @@ test "a second server on a taken port is refused, not given a share of its conne
     }, emptyOkDispatch, @ptrCast(&dummy));
     defer second.deinit();
     try testing.expectError(error.AddressInUse, second.bind());
-}
-
-test "ResponseBuf hands out non-overlapping regions" {
-    var backing: [64]u8 = undefined;
-    var rb = ResponseBuf{ .buf = &backing };
-
-    const a = rb.available();
-    @memcpy(a[0..3], "abc");
-    const first = rb.commit(3);
-    try testing.expectEqualStrings("abc", first);
-
-    const b = rb.available();
-    @memcpy(b[0..2], "de");
-    const second = rb.commit(2);
-    try testing.expectEqualStrings("de", second);
-    // The first slice must still be intact, a handler holds it until the
-    // completion is written.
-    try testing.expectEqualStrings("abc", first);
-    try testing.expectEqual(@as(usize, 5), rb.len);
-
-    rb.reset();
-    try testing.expectEqual(@as(usize, 0), rb.len);
 }
 
 // -------------------------------------------------------------------------

@@ -118,7 +118,7 @@ pub const Workers = struct {
         switch (event) {
             .dequeue => |id| self.slots[id] = .{ .running = self.server.submit.tryPop().? },
             .execute => |id| {
-                const cm = server.executeRequest(self.server, id, self.slots[id].running);
+                const cm = server.executeRequest(self.server.handler, self.server.ctx, id, self.slots[id].running);
                 self.slots[id] = if (cm) |done| .{ .finished = done } else .idle;
             },
             .publish => |id| {
