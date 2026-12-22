@@ -293,17 +293,19 @@ fn group(r: *Reader, out: *cfilter.Filter, minimum: ?u8, depth: usize) DecodeErr
                 continue;
             },
         };
+        var cond = try r.nested();
+        // Qdrant drops a condition with no variant (qdrant#5690), and so does
+        // the flat path.
+        if (t.field != 4 and cond.atEnd()) continue;
         if (out.node_count == out.nodes.len) return unimplemented("more than 64 filter nodes");
         const idx = out.node_count;
         const node = &out.nodes[idx];
         out.node_count += 1;
         node.* = .{ .clause = clause, .end = out.node_count, .test_value = .group };
-        var cond = try r.nested();
         if (t.field == 4) {
             node.test_value = .{ .minimum = 0 };
             try group(&cond, out, idx, depth + 1);
         } else {
-            if (cond.atEnd()) return invalidArgument("empty condition");
             const k = try cond.tag();
             switch (k.field) {
                 3 => {
@@ -522,7 +524,7 @@ fn decodeConditionKey(r: *Reader) DecodeError![]const u8 {
 /// what does not parse with its message).
 fn addKeyed(out: *cfilter.Filter, clause: cfilter.Filter.Clause, c: cfilter.Condition) DecodeError!void {
     out.addPath(clause, c) catch |e| return switch (e) {
-        error.TooManyConditions => invalidArgument("more than 16 conditions in one clause"),
+        error.TooManyConditions => unimplemented("more than 16 field conditions in one filter clause (a prefetch adds its own to the query's)"),
         error.InvalidPath => invalidJsonPath(c.key),
         error.PathTooLong => unimplemented("a filter with more than 32 JSON path steps over its conditions"),
     };

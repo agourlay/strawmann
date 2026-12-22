@@ -283,8 +283,8 @@ pub const Codes = struct {
 ///     `max_oversampling` caps it; anything above that would exhaust the
 ///     candidate buffer long before it mattered anyway.
 ///
-/// Clamping rather than erroring matches Qdrant, which treats oversampling as a
-/// hint: the result stays correct, only slower or cheaper than asked.
+/// The gRPC decoder refuses a factor below 1 and NaN, as Qdrant's validation
+/// does; clamping here keeps every other caller safe.
 pub fn oversampledLimit(limit: usize, oversampling: f64) usize {
     // Written as "is it in range" rather than "is it out of range" so NaN,
     // which compares false against everything, falls through to `limit`.

@@ -1468,3 +1468,21 @@ test "a FieldCondition ORs its match and geo conditions rather than keeping the 
         }
     }
 }
+
+test "an empty condition is dropped from a compound filter as from a flat one" {
+    // must [ {} ], min_should { [ {} ], 0 }
+    const f = try decodeFilter("\x12\x00\x22\x02\x0a\x00");
+    try testing.expectEqual(1, f.node_count);
+    try testing.expectEqual(0, (try decodeFilter("\x12\x00")).node_count);
+}
+
+test "oversampling below 1 is refused, as Qdrant validates it" {
+    inline for (.{ 0.5, std.math.nan(f64), 1.0 }, .{ false, false, true }) |factor, ok| {
+        var buf: [16]u8 = undefined;
+        var w = Writer.init(&buf);
+        try w.writeDoubleField(3, factor);
+        var r = Reader.init(w.written());
+        const got = messages.QuantizationSearchParams.decode(&r);
+        if (ok) try testing.expectEqual(1.0, (try got).oversampling.?) else try testing.expectError(DecodeError.InvalidArgument, got);
+    }
+}

@@ -212,7 +212,12 @@ pub const QuantizationSearchParams = struct {
             switch (t.field) {
                 1 => out.ignore = try r.boolean(),
                 2 => out.rescore = try r.boolean(),
-                3 => out.oversampling = try r.double(),
+                3 => {
+                    const factor = try r.double();
+                    // Written to refuse NaN too.
+                    if (!(factor >= 1)) return invalidArgument("quantization oversampling must be at least 1.0");
+                    out.oversampling = factor;
+                },
                 else => try r.skip(t.wire_type),
             }
         }
@@ -576,16 +581,12 @@ pub const QueryPoints = struct {
 
     pub fn decode(r: *Reader) DecodeError!QueryPoints {
         var out: QueryPoints = .{};
-        var saw_limit = false;
         while (!r.atEnd()) {
             const t = try r.tag();
             if (try out.decodeSearchField(r, t.field, f_prefetch)) continue;
             switch (t.field) {
                 f_collection_name => out.collection_name = try r.bytes(),
-                f_limit => {
-                    out.limit = try r.varint();
-                    saw_limit = true;
-                },
+                f_limit => out.limit = try r.varint(),
                 f_offset => out.offset = try r.varint(),
                 f_with_vectors => out.with_vectors = try decodeWithVectorsSelector(r),
                 f_with_payload => out.with_payload = try decodeWithPayloadSelector(r, &out.payload_selector),
@@ -607,7 +608,6 @@ pub const QueryPoints = struct {
         // which is true of plain scalars and false of `optional` ones, and it
         // turned a request Qdrant refuses into one that quietly returned ten
         // results.
-        if (!saw_limit) out.limit = 10;
         if (out.limit == 0) return invalidArgument("limit must be at least 1 (Qdrant validates `range(min = 1)`)");
         return out;
     }
