@@ -899,6 +899,17 @@ class FullrunPreflightTests(FullrunCase):
                                     1_000_000).start()
         self.assertTrue(log.exists())
 
+    def test_a_qdrant_binary_that_cannot_run_is_named(self):
+        binary = Path(self.tmp.name) / "qdrant"
+        with self.assertRaisesRegex(ValueError, f"^no such file: {binary}$"):
+            self.f.native_qdrant(str(binary))
+        binary.write_text("")
+        with self.assertRaisesRegex(ValueError, f"^not executable: {binary}$"):
+            self.f.native_qdrant(str(binary))
+        binary.chmod(0o755)
+        with mock.patch.object(self.f.provenance, "qdrant_binary_predates_head", return_value=False):
+            self.assertEqual(self.f.native_qdrant(str(binary)), binary)
+
     def test_the_differ_is_told_which_qdrant_binary_it_tested(self):
         """The differ hashed Qdrant as `1.20.1-dev`, which three pinned builds
         share. A native binary is named by the sha256 run.json records for

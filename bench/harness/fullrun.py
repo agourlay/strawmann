@@ -442,6 +442,99 @@ def check_conformance(labels: list[str], cfg: RunConfig, workers: int, capacity:
         finish_conformance(sm, qd if version is not None else None)
 
 
+def native_qdrant(given: str) -> Path:
+    """`--qdrant-binary`'s file, or a ValueError saying why it cannot run."""
+    binary = Path(given).expanduser().resolve()
+    if not binary.exists():
+        raise ValueError(f"no such file: {binary}")
+    if not os.access(binary, os.X_OK):
+        raise ValueError(f"not executable: {binary}")
+    # Said, not refused: measuring an unrebuilt binary is legitimate, and
+    # knowing it is what makes it so. `run.json` recording a commit dated
+    # after the binary it names is not.
+    if provenance.qdrant_binary_predates_head(binary):
+        print(f"!! --qdrant-binary: {binary} was built before the commit "
+              f"its checkout is now on, so `commit` in run.json is not what "
+              f"produced it.", file=sys.stderr)
+        print("   `binary_sha256` is the identity that holds; rebuild if you "
+              "meant to measure the checkout.", file=sys.stderr)
+    return binary
+
+
+def announce_oversampling(policy: str) -> None:
+    """What a policy other than `defaults` changes, and what it may not be
+    compared with."""
+    if str(workloads.OversamplingPolicy.matched) == policy:
+        print(f"oversampling {policy}: the quantized search rows carry "
+              f"--quantization-oversampling {workloads.MATCHED_OVERSAMPLING} on both "
+              f"engines, which moves Qdrant's rescore pool and not strawmANN's. "
+              f"These rows may not be ratioed against a `defaults` run (§8, STALE).")
+    elif str(workloads.OversamplingPolicy.pool) == policy:
+        print(f"oversampling {policy}: every quantized search row carries "
+              f"--quantization-oversampling ef / limit on both engines, so Qdrant "
+              f"rescores ef candidates as strawmANN does. These rows may not be "
+              f"ratioed against a `defaults` or `matched` run (§8, STALE).")
+
+
+def unwritable_or_unreadable(plan: RunPlan, args: argparse.Namespace, dataset: str,
+                             measured: list[str]) -> str | None:
+    """Why this run cannot read its corpus or write its labels, found in a
+    millisecond rather than after the gate and the build."""
+    # W16's bundle too, where the corpus ships filtered tests: its rows would
+    # otherwise fail hours in, after every other row had run.
+    for f in (text_files(dataset) if paths.is_text(dataset)
+              else [*paths.dataset(dataset), *paths.tests_files(dataset)]):
+        if not f.exists():
+            return paths.missing_file_message(f, dataset)
+
+    # Before the gate and the build, not after: this costs a millisecond and
+    # the two phases it precedes cost minutes, so a mistyped label should not
+    # be discovered on the far side of them. `workloads.py` re-checks it as
+    # the arms start, which is what makes the rule unbypassable — this is only
+    # the early, cheap half.
+    for label in sorted(plan.destinations()):
+        if why := workloads.foreign_dataset(RESULTS / label, dataset):
+            return f"refusing to write into {RESULTS / label}\n  {why}"
+    # Only the labels this run writes: the differ alone (`--skip strawmann
+    # --skip qdrant`) is how rows measured days ago are licensed.
+    for engine, label in (("strawmann", args.strawmann_label),
+                          ("qdrant", args.qdrant_label)):
+        if engine in measured and (why := reused_label(label)):
+            return f"refusing to write into {RESULTS / label}\n  {why}"
+    return None
+
+
+def announce_estimate(dataset: str, reps: int, features_only: bool, differ: bool) -> None:
+    """What this run costs, from the previous one's own rows."""
+    # Said before the gate rather than after it: the gate settles for a minute
+    # and then starts the run, and an operator who learns the cost afterwards
+    # has already committed. dbpedia-openai-1m at --reps 3 is nine and a half
+    # hours, and nothing said so until it was morning.
+    est = estimated_minutes(dataset, reps, features_only)
+    if est:
+        mins, src = est
+        done = time.strftime("%H:%M", time.localtime(time.time() + mins * 60))
+        tail = ", plus the §8 differ and the render after them (not timed here)" if differ else ""
+        # One settle per `workloads.py` invocation, each up to
+        # SETTLE_TIMEOUT_S: nine took 1-2 min apiece and were the whole gap
+        # between the 05:41 estimate and the 05:56 finish. Counted from what
+        # `measure` actually invokes rather than written down, since splitting
+        # the stable rows around W1 made it three per arm.
+        settles = 2 * invocations_per_arm(features_only) * reps
+        print(f"estimate    ~{mins / 60:.1f} h of measurement passes for "
+              f"{dataset} x{reps}{tail}"
+              f"\n            passes alone would end about {done}; measured from "
+              f"{src}'s own rows, not a guess"
+              f"\n            {settle_clause(settles)}", flush=True)
+        if mins > 240:
+            print(f"            that is {mins / 60:.1f}+ hours of this machine, "
+                  f"starting now. Ctrl-C during the gate below if that is not "
+                  f"the intention.", flush=True)
+    else:
+        print(f"estimate    unknown -- no previous {dataset} run on this machine "
+              f"to measure against", flush=True)
+
+
 def main(argv: list[str]) -> int:
     args = argument_parser().parse_args(argv[1:])
     try:
@@ -459,24 +552,11 @@ def main(argv: list[str]) -> int:
         # The differ licenses the corpus rows, which this run does not make.
         print("--features-only: no §8 differ, it licenses rows this run does not make")
         args.skip.append("conformance")
-    qdrant_binary = None
-    if args.qdrant_binary:
-        qdrant_binary = Path(args.qdrant_binary).expanduser().resolve()
-        if not qdrant_binary.exists():
-            print(f"--qdrant-binary: no such file: {qdrant_binary}", file=sys.stderr)
-            return 2
-        if not os.access(qdrant_binary, os.X_OK):
-            print(f"--qdrant-binary: not executable: {qdrant_binary}", file=sys.stderr)
-            return 2
-        # Said, not refused: measuring an unrebuilt binary is legitimate, and
-        # knowing it is what makes it so. `run.json` recording a commit dated
-        # after the binary it names is not.
-        if provenance.qdrant_binary_predates_head(qdrant_binary):
-            print(f"!! --qdrant-binary: {qdrant_binary} was built before the commit "
-                  f"its checkout is now on, so `commit` in run.json is not what "
-                  f"produced it.", file=sys.stderr)
-            print("   `binary_sha256` is the identity that holds; rebuild if you "
-                  "meant to measure the checkout.", file=sys.stderr)
+    try:
+        qdrant_binary = native_qdrant(args.qdrant_binary) if args.qdrant_binary else None
+    except ValueError as e:
+        print(f"--qdrant-binary: {e}", file=sys.stderr)
+        return 2
     # `--perf` on the container measures one arm and blanks the other, which is
     # worse than not measuring either: the page would carry a Hardware counters
     # section with strawmANN's numbers and Qdrant's dashes. Refused here, with
@@ -522,16 +602,7 @@ def main(argv: list[str]) -> int:
     # Same mechanism, same reason: bound here for this process and exported for
     # the per-arm subprocesses, so the two arms cannot be handed different ones.
     oversampling_policy = workloads.use_oversampling_policy(args.oversampling_policy)
-    if str(workloads.OversamplingPolicy.matched) == oversampling_policy:
-        print(f"oversampling {oversampling_policy}: the quantized search rows carry "
-              f"--quantization-oversampling {workloads.MATCHED_OVERSAMPLING} on both "
-              f"engines, which moves Qdrant's rescore pool and not strawmANN's. "
-              f"These rows may not be ratioed against a `defaults` run (§8, STALE).")
-    elif str(workloads.OversamplingPolicy.pool) == oversampling_policy:
-        print(f"oversampling {oversampling_policy}: every quantized search row carries "
-              f"--quantization-oversampling ef / limit on both engines, so Qdrant "
-              f"rescores ef candidates as strawmANN does. These rows may not be "
-              f"ratioed against a `defaults` or `matched` run (§8, STALE).")
+    announce_oversampling(oversampling_policy)
     # Both arms are given this set — `--pin --cpus` for strawmANN and
     # `--cpuset-cpus` for the container — and until now it survived only in
     # this script's own output. The engine's observed affinity cannot stand in
@@ -546,30 +617,9 @@ def main(argv: list[str]) -> int:
               f"{workloads.W11_SEARCH_MARGIN:.0%} of its span more, at most "
               f"{workloads.W11_MAX_SEARCH_S:.0f} s", flush=True)
 
-    # W16's bundle too, where the corpus ships filtered tests: its rows would
-    # otherwise fail hours in, after every other row had run.
-    for f in (text_files(dataset) if paths.is_text(dataset)
-              else [*paths.dataset(dataset), *paths.tests_files(dataset)]):
-        if not f.exists():
-            print(paths.missing_file_message(f, dataset), file=sys.stderr)
-            return 1
-
-    # Before the gate and the build, not after: this costs a millisecond and
-    # the two phases it precedes cost minutes, so a mistyped label should not
-    # be discovered on the far side of them. `workloads.py` re-checks it as
-    # the arms start, which is what makes the rule unbypassable — this is only
-    # the early, cheap half.
-    for label in sorted(plan.destinations()):
-        if why := workloads.foreign_dataset(RESULTS / label, dataset):
-            print(f"refusing to write into {RESULTS / label}\n  {why}", file=sys.stderr)
-            return 1
-    # Only the labels this run writes: the differ alone (`--skip strawmann
-    # --skip qdrant`) is how rows measured days ago are licensed.
-    for engine, label in (("strawmann", args.strawmann_label),
-                          ("qdrant", args.qdrant_label)):
-        if engine in measured and (why := reused_label(label)):
-            print(f"refusing to write into {RESULTS / label}\n  {why}", file=sys.stderr)
-            return 1
+    if why := unwritable_or_unreadable(plan, args, dataset, measured):
+        print(why, file=sys.stderr)
+        return 1
 
     placement = (workloads.Placement(args.placement) if args.placement
                  else engines.PUBLISHED_PLACEMENT)
@@ -602,34 +652,7 @@ def main(argv: list[str]) -> int:
               "the report will refuse to read their latency percentiles across the "
               "two columns")
 
-    # Said before the gate rather than after it: the gate settles for a minute
-    # and then starts the run, and an operator who learns the cost afterwards
-    # has already committed. dbpedia-openai-1m at --reps 3 is nine and a half
-    # hours, and nothing said so until it was morning.
-    est = estimated_minutes(dataset, args.reps, cfg.features_only)
-    if est:
-        mins, src = est
-        done = time.strftime("%H:%M", time.localtime(time.time() + mins * 60))
-        tail = "" if "conformance" in args.skip else \
-            ", plus the §8 differ and the render after them (not timed here)"
-        # One settle per `workloads.py` invocation, each up to
-        # SETTLE_TIMEOUT_S: nine took 1-2 min apiece and were the whole gap
-        # between the 05:41 estimate and the 05:56 finish. Counted from what
-        # `measure` actually invokes rather than written down, since splitting
-        # the stable rows around W1 made it three per arm.
-        settles = 2 * invocations_per_arm(cfg.features_only) * args.reps
-        print(f"estimate    ~{mins / 60:.1f} h of measurement passes for "
-              f"{dataset} x{args.reps}{tail}"
-              f"\n            passes alone would end about {done}; measured from "
-              f"{src}'s own rows, not a guess"
-              f"\n            {settle_clause(settles)}", flush=True)
-        if mins > 240:
-            print(f"            that is {mins / 60:.1f}+ hours of this machine, "
-                  f"starting now. Ctrl-C during the gate below if that is not "
-                  f"the intention.", flush=True)
-    else:
-        print(f"estimate    unknown -- no previous {dataset} run on this machine "
-              f"to measure against", flush=True)
+    announce_estimate(dataset, args.reps, cfg.features_only, "conformance" not in args.skip)
 
     engines.stop_leftover_scopes()
     verdict = wait_until_admitted(args.lax, args.wait_for_gate)
