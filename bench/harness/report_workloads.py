@@ -152,9 +152,6 @@ def _pct_of_wall(r: dict) -> str:
     return f"{cpu / wall * 100:,.0f}%" if cpu and wall else "-"
 
 
-#: Numbers hiding inside a formatted cell, so a comparison column can be
-#: computed from what the reader is actually looking at rather than from a
-#: second, differently-rounded path through the same fields.
 def _compare(x, y, direction: str) -> str:
     """`x` against `y`, from the measured values.
 

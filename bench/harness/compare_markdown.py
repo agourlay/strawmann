@@ -680,13 +680,9 @@ def matched_line(a_label: str, b_label: str) -> str | None:
     The line is dropped rather than raised when the pair cannot produce a
     frontier -- one arm without a sweep, or a T3 refusal.
 
-    `SystemExit` is caught explicitly beside `Exception`, and it is the case
-    that matters rather than a defensive flourish: `report_data.load_run` raises
-    it for a label with no `rows.json`, which is a CLI's way of saying "run the
-    benchmark first" and is *not* an `Exception` subclass. CI has no results at
-    all, so `--check-readme` there hits exactly that path, and catching only
-    `Exception` let it out and failed the build on a line whose whole contract
-    is to be optional.
+    `matched_anchors` catches `SystemExit` by name because `load_run` raises it
+    for a label with no `rows.json`, and it is not an `Exception` subclass. CI
+    has no results at all, so `--check-readme` there takes exactly that path.
     """
     # The generated blocks take only licensed numbers. Without this the line
     # would put a frontier from a T3-failed pair on the front page, which is

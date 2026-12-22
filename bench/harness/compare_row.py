@@ -31,14 +31,14 @@ from workloads import W11_MIN_OVERLAP, Status, stamp_hash
 #: uses the same rule).
 RECALL_TOL = 0.01
 
-#: Said once per page instead of once per row. Every rescoring row (W6, W7, W8
-#: and their `ef` sweeps) is refused for the same reason, and stamping the
-#: sentence onto each of nine rows read as nine problems.
 #: Why the rescore pools differ, said once: the page's note and the
 #: summary table's footnote (`report_throughput.RESCORE_FOOTNOTE`) wrap it.
 RESCORE_REASON = ("strawmANN rescores <code>max(asked, ef)</code> candidates and "
                   "Qdrant rescores <code>limit</code> of them, so at equal nominal "
                   "parameters they are not answering the same question (decisions §5)")
+#: Said once per page instead of once per row. Every rescoring row (W6, W7, W8
+#: and their `ef` sweeps) is refused for the same reason, and stamping the
+#: sentence onto each of nine rows read as nine problems.
 RESCORE_CAUSE = ("Rows marked <em>rescore pools differ</em> are refused for one "
                  f"shared reason: {RESCORE_REASON}. Expected, not a defect.")
 
@@ -141,11 +141,6 @@ class Row:
         #: Each label's current `run.json` harness stamp, for the per-row check.
         self.stamps = stamps
         self.notes: list[Note] = []
-        #: Why the ratio was refused for a reason that is not about recall
-        #: (STALE, contamination, an unstamped or re-run row, a `ratio_policy`),
-        #: or "". `report.py` reads it wherever it forms a figure from these
-        #: rows other than the per-row ratio: a matched-recall table built on
-        #: a contaminated W10 row is the same refused claim in another shape.
         self.qa, self.qb = ra.get("qps"), rb.get("qps")
         self.sa = f"{self.qa:,.0f}" if self.qa is not None else ra["status"]
         self.sb = f"{self.qb:,.0f}" if self.qb is not None else rb["status"]
@@ -153,6 +148,11 @@ class Row:
 
     @property
     def refusal(self) -> str:
+        """Why the ratio was refused for a reason that is not about recall
+        (STALE, contamination, an unstamped or re-run row, a `ratio_policy`),
+        or "". `report.py` reads it wherever it forms another figure from these
+        rows: a matched-recall table built on a contaminated W10 row is the
+        same refused claim in another shape."""
         return self.outcome.reason if isinstance(self.outcome, Refused) else ""
 
     @property

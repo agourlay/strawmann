@@ -7,9 +7,8 @@ shell made awkward:
 
   * a row measured under foreign load is not comparable to one measured idle,
     and the difference is invisible in the number itself;
-  * a construct the engine declines is not a failure and must not read as one,
-    whether it is a permanent §1 non-goal (sharding, sparse vectors) or an
-    unbuilt phase of §2's surface (payload, filtering: M7, optional per §10);
+  * a construct the engine declines is not a failure and must not read as one:
+    §1's non-goals (sharding, replication) answer `UNIMPLEMENTED` by name;
   * the open-loop `--rps` rows report the *offered* rate, so "1.00x" there means
     "neither engine saturated", not "they are equally fast", printing a ratio
     at all is misleading;

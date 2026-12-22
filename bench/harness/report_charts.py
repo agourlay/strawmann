@@ -7,9 +7,7 @@ sections read it, and these charts read the sections' refusals back — so
 neither half could move without inventing an import cycle. The analysis and
 the refusals are in `report_data` now, under both halves.
 
-The four functions that assemble a page — `build`, `build_figures`,
-`default_out`, `main` — stay in `report.py`, interleaved among these until
-this split; they orchestrate, and orchestration is what `report.py` is.
+`report_page` assembles the page from these; `report.py` names and writes it.
 """
 
 from __future__ import annotations
