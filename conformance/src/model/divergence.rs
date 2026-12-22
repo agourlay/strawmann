@@ -10,8 +10,9 @@
 //! A failure class (`ops` and `violation`) covers divergences that no fixed
 //! history reproduces, such as races with Qdrant's optimizer. A Qdrant failure
 //! of that class in any other history is reported as known instead of failing
-//! the run, and Strawmann must still pass the whole history. Nothing proves a
-//! class fixed, so remove its entry by hand once the pin carries the fix.
+//! the run, provided it is transient: once the collection has settled, the same
+//! reads must pass. Strawmann must still pass the whole history. Nothing proves
+//! a class fixed, so remove its entry by hand once the pin carries the fix.
 
 use super::runner::Failure;
 use anyhow::{Context, Result, ensure};
@@ -101,7 +102,30 @@ impl Ledger {
                 && entry.ops.contains(&failure.op)
         })
     }
+
+    /// Repeats an excused observation with `settled_read`, which waits for the
+    /// optimizers first, and returns the failure if it does not clear. Without
+    /// this a permanently lost index would pass as the race it resembles.
+    pub async fn lasting(
+        &self,
+        mut settled_read: impl AsyncFnMut() -> Option<Failure>,
+    ) -> Option<Failure> {
+        let mut last = None;
+        for _ in 0..SETTLED_READS {
+            let failure = settled_read().await?;
+            let known = self.known(&failure).is_some();
+            last = Some(failure);
+            if !known {
+                break;
+            }
+        }
+        last
+    }
 }
+
+/// How often a known failure may come back after settling. One optimization can
+/// start another, whose proxy segments misreport in the same way.
+const SETTLED_READS: usize = 3;
 
 /// Checks Qdrant's outcome on a listed history against its entry.
 pub fn confirm(entry: &Entry, qdrant: Option<&Failure>) -> Result<()> {
@@ -225,6 +249,71 @@ mod tests {
                 .known(&refused(tonic::Status::internal("x")))
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn an_excused_failure_must_clear_once_the_collection_settles() {
+        let class = r##"[{"ops":["rank_index"],"violation":"index schema","qdrant":"#2"}]"##;
+        let ledger = Ledger::parse(class, &corpus()).unwrap();
+        let drop = Op::RankIndex { enabled: false };
+        let fails = |name| {
+            let e = anyhow::anyhow!("x").context(Violation(name));
+            Some(failure("qdrant", &drop, e))
+        };
+        let mut reads = 0;
+        let cleared = ledger
+            .lasting(async || {
+                reads += 1;
+                if reads == 1 {
+                    fails("index schema")
+                } else {
+                    None
+                }
+            })
+            .await;
+        assert!(cleared.is_none());
+        assert_eq!(reads, 2);
+
+        let lost = ledger.lasting(async || fails("index schema")).await;
+        assert_eq!(lost.unwrap().violation().as_deref(), Some("index schema"));
+
+        let mut reads = 0;
+        let other = ledger
+            .lasting(async || {
+                reads += 1;
+                fails("count")
+            })
+            .await;
+        assert_eq!(other.unwrap().violation().as_deref(), Some("count"));
+        assert_eq!(reads, 1, "a failure the ledger does not list is final");
+    }
+
+    #[test]
+    fn a_class_covers_the_same_read_inside_a_rebuild() {
+        use super::super::runner::Checkpoint;
+        let class = r##"[{"ops":["facet"],"violation":"facet length","qdrant":"#3"}]"##;
+        let ledger = Ledger::parse(class, &corpus()).unwrap();
+        let read = Op::Facet {
+            filter: None,
+            limit: 4,
+        };
+        let order = Op::Order(super::super::state::Order {
+            direction: super::super::state::Direction::Asc,
+            start: None,
+            filter: None,
+            page: 4,
+        });
+        let rebuild = Op::Rebuild {
+            probes: vec![order, read],
+        };
+        let at = |slot| {
+            let e = anyhow::anyhow!("x")
+                .context(Violation("facet length"))
+                .context(Checkpoint::Incremental(slot));
+            failure("qdrant", &rebuild, e)
+        };
+        assert!(ledger.known(&at(1)).is_some());
+        assert!(ledger.known(&at(0)).is_none());
     }
 
     #[test]

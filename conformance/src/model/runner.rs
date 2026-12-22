@@ -155,7 +155,8 @@ pub struct Failure {
     pub at: usize,
     pub class: Class,
     pub detail: String,
-    /// The failing operation's JSON tag, such as `rank_index`.
+    /// The JSON tag of the operation that failed, such as `rank_index`. For a
+    /// rebuild that is the probe, so that the ledger can name it.
     pub op: String,
 }
 
@@ -188,14 +189,22 @@ impl Failure {
             Cause::Other(e.root_cause().to_string())
         };
         let phase = e.downcast_ref::<Phase>().copied();
+        let checkpoint = e.downcast_ref::<Checkpoint>().copied();
         let class = Class {
             target,
             operation: std::mem::discriminant(op),
-            checkpoint: e.downcast_ref::<Checkpoint>().copied(),
+            checkpoint,
             phase,
             cause,
         };
-        let tag = serde_json::to_value(op)
+        let failing = match (op, checkpoint) {
+            (
+                super::Op::Rebuild { probes },
+                Some(Checkpoint::Rebuilt(slot) | Checkpoint::Incremental(slot)),
+            ) => probes.get(slot).unwrap_or(op),
+            _ => op,
+        };
+        let tag = serde_json::to_value(failing)
             .ok()
             .and_then(|v| Some(v.get("op")?.as_str()?.to_owned()));
         Self {
@@ -355,11 +364,26 @@ impl Target<'_> {
             };
             if let Err(e) = result {
                 let found = Failure::new(self.label(), at, op, &e);
-                // A known Qdrant divergence does not end the history: the
-                // listed ones only misreport a read, and one that left Qdrant
-                // out of step with the model would fail a later, unlisted
-                // check anyway. Campaigns only; replays load no ledger.
-                if let Some(entry) = super::LEDGER.get().and_then(|l| l.known(&found)) {
+                // A known Qdrant divergence that clears once the optimizers
+                // are done does not end the history. Campaigns only; replays
+                // load no ledger.
+                if let Some(ledger) = super::LEDGER.get()
+                    && let Some(entry) = ledger.known(&found)
+                {
+                    let lasting = ledger
+                        .lasting(async || {
+                            let read = async {
+                                collection.settle(&state).await?;
+                                collection.observe(&state, op).await
+                            };
+                            let e = read.await.err()?;
+                            Some(Failure::new(self.label(), at, op, &e))
+                        })
+                        .await;
+                    if lasting.is_some() {
+                        failure = lasting;
+                        break;
+                    }
                     super::KNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     println!(
                         "seed {} step {}: known Qdrant divergence ({}): {}",

@@ -569,6 +569,34 @@ pub struct State {
 }
 
 impl Op {
+    /// Whether running the operation sends a write to the collection.
+    pub fn mutates(&self) -> bool {
+        match self {
+            Self::Dispatch(_)
+            | Self::Write { .. }
+            | Self::Batch { .. }
+            | Self::Modify { .. }
+            | Self::Vector { .. }
+            | Self::RejectBatch { .. }
+            | Self::Reject { .. }
+            | Self::RankIndex { .. }
+            | Self::Index { .. }
+            | Self::Aux { .. }
+            | Self::Optimize
+            | Self::Quantize { .. } => true,
+            Self::Get { .. }
+            | Self::Order(_)
+            | Self::Rerank { .. }
+            | Self::Select { .. }
+            | Self::Search(_)
+            | Self::Approximate(_)
+            | Self::QueryBatch { .. }
+            | Self::Facet { .. }
+            | Self::Rebuild { .. }
+            | Self::Restart => false,
+        }
+    }
+
     pub fn delivered(&self) -> Option<&Self> {
         if let Self::Dispatch(event) = self {
             (event.delivery != Delivery::DropRequest).then_some(&event.action)

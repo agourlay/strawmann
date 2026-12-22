@@ -486,20 +486,24 @@ impl Collection<'_> {
     }
 
     pub async fn check(&self, state: &State, op: &Op) -> Result<()> {
+        if op.mutates() {
+            self.check_mutation(state, op).await?;
+        }
+        if matches!(op, Op::Optimize) {
+            self.settle(state).await?;
+        }
+        self.observe(state, op).await
+    }
+
+    /// Everything `check` reads, without sending a mutation again.
+    pub(super) async fn observe(&self, state: &State, op: &Op) -> Result<()> {
         match op {
-            Op::Dispatch(_) => unreachable!("dispatch handled by runner"),
             Op::Order(order) => self.check_order(state, order).await,
             Op::Rerank { prefetch, rescore } => self
                 .check_rerank(state, prefetch, rescore)
                 .await
                 .context(Phase::Rerank),
             Op::Rebuild { probes } => self.check_rebuild(state, probes).await,
-            // Everything acknowledged before the crash is read back.
-            Op::Restart => {
-                self.post_write(state).await?;
-                self.count(state, None).await.context(Phase::Count)?;
-                self.schema(state).await.context(Phase::Schema)
-            }
             Op::Search(search) => {
                 let hits = self
                     .client
@@ -548,42 +552,34 @@ impl Collection<'_> {
                     .await
                     .context(Phase::Scroll)
             }
-            Op::Write { .. }
+            Op::Dispatch(_)
+            | Op::Write { .. }
             | Op::Batch { .. }
             | Op::Modify { .. }
             | Op::Vector { .. }
             | Op::RejectBatch { .. }
-            | Op::Reject { .. }
-            | Op::RankIndex { .. }
+            | Op::Reject { .. } => self.post_write(state).await,
+            // A restart reads back everything acknowledged before the crash.
+            Op::RankIndex { .. }
             | Op::Index { .. }
             | Op::Optimize
             | Op::Quantize { .. }
-            | Op::Aux { .. } => {
-                self.check_mutation(state, op).await?;
-                if matches!(op, Op::Optimize) {
-                    self.settle(state).await?;
-                }
+            | Op::Aux { .. }
+            | Op::Restart => {
                 self.post_write(state).await?;
-                if matches!(
-                    op,
-                    Op::RankIndex { .. }
-                        | Op::Index { .. }
-                        | Op::Aux { .. }
-                        | Op::Optimize
-                        | Op::Quantize { .. }
-                ) {
-                    self.count(state, None).await.context(Phase::Count)?;
-                    self.schema(state).await.context(Phase::Schema)?;
-                }
-                Ok(())
+                self.count(state, None).await.context(Phase::Count)?;
+                self.schema(state).await.context(Phase::Schema)
             }
         }
     }
 
-    /// Wait for the optimizations Optimize starts to finish, reading every
-    /// row and the count on each poll: those reads overlap the optimizer
-    /// swapping segments, where an engine is most likely to misreport.
-    async fn settle(&self, state: &State) -> Result<()> {
+    /// Wait for running optimizations to finish, reading every row and the
+    /// count on each poll: those reads overlap the optimizer swapping
+    /// segments, where an engine is most likely to misreport. Qdrant can report
+    /// green for a moment before it starts what an update scheduled, so the
+    /// first look comes after a pause. A missed optimization weakens coverage,
+    /// not the checks: reads must hold whatever the segments.
+    pub(super) async fn settle(&self, state: &State) -> Result<()> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -594,7 +590,7 @@ impl Collection<'_> {
             self.count(state, None).await.context(Phase::Count)?;
             ensure!(
                 tokio::time::Instant::now() < deadline,
-                "collection not green 30 s after optimize: {status}"
+                "collection not green after 30 s: {status}"
             );
         }
     }

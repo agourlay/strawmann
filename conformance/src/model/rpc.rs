@@ -497,10 +497,6 @@ impl Collection<'_> {
         );
         Ok(())
     }
-    /// Waits for the optimizers that the last update scheduled. Qdrant may
-    /// report green for a moment before it starts them, so the first look
-    /// comes after a short pause. Reads must hold whatever the layout, so a
-    /// missed optimization weakens coverage and not the check.
     /// `None` once the collection is green with an idle, healthy optimizer,
     /// else what it reports instead.
     pub(super) async fn busy(&self) -> Result<Option<String>> {
