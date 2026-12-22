@@ -13,6 +13,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import results_io
 from gate import settle
 from run_common import (
     CONF,
@@ -266,37 +267,55 @@ def preflight_placement(placement: str, engines: list[str]) -> str | None:
             f"{', '.join(sorted(set.intersection(*(_SERVES[e] for e in engines))))}")
 
 
+def pass_labels(label: str, root: Path) -> list[str]:
+    """The labels whose read-backs describe `label`'s rows: its passes.
+
+    A fold's own `collections.json` is pass 1's, so a check that read it alone
+    never saw passes 2 and 3, whose rows are in the medians too. A label that
+    is one pass, or whose passes were pruned, answers for itself.
+    """
+    meta = results_io.read_json(root / label / "run.json")
+    reps = [r for r in meta.get("rep_labels") or [] if (root / r).is_dir()]
+    return reps if reps and reps[0] == meta["rep_labels"][0] else [label, *reps]
+
+
+def readback_of(label: str, root: Path) -> list[dict]:
+    """The collections `label`'s engine reported, or [] with no read-back."""
+    doc = results_io.read_json(root / label / "collections.json")
+    return [c for c in doc.get("collections") or []
+            if isinstance(c, dict) and c.get("collection")]
+
+
 def placement_mismatch(labels: list[str], results: Path | None = None) -> str | None:
     """Why the arms did not end up at the same residency, or None.
 
     The request is not the fact — the same lesson `--segments 1` taught, where
     Qdrant treated a request as a target and missed it. This reads
     `collections.json` back and compares what the engines *said* they served
-    from, per collection, after both arms have run.
+    from, per collection, over every pass of both arms. A label with no
+    read-back is `publish.missing_readback`'s to refuse.
     """
-    seen: dict[str, dict] = {}
+    root = results or RESULTS
+    seen: dict[str, dict[str, set]] = {}
     for label in labels:
-        f = (results or RESULTS) / label / "collections.json"
-        if not f.exists():
-            continue
-        try:
-            doc = json.loads(f.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        seen[label] = {c["collection"]: c.get("placement")
-                       for c in doc.get("collections") or [] if c.get("collection")}
+        served: dict[str, set] = {}
+        for one in pass_labels(label, root):
+            for c in readback_of(one, root):
+                served.setdefault(c["collection"], set()).add(c.get("placement"))
+        if served:
+            seen[label] = served
     if len(seen) < 2:
         return None
     # Per collection: a row may ask for its own residency (W22 is cold on
     # both engines), and a collection one arm never built has no ratio.
     shared = set.intersection(*(set(m) for m in seen.values()))
     bad = sorted(c for c in shared
-                 if len({m[c] for m in seen.values()}) != 1
-                 or any(m[c] is None for m in seen.values()))
+                 if len(got := set().union(*(m[c] for m in seen.values()))) != 1 or None in got)
     if not bad:
         return None
-    detail = "; ".join(f"{c}: " + ", ".join(f"{lab} {m[c]}" for lab, m in seen.items())
-                       for c in bad)
+    detail = "; ".join(
+        f"{c}: " + ", ".join(f"{lab} {'/'.join(sorted(map(str, m[c])))}" for lab, m in seen.items())
+        for c in bad)
     return (f"the arms did not serve from one residency ({detail}). A ratio "
             f"between two residencies measures the residency.")
 

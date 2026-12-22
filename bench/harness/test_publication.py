@@ -311,6 +311,68 @@ class PublicationTests(ComparisonCase):
         self.assertIn("27,500 of 100,000", why[0])
         self.assertIn("bench0", why[0])
 
+    def _folded(self, label, passes, session="s"):
+        """A fold of `passes`, one collection list (or None) per pass, whose
+        own read-back is pass 1's, as `aggregate.py` writes it."""
+        root = self.fx.root / "bench/results"
+        repoint_fullrun(self, RESULTS=root)
+        reps = [f"{label}-rep{i}" for i in range(1, len(passes) + 1)]
+        rows = [{"id": "W3", "status": "ok", "gate": "pass", "reps": len(passes),
+                 "collection": "bench2", "n_queries": 50_000}]
+        for name, colls in zip([label, *reps], [passes[0], *passes], strict=True):
+            d = root / name
+            d.mkdir(parents=True)
+            (d / "rows.json").write_text(json.dumps(rows))
+            meta = {"session": session, "reps": len(passes), "env_hash": "e"}
+            if name == label:
+                meta["rep_labels"] = reps
+            (d / "run.json").write_text(json.dumps(meta))
+            if colls is not None:
+                (d / "collections.json").write_text(json.dumps({"collections": colls}))
+        return root
+
+    @staticmethod
+    def _bench2(indexed=1_000_000, placement="cached"):
+        return [{"collection": "bench2", "points_count": 1_000_000,
+                 "indexed_vectors_count": indexed, "placement": placement}]
+
+    def test_the_read_back_checks_cover_every_pass(self):
+        """The fold carries pass 1's read-back, and passes 2 and 3 are in the
+        medians too: their remainder or residency was never looked at."""
+        import publish
+        root = self._folded("sm", [self._bench2(), self._bench2(), self._bench2()])
+        self._folded("qd", [self._bench2(), self._bench2(700_000), self._bench2(placement="pinned")])
+        self.assertEqual(publish.publish_refusals("sm", root), [])
+        why = publish.pair_refusals(["sm", "qd"], root)
+        self.assertEqual(len(why), 2, why)
+        self.assertIn("qd-rep2: bench2 has 300,000 of 1,000,000", why[0])
+        self.assertIn("bench2: sm cached, qd cached/pinned", why[1])
+
+    def test_a_pruned_fold_answers_from_its_own_read_back(self):
+        import shutil
+
+        import publish
+        root = self._folded("sm", [self._bench2(700_000)] * 3)
+        for i in (1, 2, 3):
+            shutil.rmtree(root / f"sm-rep{i}")
+        why = publish.publish_refusals("sm", root)
+        self.assertEqual(len(why), 1, why)
+        self.assertIn("sm: bench2 has 300,000", why[0])
+
+    def test_a_missing_read_back_is_a_reason_not_to_publish(self):
+        """`capture_collections` never fails a run, and without its record the
+        residency and index checks compared nothing and passed."""
+        import publish
+        root = self._folded("sm", [self._bench2(), None, self._bench2()])
+        why = publish.publish_refusals("sm", root)
+        self.assertEqual(len(why), 1, why)
+        self.assertIn("sm-rep2: no read-back of bench2", why[0])
+        (root / "sm-rep2/collections.json").write_text("{broken")
+        self.assertEqual(publish.publish_refusals("sm", root), why)
+        # Runs from before sessions were stamped keep the old answer.
+        old = self._folded("old", [None, None, None], session=None)
+        self.assertFalse(any("read-back" in r for r in publish.publish_refusals("old", old)))
+
     def test_w11s_own_append_is_not_an_unindexed_remainder(self):
         # W11 appends 200k to bench2 and the read-back happens after it, so the
         # rebuild is still catching up. That is the row's subject, not a defect,

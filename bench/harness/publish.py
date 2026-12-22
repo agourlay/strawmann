@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 import results_io
-from phases import placement_mismatch
+from phases import pass_labels, placement_mismatch, readback_of
 from run_common import RESULTS, ROOT, say, sh
 
 import workloads
@@ -119,7 +119,31 @@ def publish_refusals(label: str, results: Path | None = None) -> list[str]:
                            f"folded below three, so no ratio here is banded (--reps 3)",
                            by_design=True))
 
+    if meta.get("session"):
+        out += missing_readback(label, rows, results)
     out += unindexed_remainders(label, rows, results)
+    return out
+
+
+def searched_collections(rows: list | None) -> set[str]:
+    """The collections a row searched: an upload's has no `n_queries`."""
+    return {r["collection"] for r in rows or [] if r.get("n_queries") and r.get("collection")}
+
+
+def missing_readback(label: str, rows: list, results: Path | None = None) -> list[str]:
+    """Searched collections some pass has no read-back of.
+
+    `capture_collections` never fails a run, and without its record the
+    residency and index checks have nothing to compare and pass: a run where
+    it failed published with neither.
+    """
+    root = results or RESULTS
+    out = []
+    for one in pass_labels(label, root):
+        got = {c["collection"] for c in readback_of(one, root)}
+        if gone := sorted(searched_collections(rows) - got):
+            out.append(f"{one}: no read-back of {', '.join(gone)}, so neither the "
+                       f"residency nor the index its rows searched is known")
     return out
 
 
@@ -142,33 +166,21 @@ def unindexed_remainders(label: str, rows: list | None = None,
 
     `rows` absent flags everything: a refusal is the fail-safe direction.
     """
-    path = (results or RESULTS) / label / "collections.json"
-    if not path.exists():
-        return []
-    try:
-        info = json.loads(path.read_text())
-    except json.JSONDecodeError:
-        return []
+    root = results or RESULTS
     out = []
     # From this run's own `run.json`, not from `workloads.upload_n()`: that
     # global follows `$STRAWMANN_DATASET`, so the check read the sift1m count
     # against dbpedia rows whenever the variable was not set in the calling
     # process, and flagged W11's own append as a remainder.
-    meta = (results or RESULTS) / label / "run.json"
-    uploaded = 0
-    if meta.exists():
-        try:
-            uploaded = int(json.loads(meta.read_text()).get("upload_n") or 0)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            uploaded = 0
+    try:
+        uploaded = int(results_io.read_json(root / label / "run.json").get("upload_n") or 0)
+    except (TypeError, ValueError):
+        uploaded = 0
     if not uploaded:
         uploaded = workloads.upload_n()
-    searched: set[str] | None = None
-    if rows:
-        named = {r.get("collection") for r in rows if r.get("n_queries")}
-        named.discard(None)
-        searched = named or None
-    for c in info.get("collections", []):
+    searched = searched_collections(rows) or None
+    records = [(p, c) for p in pass_labels(label, root) for c in readback_of(p, root)]
+    for one, c in records:
         pts, idx = c.get("points_count"), c.get("indexed_vectors_count")
         if pts is None or idx is None or idx >= pts:
             continue
@@ -187,7 +199,7 @@ def unindexed_remainders(label: str, rows: list | None = None,
         # `after_mutating_rows` record is not walked here for the same reason.
         if pts > uploaded:
             continue
-        out.append(f"{label}: {c['collection']} has {pts - idx:,} of {pts:,} points "
+        out.append(f"{one}: {c['collection']} has {pts - idx:,} of {pts:,} points "
                    f"outside the index, so rows searching it measure a graph search "
                    f"plus a scan of the remainder")
     return out
