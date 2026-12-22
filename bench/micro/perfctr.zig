@@ -34,16 +34,14 @@ pub const Event = enum {
     /// clock is doing, so `cycles / ref_cycles` is the ratio §6.6.4 needs.
     ref_cycles,
     instructions,
-    cache_misses,
     /// §7.3 / §5.5: the TLB story. `dTLB-load-misses` is what quantifies the
     /// 4 KiB-vs-2 MiB page delta that §5.5 predicts and calls "one of the more
     /// actionable findings for the Qdrant side".
     dtlb_load_misses,
-    branch_misses,
 
     fn attrType(self: Event) PERF.TYPE {
         return switch (self) {
-            .cycles, .ref_cycles, .instructions, .cache_misses, .branch_misses => .HARDWARE,
+            .cycles, .ref_cycles, .instructions => .HARDWARE,
             .dtlb_load_misses => .HW_CACHE,
         };
     }
@@ -53,17 +51,11 @@ pub const Event = enum {
             .cycles => @backingInt(PERF.COUNT.HW.CPU_CYCLES),
             .ref_cycles => @backingInt(PERF.COUNT.HW.REF_CPU_CYCLES),
             .instructions => @backingInt(PERF.COUNT.HW.INSTRUCTIONS),
-            .cache_misses => @backingInt(PERF.COUNT.HW.CACHE_MISSES),
-            .branch_misses => @backingInt(PERF.COUNT.HW.BRANCH_MISSES),
             // HW_CACHE config is (cache_id) | (op_id << 8) | (result_id << 16).
             .dtlb_load_misses => @backingInt(PERF.COUNT.HW.CACHE.DTLB) |
                 (@backingInt(PERF.COUNT.HW.CACHE.OP.READ) << 8) |
                 (@backingInt(PERF.COUNT.HW.CACHE.RESULT.MISS) << 16),
         };
-    }
-
-    pub fn name(self: Event) []const u8 {
-        return @tagName(self);
     }
 };
 
@@ -76,20 +68,14 @@ const IOC_FLAG_GROUP: usize = 1;
 
 /// The events a `Counters` group tries to open, in group order. The first one
 /// that opens becomes the leader.
-const group_events = [_]Event{ .cycles, .ref_cycles, .instructions, .dtlb_load_misses, .cache_misses };
+const group_events = [_]Event{ .cycles, .ref_cycles, .instructions, .dtlb_load_misses };
 
-/// A single counter, scoped to this thread. Opened either standalone or as a
-/// member of a group whose leader is `group_fd`.
+/// A single counter, scoped to this thread: a group's leader or a member.
 pub const Counter = struct {
     fd: linux.fd_t,
     event: Event,
 
-    pub fn open(event: Event) ?Counter {
-        return openIn(event, -1);
-    }
-
-    /// Open as a member of `group_fd`'s group (`-1` for a new group / a
-    /// standalone counter).
+    /// Open as a member of `group_fd`'s group (`-1` for a new group).
     pub fn openIn(event: Event, group_fd: linux.fd_t) ?Counter {
         var attr: linux.perf_event_attr = .{
             .type = event.attrType(),
@@ -122,18 +108,6 @@ pub const Counter = struct {
         _ = linux.close(self.fd);
     }
 
-    pub fn reset(self: Counter) void {
-        _ = linux.ioctl(self.fd, PERF.EVENT_IOC.RESET, 0);
-    }
-
-    pub fn enable(self: Counter) void {
-        _ = linux.ioctl(self.fd, PERF.EVENT_IOC.ENABLE, 0);
-    }
-
-    pub fn disable(self: Counter) void {
-        _ = linux.ioctl(self.fd, PERF.EVENT_IOC.DISABLE, 0);
-    }
-
     /// Group-format read: `{ nr, time_enabled, time_running, values[nr] }`,
     /// where `values` follow the group's open order. Returns the raw values
     /// and the two times; `null` on a short or failed read.
@@ -146,16 +120,6 @@ pub const Counter = struct {
         if (nr > values.len or n < (3 + nr) * @sizeOf(u64)) return null;
         for (0..nr) |i| values[i] = buf[3 + i];
         return .{ .n = nr, .enabled = buf[1], .running = buf[2] };
-    }
-
-    /// Read a counter opened standalone with `open`, i.e. a one-member group
-    /// whose layout is `{ 1, enabled, running, value }`. Unscaled.
-    pub fn read(self: Counter) u64 {
-        var buf: [4]u64 = undefined;
-        const n = linux.read(self.fd, @ptrCast(&buf), @sizeOf(@TypeOf(buf)));
-        if (linux.errno(n) != .SUCCESS) return 0;
-        if (n >= 4 * @sizeOf(u64)) return buf[3];
-        return 0;
     }
 };
 
@@ -207,27 +171,11 @@ pub const Counters = struct {
     }
 
     pub fn stop(self: Counters) Sample {
-        const l = self.leader orelse return .{
-            .cycles = null,
-            .ref_cycles = null,
-            .instructions = null,
-            .dtlb_load_misses = null,
-            .cache_misses = null,
-            .time_enabled = 0,
-            .time_running = 0,
-        };
+        const l = self.leader orelse return .{};
         _ = linux.ioctl(l.fd, PERF.EVENT_IOC.DISABLE, IOC_FLAG_GROUP);
 
         var raw: [group_events.len]u64 = @splat(0);
-        const g = l.readGroup(&raw) orelse return .{
-            .cycles = null,
-            .ref_cycles = null,
-            .instructions = null,
-            .dtlb_load_misses = null,
-            .cache_misses = null,
-            .time_enabled = 0,
-            .time_running = 0,
-        };
+        const g = l.readGroup(&raw) orelse return .{};
 
         // Scale by enabled/running, the standard correction when the group
         // was multiplexed off the PMU for part of the window. `Sample` also
@@ -238,7 +186,6 @@ pub const Counters = struct {
             .ref_cycles = self.scaled(.ref_cycles, &raw, g.n, g.enabled, g.running),
             .instructions = self.scaled(.instructions, &raw, g.n, g.enabled, g.running),
             .dtlb_load_misses = self.scaled(.dtlb_load_misses, &raw, g.n, g.enabled, g.running),
-            .cache_misses = self.scaled(.cache_misses, &raw, g.n, g.enabled, g.running),
             .time_enabled = g.enabled,
             .time_running = g.running,
         };
@@ -255,16 +202,15 @@ pub const Counters = struct {
 };
 
 pub const Sample = struct {
-    cycles: ?u64,
-    ref_cycles: ?u64,
-    instructions: ?u64,
-    dtlb_load_misses: ?u64,
-    cache_misses: ?u64,
+    cycles: ?u64 = null,
+    ref_cycles: ?u64 = null,
+    instructions: ?u64 = null,
+    dtlb_load_misses: ?u64 = null,
     /// ns the group was enabled and ns it was actually on the PMU. Equal when
     /// the group ran the whole window; `running < enabled` means it was
     /// multiplexed and the counts above are scaled estimates.
-    time_enabled: u64,
-    time_running: u64,
+    time_enabled: u64 = 0,
+    time_running: u64 = 0,
 
     /// Fraction of the window the counters were actually counting. 1.0 is
     /// the clean case; anything less means the values above were scaled.
@@ -305,9 +251,6 @@ pub const Sample = struct {
 };
 
 /// Nominal TSC frequency in Hz, needed to convert `ref_cycles` into seconds.
-///
-/// Read from the kernel's `tsc_khz` when exposed; otherwise calibrated against
-/// `CLOCK_MONOTONIC`. The calibration path is the common one on most hosts.
 pub fn nominalTscHz() f64 {
     // Calibrated against CLOCK_MONOTONIC rather than read from sysfs. The
     // kernel only exposes `tsc_freq_khz` on some configurations, so the

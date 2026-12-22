@@ -54,18 +54,10 @@ pub const Backing = enum {
     /// `MADV_HUGEPAGE` anonymous pages, 2 MiB where the kernel obliges. The
     /// "resident" default mode.
     huge_pages,
-
-    pub fn name(self: Backing) []const u8 {
-        return switch (self) {
-            .small_pages => "4KiB",
-            .huge_pages => "2MiB",
-        };
-    }
 };
 
 pub const Region = struct {
     bytes: []align(4096) u8,
-    backing: Backing,
 
     pub fn alloc(size: usize, backing: Backing) !Region {
         // Round up to a huge-page boundary so the kernel can actually back the
@@ -93,7 +85,7 @@ pub const Region = struct {
         var i: usize = 0;
         while (i < rounded) : (i += 4096) mem[i] = 0;
 
-        return .{ .bytes = mem[0..rounded], .backing = backing };
+        return .{ .bytes = mem[0..rounded] };
     }
 
     pub fn free(self: Region) void {
@@ -132,7 +124,6 @@ pub const huge_backed_warn_fraction = 0.90;
 pub const BandwidthResult = struct {
     read_gbps: f64,
     triad_gbps: f64,
-    bytes: usize,
 };
 
 /// Sequential read and STREAM triad bandwidth.
@@ -192,7 +183,6 @@ pub fn bandwidth(region: Region, iters: usize) BandwidthResult {
     return .{
         .read_gbps = @as(f64, @floatFromInt(read_bytes)) / @as(f64, @floatFromInt(best_read_ns)),
         .triad_gbps = @as(f64, @floatFromInt(triad_bytes)) / @as(f64, @floatFromInt(best_triad_ns)),
-        .bytes = read_bytes,
     };
 }
 
