@@ -234,6 +234,66 @@ pub(super) struct Coverage {
     sibling_after_reset: usize,
 }
 
+/// The background build or tail drain, between its checkpoints.
+#[derive(Default)]
+struct IndexWork {
+    /// Where the current job waits, if one does.
+    checkpoint: Option<Point>,
+    inserted: std::collections::BTreeSet<usize>,
+    /// Requests executed when the job last moved.
+    since: usize,
+    may_abort: bool,
+}
+
+impl IndexWork {
+    /// A build or drain may find no work. Once insertion or linking
+    /// starts, only an injected build failure can skip publication.
+    fn finish(&mut self) -> Result<()> {
+        ensure!(
+            self.checkpoint != Some(Point::DrainPublish),
+            "unfinished tail drain"
+        );
+        if self.checkpoint == Some(Point::GraphPublish) && !self.inserted.is_empty() {
+            ensure!(self.may_abort, "unfinished parallel build");
+            self.may_abort = false;
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, first: Point, executed: usize) -> Result<()> {
+        self.finish()?;
+        self.inserted.clear();
+        self.checkpoint = Some(first);
+        self.since = executed;
+        Ok(())
+    }
+
+    fn insert(&mut self, lane: usize, node: usize) -> Result<()> {
+        ensure!(
+            lane < 2
+                && node < 64
+                && self.checkpoint == Some(Point::GraphPublish)
+                && self.inserted.insert(node),
+            "invalid parallel insertion"
+        );
+        Ok(())
+    }
+
+    /// Passes a checkpoint, and returns how many requests ran before it.
+    fn resume(&mut self, point: Point, executed: usize) -> Result<usize> {
+        ensure!(
+            self.checkpoint.take() == Some(point),
+            "unexpected index checkpoint"
+        );
+        if point == Point::DrainLink {
+            self.checkpoint = Some(Point::DrainPublish);
+        }
+        let ran = executed - self.since;
+        self.since = executed;
+        Ok(ran)
+    }
+}
+
 impl Coverage {
     pub fn audit(
         &mut self,
@@ -264,7 +324,6 @@ impl Coverage {
         }
 
         let mut workers: Vec<_> = (0..calls.len().max(2)).map(|_| Worker::Idle).collect();
-        let mut inserted = std::collections::BTreeSet::new();
         let mut requests = VecDeque::new();
         let mut completions = VecDeque::new();
         let mut executed: Vec<Execution> = vec![];
@@ -278,19 +337,10 @@ impl Coverage {
         let mut delivery = vec![Delivery::Waiting; calls.len()];
         let mut clock = Clock::default();
         let mut arrived = vec![0; calls.len()];
-        let mut checkpoint = None;
-        // A build or drain may find no work. Once insertion or linking
-        // starts, only an injected build failure can skip publication.
-        let mut may_abort = injected && round.options.mode == Mode::BuildFailure;
-        let mut finish_index = |point: Option<Point>, has_nodes: bool| -> Result<()> {
-            ensure!(point != Some(Point::DrainPublish), "unfinished tail drain");
-            if point == Some(Point::GraphPublish) && has_nodes {
-                ensure!(may_abort, "unfinished parallel build");
-                may_abort = false;
-            }
-            Ok(())
+        let mut index = IndexWork {
+            may_abort: injected && round.options.mode == Mode::BuildFailure,
+            ..Default::default()
         };
-        let mut start = 0;
         for (i, event) in events.into_iter().enumerate() {
             clock.now_ms += 1;
             match event {
@@ -435,44 +485,22 @@ impl Coverage {
                     delivery[slot] = Delivery::Complete;
                 }
                 Event::InsertNode { lane, node } => {
-                    ensure!(
-                        lane < 2
-                            && node < 64
-                            && checkpoint == Some(Point::GraphPublish)
-                            && inserted.insert(node),
-                        "invalid parallel insertion"
-                    );
+                    index.insert(lane, node)?;
                     self.builders[lane] += 1;
                 }
-                Event::Build {} | Event::DrainTail {} => {
-                    finish_index(checkpoint, !inserted.is_empty())?;
-                    inserted.clear();
-                    checkpoint = Some(if matches!(event, Event::Build {}) {
-                        Point::GraphPublish
-                    } else {
-                        Point::DrainLink
-                    });
-                    start = executed.len();
-                }
+                Event::Build {} => index.begin(Point::GraphPublish, executed.len())?,
+                Event::DrainTail {} => index.begin(Point::DrainLink, executed.len())?,
                 Event::ResumeIndex(point) => {
-                    ensure!(
-                        checkpoint.take() == Some(point),
-                        "unexpected index checkpoint"
-                    );
-                    let n = executed.len() - start;
+                    let n = index.resume(point, executed.len())?;
                     match point {
                         Point::GraphPublish => self.during_build += n,
-                        Point::DrainLink => {
-                            self.during_link += n;
-                            checkpoint = Some(Point::DrainPublish);
-                        }
+                        Point::DrainLink => self.during_link += n,
                         Point::DrainPublish => self.during_drain_publish += n,
                     }
-                    start = executed.len();
                 }
             }
         }
-        finish_index(checkpoint, !inserted.is_empty())?;
+        index.finish()?;
         ensure!(
             jobs == 0
                 && requests.is_empty()
