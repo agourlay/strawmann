@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -705,6 +706,51 @@ class ConfigFileTests(unittest.TestCase):
                 self.assertEqual(fetcher, harness)
         for k in ("XDG_CACHE_HOME", "STRAWMANN_DATA", "STRAWMANN_CACHE"):
             os.environ.pop(k, None)
+
+
+class HeadlineTests(unittest.TestCase):
+    """The headline tier's driver, which `missing_file_message` sends a reader
+    to. Its first step called `datasets.py --verify`, a flag that had become a
+    subcommand, so it said "fetch incomplete" over a complete fetch."""
+
+    def setUp(self):
+        self.h = importlib.import_module("headline")
+
+    def test_verify_is_a_command_datasets_py_has(self):
+        spec = importlib.util.spec_from_file_location(
+            "datasets_for_headline", HERE.parents[1] / "conformance/datasets/datasets.py")
+        ds = importlib.util.module_from_spec(spec)
+        # Its dataclass looks its own module up while being defined.
+        sys.modules[spec.name] = ds
+        self.addCleanup(sys.modules.pop, spec.name)
+        spec.loader.exec_module(ds)
+        asked = []
+        with mock.patch.object(ds, "cmd_verify", lambda args: asked.append(args.datasets) or 0):
+            self.assertEqual(ds.main(self.h.verify_argv()), 0)
+        self.assertEqual(asked, [[self.h.DATASET]])
+
+    def test_a_failed_step_stops_the_tier_and_leaves_no_new_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            old, new = Path(d) / "base.fbin", Path(d) / "queries.fbin"
+            old.write_text("a corpus")
+
+            def fails(*_a, **_k):
+                new.write_text("half")
+                return types.SimpleNamespace(returncode=101)
+
+            with mock.patch.object(self.h.subprocess, "run", fails), \
+                    self.assertRaisesRegex(SystemExit, "convert-parquet failed"):
+                self.h.cargo("convert-parquet", partial=(old, new))
+            self.assertTrue(old.exists())
+            self.assertFalse(new.exists())
+
+    def test_the_exact_control_has_to_be_exact(self):
+        point = {"recall_at_1": 1.0, "recall_at_10": 1.0}
+        self.assertEqual(self.h.imperfect({"points": [point]}), [])
+        self.assertEqual(self.h.imperfect({"points": [dict(point, recall_at_10=0.98)]}),
+                         ["recall_at_10 0.98"])
+        self.assertTrue(self.h.imperfect({"points": [dict(point, recall_at_1=None)]}))
+        self.assertTrue(self.h.imperfect({}))
 
 
 class DoctorDatasetsTests(unittest.TestCase):
