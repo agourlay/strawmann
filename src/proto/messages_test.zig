@@ -1375,7 +1375,7 @@ test "collection options reject zero factors and decode strict timeouts" {
         try testing.expectError(DecodeError.InvalidArgument, messages.CreateCollection.decode(&r));
     }
     var r = Reader.init(&.{ 0x8a, 1, 2, 0x18, 5 });
-    try testing.expectEqual(5, (try messages.CreateCollection.decode(&r)).limits.max_timeout.?);
+    try testing.expectEqual(5, (try messages.CreateCollection.decode(&r)).strict.limits.max_timeout.?);
 }
 
 test "query timeouts, read consistency and ACORN bounds" {

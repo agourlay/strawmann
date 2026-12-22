@@ -227,7 +227,7 @@ fn dropColumn(c: *core.Collection, i: usize) !void {
 const Patch = struct {
     cfg: core.Config,
     quant: ?msg.QuantSpec = null,
-    strict: msg.CreateCollection = .{},
+    strict: config.StrictMode = .{},
     timeout: ?u64 = null,
     metadata: bool = false,
     rebuild: bool = false,
@@ -242,11 +242,7 @@ const Patch = struct {
                 2 => {
                     var opt = try r.nested();
                     while (!opt.atEnd()) switch ((try opt.tag()).field) {
-                        1 => {
-                            const threshold = try opt.double();
-                            if (!(threshold >= 0 and threshold <= 1)) return invalid("deleted_threshold must be between zero and one");
-                            self.cfg.deleted_threshold = threshold;
-                        },
+                        1 => self.cfg.deleted_threshold = try config.decodeDeletedThreshold(&opt),
                         2 => self.cfg.vacuum_min_vector_number = std.math.cast(usize, try opt.varint()) orelse return invalid("vacuum_min_vector_number too large"),
                         // `default_segment_number = 3` and `indexing_threshold = 6`
                         // tune Qdrant's segment optimiser. Strawmann has one
@@ -261,11 +257,8 @@ const Patch = struct {
                 4 => {
                     var p = try r.nested();
                     while (!p.atEnd()) switch ((try p.tag()).field) {
-                        1, 2 => switch (try p.varint()) {
-                            0 => return invalid("replica count cannot be zero"),
-                            1 => {},
-                            else => return unsupported("multiple replicas"),
-                        },
+                        1 => try config.oneCopy(&p, "replication_factor"),
+                        2 => try config.oneCopy(&p, "write_consistency_factor"),
                         3 => if (try p.boolean()) {
                             return unsupported("on-disk payloads");
                         },
@@ -296,9 +289,9 @@ const Patch = struct {
                 },
                 9 => {
                     var strict = try r.nested();
-                    try self.strict.strictMode(&strict);
+                    try self.strict.decode(&strict);
                     self.cfg.limits.merge(self.strict.limits);
-                    if (self.strict.strict_enabled) |enabled| self.cfg.strict_enabled = enabled;
+                    if (self.strict.enabled) |enabled| self.cfg.strict_enabled = enabled;
                     if (self.strict.max_query_limit) |limit| self.cfg.max_query_limit = limit;
                 },
                 10 => {
@@ -306,12 +299,7 @@ const Patch = struct {
                     try msg.validateEntry(try r.bytes());
                     self.metadata = true;
                 },
-                11 => self.cfg.rescoring = switch (try r.varint()) {
-                    0 => .auto,
-                    1 => .by_segment,
-                    2 => .by_shard,
-                    else => return invalid("unknown rescoring strategy"),
-                },
+                11 => self.cfg.rescoring = try config.decodeRescoring(&r),
                 else => return unsupported("unknown collection update"),
             }
         }

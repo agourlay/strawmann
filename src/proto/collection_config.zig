@@ -214,6 +214,62 @@ pub const HnswConfigDiff = struct {
     }
 };
 
+/// `StrictModeConfig`, as Create and Update both send it.
+pub const StrictMode = struct {
+    enabled: ?bool = null,
+    max_query_limit: ?u32 = null,
+    limits: @import("../core/strict.zig").Limits = .{},
+
+    pub fn decode(self: *StrictMode, r: *Reader) DecodeError!void {
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => self.enabled = try r.boolean(),
+                2 => self.max_query_limit = std.math.cast(u32, try r.varint()) orelse return invalidArgument("max_query_limit exceeds uint32"),
+                // Accepting an unknown constraint would promise enforcement.
+                else => if (!(try self.limits.read(t.field, r))) return unimplemented("unknown strict_mode_config constraint"),
+            }
+        }
+    }
+};
+
+/// `OptimizersConfigDiff.deleted_threshold`.
+pub fn decodeDeletedThreshold(r: *Reader) DecodeError!f64 {
+    const threshold = try r.double();
+    if (!(threshold >= 0 and threshold <= 1)) return invalidArgument("optimizers_config.deleted_threshold must be in [0, 1]");
+    return threshold;
+}
+
+/// A count of shards, replicas or acknowledgements, of which there is one.
+pub fn oneCopy(r: *Reader, comptime field: []const u8) DecodeError!void {
+    return switch (try r.varint()) {
+        0 => invalidArgument(field ++ " must be at least 1"),
+        1 => {},
+        else => unimplemented("sharding and replication (§1 non-goal); only value 1 is supported"),
+    };
+}
+
+pub fn decodeRescoring(r: *Reader) DecodeError!quant.RescoringStrategy {
+    return switch (try r.varint()) {
+        0 => .auto,
+        1 => .by_segment,
+        2 => .by_shard,
+        else => invalidArgument("unknown rescoring_strategy"),
+    };
+}
+
+/// The `Memory memory = 1` of the payload's and the id tracker's storage
+/// options, 0 when unset.
+fn storageMemory(r: *Reader) DecodeError!u64 {
+    var opts = try r.nested();
+    var memory: u64 = 0;
+    while (!opts.atEnd()) {
+        const t = try opts.tag();
+        if (t.field == 1) memory = try opts.varint() else try opts.skip(t.wire_type);
+    }
+    return memory;
+}
+
 /// `CreateCollection`, decoded: the wire shape and the refusals that are
 /// about the shape (a sharded request, a sparse index option
 /// this engine does not have). What the values mean for this server, its
@@ -222,9 +278,7 @@ pub const HnswConfigDiff = struct {
 pub const CreateCollection = struct {
     name: []const u8 = &.{},
     rescoring: quant.RescoringStrategy = .auto,
-    limits: @import("../core/strict.zig").Limits = .{},
-    strict_enabled: ?bool = null,
-    max_query_limit: ?u32 = null,
+    strict: StrictMode = .{},
     has_metadata: bool = false,
 
     /// The primary dense space's parameters, as sent; `vectorParams` merges the
@@ -256,18 +310,6 @@ pub const CreateCollection = struct {
     vacuum_min_vector_number: u64 = 1000,
 
     pub const metadata_field = 18;
-
-    pub fn strictMode(self: *CreateCollection, r: *Reader) DecodeError!void {
-        while (!r.atEnd()) {
-            const t = try r.tag();
-            switch (t.field) {
-                1 => self.strict_enabled = try r.boolean(),
-                2 => self.max_query_limit = std.math.cast(u32, try r.varint()) orelse return invalidArgument("max_query_limit exceeds uint32"),
-                // Accepting an unknown constraint would promise enforcement.
-                else => if (!(try self.limits.read(t.field, r))) return unimplemented("unknown strict_mode_config constraint"),
-            }
-        }
-    }
 
     fn appendSpace(self: *CreateCollection, spec: @import("../core/columns.zig").Spec) DecodeError!void {
         if (self.extra_len == self.extra.len) return unimplemented("more than 32 additional vector spaces");
@@ -317,16 +359,7 @@ pub const CreateCollection = struct {
                 // sends the message unconditionally.
                 6 => {
                     var sub = try r.nested();
-                    while (!sub.atEnd()) {
-                        const ot = try sub.tag();
-                        switch (ot.field) {
-                            1 => out.deleted_threshold = try sub.double(),
-                            2 => out.vacuum_min_vector_number = try sub.varint(),
-                            else => try sub.skip(ot.wire_type),
-                        }
-                    }
-                    if (!(out.deleted_threshold >= 0 and out.deleted_threshold <= 1))
-                        return invalidArgument("optimizers_config.deleted_threshold must be in [0, 1]");
+                    try out.decodeOptimizers(&sub);
                 },
                 // VERIFIED against the generated qdrant-client: `vectors_config` is
                 // field **10** on CreateCollection, not 6. With the wrong number
@@ -334,82 +367,23 @@ pub const CreateCollection = struct {
                 // "vectors_config.params is required", which is at least loud.
                 10 => {
                     var sub = try r.nested();
-                    // VectorsConfig { oneof { VectorParams params = 1;
-                    //                         VectorParamsMap params_map = 2; } }
-                    while (!sub.atEnd()) {
-                        const vt = try sub.tag();
-                        switch (vt.field) {
-                            1 => {
-                                var p = try sub.nested();
-                                out.params = try VectorParams.decode(&p);
-                            },
-                            2 => {
-                                // `VectorParamsMap { map<string, VectorParams> map = 1; }`.
-                                out.dense_map = true;
-                                var pm = try sub.nested();
-                                while (!pm.atEnd()) {
-                                    const et = try pm.tag();
-                                    if (et.field != 1) {
-                                        try pm.skip(et.wire_type);
-                                        continue;
-                                    }
-                                    var entry = try pm.nested();
-                                    var key: []const u8 = "";
-                                    var params: ?VectorParams = null;
-                                    while (!entry.atEnd()) {
-                                        const ft = try entry.tag();
-                                        switch (ft.field) {
-                                            1 => key = try entry.bytes(),
-                                            2 => {
-                                                var vp = try entry.nested();
-                                                params = try VectorParams.decode(&vp);
-                                            },
-                                            else => try entry.skip(ft.wire_type),
-                                        }
-                                    }
-                                    const vp = params orelse return invalidArgument("missing vector parameters");
-                                    try out.addDense(key, vp);
-                                }
-                            },
-                            else => try sub.skip(vt.wire_type),
-                        }
-                    }
+                    try out.decodeVectors(&sub);
                 },
                 // One shard, one replica and one acknowledgement.
-                7, 11, 12 => {
-                    const v = try r.varint();
-                    if (v == 0) return invalidArgument(switch (t.field) {
-                        7 => "shard_number must be at least 1",
-                        11 => "replication_factor must be at least 1",
-                        else => "write_consistency_factor must be at least 1",
-                    });
-                    if (v > 1) return unimplemented("sharding and replication (§1 non-goal); only value 1 is supported");
-                },
+                7 => try oneCopy(r, "shard_number"),
+                11 => try oneCopy(r, "replication_factor"),
+                12 => try oneCopy(r, "write_consistency_factor"),
                 8 => if (try r.boolean()) return unimplemented("on_disk_payload"),
                 15 => if (try r.varint() != 0) return unimplemented("custom sharding_method"),
-                19, 20 => {
-                    var opts = try r.nested();
-                    while (!opts.atEnd()) {
-                        const field = try opts.tag();
-                        if (field.field != 1) {
-                            try opts.skip(field.wire_type);
-                            continue;
-                        }
-                        const memory = try opts.varint();
-                        if (memory == 0) continue;
-                        if (t.field == 19) return unimplemented("payload.memory");
-                        if (memory != 3) return unimplemented("id_tracker.memory other than Pinned");
-                    }
+                19 => if (try storageMemory(r) != 0) return unimplemented("payload.memory"),
+                20 => switch (try storageMemory(r)) {
+                    0, 3 => {},
+                    else => return unimplemented("id_tracker.memory other than Pinned"),
                 },
-                21 => out.rescoring = switch (try r.varint()) {
-                    0 => .auto,
-                    1 => .by_segment,
-                    2 => .by_shard,
-                    else => return invalidArgument("unknown rescoring_strategy"),
-                },
+                21 => out.rescoring = try decodeRescoring(r),
                 17 => {
                     var sub = try r.nested();
-                    try out.strictMode(&sub);
+                    try out.strict.decode(&sub);
                 },
                 metadata_field => {
                     if (t.wire_type != .length_delimited) return invalidArgument("expected a collection metadata entry");
@@ -425,42 +399,108 @@ pub const CreateCollection = struct {
                 // uses the inverted index. Additional spaces use exact scans.
                 16 => {
                     var sub = try r.nested();
-                    while (!sub.atEnd()) {
-                        const st = try sub.tag();
-                        if (st.field != 1) {
-                            try sub.skip(st.wire_type);
-                            continue;
-                        }
-                        var entry = try sub.nested();
-                        const sp = try SparseVectorEntry.decode(&entry);
-                        if (sp.name.len == 0) return invalidArgument("a sparse vector needs a name");
-                        if (sp.placement_requested) return unimplemented("sparse index on_disk / memory: the inverted index is always in RAM");
-                        if (sp.datatype > 3) return invalidArgument("sparse vectors do not support this datatype");
-                        const datatype = @import("../dist/dist.zig").Datatype.fromProto(@intCast(sp.datatype)).?;
-                        if (sp.modifier > 1) return invalidArgument("unknown sparse modifier");
-                        if (out.sparse_name) |current| {
-                            if (sp.modifier == 0 and datatype == .float32) {
-                                try out.appendSpace(.{ .name = sp.name, .kind = .sparse });
-                                continue;
-                            }
-                            if (out.sparse_idf or out.sparse_datatype != .float32) return unimplemented("multiple sparse spaces with custom indexing");
-                            try out.appendSpace(.{ .name = current, .kind = .sparse });
-                        }
-                        out.sparse_datatype = datatype;
-                        out.sparse_idf = sp.modifier == 1;
-                        out.sparse_name = sp.name;
-                    }
+                    try out.decodeSparseVectors(&sub);
                 },
                 else => try r.skip(t.wire_type),
             }
         }
-        for (out.extra[0..out.extra_len], 0..) |spec, i| {
-            if (std.mem.eql(u8, spec.name, out.dense_name)) return invalidArgument("duplicate vector name");
-            if (out.sparse_name) |sn| if (std.mem.eql(u8, spec.name, sn)) return invalidArgument("duplicate vector name");
-            for (out.extra[0..i]) |earlier| if (std.mem.eql(u8, spec.name, earlier.name)) return invalidArgument("duplicate vector name");
-        }
-        if (out.sparse_name) |sn| if (std.mem.eql(u8, sn, out.dense_name)) return invalidArgument("a sparse and a dense vector share a name");
+        try out.checkNames();
         return out;
+    }
+
+    fn decodeOptimizers(self: *CreateCollection, r: *Reader) DecodeError!void {
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => self.deleted_threshold = try decodeDeletedThreshold(r),
+                2 => self.vacuum_min_vector_number = try r.varint(),
+                else => try r.skip(t.wire_type),
+            }
+        }
+    }
+
+    /// `VectorsConfig { oneof { VectorParams params = 1;
+    ///                          VectorParamsMap params_map = 2; } }`.
+    fn decodeVectors(self: *CreateCollection, r: *Reader) DecodeError!void {
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            switch (t.field) {
+                1 => {
+                    var p = try r.nested();
+                    self.params = try VectorParams.decode(&p);
+                },
+                2 => {
+                    self.dense_map = true;
+                    var map = try r.nested();
+                    try self.decodeVectorMap(&map);
+                },
+                else => try r.skip(t.wire_type),
+            }
+        }
+    }
+
+    /// `VectorParamsMap { map<string, VectorParams> map = 1; }`.
+    fn decodeVectorMap(self: *CreateCollection, r: *Reader) DecodeError!void {
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            if (t.field != 1) {
+                try r.skip(t.wire_type);
+                continue;
+            }
+            var entry = try r.nested();
+            var key: []const u8 = "";
+            var params: ?VectorParams = null;
+            while (!entry.atEnd()) {
+                const et = try entry.tag();
+                switch (et.field) {
+                    1 => key = try entry.bytes(),
+                    2 => {
+                        var vp = try entry.nested();
+                        params = try VectorParams.decode(&vp);
+                    },
+                    else => try entry.skip(et.wire_type),
+                }
+            }
+            try self.addDense(key, params orelse return invalidArgument("missing vector parameters"));
+        }
+    }
+
+    /// `SparseVectorConfig { map<string, SparseVectorParams> map = 1; }`.
+    fn decodeSparseVectors(self: *CreateCollection, r: *Reader) DecodeError!void {
+        while (!r.atEnd()) {
+            const t = try r.tag();
+            if (t.field != 1) {
+                try r.skip(t.wire_type);
+                continue;
+            }
+            var entry = try r.nested();
+            try self.addSparse(try SparseVectorEntry.decode(&entry));
+        }
+    }
+
+    fn addSparse(self: *CreateCollection, sp: SparseVectorEntry) DecodeError!void {
+        if (sp.name.len == 0) return invalidArgument("a sparse vector needs a name");
+        if (sp.placement_requested) return unimplemented("sparse index on_disk / memory: the inverted index is always in RAM");
+        if (sp.datatype > 3) return invalidArgument("sparse vectors do not support this datatype");
+        const datatype = @import("../dist/dist.zig").Datatype.fromProto(@intCast(sp.datatype)).?;
+        if (sp.modifier > 1) return invalidArgument("unknown sparse modifier");
+        if (self.sparse_name) |current| {
+            if (sp.modifier == 0 and datatype == .float32) return self.appendSpace(.{ .name = sp.name, .kind = .sparse });
+            if (self.sparse_idf or self.sparse_datatype != .float32) return unimplemented("multiple sparse spaces with custom indexing");
+            try self.appendSpace(.{ .name = current, .kind = .sparse });
+        }
+        self.sparse_datatype = datatype;
+        self.sparse_idf = sp.modifier == 1;
+        self.sparse_name = sp.name;
+    }
+
+    fn checkNames(self: *const CreateCollection) DecodeError!void {
+        for (self.extra[0..self.extra_len], 0..) |spec, i| {
+            if (std.mem.eql(u8, spec.name, self.dense_name)) return invalidArgument("duplicate vector name");
+            if (self.sparse_name) |sn| if (std.mem.eql(u8, spec.name, sn)) return invalidArgument("duplicate vector name");
+            for (self.extra[0..i]) |earlier| if (std.mem.eql(u8, spec.name, earlier.name)) return invalidArgument("duplicate vector name");
+        }
+        if (self.sparse_name) |sn| if (std.mem.eql(u8, sn, self.dense_name)) return invalidArgument("a sparse and a dense vector share a name");
     }
 
     /// The dense space's parameters with the collection-level config merged
