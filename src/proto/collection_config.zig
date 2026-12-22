@@ -625,128 +625,136 @@ pub fn decodeQuantization(raw: []const u8, diff: bool) DecodeError!QuantSpec {
             continue;
         }
         switch (if (diff and t.field >= 4) t.field - 1 else t.field) {
-            1 => {
-                // ScalarQuantization { QuantizationType type = 1;
-                //                      optional float quantile = 2;
-                //                      optional bool always_ram = 3;
-                //                      optional Memory memory = 4; }
-                var sub = r.nested() catch return invalidArgument("malformed scalar quantization");
-                var spec = QuantSpec{ .mode = .scalar };
-                while (!sub.atEnd()) {
-                    const st = sub.tag() catch return invalidArgument("malformed scalar quantization");
-                    if (spec.readPlacement(&sub, st.field, 3, 4) catch return invalidArgument("malformed scalar quantization placement")) continue;
-                    switch (st.field) {
-                        // `QuantizationType { UnknownQuantization = 0; Int8 = 1; }`:
-                        // Int8 is the only member, so nothing to branch on.
-                        1 => _ = sub.varint() catch return invalidArgument("malformed scalar quantization type"),
-                        2 => {
-                            const q = sub.float() catch return invalidArgument("malformed scalar quantization quantile");
-                            // Qdrant's `#[validate(range(min = 0.5, max = 1.0))]`
-                            // (VERIFIED, `lib/segment/src/types.rs`), and the
-                            // same status it answers with. Below 0.5 the two
-                            // tails would overlap; above 1 is not a quantile.
-                            if (!(q >= 0.5 and q <= 1.0)) {
-                                return invalidArgument("quantization_config.scalar.quantile must be between 0.5 and 1.0");
-                            }
-                            spec.quantile = q;
-                        },
-                        else => sub.skip(st.wire_type) catch return invalidArgument("malformed scalar quantization"),
-                    }
-                }
-                result = spec;
-            },
-            2 => {
-                // ProductQuantization { CompressionRatio compression = 1;
-                //                       optional bool always_ram = 2;
-                //                       optional Memory memory = 3; }
-                var sub = r.nested() catch return invalidArgument("malformed product quantization");
-                // qdrant's default when the field is absent.
-                var ratio: quant.CompressionRatio = .x16;
-                var spec = QuantSpec{};
-                while (!sub.atEnd()) {
-                    const st = sub.tag() catch return invalidArgument("malformed product quantization");
-                    if (spec.readPlacement(&sub, st.field, 2, 3) catch return invalidArgument("malformed product quantization placement")) continue;
-                    if (st.field == 1) {
-                        const v = sub.varint() catch return invalidArgument("malformed compression ratio");
-                        ratio = quant.CompressionRatio.fromProto(v) orelse
-                            return invalidArgument("unknown product quantization compression ratio");
-                    } else sub.skip(st.wire_type) catch return invalidArgument("malformed product quantization");
-                }
-                spec.mode = .{ .product = ratio };
-                result = spec;
-            },
-            3 => {
-                // BinaryQuantization { optional bool always_ram = 1;
-                //                      optional BinaryQuantizationEncoding encoding = 2;
-                //                      optional BinaryQuantizationQueryEncoding query_encoding = 3;
-                //                      optional Memory memory = 4; }
-                //
-                // Qdrant 1.19's three storage encodings, one, two and one and
-                // a half bits (`quant.binary.BitEncoding`), which bfb reaches as
-                // `--quantization binary`, `binary2bit` and `binary1p5bit`.
-                // Its `Scalar4Bits`/`Scalar8Bits` asymmetric query encodings
-                // are not implemented, and skipping the field would answer
-                // them with a query encoded like the rows and publish a
-                // comparison against a path that was never built.
-                var sub = r.nested() catch return invalidArgument("malformed binary quantization");
-                var encoding: quant.binary.BitEncoding = .one;
-                var spec = QuantSpec{};
-                while (!sub.atEnd()) {
-                    const st = sub.tag() catch return invalidArgument("malformed binary quantization");
-                    if (spec.readPlacement(&sub, st.field, 1, 4) catch return invalidArgument("malformed binary quantization placement")) continue;
-                    switch (st.field) {
-                        2 => {
-                            const v = sub.varint() catch return invalidArgument("malformed binary quantization encoding");
-                            encoding = quant.binary.BitEncoding.fromProto(v) orelse
-                                return invalidArgument("quantization_config.binary.encoding: unknown encoding");
-                        },
-                        3 => {
-                            // `BinaryQuantizationQueryEncoding { oneof variant { Setting setting = 4; } }`
-                            // `Setting { Default = 0; Binary = 1; Scalar4Bits = 2; Scalar8Bits = 3; }`
-                            // Default and Binary both mean "the query is
-                            // encoded like the rows", which is what §6.7's
-                            // XOR + popcount does; the scalar settings are an
-                            // asymmetric path this engine does not have.
-                            var qe = sub.nested() catch return invalidArgument("malformed binary quantization query_encoding");
-                            while (!qe.atEnd()) {
-                                const qt = qe.tag() catch return invalidArgument("malformed binary quantization query_encoding");
-                                if (qt.field == 4) {
-                                    const v = qe.varint() catch return invalidArgument("malformed binary quantization query_encoding");
-                                    if (v > 1) return unimplemented("quantization_config.binary.query_encoding: only Default/Binary is implemented; Scalar4Bits and Scalar8Bits asymmetric query encodings are not");
-                                } else qe.skip(qt.wire_type) catch return invalidArgument("malformed binary quantization query_encoding");
-                            }
-                        },
-                        else => sub.skip(st.wire_type) catch return invalidArgument("malformed binary quantization"),
-                    }
-                }
-                spec.mode = .{ .binary = encoding };
-                result = spec;
-            },
-            4 => {
-                // TurboQuantization { optional bool always_ram = 1;
-                //                     optional TurboQuantBitSize bits = 2;
-                //                     optional Memory memory = 3; }
-                // In scope since 2026-09-30 (§6.7, `quant/turbo.zig`). Bits4
-                // when absent, as Qdrant's `bits.unwrap_or_default()`.
-                var sub = r.nested() catch return invalidArgument("malformed turbo quantization");
-                var bits: quant.turbo.Bits = .b4;
-                var spec = QuantSpec{};
-                while (!sub.atEnd()) {
-                    const st = sub.tag() catch return invalidArgument("malformed turbo quantization");
-                    if (spec.readPlacement(&sub, st.field, 1, 3) catch return invalidArgument("malformed turbo quantization placement")) continue;
-                    if (st.field == 2) {
-                        const v = sub.varint() catch return invalidArgument("malformed turbo quantization bits");
-                        bits = quant.turbo.Bits.fromProto(v) orelse
-                            return invalidArgument("quantization_config.turbo.bits: unknown bit size");
-                    } else sub.skip(st.wire_type) catch return invalidArgument("malformed turbo quantization");
-                }
-                spec.mode = .{ .turbo = bits };
-                result = spec;
-            },
+            1 => result = try decodeScalar(&r),
+            2 => result = try decodeProduct(&r),
+            3 => result = try decodeBinary(&r),
+            4 => result = try decodeTurbo(&r),
             else => r.skip(t.wire_type) catch return invalidArgument("malformed quantization_config"),
         }
     }
     return result;
+}
+
+/// ScalarQuantization { QuantizationType type = 1;
+///                      optional float quantile = 2;
+///                      optional bool always_ram = 3;
+///                      optional Memory memory = 4; }
+fn decodeScalar(r: *Reader) DecodeError!QuantSpec {
+    var sub = r.nested() catch return invalidArgument("malformed scalar quantization");
+    var spec = QuantSpec{ .mode = .scalar };
+    while (!sub.atEnd()) {
+        const st = sub.tag() catch return invalidArgument("malformed scalar quantization");
+        if (spec.readPlacement(&sub, st.field, 3, 4) catch return invalidArgument("malformed scalar quantization placement")) continue;
+        switch (st.field) {
+            // `QuantizationType { UnknownQuantization = 0; Int8 = 1; }`:
+            // Int8 is the only member, so nothing to branch on.
+            1 => _ = sub.varint() catch return invalidArgument("malformed scalar quantization type"),
+            2 => {
+                const q = sub.float() catch return invalidArgument("malformed scalar quantization quantile");
+                // Qdrant's `#[validate(range(min = 0.5, max = 1.0))]`
+                // (VERIFIED, `lib/segment/src/types.rs`), and the
+                // same status it answers with. Below 0.5 the two
+                // tails would overlap; above 1 is not a quantile.
+                if (!(q >= 0.5 and q <= 1.0)) {
+                    return invalidArgument("quantization_config.scalar.quantile must be between 0.5 and 1.0");
+                }
+                spec.quantile = q;
+            },
+            else => sub.skip(st.wire_type) catch return invalidArgument("malformed scalar quantization"),
+        }
+    }
+    return spec;
+}
+
+/// ProductQuantization { CompressionRatio compression = 1;
+///                       optional bool always_ram = 2;
+///                       optional Memory memory = 3; }
+fn decodeProduct(r: *Reader) DecodeError!QuantSpec {
+    var sub = r.nested() catch return invalidArgument("malformed product quantization");
+    // qdrant's default when the field is absent.
+    var ratio: quant.CompressionRatio = .x16;
+    var spec = QuantSpec{};
+    while (!sub.atEnd()) {
+        const st = sub.tag() catch return invalidArgument("malformed product quantization");
+        if (spec.readPlacement(&sub, st.field, 2, 3) catch return invalidArgument("malformed product quantization placement")) continue;
+        if (st.field == 1) {
+            const v = sub.varint() catch return invalidArgument("malformed compression ratio");
+            ratio = quant.CompressionRatio.fromProto(v) orelse
+                return invalidArgument("unknown product quantization compression ratio");
+        } else sub.skip(st.wire_type) catch return invalidArgument("malformed product quantization");
+    }
+    spec.mode = .{ .product = ratio };
+    return spec;
+}
+
+/// BinaryQuantization { optional bool always_ram = 1;
+///                      optional BinaryQuantizationEncoding encoding = 2;
+///                      optional BinaryQuantizationQueryEncoding query_encoding = 3;
+///                      optional Memory memory = 4; }
+///
+/// Qdrant 1.19's three storage encodings, one, two and one and
+/// a half bits (`quant.binary.BitEncoding`), which bfb reaches as
+/// `--quantization binary`, `binary2bit` and `binary1p5bit`.
+/// Its `Scalar4Bits`/`Scalar8Bits` asymmetric query encodings
+/// are not implemented, and skipping the field would answer
+/// them with a query encoded like the rows and publish a
+/// comparison against a path that was never built.
+fn decodeBinary(r: *Reader) DecodeError!QuantSpec {
+    var sub = r.nested() catch return invalidArgument("malformed binary quantization");
+    var encoding: quant.binary.BitEncoding = .one;
+    var spec = QuantSpec{};
+    while (!sub.atEnd()) {
+        const st = sub.tag() catch return invalidArgument("malformed binary quantization");
+        if (spec.readPlacement(&sub, st.field, 1, 4) catch return invalidArgument("malformed binary quantization placement")) continue;
+        switch (st.field) {
+            2 => {
+                const v = sub.varint() catch return invalidArgument("malformed binary quantization encoding");
+                encoding = quant.binary.BitEncoding.fromProto(v) orelse
+                    return invalidArgument("quantization_config.binary.encoding: unknown encoding");
+            },
+            3 => {
+                // `BinaryQuantizationQueryEncoding { oneof variant { Setting setting = 4; } }`
+                // `Setting { Default = 0; Binary = 1; Scalar4Bits = 2; Scalar8Bits = 3; }`
+                // Default and Binary both mean "the query is
+                // encoded like the rows", which is what §6.7's
+                // XOR + popcount does; the scalar settings are an
+                // asymmetric path this engine does not have.
+                var qe = sub.nested() catch return invalidArgument("malformed binary quantization query_encoding");
+                while (!qe.atEnd()) {
+                    const qt = qe.tag() catch return invalidArgument("malformed binary quantization query_encoding");
+                    if (qt.field == 4) {
+                        const v = qe.varint() catch return invalidArgument("malformed binary quantization query_encoding");
+                        if (v > 1) return unimplemented("quantization_config.binary.query_encoding: only Default/Binary is implemented; Scalar4Bits and Scalar8Bits asymmetric query encodings are not");
+                    } else qe.skip(qt.wire_type) catch return invalidArgument("malformed binary quantization query_encoding");
+                }
+            },
+            else => sub.skip(st.wire_type) catch return invalidArgument("malformed binary quantization"),
+        }
+    }
+    spec.mode = .{ .binary = encoding };
+    return spec;
+}
+
+/// TurboQuantization { optional bool always_ram = 1;
+///                     optional TurboQuantBitSize bits = 2;
+///                     optional Memory memory = 3; }
+/// In scope since 2026-09-30 (§6.7, `quant/turbo.zig`). Bits4
+/// when absent, as Qdrant's `bits.unwrap_or_default()`.
+fn decodeTurbo(r: *Reader) DecodeError!QuantSpec {
+    var sub = r.nested() catch return invalidArgument("malformed turbo quantization");
+    var bits: quant.turbo.Bits = .b4;
+    var spec = QuantSpec{};
+    while (!sub.atEnd()) {
+        const st = sub.tag() catch return invalidArgument("malformed turbo quantization");
+        if (spec.readPlacement(&sub, st.field, 1, 3) catch return invalidArgument("malformed turbo quantization placement")) continue;
+        if (st.field == 2) {
+            const v = sub.varint() catch return invalidArgument("malformed turbo quantization bits");
+            bits = quant.turbo.Bits.fromProto(v) orelse
+                return invalidArgument("quantization_config.turbo.bits: unknown bit size");
+        } else sub.skip(st.wire_type) catch return invalidArgument("malformed turbo quantization");
+    }
+    spec.mode = .{ .turbo = bits };
+    return spec;
 }
 
 test "a quantization_config set twice keeps the last variant" {
