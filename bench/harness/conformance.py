@@ -102,6 +102,11 @@ def text_differ_argv(dataset: str, strawmann_uri: str, qdrant_uri: str,
             "--dataset", dataset, "--json", str(out)]
 
 
+def written_at(path: Path) -> int | None:
+    """When `path` was last written, `None` while it does not exist."""
+    return path.stat().st_mtime_ns if path.exists() else None
+
+
 def run_conformance(dataset: str, strawmann_uri: str, qdrant_uri: str, labels: list[str],
                     client_cpus: str, env: dict) -> int:
     """§8's green row, without which the sink refuses every perf row.
@@ -120,10 +125,14 @@ def run_conformance(dataset: str, strawmann_uri: str, qdrant_uri: str, labels: l
     print(f"  build identity: strawmann={env.get('STRAWMANN_COMMIT')} "
           f"isa={env.get('STRAWMANN_ISA_BUILD')} qdrant={env.get('QDRANT_VERSION')}",
           flush=True)
+    before = written_at(out)
     r = subprocess.run(argv, cwd=CONF, env=env)
-    if r.returncode == 0:
-        # The same row licenses both arms: it is one comparison of one pair of
-        # builds, and copying it is how the sink finds it under either label.
+    if written_at(out) != before:
+        # The same row speaks for both arms: it is one comparison of one pair
+        # of builds, and copying it is how the sink finds it under either label.
+        # Asked of the file and not of the exit code: `text-differ` exits 1 on
+        # a failed licence with its row written, and `differ` exits 0, so a
+        # failed text run left the other label with no row or an older run's.
         for other in labels[1:]:
             dest = RESULTS / other / "conformance.json"
             dest.parent.mkdir(parents=True, exist_ok=True)

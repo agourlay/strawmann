@@ -1004,6 +1004,42 @@ class DirtyScopeTests(unittest.TestCase):
             finally:
                 provenance.ROOT = old
 
+class ConformanceRowTests(unittest.TestCase):
+    """Which labels `run_conformance` leaves a row under."""
+
+    def run_with(self, root: Path, rc: int, row: str | None) -> int:
+        import conformance
+
+        def differ(argv, **_):
+            if row is not None:
+                Path(argv[argv.index("--json") + 1]).write_text(row)
+            return subprocess.CompletedProcess(argv, rc)
+
+        with mock.patch.object(conformance, "RESULTS", root), \
+                mock.patch.object(conformance.subprocess, "run", differ), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return conformance.run_conformance("scifact", "http://s", "http://q",
+                                               ["sm", "qd"], "0", {})
+
+    def test_a_failed_text_licence_still_reaches_both_labels(self):
+        """`text-differ` exits 1 with its row written; only a 0 was copied, so
+        the Qdrant label kept no row, or an older run's green one."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "qd").mkdir()
+            (root / "qd/conformance.json").write_text("older")
+            self.assertEqual(self.run_with(root, 1, "refused"), 1)
+            self.assertEqual((root / "qd/conformance.json").read_text(), "refused")
+
+    def test_a_differ_that_wrote_nothing_copies_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sm").mkdir()
+            (root / "sm/conformance.json").write_text("older")
+            self.assertEqual(self.run_with(root, 101, None), 101)
+            self.assertFalse((root / "qd").exists())
+
+
 class ArmStartedTests(unittest.TestCase):
     """`started` must be when the arm started, not when its last phase did.
 
