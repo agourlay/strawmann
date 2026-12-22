@@ -217,6 +217,12 @@ test "a full-text match: every token, any token, or the phrase in order, as Qdra
     // A repeated token: the phrase restarts inside a run of it.
     try testing.expect(textMatches("a a a b", .{ .query = "a a b", .kind = .phrase }));
     try testing.expect(!textMatches("a b a b", .{ .query = "a a b", .kind = .phrase }));
+    // The `code` tokenizer's joined identifiers are next to no other token.
+    for ([_][]const u8{ "http server id", "getusername", "httpserverid" }) |q| {
+        try testing.expect(textMatches("httpServer_id getUserName", .{ .query = q, .kind = .phrase, .opts = .{ .kind = .code } }));
+    }
+    try testing.expect(!textMatches("httpServer_id getUserName", .{ .query = "httpserverid getusername", .kind = .phrase, .opts = .{ .kind = .code } }));
+    try testing.expect(!textMatches("httpServer_id getUserName", .{ .query = "name httpserver", .kind = .phrase, .opts = .{ .kind = .code } }));
     // Without lowercase the case must agree.
     try testing.expect(!textMatches(doc, .{ .query = "fox", .kind = .all, .opts = .{ .lowercase = false } }));
     try testing.expect(textMatches(doc, .{ .query = "Fox", .kind = .all, .opts = .{ .lowercase = false } }));

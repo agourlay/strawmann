@@ -162,6 +162,7 @@ pub const TextMatcher = struct {
                     if (self.state == full) return true;
                 },
                 .phrase => {
+                    if (it.detached) self.state = 0;
                     self.state = ((self.state << 1) | 1) & eq;
                     if (self.state & last != 0) return true;
                 },
