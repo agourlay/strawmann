@@ -3,7 +3,7 @@ use super::failure::{Phase, Violation, invariant};
 use super::response::{
     check_approximate, check_facets, check_hits, check_row, check_schema, check_top,
 };
-use super::rpc::{Collection, id};
+use super::rpc::{Collection, Graph, id};
 use super::state::{Change, Id, Kind, MissingQuery, Op, Predicate, Search, Space, State, Target};
 use anyhow::{Context, Result, ensure};
 use qdrant_client::qdrant as q;
@@ -223,8 +223,10 @@ impl Collection<'_> {
                     .result;
                 let scores = search.scores(state, self.metric);
                 // The walk is as wide as the collection, so all it may miss
-                // is what a filter or a coarser code hides from it.
-                if self.graph.is_some() && search.filter.is_none() && !state.storage.quantized() {
+                // is what a filter or a coarser code hides from it. Qdrant
+                // reads a segment's old codes until it has rebuilt it.
+                let walks = matches!(self.graph, Some(Graph::Strawmann));
+                if walks && search.filter.is_none() && !state.storage.quantized() {
                     let limit = search.limit.into();
                     check_top(self.metric, scores, 0, limit, &hits)
                         .map(drop)
