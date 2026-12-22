@@ -121,18 +121,21 @@ def foreign_dataset(results: Path, dataset: str) -> str | None:
             f"e.g. {results.name}-{dataset}) or delete the directory.")
 
 
-def not_run_row(row_id: str, why: str, stamp: dict) -> Result:
-    """The row a declined upstream leaves: not measured, but by this run.
+def unmeasured_row(row_id: str, status: Status, stamp: dict, build: dict, *,
+                   detail: str = "", notes: str = "") -> Result:
+    """The row left where this run decided not to measure one: its collection's
+    upload was declined, or no saturation was there to take a rate from.
 
-    Stamped with the session and harness hash like a measured row, or
-    `compare` reads it as left over from an earlier run and refuses the whole
-    label as STALE (W20 and W20-sat on 1214, after strawmANN declined the
-    multivector upload).
+    Stamped like a measured row. Without the session and harness hash `compare`
+    reads it as left over from an earlier run and refuses the whole label as
+    STALE (W20 and W20-sat on 1214, after strawmANN declined the multivector
+    upload). Without the gate the fold and `publish_refusals` read it as
+    measured under a failed §7.1 gate.
     """
-    return Result(id=row_id, status=Status.not_applicable, seconds=0,
-                  load_start=0, load_end=0, foreign="", detail=why,
+    return Result(id=row_id, status=status, seconds=0,
+                  load_start=0, load_end=0, foreign="", detail=detail, notes=notes,
                   when=provenance.now_iso(), session=CTX.SESSION,
-                  harness_hash=stamp_hash(stamp))
+                  harness_hash=stamp_hash(stamp), **build)
 
 
 def harness_stamp() -> dict:
@@ -838,6 +841,13 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
               f"{', '.join(f'{k} x{v}' for k, v in sorted(n_pins.items()) if v > 1) or 'all 1x'}")
     out: list[Result] = []
     declined: dict[str, tuple[str, str]] = {}
+
+    def record(row: Result) -> None:
+        # Written per row, not at the end: a run that dies mid-table keeps the
+        # hours it measured, as it already kept its `-n` pins.
+        out.append(row)
+        merge_rows(results, [row])
+
     for table_row in rows:
         # §4's open-loop arms are a fraction of *measured* saturation, so the
         # rate is only known once W4 has run. Resolved here rather than in
@@ -845,7 +855,7 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
         w = with_placement(table_row, memory_vectors)
         if (why := declined_upstream(w, declined)) is not None:
             print(f"\n=== {w.id} ===\n    n/a, not run: {why}")
-            out.append(not_run_row(w.id, why, stamp))
+            record(unmeasured_row(w.id, Status.not_applicable, stamp, build, detail=why))
             continue
         rate, sat = None, None
         if w.rps_fraction is not None:
@@ -871,15 +881,13 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
             if rate is None:
                 print(f"\n=== {w.id} ===\n    skipped: no measured "
                       f"{SATURATION_ROW} to take {w.rps_fraction:.0%} of")
-                out.append(Result(
-                    id=w.id, status=Status.failed, seconds=0,
-                    load_start=0, load_end=0, foreign="",
+                record(unmeasured_row(
+                    w.id, Status.failed, stamp, build,
                     notes=(f"no measured {SATURATION_ROW} in this run or in "
                            f"rows.json and no --rps-reference, so the offered rate "
                            f"is unknown; §4 sets it at {w.rps_fraction:.0%} of "
                            f"saturation and this harness will not substitute a "
-                           f"constant"),
-                    when=provenance.now_iso()))
+                           f"constant")))
                 continue
         print(f"\n=== {w.id} ===\n    {' '.join(w.args)}")
         if rate is not None:
@@ -966,7 +974,7 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
                   f"({dirty_tries} of {CTX.CONTAMINATED_RETRIES})")
             settle_for_retry()
             r = offered(run_one(dataclasses.replace(req, n_factor=final_factor)))
-        out.append(r)
+        record(r)
         if (w.upload_only and r.status == Status.not_applicable
                 and (made := created_collection_of(w)) is not None):
             declined[made] = (w.id, r.detail)
@@ -977,7 +985,6 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
 
 def finish_run(results: Path, out: list[Result], label: str, gate_ok: bool, *,
                sink: bool, report: bool) -> int:
-    merge_rows(results, out)
     sink_rc = 0
 
     # §8's gate, run rather than described. `results.py` refuses a perf row

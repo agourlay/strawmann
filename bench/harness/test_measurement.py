@@ -825,6 +825,44 @@ class MeasurementTests(WorkloadCase):
         self.assertEqual(row["saturation_qps"], 1000.0)
         self.assertEqual(row["rps_reference_source"], "pinned")
 
+    def _run_table(self, label: str, *argv: str):
+        """`workloads.py run` on the stand-in bfb: its exit code and rows."""
+        self._fake_bfb()
+        os.environ.pop("RESULTS_DIR", None)
+        d = Path(self.tmp.name) / "bench/results" / label
+        d.mkdir(parents=True)
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                workloads_patch(settle_for_retry=lambda: None):
+            rc = self.w.main(["workloads.py", "run", "http://localhost:1", label, *argv])
+        return rc, {r["id"]: r for r in json.loads((d / "rows.json").read_text())}
+
+    def test_a_skipped_open_loop_row_is_stamped_like_a_measured_one(self):
+        """W4-sat50 with no W4 to scale from had no session, hash or gate, so
+        the label also read as STALE and gate-failed beside the real reason."""
+        rc, rows = self._run_table("skip", "W3", "W4-sat50", "--session", "s1")
+        self.assertEqual(rc, 1)
+        self.assertEqual(rows["W4-sat50"]["status"], "FAILED")
+        self.assertIn("no measured W4", rows["W4-sat50"]["notes"])
+        for key in ("session", "harness_hash", "gate"):
+            self.assertIsNotNone(rows["W3"][key], key)
+            self.assertEqual(rows["W4-sat50"][key], rows["W3"][key], key)
+
+    def test_a_run_that_dies_mid_table_keeps_the_rows_it_measured(self):
+        cli = importlib.import_module("cli")
+        run_one = cli.run_one
+
+        def dies_at_w9(req):
+            if req.workload.id == "W9":
+                raise KeyboardInterrupt
+            return run_one(req)
+
+        with mock.patch.object(cli, "run_one", dies_at_w9), \
+                self.assertRaises(KeyboardInterrupt):
+            self._run_table("dies", "W3", "W9")
+        rows = json.loads((Path(self.tmp.name) / "bench/results/dies/rows.json").read_text())
+        self.assertEqual([r["id"] for r in rows], ["W3"])
+
     def test_the_min_duration_verdict_is_pinned_across_an_arms_passes(self):
         """§7.4 folds three passes into a median, and a median of two
         configurations is not one.

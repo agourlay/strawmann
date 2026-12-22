@@ -122,20 +122,29 @@ class FeatureTableTests(unittest.TestCase):
         self.assertIsNone(w.declined_upstream(rows["W22"], declined))
         self.assertIsNone(w.declined_upstream(rows["W20-upload"], declined))
 
-    def test_a_not_run_row_carries_this_run_s_session_and_stamp(self):
+    def test_a_not_run_row_carries_this_run_s_session_stamp_and_gate(self):
         """1214: W20 and W20-sat had no session and no harness hash, so
-        `compare` read them as rows of an earlier run and the label went STALE."""
+        `compare` read them as rows of an earlier run and the label went STALE.
+        Stamped with those and no gate, the fold called their gate failed and
+        `publish_refusals` refused the page over a declined upload."""
+        aggregate = importlib.import_module("aggregate")
+        cli = importlib.import_module("cli")
         w = self.w
         stamp = w.harness_stamp()
         old, w.CTX.SESSION = w.CTX.SESSION, "night-1214"
         try:
-            row = w.not_run_row("W20", "W20-upload was declined: x", stamp)
+            row = cli.unmeasured_row("W20", w.Status.not_applicable, stamp,
+                                     cli.build_identity({"gate": w.Gate.passed}),
+                                     detail="W20-upload was declined: x")
         finally:
             w.CTX.SESSION = old
         self.assertEqual(row.status, w.Status.not_applicable)
         self.assertEqual(row.session, "night-1214")
         self.assertEqual(row.harness_hash, w.stamp_hash(stamp))
         self.assertEqual(row.detail, "W20-upload was declined: x")
+        folded, _rsd, _notes = aggregate.fold([[dict(row.__dict__)] for _ in range(3)])
+        self.assertEqual(folded[0]["gate"], w.Gate.passed)
+        self.assertNotIn("gate_failures", folded[0])
 
     def test_unset_no_row_and_no_stamp_moves(self):
         self.assertEqual(self.w.FEATURES, ())
