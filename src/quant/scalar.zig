@@ -144,10 +144,12 @@ pub fn train(sample: []const f32, quantile: f32, dim: usize, scratch: []f32) Par
     // SQ8 build where fp32's took 21 s. Same bounds, bit for bit.
     const lo = kthExtreme(.smallest, s, lo_idx + 1, scratch);
     const hi = kthExtreme(.largest, s, s.len - hi_idx, scratch);
-    // A degenerate range (every sampled value identical) would give alpha = 0
-    // and a division by zero in `quantizeOne`. Mapping everything to code 0 is
-    // the correct behaviour there and costs nothing.
-    const alpha = if (hi > lo) (hi - lo) / 255.0 else 1.0;
+    // A degenerate range (every sampled value identical, or a subnormal
+    // apart) gives a step of 0, and one wider than an f32 an infinite step:
+    // both are a NaN in `quantizeOne`. A step of 1 codes a point range as 0
+    // and saturates an unrepresentable one at its ends.
+    const step = (hi - lo) / 255.0;
+    const alpha = if (step > 0 and std.math.isFinite(step)) step else 1.0;
     return .{ .lo = lo, .alpha = alpha, .dim = dim };
 }
 
@@ -388,6 +390,21 @@ fn trainOn(alloc: std.mem.Allocator, values: []const f32, dim: usize) !Params {
     const scratch = try alloc.alloc(f32, values.len);
     defer alloc.free(scratch);
     return train(values, default_quantile, dim, scratch);
+}
+
+test "a range whose step underflows or overflows still encodes without a NaN" {
+    const cases = [_]struct { lo: f32, hi: f32, hi_code: u8 }{
+        .{ .lo = 0, .hi = 0, .hi_code = 0 },
+        .{ .lo = 0, .hi = std.math.floatTrueMin(f32), .hi_code = 0 },
+        .{ .lo = -3e38, .hi = 3e38, .hi_code = 255 },
+    };
+    for (cases) |c| {
+        const values = [_]f32{ c.lo, c.hi, c.lo, c.hi };
+        const p = try trainOn(testing.allocator, &values, 4);
+        try testing.expect(p.alpha > 0 and std.math.isFinite(p.alpha));
+        try testing.expectEqual(@as(u8, 0), p.quantizeOne(c.lo));
+        try testing.expectEqual(c.hi_code, p.quantizeOne(c.hi));
+    }
 }
 
 test "training clips outliers rather than letting them stretch the range" {
