@@ -634,6 +634,9 @@ class HarnessBoundRowTests(unittest.TestCase):
         # A bracket inside a note's own sentence is the note's, not markup.
         self.assertEqual(md([note(NoteKind.row_note, note="ids [3, 4] skipped")]),
                          "ids [3, 4] skipped")
+        # A `|` or a newline would close the table cell early.
+        self.assertEqual(md([note(NoteKind.row_note, note="p50=1 |\np99=2")]),
+                         "p50=1 \\| p99=2")
 
     def test_one_pass_apart_keeps_a_ratio_that_clears_the_band_either_way(self):
         """dbpedia 1110's W7: 1.71x on Qdrant's agreeing passes, 2.02x with

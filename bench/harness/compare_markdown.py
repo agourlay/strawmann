@@ -757,9 +757,10 @@ def md_note(notes: list[Note]) -> str:
 
     Joined from the typed notes, not from their bracketed text: stripping
     every bracket from that string took the brackets a note's own sentence
-    carried with them.
+    carried with them. A `|` or a newline in a declined row's detail would
+    close the cell, as in `conformance_block`.
     """
-    return "; ".join(n.text for n in notes)
+    return " ".join("; ".join(n.text for n in notes).split()).replace("|", "\\|")
 
 
 def full_block(a_label: str, b_label: str,
