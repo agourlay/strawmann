@@ -1,6 +1,7 @@
 //! Schema mutations run with the registry locked and all readers gone.
-//! Never wait for a handle under the registry lock. Its owner might be
-//! acquiring a second collection to resolve lookup_from.
+//! Never wait under the registry lock, neither for a handle (its owner might
+//! be acquiring a second collection to resolve lookup_from) nor for a build
+//! (every request on every collection takes that lock). `whenIdle` waits.
 const std = @import("std");
 const core = @import("../core/core.zig");
 const columns = @import("../core/columns.zig");
@@ -12,6 +13,8 @@ const server = @import("../net/server.zig");
 const reply = @import("reply.zig");
 const collections = @import("collections.zig");
 const Context = @import("engine.zig").Context;
+const Handle = @import("engine.zig").Engine.Handle;
+const sysinfo = @import("../sysinfo.zig");
 const err = reply.err;
 const invalid = @import("../proto/decode_error.zig").invalidArgument;
 const unsupported = @import("../proto/decode_error.zig").unimplemented;
@@ -31,8 +34,57 @@ pub fn list(ctx: *Context, req: *const server.Request, out: *server.ResponseBuf)
 fn overflow(req: *const server.Request) server.Completion {
     return err(req, .resource_exhausted, "collection response exceeds buffer");
 }
-fn exclusive(c: *core.Collection, req: *const server.Request, timeout: ?u64) ?server.Completion {
-    if (c.users.load(.acquire) != 1) return err(req, .aborted, "collection busy, retry schema update");
+
+/// Set by an attempt that found the collection building or draining: a
+/// handle that keeps it alive while `whenIdle` waits, and the request's
+/// timeout. The completion returned with it is dropped.
+const Busy = struct { held: Handle, timeout: ?u64 };
+
+/// Run `attempt` under the registry lock, again after each build or drain
+/// it finds in its way. The wait holds a handle, not the lock, so the other
+/// collections keep serving, and a second schema change on this one is
+/// answered ABORTED rather than parking another worker.
+fn whenIdle(ctx: *Context, req: *const server.Request, attempt: anytype, args: anytype) server.Completion {
+    while (true) {
+        var busy: ?Busy = null;
+        {
+            ctx.engine.mutex.lock();
+            defer ctx.engine.mutex.unlock();
+            const done = @call(.auto, attempt, .{ ctx, req } ++ args ++ .{&busy});
+            if (busy == null) return done;
+        }
+        const wait = busy.?;
+        defer wait.held.release();
+        // Then let the requests that came meanwhile finish, a status poll
+        // say, up to a second: under a steady stream of them the next
+        // attempt answers ABORTED, as the first would have.
+        var grace: usize = 1000;
+        while (!idle(wait.held.coll) or (wait.held.coll.users.load(.acquire) > 2 and grace > 0)) {
+            if (idle(wait.held.coll)) grace -= 1;
+            if (reply.queryExpired(req, wait.timeout)) |failure| return failure;
+            var ts = std.os.linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&ts, null);
+        }
+    }
+}
+
+/// Whether joining the lifecycle threads would return at once. The simulator
+/// has no threads: there `.building` is a queued job, and nothing to wait for.
+fn idle(c: *const core.Collection) bool {
+    return sysinfo.simulation or
+        (c.index_state.load(.acquire) != .building and !c.lifecycle.drain_running.load(.acquire));
+}
+
+fn exclusive(c: *core.Collection, req: *const server.Request, timeout: ?u64, busy: *?Busy) ?server.Completion {
+    const refused = err(req, .aborted, "collection busy, retry schema update");
+    if (c.users.load(.acquire) != 1) return refused;
+    // Only the holder of a handle starts a build or a drain, and there is
+    // none, so an idle collection stays idle until the registry unlocks.
+    if (!idle(c)) {
+        _ = c.users.fetchAdd(1, .acquire);
+        busy.* = .{ .held = .{ .coll = c }, .timeout = timeout };
+        return refused;
+    }
     c.lifecycle.join();
     return reply.queryExpired(req, timeout);
 }
@@ -104,10 +156,11 @@ const Change = struct {
 
 pub fn vector(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf, create: bool) server.Completion {
     const change = Change.decode(body, create, ctx.engine.max_dim) catch |e| return reply.decodeErr(req, e);
-    ctx.engine.mutex.lock();
-    defer ctx.engine.mutex.unlock();
+    return whenIdle(ctx, req, changeVector, .{ change, out, create });
+}
+fn changeVector(ctx: *Context, req: *const server.Request, change: Change, out: *server.ResponseBuf, create: bool, busy: *?Busy) server.Completion {
     const c = ctx.engine.findLocked(change.collection) orelse return reply.notFound(req);
-    if (exclusive(c, req, change.opts.timeout)) |failure| return failure;
+    if (exclusive(c, req, change.opts.timeout, busy)) |failure| return failure;
     const column = c.vectorColumn(change.name);
     if (create and column != null) return err(req, .already_exists, "vector already exists");
     if (!create and column == null) return err(req, .not_found, "unknown vector name");
@@ -327,8 +380,9 @@ const Patch = struct {
 pub fn update(ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     var r = wire.Reader.init(body);
     const name = collections.readNameOnly(&r) catch |e| return reply.decodeErr(req, e);
-    ctx.engine.mutex.lock();
-    defer ctx.engine.mutex.unlock();
+    return whenIdle(ctx, req, applyPatch, .{ name, body, out });
+}
+fn applyPatch(ctx: *Context, req: *const server.Request, name: []const u8, body: []const u8, out: *server.ResponseBuf, busy: *?Busy) server.Completion {
     const c = ctx.engine.findLocked(name) orelse return reply.notFound(req);
     var patch = Patch{ .cfg = c.config };
     patch.decode(body) catch |e| return reply.decodeErr(req, e);
@@ -339,7 +393,7 @@ pub fn update(ctx: *Context, req: *const server.Request, body: []const u8, out: 
         .hnsw_payload_m = cfg.hnsw_payload_m,
         .multivector_comparator = if (cfg.multivector) 0 else null,
     }, patch.quant orelse .{}, cfg.placement)) |failure| return failure;
-    if (exclusive(c, req, patch.timeout)) |failure| return failure;
+    if (exclusive(c, req, patch.timeout, busy)) |failure| return failure;
     var meta: std.ArrayList(u8) = .empty;
     defer meta.deinit(c.alloc);
     if (patch.metadata) {

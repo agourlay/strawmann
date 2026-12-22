@@ -359,3 +359,57 @@ test "e2e: a batch refuses points whose count and iteration would disagree" {
     }
     try call(&c, "/qdrant.Collections/Update", "\x50\x07" ++ entry ++ "\x0a\x01x", .invalid_argument);
 }
+
+test "e2e: a schema change waits for a build without blocking other collections" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    for ([_][]const u8{ "x", "y" }) |name| try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, name, 2, 3), .ok);
+    const update = "/qdrant.Collections/Update";
+    const coll = h.engine.find("x").?;
+    const Updater = struct {
+        fn run(port: u16, status: *Status) !void {
+            var own = try client.Client.connect(port);
+            defer own.close();
+            var out: [512]u8 = undefined;
+            status.* = (try own.call(update, "\x0a\x01x\x2a\x02\x08\x18", &out)).status;
+        }
+    };
+    // A build no thread runs: only this test ends it. The updater's handle
+    // says that it is waiting.
+    coll.index_state.store(.building, .release);
+    var status: Status = .unknown;
+    const updater = try std.Thread.spawn(.{}, Updater.run, .{ h.port, &status });
+    for (0..5000) |_| {
+        if (coll.users.load(.acquire) == 2) break;
+        var ts = std.os.linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
+        _ = std.os.linux.nanosleep(&ts, null);
+    }
+    const users = coll.users.load(.acquire);
+    // Were the registry still locked, these would never answer, so they run
+    // before anything can fail and leave the updater unjoined.
+    var out: [512]u8 = undefined;
+    const other = c.call("/qdrant.Points/Count", "\x0a\x01y", &out);
+    const second = c.call(update, "\x0a\x01x", &out);
+    // A reader that outlives the build by a little does not fail the change.
+    const reader = h.engine.acquire("x").?;
+    coll.index_state.store(.absent, .release);
+    var ts = std.os.linux.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+    _ = std.os.linux.nanosleep(&ts, null);
+    reader.release();
+    updater.join();
+    try testing.expectEqual(2, users);
+    try testing.expectEqual(Status.ok, (try other).status);
+    try testing.expectEqual(Status.aborted, (try second).status);
+    try testing.expectEqual(Status.ok, status);
+    try testing.expectEqual(24, coll.config.hnsw_m);
+
+    // The timeout ends the wait, and the change does not apply.
+    coll.index_state.store(.building, .release);
+    defer coll.index_state.store(.absent, .release);
+    try call(&c, update, "\x0a\x01x\x2a\x02\x08\x10\x18\x01", .deadline_exceeded);
+    try testing.expectEqual(24, coll.config.hnsw_m);
+    try testing.expectEqual(1, coll.users.load(.acquire));
+}
