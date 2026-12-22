@@ -20,14 +20,14 @@ import results
 def qdrant_target(binary: Path | None) -> str:
     """What the header line says this run is about to measure.
 
-    `QDRANT_IMAGE` was printed unconditionally, so every `--qdrant-binary` run —
-    which is every `--perf` run — announced `qdrant/qdrant:v1.19.0` and then
+    `QDRANT_IMAGE` was printed unconditionally, so every `--qdrant-binary` run
+    (which is every `--perf` run) announced `qdrant/qdrant:v1.19.0` and then
     measured a native build reporting 1.19.1-dev. `run.json` and the report had it
     right all along; the wrong one was the single line a reader watches while the
     hours pass.
 
-    The version cannot be printed here — it comes from the server, which has not
-    started — so this names the path that was pinned and says where the version
+    The version cannot be printed here (it comes from the server, which has not
+    started), so this names the path that was pinned and says where the version
     will come from.
     """
     if binary is not None:
@@ -41,7 +41,7 @@ def build_identity(qdrant_version: str | None) -> dict:
     The differ reads these from the environment and defaults them to
     `"unknown"`/`"unpinned"`. Nothing set them, so every conformance hash
     identified its dataset and its outcomes but not the builds that produced
-    them — which is the first half of §8's sentence.
+    them, which is the first half of §8's sentence.
     """
     env = dict(os.environ)
     commit = provenance.git_head(None, short=12, timeout=30) or "unknown"

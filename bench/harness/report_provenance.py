@@ -69,7 +69,7 @@ class GateSplit(NamedTuple):
     """How many of a run's rows were measured under a passing gate.
 
     `passed` and `total` are adjacent ints and the page prints them as a
-    fraction, so a transposition reads as "26 of 24" — or, worse, as a
+    fraction, so a transposition reads as "26 of 24", or, worse, as a
     plausible fraction the other way round."""
 
     passed: int
@@ -84,7 +84,7 @@ def gate_split(run) -> GateSplit:
     `workloads.py`, and an arm is more than one: `fullrun.py` runs the table,
     then the recall sweeps, then W11 on its own, because W11 mutates the
     collection the sweeps read. Each invocation re-runs the gate and rewrites
-    `env.txt`, so the file the report shows is the last one's — and a label
+    `env.txt`, so the file the report shows is the last one's, and a label
     whose 25 table rows passed on a quiet box reads as "NOT quiescent" because
     the machine had not settled again by the time W11 started.
 
@@ -123,7 +123,7 @@ def profile_of(run: Run) -> str:
     `run.json` first, because that is where the harness records it; `env.txt`
     second, so a run measured by an older harness that still captured the gate
     output is readable; `unknown` last, which is what every run made before the
-    profile existed will say. Never guessed from `isolcpus` here — one
+    profile existed will say. Never guessed from `isolcpus` here: one
     definition of the word, and `bench/setup.py` owns it.
     """
     p = (run.meta or {}).get("profile")
@@ -148,7 +148,7 @@ def segment_policy_of(run: Run) -> str:
 
     Read from the harness stamp, never inferred. A run made before
     `--segment-policy` existed asked for `segments: 1` and a ceiling above the
-    corpus, which is exactly what `equal-work` now means — but calling it that
+    corpus, which is exactly what `equal-work` now means, but calling it that
     here would be the report deciding what an old run intended, and the whole
     point of naming the axis is that a segment count is not a name. Those runs
     read `unnamed` and the banner prints the numbers they did ask for.
@@ -176,8 +176,8 @@ def interleaving(runs: list[Run]) -> dict:
     invocation against Qdrant, same host, **interleaved (A/B/A/B, not
     A-then-B, to control for drift)**". A-then-B confounds every difference
     between the engines with everything that changed on the box between the
-    two blocks — thermals, page cache, whatever else drifted over the half
-    hour — and the confound points the same way for every row, so it does not
+    two blocks (thermals, page cache, whatever else drifted over the half
+    hour), and the confound points the same way for every row, so it does not
     average out and no per-row noise floor can see it.
 
     Computed from the row timestamps rather than declared: merge every row's
@@ -185,7 +185,7 @@ def interleaving(runs: list[Run]) -> dict:
     Two blocks is A-then-B. More than two is some interleaving, and the count
     is how much. `{}` whenever the stamps cannot answer it: fewer than two
     engines carry them, they are all one instant, or an instant appears on
-    both sides —
+    both sides:
     unknown and sequential are different answers.
     """
     if len(runs) != 2:
@@ -350,7 +350,7 @@ def _mask_groups(text: str) -> list[tuple[str, int, int]]:
     """`(mask, threads, cores)` per group, with one-core groups coalesced.
 
     strawmANN pins each worker to a *single* core, so the raw capture on this
-    host is nine groups — `0-11 x1, 4 x1, 5 x1, ... 11 x1` — which is true and
+    host is nine groups (`0-11 x1, 4 x1, 5 x1, ... 11 x1`), which is true and
     unreadable, and buries the fact a reader wants: those eight workers cover
     exactly the `4-11` that was requested. Groups of one core each are merged
     into the range they span, carrying the thread count, so the cell shows
@@ -381,7 +381,7 @@ def _affinity_cell(run: Run) -> str:
     strawmANN's `--pin --cpus` binds its workers and leaves the main thread on
     every core, while a container cpuset binds all of them. The first form of
     this cell read `/proc/<pid>/status` alone and so printed the main thread's
-    mask — `0-11` for an engine whose workers were on `4-11`, against Qdrant's
+    mask, `0-11` for an engine whose workers were on `4-11`, against Qdrant's
     genuinely-restricted `4-11`, which stated the comparison's central fairness
     fact backwards and in the direction that flatters this project.
 
@@ -555,7 +555,7 @@ def _engine_row(name: str, cells: list[str]) -> str:
     """One cell spanning both engines when the value is the same for both.
 
     §8.5 puts one client, one encoder and one decoder in front of both
-    engines on purpose — "any difference observed is then necessarily
+    engines on purpose: "any difference observed is then necessarily
     server-side". Printing the load generator and the client twice, in two
     columns, made that shared-by-design fact look like a coincidence of two
     independent choices, and cost a column of width to say nothing. Spanned
@@ -574,7 +574,7 @@ def _gate_scope(r: Run) -> str:
 
     Silence here is the bug: the last invocation's gate was being
     read as the label's, so one late row could stamp an entire arm
-    development-grade — or, worse in the other direction, a quiet
+    development-grade, or, worse in the other direction, a quiet
     final invocation could vouch for rows measured on a busy box.
     """
     ok, total, bad = gate_split(r)

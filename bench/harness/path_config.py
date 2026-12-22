@@ -13,7 +13,7 @@ def read_config(path: Path) -> dict[str, str]:
 
     Malformed input raises rather than falling back. This is the one file that
     says where 16 GB lives, and a silent fall back to the default root looks
-    exactly like "nothing is fetched" — a confusing way to spend an afternoon.
+    exactly like "nothing is fetched", a confusing way to spend an afternoon.
     """
     if not path.exists():
         return {}

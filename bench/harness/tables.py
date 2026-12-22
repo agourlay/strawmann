@@ -62,8 +62,8 @@ def collections_droppable_after_rows() -> list[str]:
     """Collections nothing reads again once the stable rows are done.
 
     `bench1` is the one that matters: W1 measures ingest into it and no row,
-    sweep or later phase touches it again, so it holds a full arena — 7.08 GiB
-    at the 1M tier — from the first row to process exit for a measurement that
+    sweep or later phase touches it again, so it holds a full arena (7.08 GiB
+    at the 1M tier) from the first row to process exit for a measurement that
     finished minutes earlier.
     """
     live = collections_read_after_rows()
@@ -102,7 +102,7 @@ def collections_droppable_after_sweeps() -> list[str]:
     """Swept collections nothing reads once their sweep is done.
 
     The mutating rows run after the sweeps and query `bench2` alone, so the
-    quantized collections can go before W11 starts — which is exactly when a
+    quantized collections can go before W11 starts, which is exactly when a
     rebuild of the whole of `bench2` wants the memory.
     """
     keep = {w.query_collection for w in table() if w.background and w.query_collection}
@@ -121,7 +121,7 @@ def upload_collections() -> list[str]:
     `fullrun.py` reads back each engine's collection config after its arm, and
     the list it asked for was a literal in the conformance CLI's default. It
     named five of the seven, so `bench1` and `bench12` were missing from the
-    report — the second of which is the collection W12's numbers are entirely
+    report, the second of which is the collection W12's numbers are entirely
     about. Derived here so a row added to the table cannot be left out of the
     read-back by omission.
     """
@@ -395,7 +395,7 @@ def _baseline_rows() -> list[Workload]:
 
     # §4 asks for "R x measured saturation", R in {0.5, 0.7, 0.9}. These were
     # the constants 500/1000/2000, which at strawmANN's 22,000 qps offered 2% of
-    # capacity — no queue forms there, so the rows measured the generator's own
+    # capacity: no queue forms there, so the rows measured the generator's own
     # scheduling and the report had to disown both loops as latency results.
     # Named for the fraction, not the rate: a row called `W4-rps500` that offers
     # 11,420/s describes itself as the opposite of what it measures.
@@ -449,8 +449,8 @@ def _quantized_rows() -> list[Workload]:
 
     # W6's frontier, for the same reason W10 is bench2's. W6/W7/W8 are refused a
     # ratio because the engines size their rescore pools differently
-    # (decisions.md §5), which left SQ8 — the one encoding usable on both
-    # corpora — with no comparison at all. Sweeping `ef` and reading the frontier
+    # (decisions.md §5), which left SQ8 (the one encoding usable on both
+    # corpora) with no comparison at all. Sweeping `ef` and reading the frontier
     # vertically at a recall both engines reach is the same answer W10 gives
     # fp32; only the throughput half was missing.
     #
@@ -478,7 +478,7 @@ def _quantized_rows() -> list[Workload]:
                        "-d", CTX.DIM,
                        "--quantization", "binary"), upload_only=True),
         # Findings 24: binary quantization returns recall@10 ~0.026 on sift1m
-        # for *both* engines, and 0.10 at 64x oversampling — one bit per
+        # for *both* engines, and 0.10 at 64x oversampling: one bit per
         # dimension carries almost no signal at d=128. The recall-equality rule
         # cannot catch it (0.0260 vs 0.0270 is inside the 0.01 tolerance), so a
         # ratio would compare how fast two engines return the wrong answer.
@@ -526,7 +526,7 @@ def _recall_rows() -> list[Workload]:
 def _filter_and_scroll_rows() -> list[Workload]:
     return [
         # W12, filtered. bfb builds the keyword index before the upload on both
-        # engines — strawmANN answers `CreateFieldIndex` since 2026-09-03
+        # engines: strawmANN answers `CreateFieldIndex` since 2026-09-03
         # (`core/payload.zig`, M7), so the `--skip-field-indices` this row
         # carried, and the full scan it forced on Qdrant, are gone.
         #
@@ -551,7 +551,7 @@ def _filter_and_scroll_rows() -> list[Workload]:
         # whose queries bfb *generates*, and generation is sized by `-d`, which
         # bfb defaults to 128. That default matched SIFT1M exactly, so the flag
         # was never missed until a corpus at another width created `bench12` at
-        # `DIM` and this row asked it for 128-dimensional neighbours —
+        # `DIM` and this row asked it for 128-dimensional neighbours:
         # "expected dim: 1536, got 128", from the engine rather than from here.
         # Two grades, and on the *config* path rather than the flag path. The
         # flag path's queries are `random_dense_vector`, which sit where no
@@ -596,8 +596,8 @@ def _filter_and_scroll_rows() -> list[Workload]:
         # that reason and is asserted below. This one is not load-bearing, and
         # saying so beside one that is costs nothing.
         #
-        # The narrow grade's ratio is licensed at `ef=128` — both
-        # engines sit at ~1.0 recall there — so this is not fixing a refusal.
+        # The narrow grade's ratio is licensed at `ef=128` (both
+        # engines sit at ~1.0 recall there), so this is not fixing a refusal.
         # It is the same question W12-sel10 answered badly with one point: a
         # single-point ratio says nothing about the shape of either curve, and
         # on the wide grade the shapes turned out to be opposite and the
@@ -645,7 +645,7 @@ def _mixed_rows() -> list[Workload]:
         # Both mixed rows: two concurrent bfb processes, `background` appending
         # with `--skip-wait-index` while `args` searches `bench2` at ef=128. The
         # row's qps is the search's; the append rate and overlap are recorded
-        # beside it (`background_*`, `overlap_s`). No recall — the collection is
+        # beside it (`background_*`, `overlap_s`). No recall: the collection is
         # mutated while searched, so no sweep describes it.
         #
         # Appends are synthetic and must be: the corpus holds exactly

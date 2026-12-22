@@ -2,7 +2,7 @@
 """The gated run, end to end: both engines, both recall sweeps, one report.
 
 Every piece of this existed and nothing ran them in order, so a "full run" was
-a sequence of commands held in someone's head — which is exactly how the two
+a sequence of commands held in someone's head, which is exactly how the two
 arms of the published comparison ended up carrying different environment
 hashes (§7.1: "results from different environments never share a chart"). This
 script is that sequence, written down.
@@ -26,7 +26,7 @@ being measured.
 **One environment for both arms.** The gate runs at the start of the sequence
 and again inside each arm, via `workloads.py`, which is what stamps the arm's
 own `run.json`. Two arms measured hours apart on a machine whose governor moved
-are not a comparison, and §7.1's hash is what catches it — after the fact, when
+are not a comparison, and §7.1's hash is what catches it, after the fact, when
 the numbers are already published.
 
 The per-arm gate has to be *given* a quiet machine rather than assumed one:
@@ -262,13 +262,13 @@ def argument_parser() -> argparse.ArgumentParser:
     #: Defaults to `auto`, which is a change of policy and not just of value.
     #: Unset, every arm resolves §4's fractions against its *own* saturation, so
     #: "90% of saturation" is two different offered loads and the report refuses
-    #: to read the percentiles across — which is what the dbpedia-openai-1m run
+    #: to read the percentiles across, which is what the dbpedia-openai-1m run
     #: did, because the default did it.
     #:
     #: `auto` needs a previous W4 for both labels; with none, a first run
     #: proceeds on per-engine references and says so at the top, since it has
     #: nothing else it could do. An explicit `--rps-reference auto` still fails
-    #: loudly — asking by name and silently not getting it is the case.
+    #: loudly: asking by name and silently not getting it is the case.
     ap.add_argument("--rps-reference", default=None, metavar="QPS|auto|none",
                     help="saturation qps the open-loop arms are a fraction of, for "
                          "BOTH engines. Pass the slower engine's, so the arms are a "
@@ -280,7 +280,7 @@ def argument_parser() -> argparse.ArgumentParser:
     ap.add_argument("--placement", default=None, choices=tuple(workloads.Placement),
                     help="§5.5 residency, asked of BOTH engines: a ratio across two "
                          "residencies measures the residency. Default `cached`, the "
-                         "only one both can serve — Qdrant refuses `pinned` for dense "
+                         "only one both can serve: Qdrant refuses `pinned` for dense "
                          "vectors. `--placement pinned --skip qdrant` measures "
                          "strawmANN at its own default instead")
     ap.add_argument("--strawmann-label", default="strawmann")
@@ -349,7 +349,7 @@ def measure_passes(plan: RunPlan, cfg: RunConfig, workers: int, capacity: int) -
     """None aborts the run on startup failure. Row failures still get a report."""
     count = len(plan.passes)
     # Alternating the arms (§7.2(5)) *and* makes `aggregate.py` fold each label its own
-    # `noise.json`, which `regression.floor_for` prefers over the global file —
+    # `noise.json`, which `regression.floor_for` prefers over the global file,
     # so a repeated run measures this corpus's spread on both engines instead of
     # borrowing sift1m's, which the report refuses.
     if count < 2:
@@ -369,7 +369,7 @@ def measure_passes(plan: RunPlan, cfg: RunConfig, workers: int, capacity: int) -
     # A/B/A/B at the granularity this host allows. Interleaving *within* a row
     # would need both engines up at once, and they are pinned to the same cores
     # by design, so they would contend for exactly the resource the pinning
-    # isolates. The finest available is therefore the table — which is also
+    # isolates. The finest available is therefore the table, which is also
     # §7.4's "three interleaved repetitions per cell", so one mechanism serves
     # both. Each pass writes its own label; `aggregate.py` folds them.
     rc = 0
@@ -490,7 +490,7 @@ def unwritable_or_unreadable(plan: RunPlan, args: argparse.Namespace, dataset: s
     # Before the gate and the build, not after: this costs a millisecond and
     # the two phases it precedes cost minutes, so a mistyped label should not
     # be discovered on the far side of them. `workloads.py` re-checks it as
-    # the arms start, which is what makes the rule unbypassable — this is only
+    # the arms start, which is what makes the rule unbypassable: this is only
     # the early, cheap half.
     for label in sorted(plan.destinations()):
         if why := workloads.foreign_dataset(RESULTS / label, dataset):
@@ -542,8 +542,8 @@ def main(argv: list[str]) -> int:
     except (ValueError, OSError) as exc:
         print(exc, file=sys.stderr)
         return 2
-    # Exported as $STRAWMANN_DATA, so `workloads.py` and `recall.py` — which
-    # this spawns — read the same root without being passed the flag again.
+    # Exported as $STRAWMANN_DATA, so `workloads.py` and `recall.py` (which
+    # this spawns) read the same root without being passed the flag again.
     paths.use_data_dir(args.data_dir)
     if why := features_only_refusal(args.features_only, args.dataset, workloads.FEATURES):
         print(f"--features-only: {why}", file=sys.stderr)
@@ -592,7 +592,7 @@ def main(argv: list[str]) -> int:
     # Same mechanism as `--data-dir` above, and for the same reason: the phases
     # below are subprocesses, and a choice made here has to survive the spawn.
     # `use_dataset` also rebinds `workloads`' own globals, which matters because
-    # this process asks it questions — `required_capacity()` sizes the server —
+    # this process asks it questions (`required_capacity()` sizes the server)
     # and exporting the variable alone left those answers describing SIFT1M.
     dataset = workloads.use_dataset(args.dataset)
     # Before anything creates a collection, and by the same mechanism: this
@@ -603,8 +603,8 @@ def main(argv: list[str]) -> int:
     # the per-arm subprocesses, so the two arms cannot be handed different ones.
     oversampling_policy = workloads.use_oversampling_policy(args.oversampling_policy)
     announce_oversampling(oversampling_policy)
-    # Both arms are given this set — `--pin --cpus` for strawmANN and
-    # `--cpuset-cpus` for the container — and until now it survived only in
+    # Both arms are given this set (`--pin --cpus` for strawmANN and
+    # `--cpuset-cpus` for the container), and until now it survived only in
     # this script's own output. The engine's observed affinity cannot stand in
     # for it: strawmANN pins its workers and leaves the main thread free, so
     # the observed mask and the requested set legitimately differ.

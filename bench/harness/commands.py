@@ -154,7 +154,7 @@ GENERATOR_CEILING_QPS = 30000.0
 def with_placement(w: Workload, placement: str | None) -> Workload:
     """`w` with `--memory-vectors <placement>` where the row creates a collection.
 
-    The two engines' defaults differ — strawmANN `pinned`, Qdrant `cached` — so an
+    The two engines' defaults differ (strawmANN `pinned`, Qdrant `cached`), so an
     unconfigured run compares two residencies. Qdrant does not report a placement
     unless asked, so the refusal read "not captured for qdrant", which looks like
     a harness oversight rather than the real state. Asking it for `cached` changes
@@ -175,7 +175,7 @@ def saturation_qps(done: list, label_dir: Path) -> float | None:
     This session first: a `--only W4,W4-sat50` run measures W4 and the arm
     against *that* number, which is the point of "measured saturation". A
     previous `rows.json` second, so `--only W4-sat50` on its own resolves
-    rather than refusing — but only from a row that actually succeeded, since
+    rather than refusing, but only from a row that actually succeeded, since
     a fraction of a failed row's qps is a fraction of nothing.
 
     None when neither has it. The caller refuses the row; it does not invent a
@@ -209,8 +209,8 @@ def resolve_rps(w: Workload, sat: float | None) -> tuple[Workload, int | None]:
     if not sat:
         return w, None
     # The *reference* is capped, not the resulting rate. Capping the rate
-    # collapsed all three arms onto the ceiling — 50%, 70% and 90% of 22,995
-    # all became 4,000 — which is one arm wearing three names. Capping the
+    # collapsed all three arms onto the ceiling: 50%, 70% and 90% of 22,995
+    # all became 4,000, which is one arm wearing three names. Capping the
     # reference keeps three distinct rates inside the range the generator has
     # been measured to deliver, which is what the fractions are for: a load
     # ladder, not a single point.

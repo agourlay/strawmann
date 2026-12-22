@@ -380,7 +380,7 @@ def _workload_section(wid: str, rows: list, jr: compare_row.Row | None,
     """One workload's section, and its entry in the index."""
     verdict, index_entry = _section_verdict(wid, jr, ctx)
     # A row one engine declined is not a row it won. strawmANN answers
-    # W12 with `n/a` — M7 is not built — and its "2.2 s" is the
+    # W12 with `n/a` (M7 is not built), and its "2.2 s" is the
     # time to refuse, not to ingest 200,000 points; the table printed that
     # as ingesting 6.93x faster. No status of `ok` on both sides, no ratios.
     comparable = ctx.two and all(r and r.get("status") == workloads.Status.ok for r in rows)
@@ -448,7 +448,7 @@ def workload_sections(runs: list[Run], df: pd.DataFrame) -> str:
 
 #: What a collection's config table shows, and the label a reader needs. The
 #: requested column comes from the harness stamp; the rest is what the engine
-#: said when asked, which is the whole point — §4 recorded the request and
+#: said when asked, which is the whole point: §4 recorded the request and
 #: nothing ever recorded the answer.
 COLLECTION_FIELDS = [
     ("segments", "segments_count"),
@@ -569,7 +569,7 @@ def _after_mutation_note(caps: list, name: str) -> str:
     Not a banner: the table above it is now the state the search rows were
     measured in, so this is a second fact about the same collection rather than
     a warning about the first. It exists because the post-append state is W11's
-    subject — findings 25, the rebuild still catching up — and dropping the late
+    subject (findings 25, the rebuild still catching up), and dropping the late
     capture to fix the early one would have thrown it away.
     """
     cells = []

@@ -18,7 +18,7 @@ import time
 #:     counts and `migrations` have no thread-group form and are summed over
 #:     `/proc/<pid>/task/*`. A thread that exits between two snapshots takes
 #:     its counters with it, so the sum can fall and the difference is then
-#:     unusable rather than merely small — the bulk index build starts and
+#:     unusable rather than merely small: the bulk index build starts and
 #:     joins threads inside a single row, so this is the normal case, not an
 #:     edge one. `threads` is recorded beside them so a reader can see it.
 #:
@@ -45,7 +45,7 @@ def parse_proc_stat(text: str) -> dict[str, float] | None:
 
     `comm` is an arbitrary string in parentheses and may itself contain spaces
     or brackets, so the fields are taken relative to the *last* `)` rather than
-    by splitting the line — the usual way this parser breaks.
+    by splitting the line, the usual way this parser breaks.
     """
     close = text.rfind(")")
     if close < 0:
@@ -104,7 +104,7 @@ def delayacct_on() -> bool:
     started while it is off reports the field as a permanent zero. Zero is
     exactly what "this engine never waited for the disk" looks like, so the
     distinction has to be drawn here or the strongest claim in the storage
-    section — that the RAM-resident engine never blocks on a device — would be
+    section (that the RAM-resident engine never blocks on a device) would be
     manufactured by a sysctl rather than measured.
 
     `bench/setup.py apply` turns it on; `check_delayacct` reports it.
@@ -131,7 +131,7 @@ def thread_counters(pid: int) -> dict[str, dict[str, float]]:
 
     The per-tid split `sched_counters` immediately sums away. Kept separate
     because a sum taken once at the end cannot see a thread that has
-    already exited, and that is the whole difficulty — see `SchedSampler`.
+    already exited, and that is the whole difficulty: see `SchedSampler`.
     """
     out: dict[str, dict[str, float]] = {}
     try:
@@ -171,7 +171,7 @@ class SchedSampler:
     """Per-thread scheduler counters banked *while* the row runs.
 
     `sched_counters` sums over the threads alive when it is called, while
-    `/proc/<pid>/stat` keeps the time of threads that have exited — so the two
+    `/proc/<pid>/stat` keeps the time of threads that have exited, so the two
     halves of `sched_coverage` disagree exactly when an engine retires threads
     mid-row. Qdrant's W3 on dbpedia-openai-1m measured 0.106, meaning 89% of its
     CPU belonged to threads gone by the end; strawmANN, whose workers live for the
@@ -182,11 +182,11 @@ class SchedSampler:
     since its counters started at zero. The undercount is bounded by what a new
     thread did before its first poll.
 
-    The cost is `open`s — measured, not argued: ~`threads x 45 us` per poll, so at
+    The cost is `open`s, measured, not argued: ~`threads x 45 us` per poll, so at
     the 250 ms default 0.2% of a core for strawmANN's 9 threads and 1.4% for
     Qdrant's 37-70. Cheap enough to default on, against the perf sidecar's 4.25%.
     Charged to the client side too: `workloads.py` runs under `taskset`, so the
-    sampler competes with bfb, not the engine — which puts the open-loop rows
+    sampler competes with bfb, not the engine, which puts the open-loop rows
     (findings 15) at 1.4% of one of four client cores. `overhead_s` and `polls`
     are kept per sampler so the figure can be re-taken rather than trusted.
     """
@@ -259,7 +259,7 @@ def cpu_seconds(pid: int) -> float | None:
     """The engine's total CPU so far, threads included, or None if it is gone.
 
     The thread-group line, so it keeps the time of threads that have already
-    exited — which is the point: background work that finishes is exactly what
+    exited, which is the point: background work that finishes is exactly what
     this is used to wait for.
     """
     stat = _read(f"/proc/{pid}/stat")
@@ -275,7 +275,7 @@ def sched_counters(pid: int) -> dict[str, float | None] | None:
     """Scheduler and fault counters for the whole engine, threads included.
 
     Free in the sense that matters here: no root, no eBPF, no probe on a hot
-    path — just files the kernel already keeps. Reading them costs a few dozen
+    path, just files the kernel already keeps. Reading them costs a few dozen
     `open`s per snapshot, twice per row, which is not measurable against a row
     that runs for seconds.
     """

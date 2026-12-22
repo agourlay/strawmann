@@ -90,8 +90,8 @@ def resolve_rps_reference(arg: str | None, labels: list[str],
     """The saturation both open-loop arms are a fraction of, or None.
 
     §4 sets the fixed-rate arms at a fraction of *measured* saturation, and taken
-    per engine that is two different offered loads — 20,375/s against 13,362/s for
-    the row both call "90% of saturation" — so the report refuses to read their
+    per engine that is two different offered loads (20,375/s against 13,362/s for
+    the row both call "90% of saturation"), so the report refuses to read their
     percentiles across. One number for both makes that read legal, and it has to
     be the *slower* engine's: the faster one can serve the slower one's rate, not
     the reverse.
@@ -104,7 +104,7 @@ def resolve_rps_reference(arg: str | None, labels: list[str],
 
     A run measured under a different instrument is not a reference: `--perf` costs
     throughput, so a saturation read off a perf-less run is high for a run that
-    attaches it. Measured — a 3,484 reference from a perf-less
+    attaches it. Measured: a 3,484 reference from a perf-less
     container against a real 2,564 under perf, so W4-sat90 offered 3,136 to an
     engine serving 2,542 and returned a 7.5 s p50.
     """
@@ -171,7 +171,7 @@ def resolve_rps_reference(arg: str | None, labels: list[str],
             f"cross-engine latency read), then re-run with `auto`.")
     slower = min(seen, key=lambda k: seen[k])
     print(f"--rps-reference auto: {seen[slower]:,.0f} qps, {slower}'s previous "
-          f"{workloads.SATURATION_ROW} — the slower of "
+          f"{workloads.SATURATION_ROW}, the slower of "
           + ", ".join(f"{k} {v:,.0f}" for k, v in seen.items()), flush=True)
     return seen[slower]
 

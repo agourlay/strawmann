@@ -99,7 +99,7 @@ def _faults_cell(row: dict) -> tuple[str, bool]:
 
     Minor faults alone say the engine touched new pages; major faults are the
     ones that went to disk, and a major count that is not zero is the memory
-    narrative — an engine that is supposed to be RAM-resident paging in. Shown
+    narrative: an engine that is supposed to be RAM-resident paging in. Shown
     together so the zero is visible rather than merely unmentioned.
     """
     minor, major = row.get("minor_faults"), row.get("major_faults")
@@ -115,15 +115,15 @@ def _switches_cell(row: dict) -> tuple[str, bool]:
     Both, because they mean opposite things and only the pair reads. An
     **involuntary** switch is the scheduler taking the core away, and it is the
     pinning claim: an engine pinned to its own cores that is being preempted is
-    not pinned. A **voluntary** switch is the engine *choosing* to sleep —
-    blocking on a futex, or on a socket, or on a disk — and per unit of work it
+    not pinned. A **voluntary** switch is the engine *choosing* to sleep
+    (blocking on a futex, or on a socket, or on a disk), and per unit of work it
     is the cheapest signal there is of lock contention: the same row, doing the
     same queries, sleeping more often is a row spending more of itself waiting
     for another thread to let go.
 
     It is not a *proof* of contention. A voluntary switch is also what an idle
     connection thread does when it waits for the next request, and a row that
-    blocks more may simply be doing more I/O — `blkio_delay_s` in the stalls
+    blocks more may simply be doing more I/O: `blkio_delay_s` in the stalls
     table is what separates those. What it is, is free, already on disk for
     every row ever measured, and the first place to look.
     """
@@ -171,7 +171,7 @@ def scheduler_rows_table(runs: list[Run]) -> str:
 
       * **cpu** against wall clock and core count: how much of the machine the row
         used. Well under 100% was not throughput-bound, whatever it is quoted for.
-      * **waiting** is `runqueue_wait_s` — runnable, not given a core. Separates
+      * **waiting** is `runqueue_wait_s`: runnable, not given a core. Separates
         "slow" from "starved", i.e. an engine result from a §7.1 failure.
       * **switches** voluntary over involuntary, and **migrations**: the pinning
         claim checked rather than asserted, since an engine pinned to 4-11 that
@@ -181,8 +181,8 @@ def scheduler_rows_table(runs: list[Run]) -> str:
         startup, so a row that faults is touching something new, and any major
         fault is a RAM-resident engine going to disk.
 
-    The counters span a slightly wider window than `wall` — snapshots are taken
-    either side of the timed region, never inside it — so the CPU total includes a
+    The counters span a slightly wider window than `wall` (snapshots are taken
+    either side of the timed region, never inside it), so the CPU total includes a
     few milliseconds of setup, which is the safe direction.
 
     Rows whose `sched_coverage` fell below the floor show cpu and faults and a dash
@@ -236,8 +236,8 @@ def psi_scopes(runs: list[Run]) -> dict[str, str]:
     desktop. Empty means the kernel has no PSI at all.
 
     Surfaced per run rather than per row because it is a property of how the
-    engine was *started* — a container gets its own scope, a binary launched
-    from a shell inherits the session's — and the fix is to start it in a scope
+    engine was *started* (a container gets its own scope, a binary launched
+    from a shell inherits the session's), and the fix is to start it in a scope
     of its own (`systemd-run --scope`), which is a thing the reader can do.
 
     `unrecorded` is the fourth answer and it is not the same as the other
@@ -281,13 +281,13 @@ def stalls_rows_table(runs: list[Run]) -> str:
     Three ways of not running, which no throughput number distinguishes and which
     have three different fixes.
 
-      * **waiting**: runnable and not scheduled — oversubscribed, or the pinning is
+      * **waiting**: runnable and not scheduled: oversubscribed, or the pinning is
         wrong.
       * **blocked on disk** (`delayacct_blkio_ticks`): not runnable at all, waiting
         on a device. For a RAM-resident engine against a disk-backed one this is
         the column the section exists for, and a dash is not a zero: most hosts
         ship `task_delayacct=0` and report a permanent zero, indistinguishable from
-        "never touched a disk" — which would manufacture the strongest claim in the
+        "never touched a disk", which would manufacture the strongest claim in the
         document.
       * **pressure**: PSI, the kernel's own stall accounting for the engine's
         cgroup, split `some`/`full`.
@@ -312,7 +312,7 @@ def perf_arms(runs: list[Run]) -> dict[str, str]:
 
     Measured, not asked for, and the difference is a whole section. `perf_set`
     records the *request*, and a request that failed leaves it set: attach
-    `perf stat` to a Qdrant container and it fails outright — the engine runs
+    `perf stat` to a Qdrant container and it fails outright: the engine runs
     as root, the harness as the operator, and `perf_event_open` on another
     user's task needs ptrace permission that `perf_event_paranoid` does not
     grant at any value. Both arms then say `default`, the mismatch check sees
@@ -370,7 +370,7 @@ def _per_query_cell(row: dict, key: str, digits: int = 0,
     The only form in which two engines' counters can be compared. An absolute
     count is a function of how long the row ran and how many threads it ran on,
     and the two engines hold neither equal; per query is what it cost to answer
-    the same question twice. A row with no query count — a load row — gets a
+    the same question twice. A row with no query count (a load row) gets a
     dash rather than an absolute number in a per-query column.
     """
     # W11's sidecar brackets the concurrent writer's indexing too, while
@@ -387,8 +387,8 @@ def _per_query_cell(row: dict, key: str, digits: int = 0,
 def _freq_cell(row: dict) -> tuple[str, bool]:
     """Effective frequency, and the ratio to nominal that §7.5 is defined on.
 
-    Both in one column because the guard rail is the ratio — "arms differing by
-    more than 3%" — and the reader wants the gigahertz. A row that recorded no
+    Both in one column because the guard rail is the ratio ("arms differing by
+    more than 3%"), and the reader wants the gigahertz. A row that recorded no
     reference rate shows the ratio alone rather than a frequency derived some
     other way: the obvious other way, cycles over `task-clock`, averages halted
     time into a frequency and reads 14% low on any row where the engine sleeps
@@ -420,7 +420,7 @@ def hardware_rows_table(runs: list[Run]) -> str:
       * **cycles/query**: the cost model's own unit, and the most directly
         comparable number between the two engines.
       * **demand DRAM/query**: demand loads served from DRAM times the line size.
-        Demand *only* — prefetcher fills are a separate counter — so a streaming
+        Demand *only* (prefetcher fills are a separate counter), so a streaming
         row moved more than this says, while on a graph walk it is most of the
         traffic and is §5.2's outstanding-miss quantity.
       * **TLB walks/query**: what not taking §5.5's hugepage care costs.
@@ -465,7 +465,7 @@ def _c2c_fills(row: dict) -> float | None:
 
     Summable only because `perfstat.SHARING_EVENTS` picks three *disjoint*
     umasks. The natural-looking third choice, `remote_cache`, overlaps
-    `near_cache` and would count the near fills twice — see the note there.
+    `near_cache` and would count the near fills twice: see the note there.
     """
     parts = [row.get(k) for k in ("perf_fills_local_ccx", "perf_fills_near_cache",
                                   "perf_fills_far_cache")]
@@ -477,7 +477,7 @@ def sharing_rows_table(runs: list[Run]) -> str:
     """How often a load was served from another core's cache, per query.
 
     The cheap half of §7.3's `perf c2c` bullet. It **cannot** distinguish true
-    sharing — two threads reading one datum, often intended — from false sharing,
+    sharing (two threads reading one datum, often intended) from false sharing,
     where two threads write different data on one 64-byte line and pass it back and
     forth for nothing. Both look identical from the load-store unit.
 
@@ -504,7 +504,7 @@ def perf_crosscheck(runs: list[Run]) -> list[str]:
     """Rows where `perf` and `/proc` disagree about the same quantity.
 
     The software events cost no PMU counter, so the sidecar carries page faults
-    and context switches as well — quantities `procstat` already reads from
+    and context switches as well, quantities `procstat` already reads from
     `/proc`. Carrying both is only worth it if the disagreement is *reported*:
     two instruments over the same window that do not agree mean one of them did
     not cover the window, and the usual cause is the one `sched_coverage`

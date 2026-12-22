@@ -117,7 +117,7 @@ class ComparisonRowTests(ComparisonCase):
 
     def test_the_check_covers_rows_measured_before_the_field_existed(self):
         """`needs_payload_index` is read off the table when the row lacks it, so
-        results already on disk are checked rather than grandfathered — and a
+        results already on disk are checked rather than grandfathered, and a
         row that records `False` keeps it, which `or` would not have allowed."""
         old = _row("W12-sel1", 17, collection="bench12")
         self.assertNotIn("needs_payload_index", old)
@@ -164,7 +164,7 @@ class ComparisonRowTests(ComparisonCase):
         them apart.
 
         strawmANN's W10-ef128 on dbpedia-openai-1m read 3,662, 3,001 then
-        2,764 qps in one run — one direction, at a constant clock, a constant
+        2,764 qps in one run: one direction, at a constant clock, a constant
         instruction count per query, no major faults and no I/O wait. Folded as
         spread that is `rsd 14.8%`, which becomes a ±63% parity band, and the
         1.18x ratio published as "no measured difference". The difference was
@@ -260,7 +260,7 @@ class ComparisonRowTests(ComparisonCase):
         """`load_start` counts the engine under test; `foreign` does not.
 
         A banner was added on `load_start` and fired on both arms of two clean
-        runs — Qdrant at 126-133% against strawmANN's 62-66%, which is Qdrant's
+        runs: Qdrant at 126-133% against strawmANN's 62-66%, which is Qdrant's
         78 threads against strawmANN's 9 and not contamination at all. Foreign
         load has its own per-row measurement, and it refuses the row.
         """
@@ -287,7 +287,7 @@ class ComparisonRowTests(ComparisonCase):
 
         Both are under `RECALL_FLOOR`, and they are also further apart than
         `RECALL_TOL`. The tolerance arm used to answer first, so the row read
-        "§7.4 compares at equal recall" — which reads as repairable.
+        "§7.4 compares at equal recall", which reads as repairable.
         """
         self.m["compare"]
         sw_a = [("recall.sift1m.bench2.json", _sweep("bench2", "sift1m", 0.0485))]
@@ -526,7 +526,7 @@ class ComparisonRowTests(ComparisonCase):
         self.assertIn("spread on disk is a's alone", " ".join(cmp.unbanded_banner("a", "b")))
 
         # Unattributed: also refused. Unlike a missing `dataset`, a missing
-        # `arms` cannot mean "maybe both" — a floor is one label's repetitions.
+        # `arms` cannot mean "maybe both": a floor is one label's repetitions.
         noise.write_text(json.dumps({"rsd": {"W3": 0.01}, "reps": {"W3": 6}}))
         self.assertIsNone(cmp.parity_band("W3", "a", "b"))
         self.assertIn("does not record which engine",

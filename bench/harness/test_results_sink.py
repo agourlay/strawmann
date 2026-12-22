@@ -136,7 +136,7 @@ class ResultsSinkTests(unittest.TestCase):
         alone.
 
         So a filtered row asked for an *unfiltered* sweep of `bench12`, which
-        is never written — only graded ones are — got nothing, and was refused
+        is never written (only graded ones are), got nothing, and was refused
         for having no recall. Measured on sm-sift-perf-rel-0908: 22 rows
         recorded and 4 refused, of which both W12 grades were the feature
         working everywhere except the last join. The report was unaffected,

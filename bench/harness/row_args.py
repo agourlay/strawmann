@@ -22,7 +22,7 @@ def exact_of(w: Workload) -> bool:
     An exact row's recall@10 is 1.0 by construction, not by measurement, and
     §8.5's T1 is what certifies the construction: it checks exact search
     against the fp64 oracle. Recording the flag is what lets the §8 sink say
-    so, instead of refusing the row for a recall it can never join — the sweep
+    so, instead of refusing the row for a recall it can never join: the sweep
     joins on `ef`, and an exhaustive search has none. W9 was rejected on every
     run this project has made for exactly that reason.
     """
@@ -149,7 +149,7 @@ def load_mode_of(w: Workload) -> LoadMode:
     # fraction in the table and gain `--rps` only once the runner has resolved
     # it against measured saturation, so a row read straight from `table()`
     # has the intent and not yet the flag. Keying on the flag alone filed
-    # every one of them as a closed loop — which is the exact §7.4 confusion
+    # every one of them as a closed loop, which is the exact §7.4 confusion
     # this function exists to prevent.
     if "--rps" in w.args or w.rps_fraction is not None:
         return LoadMode.open_loop

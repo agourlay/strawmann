@@ -70,7 +70,7 @@ _RPS = re.compile(r"Median rps: ([0-9.]+)")
 
 #: §12 requires an unsupported construct answer UNIMPLEMENTED naming itself,
 #: whether it is a permanent §1 non-goal (sharding, sparse vectors) or an
-#: unbuilt phase of §2's surface (payload, filtering — M7, optional per §10).
+#: unbuilt phase of §2's surface (payload, filtering: M7, optional per §10).
 #: An engine doing that is behaving as specified; reporting it as FAILED makes
 #: a boundary indistinguishable from a bug.
 _UNIMPL = "Operation is not implemented or not supported"
@@ -146,7 +146,7 @@ def env_hash_of_gate(out: str) -> str | None:
     """§7.1's environment hash, read out of the gate's own output.
 
     Read rather than re-derived, for the reason `profile` is: `bench/setup.py`
-    decides what goes into the hash — `smt=` among them — and a second
+    decides what goes into the hash (`smt=` among them), and a second
     derivation here would be a second definition that could drift from it.
 
     The pattern is the one `check` prints (`setup.py`, "environment hash: ..."),
@@ -234,7 +234,7 @@ def settle_for_retry() -> None:
     """Wait for the foreign process to go away before measuring the row again.
 
     Uses `foreign_between`, the same sampler that condemned the row, so waiting
-    and judging are one instrument — the mistake `fullrun.settle` made by
+    and judging are one instrument, the mistake `fullrun.settle` made by
     watching the load average while the gate watched processes.
 
     Bounded, and silent about giving up: if the box will not go quiet the row
@@ -259,8 +259,8 @@ def contaminated_action(w: Workload, r: Result, tries: int) -> Rerun | KeepRow |
     A contaminated row is not a slightly worse measurement: the calibration in
     `docs/validation.md` puts 18 foreign cores at +41% and 3 at +11%, and the
     report refuses the row a ratio. One such row also refuses the whole
-    document — `render` will not splice a table into README.md when either arm
-    has one — so a run of 27 rows can be lost to a burst of load during one of
+    document (`render` will not splice a table into README.md when either arm
+    has one), so a run of 27 rows can be lost to a burst of load during one of
     them. Measuring it again costs that row's wall clock and usually recovers
     it, which is a much better trade than the run.
 
@@ -304,7 +304,7 @@ def settle_engine(pid: int | None, what: str) -> dict[str, float | None]:
     residue. Measured, W3 straight after W2, three passes: 1,180 /
     2,013 / 1,402 qps at 5,024 / 528 / 3,252 us of CPU per query, inverse across
     every column at once, while strawmANN held 520/524/518. W2's own
-    `index_wait_s` says which pass got lucky — 133 s against 96 and 88.
+    `index_wait_s` says which pass got lucky: 133 s against 96 and 88.
 
     That is findings 38's 28% spread on W3 and findings 41's runqueue wait, and
     neither is a property of Qdrant's search.
@@ -339,7 +339,7 @@ def settle_engine(pid: int | None, what: str) -> dict[str, float | None]:
     waited = round(time.monotonic() - t0, 2)
     # `cores` is still None when the very first window ended with the engine
     # gone, and a slow window can push `waited` past the threshold on that same
-    # path — a loaded box where one `sleep` overruns is enough. Formatting None
+    # path: a loaded box where one `sleep` overruns is enough. Formatting None
     # with `{:.2f}` raised out of here instead of returning the row's nulls,
     # on every upload row, unguarded from `run_one`.
     if cores is None:
@@ -460,7 +460,7 @@ def run_one(req: RowRequest) -> Result:
     # disagreement between the two instruments is about the counters and not
     # about what they covered. Off unless asked for.
     # Per-thread scheduler counters banked while the row runs, so a thread that
-    # exits mid-row is still counted. Also off by default — it costs `open`s per
+    # exits mid-row is still counted. Also off by default: it costs `open`s per
     # thread per tick. Without it the end-of-row sum is survivors-only and
     # `sched_coverage` says how much was missed (0.106 on Qdrant's W3,
     # findings 41).

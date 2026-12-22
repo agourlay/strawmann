@@ -3,8 +3,8 @@
 
 Split out of `report.py`, which had grown to 3,728 lines across four concerns
 that share only the `Run` type: this, the tables, the per-workload sections and
-the charts. This is the one seam among them that points in a single direction —
-it needs nothing from the other three, and they need it — so it is the split
+the charts. This is the one seam among them that points in a single direction
+(it needs nothing from the other three, and they need it), so it is the split
 that can be made without inventing an import cycle.
 
 Keeping it separate is also where the gate verdict belongs. `report.py` used to
@@ -81,11 +81,11 @@ def run_colour(run, i: int = 0) -> str:
     """A run's series colour, keyed on the engine rather than on its position.
 
     `colour(label, i)` matched the label against `SERIES` and otherwise fell
-    back to `FALLBACK[i]` — the run's *index*. So the hue followed rank, not
+    back to `FALLBACK[i]`, the run's *index*. So the hue followed rank, not
     identity: a chart iterating a subset painted the same engine a different
     colour than the chart above it, and any label that is not literally
-    "strawmann" or "qdrant" — every label a `--dataset` run can use, since a
-    result label belongs to one corpus — lost the engine palette entirely.
+    "strawmann" or "qdrant" (every label a `--dataset` run can use, since a
+    result label belongs to one corpus) lost the engine palette entirely.
     """
     return (SERIES.get(run.label.lower())
             or SERIES.get(run_engine(run) or "")
@@ -127,8 +127,8 @@ def glance_of(runs: list[Run]) -> dict | None:
     """The four facts a reader needs before any number means anything.
 
     Dataset, size, storage datatype and quantization were all on the page
-    already — spread across the Dataset card, the collection tables and the
-    per-row configs — which is a different thing from being *stated*. A reader
+    already (spread across the Dataset card, the collection tables and the
+    per-row configs), which is a different thing from being *stated*. A reader
     who has to assemble the subject of the measurement from four places has to
     already know what they are looking for.
 
@@ -161,7 +161,7 @@ def glance_of(runs: list[Run]) -> dict | None:
     cols = {r.label: ((r.collections or {}).get("collections") or []) for r in runs}
 
     def field(key: str) -> list[str]:
-        """One value per engine, or "not reported" — never a blank.
+        """One value per engine, or "not reported", never a blank.
 
         `bench0` is excluded throughout: it is the d=4 synthetic floor, and its
         datatype says nothing about the corpus.
@@ -188,8 +188,8 @@ def glance_of(runs: list[Run]) -> dict | None:
     # they do not, because that difference is the reader's to weigh.
     dtype = dtypes[0] if len(set(dtypes)) == 1 else " · ".join(
         f"{lbl} {v}" for lbl, v in zip(cols, dtypes, strict=True))
-    # `bench2` is what the headline rows search — W3, W4, W10 and the recall
-    # frontier all query it — so its encoding is *the* answer to "which
+    # `bench2` is what the headline rows search (W3, W4, W10 and the recall
+    # frontier all query it), so its encoding is *the* answer to "which
     # quantization". The others are separate collections measured by their own
     # rows, and listing all four as one value read as though a single run had
     # used them simultaneously.
@@ -249,7 +249,7 @@ def run_meta_tag(run) -> dict:
 class CheckKind(StrEnum):
     """One line of `setup.py check`'s output, by what it is.
 
-    The closed set was a comment — `kind: str  # pass | fail | cont` — beside a
+    The closed set was a comment (`kind: str  # pass | fail | cont`) beside a
     field that four sites compare against literals. Distinct from
     `workloads.Gate`: this is one *check* within an arm's gate, `fail` is
     lowercase where `Gate.failed` is not, and `cont` has no counterpart at all.
@@ -259,7 +259,7 @@ class CheckKind(StrEnum):
     passed = "pass"
     #: A check that did not.
     failed = "fail"
-    #: A continuation line belonging to the check above it — the explanation
+    #: A continuation line belonging to the check above it: the explanation
     #: `setup.py` prints under a failure, which is not a check of its own.
     cont = "cont"
 
@@ -323,7 +323,7 @@ class Run:
 
         Split out of the header count because `25/27 ok` reads as two failures,
         and on a run where nothing failed it sat next to a *green* pill saying
-        the gate passed — the number and the colour disagreeing about what
+        the gate passed, the number and the colour disagreeing about what
         happened. Both of strawmANN's are W12: filtered search is §2 phase 3
         and §10's optional M7, "not built yet" rather than "broken".
         """
@@ -411,7 +411,7 @@ class Run:
 def gate_pass_of(rows: list[dict], env: str) -> bool:
     """Whether §7.1 passed for these rows, from `compare.gate_of_rows`.
 
-    This had its own copy of that rule, reading `"checks passed" in env.txt` —
+    This had its own copy of that rule, reading `"checks passed" in env.txt`,
     a file `workloads.py` writes per invocation and `fullrun` triggers more than
     once per arm. An arm whose 25 search rows were stamped `FAIL`
     was reported as `pass`, because the two-row invocation that ran last had
@@ -469,7 +469,7 @@ def load_run(label: str) -> Run:
 # --------------------------------------------------------------------------
 # The recall/throughput frontier
 #
-# Analysis, not rendering, and it lived in `report.py`'s chart section — which
+# Analysis, not rendering, and it lived in `report.py`'s chart section, which
 # is what made that file impossible to split: `sections` read these two, the
 # charts read `matched_recall_refusal` and `segment_note` back out of
 # `sections`, and the pair could not be separated without inventing an import
@@ -525,7 +525,7 @@ class Segment(NamedTuple):
     """An interpolated rate at a target recall, and the local log-slope.
 
     `q, slope = seg` at the call site, two floats in a fixed order, and the
-    slope is what `recall_band` multiplies the CI half-width by — so a
+    slope is what `recall_band` multiplies the CI half-width by, so a
     transposition would widen the published band by the rate."""
 
     qps: float
@@ -592,8 +592,8 @@ def recall_band(ratio: float, slope: float, ci: Ci95 | tuple | None) -> Band | N
 
     The matched-recall ratio pairs a *measured* rate at a measured recall
     against the other engine's rate interpolated to that recall. The recall is
-    itself an estimate — the table one section up prints its 95% Wilson
-    interval, +/-0.013 at ef=32 and +/-0.0019 at ef=512 — and the interpolation
+    itself an estimate (the table one section up prints its 95% Wilson
+    interval, +/-0.013 at ef=32 and +/-0.0019 at ef=512), and the interpolation
     reads it as exact. Shifting the target recall by the CI half-width moves
     the interpolated rate by `exp(|slope| * halfwidth)`, and the ratio with it.
 
@@ -621,8 +621,8 @@ def matched_ratios(pa: list[dict], pb: list[dict]) -> list[dict]:
 
     `swapped` says which engine the anchor is: the ratio is always a/b, so an
     anchor on b's side inverts. The rows are correlated rather than
-    independent — adjacent anchors share bracketing segments, and eight rows
-    come from ten measurements — so min/max over them is a spread across the
+    independent (adjacent anchors share bracketing segments, and eight rows
+    come from ten measurements), so min/max over them is a spread across the
     frontier and not a sampling range. The table says so.
     """
     out = []
@@ -652,8 +652,8 @@ def segments_of(runs: list[Run], collection: str = "bench2") -> dict[str, int]:
     """How many segments each engine actually held, read back from the engine.
 
     §2's gap and `docs/comparison-sift1m.md` §2 both turn on this number, and the page
-    quoted the *cap* — "up to 8 segments", "nominal 128 is up to 1024 node
-    visits" — in three places while `collections.json` sat in the same report
+    quoted the *cap* ("up to 8 segments", "nominal 128 is up to 1024 node
+    visits") in three places while `collections.json` sat in the same report
     saying 5. `--segments 1` sets Qdrant's `default_segment_number`, which its
     optimizer treats as a target and misses; the whole reason
     `collection_table` exists is that §4 recorded the request and nothing
@@ -695,7 +695,7 @@ def _arms(runs: list[Run]) -> tuple[Run | None, Run | None]:
     label-per-corpus rule means a `--dataset` run *has* to use one: the dbpedia
     pair is `sm-dbp100k` and `qd-dbp100k`. Splitting on `label != "strawmann"`
     therefore picked the strawmANN run as "the other engine" and read its
-    segment count as Qdrant's — which published "ef is the same unit here" on a
+    segment count as Qdrant's, which published "ef is the same unit here" on a
     run where Qdrant held two segments, the exact confound the sentence exists
     to warn about. `run_engine` reads `run.json`, which is the engine's own
     account of itself; the label match stays as the fallback for a run measured
@@ -913,14 +913,14 @@ BUILD_ROWS = list(UPLOAD_ROWS)
 
 #: The encodings §4 measures, the collection each lives in, and a hue.
 #:
-#: Colour is the *encoding* on this one chart, not the engine — the subject is
+#: Colour is the *encoding* on this one chart, not the engine: the subject is
 #: what quantization costs, and the engines are the secondary reading. Stated
 #: in the chart's note, because a page whose every other chart colours by
 #: engine has taught the reader otherwise by the time they reach it.
 #:
 #: Four hues validated against both surfaces: every check passes in light and
 #: in dark, worst adjacent CVD ΔE 25.3 deutan. That is also why these traces
-#: carry no theme tag — they do not need re-colouring, and a tag would have
+#: carry no theme tag: they do not need re-colouring, and a tag would have
 #: `THEME_JS` repaint them all in one engine's colour.
 ENCODINGS = [("bench2", "fp32 (no quantization)", "#C97A00"),
              ("bench7", "binary, 4x oversampling", "#2F6FD0"),

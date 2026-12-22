@@ -270,8 +270,8 @@ class CompareTests(ComparisonCase):
     def test_stale_when_the_two_labels_ran_different_datasets(self):
         """`--dataset` makes this reachable, so the refusal has to be real.
 
-        Two corpora at the same dimension and metric — dbpedia-openai-1m and
-        dbpedia-openai-100K — would otherwise agree on every stamp key there
+        Two corpora at the same dimension and metric (dbpedia-openai-1m and
+        dbpedia-openai-100K) would otherwise agree on every stamp key there
         is, and their ratio would be one engine's throughput over another's
         divided by a factor of ten in collection size.
         """

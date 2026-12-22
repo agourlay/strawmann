@@ -36,7 +36,7 @@ def _ms(v: float) -> str:
 
     The banner below quotes two of these as proof that one is much smaller
     than the other, so a fixed `.0f` turned "0.106 against 0.104" into "0
-    against 0" — a sentence arguing with itself.
+    against 0", a sentence arguing with itself.
     """
     if v >= 10:
         return f"{v:,.0f} ms"
@@ -51,8 +51,8 @@ def open_loop_is_instrument_limited(runs: list[Run]) -> str:
     findings 32: bfb at the pinned commit charges each request the wait between
     the slot its rate limiter planned and the moment it was sent, so an open-loop
     row's client latency is a property of the generator. The signature is an
-    unaccounted gap that *falls* as the offered rate rises — 1,404 ms at 2,000/s
-    down to 340 ms at 20,000/s — which no queueing model produces.
+    unaccounted gap that *falls* as the offered rate rises (1,404 ms at 2,000/s
+    down to 340 ms at 20,000/s), which no queueing model produces.
 
     Reported from the rows rather than asserted, so it stops printing once the
     generator is fixed. `""` with fewer than two arms, or when the gap grows with
@@ -110,7 +110,7 @@ def open_loop_mismatch(runs: list[Run]) -> str:
     §4 sets the fixed-rate arms at a fraction of *measured* saturation. Taken
     per engine that is two different offered loads, and `docs/workloads.md` is
     explicit that "comparing p99s taken at each engine's own saturation point
-    compares two different offered loads" — which is the error the old
+    compares two different offered loads", which is the error the old
     constant rates existed to avoid, and which reintroducing the fractions
     naively would bring back. `workloads.py --rps-reference <qps>` pins one
     saturation for both arms; a run that used it says `pinned` and the rows are

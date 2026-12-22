@@ -205,7 +205,7 @@ def run_workloads(cfg: RunConfig, uri: str, label: str, storage: str | None,
     already sensitive enough to the client's own capacity (findings 15).
     """
     # Every invocation re-runs the §7.1 gate and rewrites `env.txt`, so every
-    # invocation needs the machine to have gone quiet first — not just the
+    # invocation needs the machine to have gone quiet first, not just the
     # first one of an arm. See `settle`.
     settle(f"{label} rows")
     argv = ["taskset", "-c", cfg.client_cpus,
@@ -220,7 +220,7 @@ def run_workloads(cfg: RunConfig, uri: str, label: str, storage: str | None,
     # `--min-duration`'s verdict, shared by every pass of this arm. Without it
     # a row whose duration straddles `MIN_ROW_S` settles at 2x in one pass and
     # 4x in another, and `aggregate.fold` then publishes a median of two
-    # configurations under one `reps: 3` stamp — measured on W12 of
+    # configurations under one `reps: 3` stamp, measured on W12 of
     # qd-dbp1m-perf-rel-0903,. Keyed on the arm's base label, so the
     # two engines pin independently: the slower one's rows are already long
     # enough and should not inherit the faster one's escalation.
@@ -289,7 +289,7 @@ def readback_of(label: str, root: Path) -> list[dict]:
 def placement_mismatch(labels: list[str], results: Path | None = None) -> str | None:
     """Why the arms did not end up at the same residency, or None.
 
-    The request is not the fact — the same lesson `--segments 1` taught, where
+    The request is not the fact: the same lesson `--segments 1` taught, where
     Qdrant treated a request as a target and missed it. This reads
     `collections.json` back and compares what the engines *said* they served
     from, per collection, over every pass of both arms. A label with no
@@ -322,7 +322,7 @@ def placement_mismatch(labels: list[str], results: Path | None = None) -> str | 
 
 #: The collection §8.9's recall@100 is measured on: the fp32 one every
 #: unquantized search row queries. The quantized collections get the default
-#: sweep only — their §8.9 row is about quantization fidelity (T4), and a
+#: sweep only: their §8.9 row is about quantization fidelity (T4), and a
 #: hundred-deep recall on a lossy encoding answers a question nobody asked.
 RECALL_100_COLLECTION = "bench2"
 
@@ -523,7 +523,7 @@ def capture_collections(uri: str, label: str, client_cpus: str,
 
     §4 stamps the settings the harness *sent* and §8.9 pins the image by digest;
     neither reads anything back, so `--segments 1` was a request in the record
-    rather than a fact — and for Qdrant it sets `default_segment_number`, which
+    rather than a fact, and for Qdrant it sets `default_segment_number`, which
     the optimizer treats as a target, making the segment count the largest single
     confound in the `ef` comparison.
 
@@ -541,7 +541,7 @@ def capture_collections(uri: str, label: str, client_cpus: str,
                          # Every collection any row creates, from the table rather
                          # than from a list kept in step by hand. The default was
                          # `bench0,bench2,bench6,bench7,bench8`, so `bench1` and
-                         # `bench12` were simply absent from the report — and
+                         # `bench12` were simply absent from the report, and
                          # `bench12` is the one W12's numbers depend on.
                          "--collections", ",".join(names),
                          "--json", str(tmp))], 300, cwd=CONF)
@@ -569,7 +569,7 @@ def capture_collections(uri: str, label: str, client_cpus: str,
     # collection is read back immediately before it is dropped, so the record
     # describes it while it existed rather than reporting it absent. Without
     # the merge the last call would overwrite the earlier ones and
-    # `unindexed_remainders` — which reads `indexed_vectors_count` from here —
+    # `unindexed_remainders` (which reads `indexed_vectors_count` from here)
     # would go blind on everything dropped early.
     merged = {}
     for path in (out, tmp):
@@ -608,7 +608,7 @@ def drop_collections(uri: str, client_cpus: str, names: list[str]) -> None:
     strawmANN is resident by design: one arena of `capacity x dim x 4` bytes per
     collection, first-touched at create, so a collection costs its full capacity
     from creation to process exit whether or not anything still reads it. Nothing
-    dropped them until a tier had more collections than fit — five 1536-dimension
+    dropped them until a tier had more collections than fit: five 1536-dimension
     arenas is 35.4 GiB before a graph, and that arm was OOM-killed at 45.6 GiB.
 
     Never fails the run: a drop that does not happen costs memory, and one that
@@ -781,7 +781,7 @@ def measure(cfg: RunConfig, uri: str, label: str, storage: str | None,
     paged: list[str] = []
     rc |= run_recall(uri, label, client_cpus, paged=paged)
 
-    # Before the mutating rows, which query `bench2` alone — and which are
+    # Before the mutating rows, which query `bench2` alone, and which are
     # exactly where a rebuild of the whole of `bench2` wants the memory.
     swept = workloads.collections_droppable_after_sweeps()
     capture_collections(uri, label, client_cpus, names=swept, qdrant=qdrant)
@@ -807,7 +807,7 @@ def measure(cfg: RunConfig, uri: str, label: str, storage: str | None,
 
     # Before the mutating rows, not only after them. The survivor read-back
     # used to happen once, at the end of the arm, and the mutating rows append
-    # into `bench2` — so the record said 1,250,000 points for a collection
+    # into `bench2`, so the record said 1,250,000 points for a collection
     # every throughput, latency and recall row on the page searched at
     # 1,000,000. The report banners that honestly ("captured after the mutating
     # rows ... describes a state no search row was measured in"), which is the
@@ -815,7 +815,7 @@ def measure(cfg: RunConfig, uri: str, label: str, storage: str | None,
     capture_collections(uri, label, client_cpus, names=survivors, qdrant=qdrant)
 
     if mutating:
-        say(f"{label}: {', '.join(mutating)} — mutates bench2, so it runs after the sweeps")
+        say(f"{label}: {', '.join(mutating)} (mutates bench2, so it runs after the sweeps)")
         rc |= run_workloads(cfg, uri, label, storage, only=mutating)
         follow_paging(label, mutating, paged)
         # And after them, nested rather than over the top: what the appends

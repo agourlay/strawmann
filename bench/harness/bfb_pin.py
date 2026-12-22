@@ -19,7 +19,7 @@ import provenance
 #: Pinned per §8.9 alongside the Qdrant version, recorded in every run, and
 #: enforced: `check_bfb_pin` refuses a run whose checkout is not this commit.
 #:
-#: The patch that first set this pin is findings 32 — `--rps` reaped at most one
+#: The patch that first set this pin is findings 32: `--rps` reaped at most one
 #: completion per rate-limiter tick, so every open-loop row measured the
 #: generator's drain backlog. It was the one-commit fork `6f216634` until that
 #: merged upstream as qdrant/bfb#172 (`0c1aafee`), and the fix is still in
@@ -27,8 +27,8 @@ import provenance
 #:
 #: Moved forward to `fc6632e5` on 2026-09-08, three commits on: #173, #174 and
 #: #176, which add a serverless multi-collection benchmark mode. Advanced
-#: rather than reverted because the whole of it is *additive* — `src/serverless/`
-#: is new files and a new subcommand — and because the six shared files it
+#: rather than reverted because the whole of it is *additive* (`src/serverless/`
+#: is new files and a new subcommand) and because the six shared files it
 #: touches do not change the single-collection path §4's rows measure:
 #:
 #:   * `processor.rs` gains `request_count` / `request_size`, whose default
@@ -66,7 +66,7 @@ import provenance
 #:
 #: A pin move is still a change of instrument. Rows measured under `fc6632e5`
 #: and rows measured under this one carry different `bfb_pin` stamps, and
-#: `compare.py` reads that stamp — which is the mechanism working, not a
+#: `compare.py` reads that stamp, which is the mechanism working, not a
 #: problem to route around.
 #: Moved forward to `caaeeef` on 2026-10-07, one commit on: #185, the `kind:
 #: text` request (BM25 over a text index) and `scoring`/`lowercase`/`stopwords`/
@@ -150,7 +150,7 @@ def stale_bfb_binary(repo: Path) -> str | None:
 
     One-way and therefore cheap: older than the commit definitely did not come
     from it, newer only might have. Nothing here rebuilds anything. Silent when
-    either timestamp is unavailable — the absence of a check is not a verdict.
+    either timestamp is unavailable: the absence of a check is not a verdict.
     """
     if not CTX.BFB.exists():
         return None
@@ -182,7 +182,7 @@ def check_bfb_pin() -> str | None:
     generator is not a benchmark", and nothing enforced that for the one tool
     that generates every number: `BFB_PIN` was a string in this file and the
     binary was whatever had last been built next door. The two disagreeing is
-    not a caveat — the stamp in `run.json` would name a commit that did not
+    not a caveat: the stamp in `run.json` would name a commit that did not
     produce the row.
 
     Skipped when the checkout cannot be found or is not a git tree (a released

@@ -93,7 +93,7 @@ class CorpusSizeTests(unittest.TestCase):
     """No row may ask bfb for more points than the corpus holds.
 
     bfb is *told* how many to upload and slices the mmap unchecked, so the
-    overrun is a panic rather than a short read — which is what a 100k corpus
+    overrun is a panic rather than a short read, which is what a 100k corpus
     asked for 1,000,000 produced on the first attempt at a second dataset.
     """
 
@@ -237,7 +237,7 @@ class CorpusSizeTests(unittest.TestCase):
         """W11's note says the ratio is the experiment; `--dataset` moves it.
 
         Unscaled, this row appended 200,000 points to a 100,000-point
-        collection and reported `write overlap 4%` — the append finished long
+        collection and reported `write overlap 4%`: the append finished long
         before the search did, so the row called itself mixed read/write while
         its writer was absent for 96% of it (searching the rebuild the append
         had forced, which is not the quiet collection the note of the day
@@ -483,7 +483,7 @@ class DataDirTests(unittest.TestCase):
         self.assertEqual(gt.name, "dbpedia-openai-100K-1536-angular.cosine.k100.gt.json")
         self.assertEqual(self.paths.dim("dbpedia-openai-100K-1536-angular"), 1536)
         # Two datasets at the same width and metric, which is exactly the pair
-        # `stale_reasons` has to keep apart — the metric cannot do it here.
+        # `stale_reasons` has to keep apart: the metric cannot do it here.
         self.assertEqual(self.paths.metric("dbpedia-openai-100K-1536-angular"),
                          self.paths.metric("dbpedia-openai-1m"))
         # Converted and given the oracle's ground truth, a bundle entry runs;
@@ -574,7 +574,7 @@ class DataDirTests(unittest.TestCase):
         # The flag is understood before the subcommand, not left to be
         # rejected as unknown. It used to be spliced out of `argv` in place and
         # this asserted the splice; argparse consumes it by construction, so
-        # what is worth asserting is that `list` accepted it at all — which the
+        # what is worth asserting is that `list` accepted it at all, which the
         # exit code above already says.
         self.assertEqual(w.main(["workloads.py", "run", "uri", "lbl", "--data-dir"]), 2,
                          "a flag that takes a path must refuse to be given none")
@@ -583,8 +583,8 @@ class DataDirTests(unittest.TestCase):
 class ConfigFileTests(unittest.TestCase):
     """`~/.config/strawmann/config.toml`: a root that sticks, still overridable.
 
-    The four sources have to stay in that order — flag, environment, file,
-    default — because each is a different scope: this run, this shell, this
+    The four sources have to stay in that order (flag, environment, file,
+    default), because each is a different scope: this run, this shell, this
     user, always. A file that quietly won over `--data-dir` would make a
     one-off run measure the wrong corpus, and one that quietly lost would make
     writing it down pointless.

@@ -3,7 +3,7 @@
 
 `procstat.py` reads what the kernel counted; this reads what the core counted.
 A row that spent 40 s of CPU tells you the engine was running, not whether
-those cycles retired instructions, waited on DRAM or walked page tables — and
+those cycles retired instructions, waited on DRAM or walked page tables, and
 §5's cost model is a set of claims about exactly that. §7.3 specifies the event
 set and §7.5 makes effective frequency a guard rail, and both were implemented
 only in `bench/micro/perfctr.zig`, which measures a kernel in-process rather
@@ -13,8 +13,8 @@ than the engine serving the row the README quotes.
 
 The engine is already running, is sometimes root in a container, and must not
 be restarted to be measured. `perf stat -p <pid>` attaches to a live process,
-is inherited by threads created after the attach, and — unlike `procstat`'s
-per-thread sums — keeps the counts of threads that exit mid-row, since the
+is inherited by threads created after the attach, and, unlike `procstat`'s
+per-thread sums, keeps the counts of threads that exit mid-row, since the
 kernel rolls an exiting task's counters into its parent's.
 
 ## What is deliberately not done
@@ -30,7 +30,7 @@ where a seventh takes the whole group to ~75%.
 **No event is assumed to exist.** §7.3 is spelled in Intel event names and this
 host is Zen 5, where half do not exist and the L3 has no uncore PMU. Each role
 has candidate spellings, the first supported one is used, and the row records
-which — `LLC-load-misses` and `ls_dmnd_fills_from_sys.dram_io_all` are both
+which: `LLC-load-misses` and `ls_dmnd_fills_from_sys.dram_io_all` are both
 "cache misses" and not the same measurement.
 
 **It is off by default.** `--perf` opts in, the event set is part of the row's
@@ -131,7 +131,7 @@ DEFAULT_EVENTS = (
 #: The three distances are chosen to be **disjoint**, which the obvious
 #: selection is not. `ls_dmnd_fills_from_sys` is one event select with a umask
 #: per source, and `remote_cache`'s umask (0x14) is a *superset* of
-#: `near_cache`'s (0x04) — it is `far_cache | near_cache`. Measured on this
+#: `near_cache`'s (0x04): it is `far_cache | near_cache`. Measured on this
 #: single-socket part, where `far_cache` is structurally zero, the two read
 #: exactly the same number (51,991 against 51,991 in a probe), so adding them
 #: to a "fills from another core's cache" total counts the near ones twice and
@@ -205,7 +205,7 @@ _supported_cache: dict[str, bool] = {}
 #: contamination check can recognise it. `workloads._OUR_SCRIPTS` matches it.
 #:
 #: An interpreter is only "ours" when it is running one of the harness's own
-#: scripts, which is deliberate — a foreign `python3 train.py` at 800% CPU used
+#: scripts, which is deliberate: a foreign `python3 train.py` at 800% CPU used
 #: to be invisible to the very check that exists to see it. A bare `python3 -c`
 #: is therefore foreign, correctly, and this calibration *is* a bare
 #: `python3 -c`. Without a marker it is 0.28 s of a core that the row's note
@@ -213,16 +213,16 @@ _supported_cache: dict[str, bool] = {}
 CALIBRATION_TAG = "strawmann-perfstat-calibration"
 
 #: The rate `ref-cycles` ticks at, calibrated once per process. A cache rather
-#: than a value because `None` is a legitimate answer — no perf, or no such
-#: event — and must not be retried on every row.
+#: than a value because `None` is a legitimate answer (no perf, or no such
+#: event) and must not be retried on every row.
 _ref_hz_cache: dict[str, float | None] = {}
 
 
 def ref_cycles_hz() -> float | None:
     """How fast `ref-cycles` counts, in Hz, measured rather than assumed.
 
-    Needed to turn `cycles / ref-cycles` — which is a *ratio* to the nominal
-    rate — into a frequency. The kernel exposes the TSC rate only on some
+    Needed to turn `cycles / ref-cycles` (which is a *ratio* to the nominal
+    rate) into a frequency. The kernel exposes the TSC rate only on some
     configurations (`tsc_freq_khz` is absent on this host), so it is calibrated,
     which is the same choice and the same reasoning as
     `bench/micro/perfctr.zig`'s `nominalTscHz`: one path, reproducible across
@@ -231,7 +231,7 @@ def ref_cycles_hz() -> float | None:
     A busy spin of known wall time is the whole method. `ref-cycles` counts
     *unhalted* reference cycles, and a core spinning is never halted, so over
     that window its count divided by the elapsed seconds is the rate. Measured
-    on this host at 1.996 GHz idle and 1.995 GHz with every core loaded — the
+    on this host at 1.996 GHz idle and 1.995 GHz with every core loaded: the
     constancy is the property being relied on, and it is worth 200 ms to check
     it on a host rather than to assume it.
 
@@ -241,7 +241,7 @@ def ref_cycles_hz() -> float | None:
     first row measured with `--perf` paid for the calibration *and* had it
     counted against the machine's quiet-host budget. On a 1.5 s row that is 18%
     of a core, over the 5% threshold at which a row names what else was
-    running — so the harness would report the operator's box as contaminated by
+    running, so the harness would report the operator's box as contaminated by
     an instrument the harness itself had just started. `workloads.py` warms it
     in the `--perf` preamble, outside every row; `CALIBRATION_TAG` is the
     backstop for anyone who does not.
@@ -276,7 +276,7 @@ def attach_blocked(pid: int) -> str | None:
 
     One case, and it is the one that matters here: Qdrant runs in a container
     as **root**, the harness runs as the operator, and `perf_event_open` on
-    another user's task needs ptrace permission — which `perf_event_paranoid`
+    another user's task needs ptrace permission, which `perf_event_paranoid`
     does not grant at any setting. Measured on this host with paranoid already
     at `-1`, attaching to the containerised engine fails, and perf's own
     diagnosis is actively misleading:
@@ -382,7 +382,7 @@ def parse(text: str, chosen: dict[str, str]) -> dict:
             continue
         try:
             # `parts[3]` is the time each counter was enabled, summed over the
-            # threads it was attached to — not a window. On a ten-thread engine
+            # threads it was attached to, not a window. On a ten-thread engine
             # it reads five times the row's wall clock, and named as a window it
             # would say a 22-second row took 127 seconds. For an unmultiplexed
             # group it equals `task-clock`, which is where that quantity is
@@ -443,8 +443,8 @@ def blank(set_name: str = "") -> dict:
 #: Sidecars that have been started and not yet stopped.
 #:
 #: `perf stat -p` outlives the process that started it. A row that raises
-#: between `start` and `stop` — an I/O error, a `bfb` that vanished, anything
-#: the harness does not catch — therefore leaves a `perf` attached to the
+#: between `start` and `stop` (an I/O error, a `bfb` that vanished, anything
+#: the harness does not catch) therefore leaves a `perf` attached to the
 #: engine *permanently*: orphaned, still counting, and still holding counters
 #: open across every row measured afterwards. Reproduced before this existed,
 #: and it is the worst shape a leak can take here, because the damage is to
@@ -465,7 +465,7 @@ class Sidecar:
 
     Started before the row and stopped after it, in the same bracket as the
     `/proc` snapshots, so the counters span a slightly *wider* window than the
-    row's `wall_s` — the engine is idle at both ends of it, which adds a little
+    row's `wall_s`: the engine is idle at both ends of it, which adds a little
     to the fault and switch counts and nothing to the cycle counts. The window
     is recorded (`perf_window_s`) rather than assumed away.
     """
@@ -511,7 +511,7 @@ class Sidecar:
             self.note = f"could not start perf: {exc}"
             return False
         # Counting begins when perf opens its events, which is as soon as it is
-        # up — before the wait below, not after it.
+        # up: before the wait below, not after it.
         self.t0 = time.monotonic()
         _live.add(self)
         # It prints nothing on success, so the only thing to wait for is the
@@ -571,7 +571,7 @@ class Sidecar:
         multiplexed = out.pop("_multiplexed", [])
         missing = out.pop("_missing", [])
         # What was actually counted, in the row, because the role names above
-        # are not the measurement — the spellings are.
+        # are not the measurement: the spellings are.
         out["perf_events"] = " ".join(sorted(self.chosen))
         notes = []
         if multiplexed:
@@ -592,16 +592,16 @@ def derive(row: dict) -> dict:
     computed from the row rather than stored on it so a row measured before a
     ratio existed still gets it.
 
-      * **ipc** — retired instructions per core cycle.
-      * **branch_mpki** — mispredicted branches per thousand instructions.
+      * **ipc**: retired instructions per core cycle.
+      * **branch_mpki**: mispredicted branches per thousand instructions.
         Per instruction rather than per branch: `branches` costs a PMU counter
         that `ref-cycles` needs more, and MPKI is the comparable form anyway.
-      * **freq_ratio** — `cycles / ref-cycles`, which §6.6.4 names directly:
+      * **freq_ratio**: `cycles / ref-cycles`, which §6.6.4 names directly:
         the effective frequency as a multiple of the nominal rate. 1.0 is the
-        nominal rate, above is turbo, below is downclocking — the effect that
+        nominal rate, above is turbo, below is downclocking, the effect that
         can make a per-cycle win a wall-clock loss. §7.5 makes it a guard rail
         rather than a detail.
-      * **effective GHz** — that ratio times the calibrated rate.
+      * **effective GHz**: that ratio times the calibrated rate.
 
         **Not** cycles over `task-clock`, which is the obvious formula and is
         wrong for exactly the rows that matter. `task-clock` is time the task
@@ -613,7 +613,7 @@ def derive(row: dict) -> dict:
         second is right. The first averages halted time into a frequency, which
         is not a frequency. On a CPU-bound row the two agree, which is why the
         error is invisible until it matters.
-      * **dram_bytes** — fills times the coherency line size, which is the
+      * **dram_bytes**: fills times the coherency line size, which is the
         traffic §5.1's roofline is a claim about.
     """
     def num(key):
@@ -632,7 +632,7 @@ def derive(row: dict) -> dict:
         out["freq_ratio"] = cycles / ref
         # Only where the row recorded the rate its own reference counted at.
         # A row measured before that was recorded, or on a host where the
-        # calibration failed, gets the ratio and no frequency — there is no
+        # calibration failed, gets the ratio and no frequency: there is no
         # second formula to fall back to, because the plausible-looking one is
         # wrong on any row that sleeps.
         if ref_hz:

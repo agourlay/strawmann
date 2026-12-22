@@ -27,8 +27,8 @@ def placements_of(runs: list[Run]) -> list[str | None]:
     disk.
 
     The harness used to ask Qdrant for `cached` so it would say *something*, on the
-    belief that this was its default. It is not — a collection created without the
-    field reads back without it — so that was moving Qdrant off its default to fill
+    belief that this was its default. It is not (a collection created without the
+    field reads back without it), so that was moving Qdrant off its default to fill
     in a sentence, and it no longer happens.
 
     `None` where the run has no capture. Unknown and equal are different answers.

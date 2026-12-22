@@ -3,7 +3,7 @@
 
 A leaf. It reads `report_data` and nothing above it, which is a recent state
 of affairs: the frontier analysis used to live here while the per-workload
-sections read it, and these charts read the sections' refusals back — so
+sections read it, and these charts read the sections' refusals back, so
 neither half could move without inventing an import cycle. The analysis and
 the refusals are in `report_data` now, under both halves.
 
@@ -48,7 +48,7 @@ from row_lookup import describe
 #:
 #: Per axis and not in `layout()` below, because it is wrong for most of them.
 #: The latency charts are milliseconds under one, where `~s` renders 0.5 as
-#: `500m` — a milli prefix on a figure already labelled "milliseconds" — and
+#: `500m` (a milli prefix on a figure already labelled "milliseconds"), and
 #: the recall sweep's x axis names ef values (32, 64, ...) that want their
 #: digits. Only three axes carry thousands, and they ask for this by name.
 #:
@@ -101,7 +101,7 @@ def fig_html(fig: go.Figure) -> str:
 #: Longest y-axis label a chart will draw, in characters.
 #:
 #: The margin these charts reserve is `min(30 + 7 * widest, _LABEL_PX)` px, and the
-#: cap is load-bearing — without it one long row pushes the plot area off the
+#: cap is load-bearing: without it one long row pushes the plot area off the
 #: card. But the label was never trimmed to match, so anything past the cap was
 #: simply cut off at the left edge: `W4-sat50` rendered as `N4-sat50` and
 #: `W11-steady  search bench2 while 50,000 synthetic points append` as
@@ -109,12 +109,12 @@ def fig_html(fig: go.Figure) -> str:
 #: reader cannot identify, and an id that reads as a different id.
 #:
 #: The *id* is what identifies the row, so the description is what gets
-#: shortened — and the cap is set from §4's own labels rather than from a round
+#: shortened, and the cap is set from §4's own labels rather than from a round
 #: number. They run 17 to 108 characters; all but two fit inside 62, and the two
 #: that do not (`W11` at 86, `W11-steady` at 108) are the concurrent rows whose
 #: purpose reads as a sentence. Cutting at 62 keeps every other row's wording
-#: whole — including the phrasing `test_chart_labels_use_the_tables_purpose`
-#: asserts comes from §4 rather than from a hand-written string — and bounds the
+#: whole (including the phrasing `test_chart_labels_use_the_tables_purpose`
+#: asserts comes from §4 rather than from a hand-written string) and bounds the
 #: margin at 464 px, which is what stops one long row from pushing the plot area
 #: off the card.
 _LABEL_CHARS = 62
@@ -258,7 +258,7 @@ def chart_latency_distribution(runs: list[Run]) -> dict | None:
 
     They were overlaid filled histograms at 55% opacity. Where the two cross,
     translucent fills blend into a colour that belongs to neither series, so a
-    reader sees three populations where there are two — and the blended region
+    reader sees three populations where there are two, and the blended region
     is exactly the region worth reading, because it is where the engines are
     alike. An outline crosses another outline without mixing.
 
@@ -277,7 +277,7 @@ def chart_latency_distribution(runs: list[Run]) -> dict | None:
         # body of the distribution into one bin.
         # Both: the clipped series is what is drawn, the full one is what the
         # note quotes. Quoting the clipped series' max prints the clip
-        # boundary — 16.1 ms for a row whose slowest request took 36.2 ms —
+        # boundary, 16.1 ms for a row whose slowest request took 36.2 ms,
         # which is the clip describing itself as the data.
         series.append((run, i, s[s <= s.quantile(0.995)], s))
     if not series:
@@ -290,7 +290,7 @@ def chart_latency_distribution(runs: list[Run]) -> dict | None:
     for run, i, s, _full in series:
         counts, _ = np.histogram(s, bins=edges)
         # Each bin's height held flat across its own width, so the line is the
-        # histogram's outline rather than a curve through its midpoints — a
+        # histogram's outline rather than a curve through its midpoints: a
         # smoothed curve would invent shape between bins.
         fig.add_scatter(x=np.repeat(edges, 2)[1:-1], y=np.repeat(counts, 2),
                         name=run.label, mode="lines",
@@ -298,7 +298,7 @@ def chart_latency_distribution(runs: list[Run]) -> dict | None:
                         meta=run_meta_tag(run),
                         hovertemplate="%{x:.3f} ms<br>%{y} requests<extra>"
                                       + run.label + "</extra>")
-    # The clip is what makes the body readable, and it removes the tail — which
+    # The clip is what makes the body readable, and it removes the tail, which
     # on this row is where the engines actually differ. Marking each engine's
     # p99 puts the boundary on the chart instead of leaving the reader to infer
     # that the visible shape is the whole distribution.
@@ -373,8 +373,8 @@ def chart_quantization_recall(runs: list[Run]) -> dict | None:
     recall was recoverable only from the per-row tables, one ef at a time.
 
     Worth drawing here for a reason beyond completeness. README finding 24
-    records binary quantization as unusable — recall@10 near 0.03 at d=128,
-    "characterisation only" — and on a 1536-dimensional corpus it is the best
+    records binary quantization as unusable (recall@10 near 0.03 at d=128,
+    "characterisation only"), and on a 1536-dimensional corpus it is the best
     of the three lossy encodings by a wide margin. A finding scoped to one
     dataset reads as a property of the method until a second dataset is drawn
     beside it.
@@ -419,8 +419,8 @@ def chart_build(runs: list[Run], df: pd.DataFrame) -> dict | None:
     """Upload against index wait, per loading row, per engine.
 
     This section's own lede says the two engines do not mean the same thing by
-    Time to Green — Qdrant indexes during ingest, strawmANN uploads raw and
-    bulk-builds after — and then asks the reader to "compare the sum, not the
+    Time to Green (Qdrant indexes during ingest, strawmANN uploads raw and
+    bulk-builds after), and then asks the reader to "compare the sum, not the
     upload line" from a table of nine rows and two columns of seconds. The
     split is the point, so the chart shows it: one bar per engine per row, the
     solid part the upload, the hatched part the wait for Green.
@@ -481,14 +481,14 @@ def chart_runqueue(runs: list[Run], df: pd.DataFrame) -> dict | None:
     four-and-a-half-minute runqueue wait should be discovered.
 
     A dumbbell rather than bars, and a log axis. The values span five orders of
-    magnitude, and a bar encodes magnitude as length from zero — on a log axis
+    magnitude, and a bar encodes magnitude as length from zero: on a log axis
     that mapping is broken, and a bar three quarters as long can be a
     thousandth of the value. A dot encodes position, which a log axis leaves
     honest; the connector between the pair is the gap, which is the reading.
 
     Rows where neither engine recorded a wait are absent, and so are zeros: a
     log axis has no place to put one. Both are named in the note rather than
-    silently dropped — an absent row otherwise reads as "no wait".
+    silently dropped: an absent row otherwise reads as "no wait".
     """
     if "runqueue_wait_s" not in df.columns:
         return None
@@ -511,8 +511,8 @@ def chart_memory(runs: list[Run], df: pd.DataFrame) -> dict | None:
     `peak rss` is one column of the twelve in Scheduler and memory, and it is
     the one a reader sizing a machine actually wants: what did holding this
     collection and serving this row cost in memory. Read across a table that
-    wide, the shape of it — flat through the search rows, stepping up at each
-    load — is invisible.
+    wide, the shape of it (flat through the search rows, stepping up at each
+    load) is invisible.
 
     Not refused the way the storage rows are. Residency changes where the
     bytes live and therefore what the disk counters say; the resident set is
@@ -544,7 +544,7 @@ def _worth_plotting(values: dict[str, dict[str, float]]) -> bool:
 
     One dot is not a chart. A single engine with a single row that stalled
     renders as one marker on a log axis, showing neither a comparison nor a
-    distribution — and the number is in the table below it, stated exactly
+    distribution, and the number is in the table below it, stated exactly
     rather than positioned approximately. Two points is the floor: either two
     rows to compare, or two engines to compare on one row.
     """
@@ -568,7 +568,7 @@ def _absent_note(missing: list[str], what: str) -> str:
 
 #: Below this ratio between the largest and smallest value, a log axis is the
 #: wrong choice: plotly labels its minor decades, and over a narrow range those
-#: labels collide into each other and into the axis title — `700m 800m 900m 1`
+#: labels collide into each other and into the axis title: `700m 800m 900m 1`
 #: on top of one another, which is what the first render of the stall charts
 #: looked like. Twenty is a little over one decade.
 _LOG_SPREAD = 20.0
@@ -582,8 +582,8 @@ def _dumbbell(runs: list[Run], values: dict[str, dict[str, float]],
 
     `chart_runqueue`'s shape, factored out once three more charts wanted it. A
     dot rather than a bar because these quantities can span orders of magnitude
-    across §4's table — a d=4 transport floor against an exhaustive scan over a
-    million vectors — and a bar encodes magnitude as length from zero, which a
+    across §4's table (a d=4 transport floor against an exhaustive scan over a
+    million vectors), and a bar encodes magnitude as length from zero, which a
     log axis breaks. A dot encodes position, which a log axis leaves honest,
     and the connector is the comparison.
 
@@ -596,7 +596,7 @@ def _dumbbell(runs: list[Run], values: dict[str, dict[str, float]],
 
     `si` is asked for by name, for the reason `SI_TICKS` gives: d3's SI format
     abbreviates *downwards* as well as up, so on an axis of sub-millisecond
-    values already labelled `(ms)` it renders 0.02 as `20m` — twenty
+    values already labelled `(ms)` it renders 0.02 as `20m`: twenty
     milli-milliseconds. Right for a cycle count that runs to six figures,
     wrong for every stall chart, and it took a screenshot to see it.
 
@@ -700,7 +700,7 @@ def _per_query(df: pd.DataFrame, runs: list[Run], key: str,
 
     The only form in which two engines' counters compare: an absolute count is
     a function of how long a row ran and how many threads ran it, and the two
-    engines hold neither equal. A row with no query count — a load row — is
+    engines hold neither equal. A row with no query count (a load row) is
     absent rather than plotted with an absolute number under a per-query axis.
     """
     if key not in df.columns or "n_queries" not in df.columns:
@@ -762,7 +762,7 @@ def chart_dram_per_query(runs: list[Run], df: pd.DataFrame) -> dict | None:
     this reads 1.5 GB. The counter is right and the old title was not.
 
     §5 argues the engine is limited by outstanding misses and the traffic they
-    imply, and demand fills are exactly the outstanding-miss half of that —
+    imply, and demand fills are exactly the outstanding-miss half of that,
     which makes them the right number for the graph rows and the wrong one to
     compare against a bandwidth roofline on the scan rows.
     """
@@ -794,8 +794,8 @@ def chart_ipc(runs: list[Run], df: pd.DataFrame) -> dict | None:
     zero is exactly the right encoding for it.
 
     It is not a score. A low IPC on a memory-bound row is the *expected*
-    reading — the core is waiting for lines, which is what §5.2 says the
-    limiter is — and a high IPC on a row that does more work per query is not
+    reading (the core is waiting for lines, which is what §5.2 says the
+    limiter is), and a high IPC on a row that does more work per query is not
     a win. It is here to be read beside the two charts above: cheap cycles and
     low DRAM traffic is a kernel that fits; expensive cycles and low IPC is one
     that is waiting.
@@ -821,7 +821,7 @@ def chart_ipc(runs: list[Run], df: pd.DataFrame) -> dict | None:
 
 
 def chart_tlb_per_query(runs: list[Run], df: pd.DataFrame) -> dict | None:
-    """Page walks per query — §5.5's argument, measured.
+    """Page walks per query: §5.5's argument, measured.
 
     §5.5 is an argument about TLB reach: a memory-resident index touched
     randomly walks the page tables, and hugepages are the answer. Until the
@@ -849,8 +849,8 @@ def chart_branch_mpki(runs: list[Run], df: pd.DataFrame) -> dict | None:
     Bars and a linear axis, like IPC and for the same reason: MPKI on this kind
     of code lands in single digits, and length from zero is the right encoding.
 
-    A graph traversal is a chain of data-dependent branches — which neighbour
-    next, is this one visited, does it enter the heap — and none of them is
+    A graph traversal is a chain of data-dependent branches (which neighbour
+    next, is this one visited, does it enter the heap), and none of them is
     predictable from the last query. This is what that costs, and it is the
     column that separates "the kernel is slow" from "the walk is unpredictable".
     """
@@ -911,7 +911,7 @@ def chart_io_pressure(runs: list[Run], df: pd.DataFrame) -> dict | None:
 
 
 def chart_memory_pressure(runs: list[Run], df: pd.DataFrame) -> dict | None:
-    """Reclaim, refault and allocation stalls — the price of holding the index."""
+    """Reclaim, refault and allocation stalls: the price of holding the index."""
     return _pressure_chart(runs, df, "mem", "Time stalled on memory", "memory")
 
 
@@ -919,8 +919,8 @@ def chart_load(runs: list[Run], df: pd.DataFrame) -> dict:
     """Peak ambient load per row, coloured by engine and hatched when dirty.
 
     Colour used to mean clean-or-contaminated: green for one, red for the
-    other, for both engines. So the two engines' clean rows — nearly every row
-    on a good run — were the same green, and the chart could not answer "whose
+    other, for both engines. So the two engines' clean rows (nearly every row
+    on a good run) were the same green, and the chart could not answer "whose
     row is this?", which is the question every other chart on the page answers
     with the same two colours.
 

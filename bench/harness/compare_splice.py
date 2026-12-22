@@ -15,7 +15,7 @@ from compare_licence import ROOT, licence, stale_reasons
 #: Without this, the last run to render owned the front page. Running sift1m and
 #: then dbpedia-openai-100K left the README quoting d=1536 numbers
 #: under a caption naming SIFT1M, and the restore was a hand-run `compare.py`
-#: afterwards — a step nobody would know to take.
+#: afterwards, a step nobody would know to take.
 HEADLINE_DATASET = "sift1m"
 
 #: The published landing page, and the datasets that have a panel on it.
@@ -44,7 +44,7 @@ def landing_kind(dataset: str) -> str:
 #:
 #: `compare-full` is per dataset. It used to be one `docs/comparison.md`, which
 #: meant a run of the second dataset overwrote the first dataset's table with a
-#: table of different numbers under the same heading — the same overwrite the
+#: table of different numbers under the same heading, the same overwrite the
 #: README headline has, except the README is one deliberate tier's front page
 #: and this is the full record. Two datasets are not ratioable (`dataset` is in
 #: the harness stamp), so they do not belong in one document either. There was
@@ -153,7 +153,7 @@ def readme_is_current(blocks: dict[str, str], have_results: bool,
     `--write-readme` only when nothing refuses the results, so a STALE or
     UNLICENSED set can never have been rendered into these blocks, and demanding
     freshness of it asks for a file the publish gate forbids writing. Those
-    mismatches are printed, because they are real, but do not fail the step —
+    mismatches are printed, because they are real, but do not fail the step,
     which is what its contract in `scripts/check.py` says.
 
     Found by the dbpedia-openai-1m run: stopped before its differ, it

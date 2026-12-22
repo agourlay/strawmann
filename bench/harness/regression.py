@@ -123,7 +123,7 @@ class Noise:
     measured_on: str | None = None
     #: Which engine the repetitions ran against, from their `run.json`
     #: `engine_comm`. A floor is measured over one label's repetition
-    #: directories, so it is always *one* engine's spread — and the file did
+    #: directories, so it is always *one* engine's spread, and the file did
     #: not say which. `bench/results/noise.json` on this host is six passes of
     #: strawmANN, and `compare.py` was banding a strawmANN-vs-
     #: Qdrant *ratio* with it. Findings 38: Qdrant's run-to-run spread on W3 is
@@ -287,13 +287,13 @@ def floor_for(labels: list[str]) -> dict:
     `noise.json`: the spread of that engine, on that corpus, on that binary, in
     that session. Nothing read it. Both consumers went straight to the global
     `bench/results/noise.json`, which on this host is a sift1m fold measured
-    on strawmANN alone — so a repeated dbpedia run measured its own
+    on strawmANN alone, so a repeated dbpedia run measured its own
     floor and was still judged against another corpus's, or against none.
 
     A row is kept only where *every* arm that carries a floor measured it: a
     ratio's spread is both arms' spread, and one arm's is not it. The two are
     combined as `sqrt(mean(rsd^2))`, which is the value `noise_band(·, arms=2)`
-    turns into `3*sqrt(rsd_a^2 + rsd_b^2)` — the band for two arms with
+    turns into `3*sqrt(rsd_a^2 + rsd_b^2)`, the band for two arms with
     *different* measured spreads, where the borrowed floor could only assume
     one shared one. That assumption is the "using it for both sides assumes
     Qdrant is no noisier" caveat, and a run that measures both retires it.
@@ -532,7 +532,7 @@ def cmd_compare(args) -> int:
         # reached, so two runs at different `--rps-reference` differ by exactly
         # the ratio of the references. That read as
         # `improvement (4.3%)` on three rows of *both* engines over a 0.00%
-        # floor — zero because the offered rate is pinned, which is what made
+        # floor, zero because the offered rate is pinned, which is what made
         # the arithmetic exact and the finding pure instrument.
         offered = (a[row].get("rps_target"), b[row].get("rps_target"))
         moved = (a[row].get("load_mode") == LoadMode.open_loop

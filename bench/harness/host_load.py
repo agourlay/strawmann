@@ -162,7 +162,7 @@ FOREIGN_BUDGET_CORES = setup.FOREIGN_BUDGET_CORES
 
 
 #: Percent of one core above which a foreign process is worth naming in the
-#: row's note. Naming, not condemning — the budget above is the verdict.
+#: row's note. Naming, not condemning: the budget above is the verdict.
 FOREIGN_NAME_PCT = 5.0
 
 
@@ -212,7 +212,7 @@ def foreign_between(before: CpuSample, after: CpuSample,
         pct = 100 * exited / wall
         if pct > threshold:
             out.append(f"exited-processes({pct:.0f}%)")
-    # The verdict is the *total*, in cores, against the calibrated budget —
+    # The verdict is the *total*, in cores, against the calibrated budget,
     # not each process against a share of one core. Load that arrives as ten
     # small processes costs what one large one costs, and the per-process test
     # saw neither: it condemned a row for 0.2 of a core, which

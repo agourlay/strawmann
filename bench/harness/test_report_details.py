@@ -217,7 +217,7 @@ class NetworkPathTests(unittest.TestCase):
         `run.json` carries `native` or whatever `docker inspect` reports, and
         that is any network name someone created. What every reader needs is
         the four cases that differ, so the mapping happens once here instead of
-        as a string compare at each use — which is how `native` came to be
+        as a string compare at each use, which is how `native` came to be
         reported as a published port.
         """
         import importlib
@@ -257,9 +257,9 @@ class InstrumentTests(ReportCase):
     """The counters beside the rate: switches, stalls and hardware.
 
     Every test here is about a *blank*. Each of these columns has more than one
-    way of having no number — not collected by this kernel, not this engine's
+    way of having no number (not collected by this kernel, not this engine's
     cgroup, not implemented by this part, multiplexed and therefore
-    extrapolated, or simply measured before the column existed — and each of
+    extrapolated, or simply measured before the column existed), and each of
     them, printed as a zero, is a specific and wrong claim about a machine.
     """
 
@@ -271,7 +271,7 @@ class InstrumentTests(ReportCase):
         """Both, because they mean opposite things and only the pair reads.
 
         The voluntary count has been on every row since `procstat` grew the
-        scheduler fields, and the table printed only the involuntary one — so
+        scheduler fields, and the table printed only the involuntary one, so
         the free proxy for lock contention was measured, stored and never
         displayed.
         """
@@ -362,7 +362,7 @@ class InstrumentTests(ReportCase):
         html = report.hardware_rows_table(self._runs([load]))
         self.assertIn("2.00", html)          # IPC still reads
         self.assertNotIn("1,000,000,000", html)
-        # No reference counter on this row, so no frequency at all — not one
+        # No reference counter on this row, so no frequency at all, not one
         # recomputed from the CPU time sitting right there.
         self.assertNotIn("nominal", html)
 
@@ -468,7 +468,7 @@ class InstrumentTests(ReportCase):
     def test_an_arm_that_produced_no_counters_is_not_reported_as_measured(self):
         """`perf_set` is the request, and a request that failed leaves it set.
 
-        Attaching to a Qdrant container fails outright — it runs as root, the
+        Attaching to a Qdrant container fails outright: it runs as root, the
         harness does not, and `perf_event_open` on another user's task needs
         ptrace permission that `perf_event_paranoid` does not grant at any
         value. Read from the request, both arms say `default`, the mismatch
@@ -497,7 +497,7 @@ class InstrumentTests(ReportCase):
         `ls_dmnd_fills_from_sys` is one event select with a umask per source,
         and `remote_cache` (0x14) is `far_cache | near_cache` rather than a
         third place a line can come from. Summing it with `near_cache` counts
-        the near fills twice, by an amount that depends on the topology — and
+        the near fills twice, by an amount that depends on the topology, and
         on a single-socket part the two counters read *identically*, so the
         error is a clean doubling with nothing on its face to show it.
         """
@@ -521,7 +521,7 @@ class InstrumentTests(ReportCase):
 
         Every one of these returns `None` rather than an empty figure, because
         `build_figures` filters falsy entries and the template loops over what
-        survives — so "no data" has to mean "no card", not a card with an empty
+        survives, so "no data" has to mean "no card", not a card with an empty
         axis in it.
         """
         report = self.report
@@ -592,7 +592,7 @@ class InstrumentTests(ReportCase):
     def test_the_two_instruments_are_checked_against_each_other(self):
         """perf and /proc count the same quantity two ways; a gap is a finding.
 
-        Not about the engines — about whether one of the instruments covered
+        Not about the engines: about whether one of the instruments covered
         the window, which is exactly what an exited thread breaks.
         """
         report = self.report
@@ -615,7 +615,7 @@ class CoordinatedOmissionBannerTests(unittest.TestCase):
     findings 32: bfb charges each request the wait between the slot its rate
     limiter planned and the moment it actually sent, so an open-loop row's
     client latency can be the generator's rather than the engine's. The
-    signature is a gap that *collapses* as offered rate rises — 1,404 ms at
+    signature is a gap that *collapses* as offered rate rises: 1,404 ms at
     2,000/s down to 340 ms at 20,000/s.
 
     On the dbpedia-openai-1m run the gate was `any fall at all`,

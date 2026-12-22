@@ -78,8 +78,8 @@ class WorkloadTests(WorkloadCase):
         """A row with a background writer mutates a collection the sweeps read.
 
         `fullrun.MUTATING_ROWS` was the literal `["W11"]`, so adding
-        `W11-steady` — a second appender to `bench2`, added for the same reason
-        — ran it with the ordinary rows. `bench2` reached 1,050,000 points and
+        `W11-steady` (a second appender to `bench2`, added for the same reason)
+        ran it with the ordinary rows. `bench2` reached 1,050,000 points and
         the sweep refused against a ground truth describing 1,000,000.
         """
         import fullrun
@@ -93,7 +93,7 @@ class WorkloadTests(WorkloadCase):
 
         strawmANN is resident: a collection costs its full arena from create to
         process exit. `bench1` is written by W1 and read by nothing afterwards
-        — no row, no sweep, no later phase — so it held 7.08 GiB at the 1M tier
+        (no row, no sweep, no later phase), so it held 7.08 GiB at the 1M tier
         for a measurement that had already finished.
         """
         w = self.w
@@ -253,7 +253,7 @@ class WorkloadTests(WorkloadCase):
         self.assertEqual(self.w.resolve_rps(t["W4-sat90"], None)[1], None)
         self.assertEqual(self.w.resolve_rps(t["W4-sat90"], 0)[1], None)
         # The cap applies to the reference, not the rate. Capping the rate put
-        # all three arms on the ceiling — one arm wearing three names.
+        # all three arms on the ceiling: one arm wearing three names.
         fast = [self.w.resolve_rps(t[f"W4-sat{p}"],
                                    self.w.GENERATOR_CEILING_QPS * 4)[1]
                 for p in (50, 70, 90)]
@@ -340,8 +340,8 @@ class WorkloadTests(WorkloadCase):
         t = {x.id: x for x in w.table()}
         need = {x.id for x in w.table() if x.needs_payload_index}
         # Two selectivity grades since 2026-09-08, both filtered rows and both
-        # therefore preconditioned on the index (docs/workloads.md W12 point 2)
-        # — and the wide grade's `ef` ladder, which is the same filtered search
+        # therefore preconditioned on the index (docs/workloads.md W12 point 2),
+        # and the wide grade's `ef` ladder, which is the same filtered search
         # at five widths and needs the index for the same reason.
         self.assertEqual(need, {"W12-sel1", "W12-sel10"}
                          | {f"W12-{g}-ef{e}"
@@ -392,8 +392,8 @@ class WorkloadTests(WorkloadCase):
         the same `ef`.
 
         W12-sel10 measured throughput at one `ef` only, so the comparison had
-        nothing to interpolate: the engines landed 0.0100 apart in recall — the
-        exact width of §7.4's band — and the row published a dash where the
+        nothing to interpolate: the engines landed 0.0100 apart in recall (the
+        exact width of §7.4's band), and the row published a dash where the
         widest gap on the corpus is. The ladder is the missing half, and it must
         carry the same condition as the row it explains or it describes a
         different search.
@@ -407,7 +407,7 @@ class WorkloadTests(WorkloadCase):
                 self.assertEqual(r.keyword_filter, row.keyword_filter,
                                  f"{r.id} must filter as W12-{grade} does")
                 self.assertEqual(r.query_collection, row.query_collection)
-                # Every flag the row sends, with only the width changed —
+                # Every flag the row sends, with only the width changed,
                 # asserted as the whole argv rather than field by field,
                 # because checking `-n` and `ef` individually is what let
                 # `-p 8` diverge: the rung then measured a different
@@ -420,7 +420,7 @@ class WorkloadTests(WorkloadCase):
 
     def test_the_narrow_grade_s_ladder_comes_first(self):
         """Rows run in *table* order, so the order is part of what a run
-        measures — which is why `W11-steady` before `W11` is asserted rather
+        measures, which is why `W11-steady` before `W11` is asserted rather
         than trusted to a comment.
 
         This order is not load-bearing, only legible: narrow before wide,

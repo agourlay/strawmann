@@ -26,7 +26,7 @@ is wrong in a way a cross-engine ratio never reveals.
 ## Reading the result
 
 Each arm differs from the one below by a named capability, so a difference
-between adjacent arms attributes to that capability — which is why `avx2` and
+between adjacent arms attributes to that capability, which is why `avx2` and
 `avx2-vnni` are separate rows: §6.6.2 warns that folding them hides 256-bit
 `vpdpbusd`, most of what scalar quantization gains on Zen 4+.
 

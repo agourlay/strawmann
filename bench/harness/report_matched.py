@@ -99,7 +99,7 @@ def filtered_matched_recall_table(runs: list[Run]) -> str:
     nothing to interpolate and §7.4's refusal read as a near-miss on the recall
     band: strawmANN 1.0000 against Qdrant 0.9900, 0.0100 apart. The comparison
     was not refused for being close, it was never attempted, and the frontier
-    it hid runs the other way — strawmANN's filtered throughput is flat across
+    it hid runs the other way: strawmANN's filtered throughput is flat across
     `ef` while Qdrant's falls by a factor of five, so the gap narrows as the
     recall bar rises and the published `ef=128` point is near strawmANN's worst
     (findings 48).
@@ -109,7 +109,7 @@ def filtered_matched_recall_table(runs: list[Run]) -> str:
     2026-09-09.
     """
     have = [r for r in runs if r.recall.get("points")]
-    # The ladder's own refusals, not W10's — the same argument
+    # The ladder's own refusals, not W10's, the same argument
     # `sq8_matched_recall_table` makes: a contaminated `W12-sel10-ef256` must
     # not reach a published filtered ratio because W10's rows were clean.
     if len(have) != 2 or matched_recall_refusal(runs, "W12-sel10-ef"):
@@ -195,8 +195,8 @@ def sq8_matched_recall_table(runs: list[Run]) -> str:
     same work at one `ef`. That refusal is right and its consequence was that
     the only lossy encoding usable on both corpora could not be compared at all.
 
-    W10 already solves this shape for fp32 — sweep `ef` for throughput, join the
-    conformance sweep for recall, read it at a recall both engines reach — and
+    W10 already solves this shape for fp32 (sweep `ef` for throughput, join the
+    conformance sweep for recall, read it at a recall both engines reach), and
     the recall half has always existed for `bench6`. `W6-ef*` supplies the
     other half, and this is the same table over it.
 

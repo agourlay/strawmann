@@ -29,8 +29,8 @@ not an average of everything it was given:
     published number.
 
 Latency percentiles are medianed per percentile. That is not the same as the
-p99 of the pooled requests — pooling would need every pass's raw timings and
-would let a long pass dominate — and it is what §7.4's "median of medians"
+p99 of the pooled requests (pooling would need every pass's raw timings and
+would let a long pass dominate) and it is what §7.4's "median of medians"
 names.
 """
 
@@ -286,7 +286,7 @@ def _rep_drift(vals: list) -> float | None:
 
     `rep_rsd` describes a spread as if the passes were draws from one
     distribution. They are not always: on dbpedia-openai-1m,
-    strawmANN's W10-ef128 read 3,662 then 3,001 then 2,764 qps — a 25% slide in
+    strawmANN's W10-ef128 read 3,662 then 3,001 then 2,764 qps, a 25% slide in
     one direction, at a constant clock, a constant instruction count per query,
     no major faults and no I/O wait. Folded as noise that became `rsd 14.8%`,
     which `regression.noise_band` turns into a +/-63% parity band, and the
@@ -301,7 +301,7 @@ def _rep_drift(vals: list) -> float | None:
     Monotonicity alone is weak evidence and the threshold carries the claim.
     Three exchangeable draws come out sorted one time in three, so at
     `MIN_EFFECT` this marked `W4 -2%` and `W6-ef64 +2%` on rows whose spread
-    was plainly noise — and a mark refuses a ratio, so a threshold that low
+    was plainly noise, and a mark refuses a ratio, so a threshold that low
     would refuse a third of a clean run. `DRIFT_MIN` is set where the move is
     too large to be the ordering luck of three samples that agree to within a
     couple of percent: on the run that prompted this it keeps W10-ef128 (-25%),
@@ -455,7 +455,7 @@ def _fold_numbers(wid: str, got: list[dict], merged: dict, notes: list[str]) -> 
         # drops non-numbers, so a counter the sampler produced in one pass
         # of three was medianed over that single value and published on a
         # row stamped `reps: 3` with nothing to distinguish it from a
-        # three-pass median — `qd-dbp100k-perf`'s W8-upload
+        # three-pass median: `qd-dbp100k-perf`'s W8-upload
         # `ctx_switches_voluntary` is a shipped example.
         if len(have) != n:
             merged[key] = None
@@ -534,7 +534,7 @@ def _fold_gate(got: list[dict], merged: dict) -> None:
     # configuration, which the passes share. The gate does not: it is a
     # verdict on the machine at the moment each pass ran. Taking pass 1's
     # propagated its failure to a folded row two thirds of which was
-    # measured on a quiet box — and, in the other direction, would have
+    # measured on a quiet box, and, in the other direction, would have
     # hidden a failure in passes 2 and 3 behind a clean pass 1, which is
     # the dangerous half. `gate_failures` says how many, so a reader is not
     # left reading one bad pass as three.
@@ -705,7 +705,7 @@ def fold_recall(dest: Path, reps: list[str], notes: list[str]) -> None:
 
     The fold used to copy pass 1's `recall.*.json` verbatim while `rows.json`
     carried the median qps of three. The matched-recall table joins the two on
-    `ef`, so it was pairing one build's recall with three builds' throughput —
+    `ef`, so it was pairing one build's recall with three builds' throughput,
     and on strawmANN those are not interchangeable. Two passes of the same
     collection, same parameters, same host, measured: recall@10 at
     `ef` 512 of 0.99957 and 0.99678, and mean relative distance error of
@@ -714,7 +714,7 @@ def fold_recall(dest: Path, reps: list[str], notes: list[str]) -> None:
     between two of its graphs is wider than the distance between the two
     engines.
 
-    So: median the point estimates, per `ef`, per sweep file — §7.4's "median
+    So: median the point estimates, per `ef`, per sweep file, §7.4's "median
     of medians" applied to the half of the measurement it had not reached. And
     take the interval as the *union* of the passes' own 95% intervals, which is
     conservative and, unlike a median of three intervals, cannot report a band
@@ -889,7 +889,7 @@ def main(argv: list[str]) -> int:
         # Stamped, like `regression.py --measure-noise` writes it. Without
         # `harness_hash` a floor cannot say which configuration's spread it is,
         # and `report.noise_provenance` falls to its "carries no harness stamp"
-        # branch — the generic caveat instead of the specific one, which is the
+        # branch, the generic caveat instead of the specific one, which is the
         # gap the floor had until it was re-derived.
         stamps = {stamp_hash_of(ROOT / "bench/results" / r) for r in reps}
         stamped = stamps - {None}

@@ -561,8 +561,8 @@ class MeasurementTests(WorkloadCase):
     def test_the_stamp_changes_when_the_settle_discipline_does(self):
         """A row measured settled is not comparable with one measured unsettled.
 
-        The settle changes what the row *after* an upload measures — Qdrant's
-        W3 moved 1,180/2,013/1,402 to 1,951/1,965/1,977 when it landed — and
+        The settle changes what the row *after* an upload measures (Qdrant's
+        W3 moved 1,180/2,013/1,402 to 1,951/1,965/1,977 when it landed), and
         that row carries no local signal, since its own `engine_settle_s` is
         None. Without the discipline in the stamp, `compare.py` ratios a
         pre-settle label against a post-settle one and prints nothing, and
@@ -582,7 +582,7 @@ class MeasurementTests(WorkloadCase):
                                 f"{key} does not reach the stamp")
 
         # And a stamp from before the field existed is a disagreement, not a
-        # match — which is what makes every published row stale rather than
+        # match, which is what makes every published row stale rather than
         # silently comparable.
         legacy = {k: v for k, v in base.items() if k != "engine_settle"}
         self.assertNotEqual(w.stamp_hash(base), w.stamp_hash(legacy))
@@ -618,7 +618,7 @@ class MeasurementTests(WorkloadCase):
             # Busy for ever: bounded by the timeout, and the row says how much
             # of a core it was still using when the harness stopped waiting.
             # The ticker adds one core-second per 0.01 s window, so `cores` is
-            # 100 — comfortably over the threshold, which is all this needs.
+            # 100, comfortably over the threshold, which is all this needs.
             ticking = itertools.count(0.0, 1.0)
             w.procstat.cpu_seconds = lambda _pid: next(ticking)
             with contextlib.redirect_stdout(io.StringIO()):
@@ -628,7 +628,7 @@ class MeasurementTests(WorkloadCase):
 
             # A wait that never returns is the regression this test exists for,
             # so the ticker is finite: a loop that ignored the timeout runs off
-            # the end and fails here instead of hanging the suite — and
+            # the end and fails here instead of hanging the suite, and
             # `scripts/check.py` runs unittest with no `timeout=`, so a hang is
             # a silent CI stall rather than a red assertion.
             budget = itertools.chain(
@@ -640,7 +640,7 @@ class MeasurementTests(WorkloadCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 w.settle_engine(1, "W2")
 
-            # The engine exits mid-watch — busy, then gone — which is the
+            # The engine exits mid-watch (busy, then gone), which is the
             # realistic death. No `cores` for a process that is not there, and
             # no exception: the row after this one fails on its own.
             seq = iter([10.0, 12.0, None])
@@ -959,7 +959,7 @@ class MeasurementTests(WorkloadCase):
         Otherwise a hand invocation that passed `--n-pin` and omitted
         `--min-duration` writes 1 for every row, and the next pass reads it,
         skips the escalation and publishes short rows as the ramp measurements
-        the flag exists to prevent — silently, because a pinned row prints no
+        the flag exists to prevent, silently, because a pinned row prints no
         re-run line.
         """
         w = self.w

@@ -62,9 +62,9 @@ def recall_table(runs: list[Run]) -> str:
                 cells.append('<td class="num muted">-</td>' * 4)
                 continue
             # Every field with `.get`, and a dash where a sweep does not carry
-            # one. These were subscripts: a point without the CI pair — an
+            # one. These were subscripts: a point without the CI pair (an
             # older conformance binary, or a row whose recall was not
-            # measurable, where the binary writes null — raised a KeyError
+            # measurable, where the binary writes null) raised a KeyError
             # inside `build`, so one such point took down the whole report
             # rather than one cell of one table.
             lo, hi = p.get("recall_at_10_ci95_low"), p.get("recall_at_10_ci95_high")
@@ -134,11 +134,11 @@ def _build_spread_note(have: list[Run]) -> str:
     #
     # Comparing maxima independently is meaningless when they peak in different
     # places. On the sift1m run that reported strawmANN 0.0031 at
-    # ef=64 against Qdrant 0.0014 at ef=64 — a factor of two, and the wrong
+    # ef=64 against Qdrant 0.0014 at ef=64, a factor of two, and the wrong
     # story. Held at ef=512, where the matched-recall ratios are most leveraged,
     # the same builds spread 0.00288 and 0.00009: a factor of thirty-two. The
     # note under the matched-recall table is why the top of the sweep is the
-    # place to look — 0.003 of recall spans a factor of 1.8 in throughput there.
+    # place to look: 0.003 of recall spans a factor of 1.8 in throughput there.
     per_ef: dict[object, dict[str, float]] = {}
     reps = 0
     for r in have:
@@ -172,7 +172,7 @@ def _graph_quality_note(have: list[Run]) -> str:
 
     The recall spread above is the *effect*; this is the graph. §8.7 accepts
     that a parallel build depends on its thread interleaving, so the checksums
-    differing is expected and not the point — the point is whether the orphan
+    differing is expected and not the point: the point is whether the orphan
     count moves with the recall, since a node nothing points at is invisible at
     any `ef`. Qdrant prints no such line, so this speaks for whichever engines
     do and says nothing for the rest.

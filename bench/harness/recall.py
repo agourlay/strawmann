@@ -60,7 +60,7 @@ CONF = ROOT / "conformance"
 #: The `ef` values W10 sweeps, plus the 128 every other search row pins. A
 #: sweep speaks for a row only at an `ef` the row searched, so this list is the
 #: benchmark's definition and not a preference. `--ef` overrides it for
-#: exploration — asking "what recall can this engine reach at all", which W10
+#: exploration: asking "what recall can this engine reach at all", which W10
 #: does not answer because it stops where its throughput rows stop.
 EF = [32, 64, 128, 256, 512]
 
@@ -68,8 +68,8 @@ EF = [32, 64, 128, 256, 512]
 #:
 #: Deterministic and lowest-numbered, so the condition a published recall was
 #: measured at is the same on every run and legible in the file name. The row
-#: itself draws its keyword *per query* — bfb's config path has no way to fix
-#: one — so the sweep and the row agree on the selectivity *grade* rather than
+#: itself draws its keyword *per query* (bfb's config path has no way to fix
+#: one), so the sweep and the row agree on the selectivity *grade* rather than
 #: on the condition. `n_matching` in the sweep records what this particular
 #: condition selected, which is what keeps the grade a measurement rather than
 #: an assumption.
@@ -95,7 +95,7 @@ TESTS_GRADE = "tests"
 #: own name; see `recall_path`.
 #:
 #: From the environment, so `fullrun.py --dataset` reaches this the same way
-#: `--data-dir` does — and the metric is derived from it rather than written
+#: `--data-dir` does, and the metric is derived from it rather than written
 #: out, because a sweep sent the wrong `--metric` scores a correct collection
 #: against truth from a different geometry and still returns a plausible number.
 DATASET = os.environ.get("STRAWMANN_DATASET", "sift1m")
@@ -105,11 +105,11 @@ METRIC = paths.metric(DATASET)
 #:
 #: 2,000 until 2026-08-22, which is not enough to read the top of the frontier.
 #: recall@10 is a proportion, and at 2,000 queries its 95% interval is about
-#: ±0.003 wide — wider than the whole distance between the two engines above
+#: ±0.003 wide, wider than the whole distance between the two engines above
 #: `ef` 256. The sift1m sweep put strawmANN at 0.9965 and Qdrant at
 #: 0.9994 there, a gap of 0.0029 inside an interval of ±0.003, and the
 #: matched-recall table turned that unresolved difference into a printed
-#: `0.96x` — the low end of the report's headline range, and an artefact of the
+#: `0.96x`, the low end of the report's headline range, and an artefact of the
 #: query count rather than a property of either engine. Every query the dataset
 #: ships takes the interval to about ±0.0013 on sift1m, which resolves it.
 #:
@@ -152,7 +152,7 @@ def recall_path(label: str, dataset: str, collection: str,
     path lets two sweeps collide, and the survivor is joined onto rows it did
     not measure.
 
-    `limit` is not cosmetic — the engines search at `max(ef, limit)` (Qdrant's
+    `limit` is not cosmetic: the engines search at `max(ef, limit)` (Qdrant's
     `graph_layers.rs`, our `plan.effectiveEf`), so a sweep at `limit 100`
     and nominal `ef=32` searched at 100 and its `recall_at_10` is recall at
     ef=100. A standard `fullrun` never collides, since §4 gives each collection
@@ -177,19 +177,19 @@ def corpus_disagreement(sweep_json: dict) -> str | None:
     of both halves describing the same collection and the same queries. `stamp`
     checks the *names* line up. These counters check the *contents* do:
 
-    - `impossible_scores` — the returned point's score, recomputed in fp64
+    - `impossible_scores`: the returned point's score, recomputed in fp64
       from the base vectors by `Rescorer` rather than taken from the engine,
       beats the k-th truth while the truth does not hold its id. The
       exhaustive scan would have listed it. `judge_at` calls this "a
       ground-truth defect rather than an engine one".
-    - `unknown_ids` — the returned id is not a row of the base file at all
+    - `unknown_ids`: the returned id is not a row of the base file at all
       (§4.3 makes ids row indices). The loudest form of the same fault.
 
     Either of those non-zero means the collection was built from a different corpus
     than the ground truth describes, or the ground truth is stale. Recall
     joined from such a sweep is a number about two different datasets. Both
     are already counted as misses, so recall is understated rather than
-    flattered — but understated by an unknown amount, which is not a result.
+    flattered, but understated by an unknown amount, which is not a result.
 
     - `malformed_lists`: the answer named a point twice, or its ids and scores
       do not pair up. An engine defect rather than a corpus one, and the same
@@ -301,7 +301,7 @@ def load_recall_json(label: str, dataset: str, collection: str,
     elif grade is not None:
         # Only the graded name. The legacy names predate conditions entirely,
         # and an unfiltered sweep of `bench12` answers a different question
-        # from a filtered row — the whole point of W12 point 3.
+        # from a filtered row, the whole point of W12 point 3.
         candidates = [recall_path(label, dataset, collection, oversampling=oversampling,
                                   rescore=rescore, grade=grade)]
     else:
@@ -620,7 +620,7 @@ class EfSplit(NamedTuple):
 def usable_ef(ef: list[int], limit: int) -> EfSplit:
     """`ef` values that mean what they say at `limit`, and the ones that don't.
 
-    Both engines resolve a query's traversal width as `max(ef, limit)` —
+    Both engines resolve a query's traversal width as `max(ef, limit)`,
     Qdrant in `graph_layers.rs`, strawmANN in `plan.effectiveEf`, written
     against that source. So at `limit 100` a nominal `ef=32` searches at 100,
     and a sweep that recorded it as `ef=32` would be publishing a point that
@@ -639,12 +639,12 @@ def grade_of(wid: str) -> str | None:
     """The selectivity grade a row id names, or `None` for an unfiltered row.
 
     `W12-sel1` searches under `FILTER_GRADES["sel1"]`, and its sweep is written
-    to a file named by the same grade — so the row id *is* the join key, and no
+    to a file named by the same grade, so the row id *is* the join key, and no
     table mapping rows to conditions has to be kept in step by hand.
     """
     _, _, suffix = wid.partition("-")
-    # An `ef` ladder's rows carry the grade *and* the width — `W12-sel10-ef128`
-    # is the sel10 condition at ef=128 — and both are join keys: the grade
+    # An `ef` ladder's rows carry the grade *and* the width (`W12-sel10-ef128`
+    # is the sel10 condition at ef=128), and both are join keys: the grade
     # picks which sweep, the `ef` picks the point in it. Without stripping the
     # width every ladder row read as unfiltered, found no sweep, and would have
     # been refused for the recall it does have.
@@ -675,7 +675,7 @@ def build_filtered_truth(engine: str, label: str, collection: str, grade: str,
     """fp64 truth over the points this run's `collection` matches for `grade`.
 
     docs/workloads.md W12 point 3. Asks the engine which ids satisfy the
-    condition — the only place that knows — then scores the corpus prefix the
+    condition (the only place that knows) then scores the corpus prefix the
     collection was built from.
     """
     out = filtered_truth_path(label, DATASET, collection, grade)
@@ -753,7 +753,7 @@ def sweep(engine: str, label: str, collection: str, queries: int,
         if not base_n:
             print(f"  !! {collection} {grade}: no --filtered-base-n, so the "
                   f"restricted truth would cover the whole corpus while the "
-                  f"collection holds a prefix of it — every neighbour outside "
+                  f"collection holds a prefix of it: every neighbour outside "
                   f"that prefix would read as a miss. Skipping.", file=sys.stderr)
             return 1
         values = FILTER_GRADES[grade]

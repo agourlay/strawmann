@@ -48,7 +48,7 @@ def recall_joinable_of() -> dict[str, bool]:
 
 def needs_payload_index_of() -> dict[str, bool]:
     """`Workload.needs_payload_index` per row, for rows measured before it was
-    recorded — the same fallback `ratio_policy_of` exists for, and for the same
+    recorded, the same fallback `ratio_policy_of` exists for, and for the same
     reason: the check must cover the results already on disk."""
     return {w.id: w.needs_payload_index for w in workloads.table() if w.needs_payload_index}
 

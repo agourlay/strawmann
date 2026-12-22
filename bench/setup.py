@@ -47,7 +47,7 @@ class Profile(StrEnum):
 
     Not a verdict: both pass, and §7.1's environment hash keeps them apart, so
     an `isolated` row and an `as-deployed` one never share a chart. A `StrEnum`
-    for the same reason `workloads.Status` and `Gate` are — the two words are
+    for the same reason `workloads.Status` and `Gate` are: the two words are
     compared and printed in several places, and `Result.profile` carries one
     of them as a bare string because this file, which decides it, had them as
     two loose constants.
@@ -135,7 +135,7 @@ def glob_read(pattern: str) -> list[str]:
 
 
 def cpu_list(v: str) -> list[int]:
-    """A kernel CPU list — `0,12`, `4-7`, `0-3,8` — as numbers.
+    """A kernel CPU list (`0,12`, `4-7`, `0-3,8`) as numbers.
 
     Both spellings occur in the same tree, and for the same file: `/sys` uses
     the range form once a group is contiguous, so a sibling pair reads `0,12`
@@ -156,7 +156,7 @@ def smt_topology(lists: list[str]) -> str:
 
     Printed and deliberately NOT hashed. It is a function of the CPU model and
     of whether SMT is on, both already in the hash body, so adding it would
-    give every host a new environment hash for no new information — and §7.1's
+    give every host a new environment hash for no new information, and §7.1's
     "rows from different environments never share a chart" would then fire on
     two runs of the same machine.
 
@@ -361,8 +361,8 @@ def check_instruments(e: Env) -> None:
     settings decide what `bench/harness/perfstat.py` and `procstat.py` can
     read; they do not change how fast the engine runs, so they are reported
     without entering the environment hash. A hashed line here would make every
-    future run incomparable with every past one — §7.1's "rows with different
-    hashes never share a chart" — in exchange for recording the state of an
+    future run incomparable with every past one (§7.1's "rows with different
+    hashes never share a chart") in exchange for recording the state of an
     instrument, and the instrument's state is already recorded on the rows it
     produced (`perf_set`, `perf_note`, and a blank `blkio_delay_s`).
 
@@ -391,7 +391,7 @@ def check_instruments(e: Env) -> None:
     # `/proc/<pid>/io` has bytes and syscalls but no request counts
     # (`procstat.IoSource`). The engines run under `systemd-run --user
     # --scope`, so their cgroup is under `user.slice`, and the `io` controller
-    # is not delegated there by default — which is why every report so far has
+    # is not delegated there by default, which is why every report so far has
     # printed `disk read ops: unknown` beside real byte counts.
     available = (read(f"{CGROUP_ROOT}/cgroup.controllers") or "").split()
     missing = io_missing() if "io" in available else []
@@ -502,7 +502,7 @@ def is_ours(cmdline: str, scripts: tuple[str, ...] = OUR_SCRIPTS) -> bool:
     if any(name.startswith(p) for p in OURS) or name in OUR_SCRIPT_NAMES:
         return True
     # The sidecar this harness starts for the row it is measuring. Matched on
-    # `perf stat -x,` — this harness's invocation and nobody else's — rather
+    # `perf stat -x,` (this harness's invocation and nobody else's) rather
     # than by adding `perf` to `OURS`, because an operator's own `perf record`
     # during a row *is* foreign load. Without the exemption the harness condemns
     # its own measurement and re-runs it, naming a process it started itself.
@@ -519,7 +519,7 @@ def is_ours(cmdline: str, scripts: tuple[str, ...] = OUR_SCRIPTS) -> bool:
 QUIESCENT_SAMPLE_S = 1.0
 
 #: Percent of one core above which a foreign process is worth *naming*. Not a
-#: verdict on its own — see `FOREIGN_BUDGET_CORES`. Low, because the point of
+#: verdict on its own: see `FOREIGN_BUDGET_CORES`. Low, because the point of
 #: the list is to tell the operator what to close.
 FOREIGN_PCT = 5.0
 
@@ -536,14 +536,14 @@ FOREIGN_PCT = 5.0
 #: effect, and on a twelve-core host that is 1.7% of the machine. A threshold
 #: that refuses runs over an amount of load the project has measured as
 #: indistinguishable from noise is not protecting the measurement, it is
-#: costing runs — three of them in one night.
+#: costing runs: three of them in one night.
 #:
 #: And it is too lax in the other direction, because it judges each process
 #: alone. Ten processes at 15% of a core apiece are 1.5 cores of foreign load,
 #: past the point where the calibration says the cost is real, and not one of
 #: them crosses a per-process threshold. `check_quiescent`'s own comment
 #: admitted the gap, leaving `load1` to catch "load made of many small
-#: processes that no single entry catches" — an instrument it also says cannot
+#: processes that no single entry catches", an instrument it also says cannot
 #: tell "quiet now" from "busy a moment ago".
 #:
 #: So: sum the foreign time and compare it to a budget denominated in cores.
@@ -702,7 +702,7 @@ def check_quiescent(e: Env) -> None:
 
     # The verdict uses the sample above, not the load average alone. load1 is a
     # one-minute *decaying* average: it cannot tell "quiet now" from "busy until
-    # a moment ago", and it read 1.15 — inside the threshold — sixty seconds
+    # a moment ago", and it read 1.15 (inside the threshold) sixty seconds
     # after a `rustc` at 102% had been seen by this very sampler. That run
     # measured ten of one engine's rows against a pinned core and published
     # them. `busy` is the measurement; load1 stays as the check for load made of
@@ -890,7 +890,7 @@ def delegate_cgroup_io() -> int:
     `user@UID.service`, which is where this stopped, one level short of the
     scope's own parent and therefore short of any effect.
     The root already has it; `user.slice` does not, which is why `procstat`
-    falls back to `/proc/<pid>/io` — bytes and syscalls, no request counts —
+    falls back to `/proc/<pid>/io` (bytes and syscalls, no request counts),
     and every report so far printed `disk read ops: unknown`.
 
     Transient by design, and matched to how `apply` is used: systemd rewrites
@@ -922,7 +922,7 @@ def delegate_cgroup_io() -> int:
         except OSError as exc:
             failed.append(f"{d.name} ({exc.strerror or exc})")
     if done:
-        print(f"  cgroup io delegated to: {', '.join(done)} — block-layer "
+        print(f"  cgroup io delegated to: {', '.join(done)}. Block-layer "
               f"read/write operation counts are now measurable", file=sys.stderr)
     if failed:
         print(f"  could not delegate cgroup io to: {', '.join(failed)};",

@@ -92,7 +92,7 @@ def frame(runs: list[Run]) -> pd.DataFrame:
 
     Deliberately not a whitelist. It was one, and the four duration fields
     added for the ingest table (`wall_s`, `upload_s`, `index_wait_s`,
-    `time_to_green_floored`) were simply absent from it — so `_duration_cell`
+    `time_to_green_floored`) were simply absent from it, so `_duration_cell`
     always fell through to its last resort and printed `5 s wall` for a row
     whose `rows.json` said `index_wait_s: 3.01`. Nothing failed; the report
     just quietly showed the worse number.
@@ -265,7 +265,7 @@ def template_env() -> Environment:
     nothing on the page said so.
     """
     # `select_autoescape` matches on the *suffix* of the template name, and the
-    # template is `report.html.j2` — which ends in `.j2`, not `.html`. So
+    # template is `report.html.j2`, which ends in `.j2`, not `.html`. So
     # `["html"]` turned autoescaping off for the only template there is, and
     # every value the page interpolated went in raw.
     #
@@ -277,8 +277,8 @@ def template_env() -> Environment:
     # engine labels and the `ps` output behind `foreign` reach the page the
     # same way.
     #
-    # Everything the report builds *as* HTML — the tables, the figures, their
-    # notes — is marked `|safe` at its interpolation, so this escapes prose and
+    # Everything the report builds *as* HTML (the tables, the figures, their
+    # notes) is marked `|safe` at its interpolation, so this escapes prose and
     # leaves markup alone. Verified by rendering four result pairs both ways
     # and diffing.
     return Environment(loader=FileSystemLoader(HERE / "templates"),

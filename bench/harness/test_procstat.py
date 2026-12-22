@@ -332,7 +332,7 @@ class ProcstatTests(unittest.TestCase):
         # Whose cgroup it is. Four shapes, and the one that matters is the third:
         # a container whose entrypoint is a script leaves that script alive as the
         # engine's parent, and rejecting it refused pressure for the containerised
-        # engine — the arm this measurement exists to describe.
+        # engine, the arm this measurement exists to describe.
         tree = {1: {1}, 2: {2, 1}, 3: {3, 2, 1}, 9: {9, 1}}   # 1 -> 2 -> 3, and 1 -> 9
 
         class FakeDir:

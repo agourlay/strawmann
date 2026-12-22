@@ -291,10 +291,10 @@ def insert_perf(db, row):
 
     # §7.4: a QPS number without its recall is not publishable. Exempt by name
     # rather than by omission: W0-W2 are plumbing and ingest, and W13 is
-    # `--scroll`, which walks ids in order and returns no ranking — there is no
+    # `--scroll`, which walks ids in order and returns no ranking: there is no
     # recall to have, as opposed to one that went unmeasured. W12 is deliberately
     # not here either, and now for the opposite reason: it is a filtered
-    # *search*, its recall exists, and since 2026-09-08 it is measured — per
+    # *search*, its recall exists, and since 2026-09-08 it is measured, per
     # condition, by `recall.py`'s two grades against a restricted ground truth.
     # A W12 row reaching this refusal now means the sweep did not run or its
     # condition did not match the row's, which is a fault to fix rather than a

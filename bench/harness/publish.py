@@ -21,8 +21,8 @@ class Refusal(str):
     """One reason a label's rows may not be spliced into the front page.
 
     `by_design` splits the two kinds, because `render` turns this list into an exit
-    code. A single pass is the refusal the caller *asked for* — `smoke-test.sh`
-    fixes `--reps 1` precisely so a fast run cannot reach README.md — so it fires
+    code. A single pass is the refusal the caller *asked for* (`smoke-test.sh`
+    fixes `--reps 1` precisely so a fast run cannot reach README.md), so it fires
     on every smoke run and has not failed anything. Every other refusal here names
     a defect in the measurement and still fails the run.
 
@@ -152,14 +152,14 @@ def unindexed_remainders(label: str, rows: list | None = None,
     """Collections the engine left partly outside its index, from the read-back.
 
     A row searching one is measuring a graph search *plus* a scan of whatever did
-    not make it in, and nothing in the row says so — the qps is simply lower. Both
+    not make it in, and nothing in the row says so: the qps is simply lower. Both
     engines are asked to index everything, so a remainder is a defect in the run:
     27,500 of bench0's 100,000 points is most of what W0's 6.05x
     was.
 
     Only collections a *query* row read. `bench1` is loaded with
     `--skip-wait-index` because W1 measures ingest and nothing searches it, so its
-    whole corpus is outside the index by design — and once the engine reported an
+    whole corpus is outside the index by design, and once the engine reported an
     honest `0` there instead of `null`, every full run refused its own README over
     it. W1's row does carry `collection: bench1`, so `n_queries` is what separates
     a row that searched from one that uploaded.
@@ -334,7 +334,7 @@ def render(labels: list[str], dataset: str, lax: bool = False,
     # `docs/reports/`, and with the page not yet written the answer was always
     # no. 1102's three panels lost their link with nothing said.
     #
-    # One report, both labels, side by side — called once per label it produced
+    # One report, both labels, side by side: called once per label it produced
     # two single-engine pages and printed a path neither was at. No `-o`:
     # `report.default_out` keys the name by dataset and labels, and a second
     # spelling here is the copy that cannot see what the runs measured.

@@ -5,8 +5,8 @@
     qdrant_ab.py <img-a> <img-b> --rows W3 W4 W6 --reps 3
     qdrant_ab.py <img-a> <img-b> --labels v1.19 dev
 
-This is the handoff `docs/validation.md` asks for — "one regression a Qdrant
-developer already understands" — so the remaining work is supplying the two
+This is the handoff `docs/validation.md` asks for: "one regression a Qdrant
+developer already understands", so the remaining work is supplying the two
 builds rather than working out how to drive anything.
 
 For each image, alternating between them across repetitions: stop and remove
@@ -17,7 +17,7 @@ the measured noise floor.
 
 A fresh store matters because two Qdrant versions may write incompatible segment
 formats, and a version inheriting another's storage spends its first minutes
-migrating — measuring that is measuring the migration. Each arm therefore pays
+migrating: measuring that is measuring the migration. Each arm therefore pays
 a full ingest.
 
 A verdict says whether a difference exceeds this host's measured run-to-run
@@ -95,7 +95,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--keep", action="store_true", help="leave the last container running")
     # A/B a *configuration*, not only a build. The collection settings come from
     # `workloads.py`'s environment, so the two arms could only ever differ by
-    # image — and "the two runs differed in the thresholds and also in the hour
+    # image, and "the two runs differed in the thresholds and also in the hour
     # they ran" is not an isolated comparison. These apply per arm, to the
     # workload subprocess, so the alternation below controls the rest.
     ap.add_argument("--env-a", nargs="*", default=[], metavar="K=V",

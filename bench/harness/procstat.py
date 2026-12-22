@@ -252,7 +252,7 @@ def cgroup_holds_only(pid: int, d: Path,
     the user session's scope, alongside the harness, bfb and the editor, and
     differencing that measures the desktop.
 
-    Ancestors count as the engine — a container whose entrypoint is a script
+    Ancestors count as the engine: a container whose entrypoint is a script
     leaves that script alive as the engine's parent, and rejecting it cost the
     containerised arm its pressure columns. A sibling is still foreign, which
     is what keeps the user-session case refused.
@@ -388,13 +388,13 @@ def settled_rows(rows: list) -> list:
 #:
 #: This is the only interface here that measures *memory* and *I/O* stalls
 #: directly rather than by proxy, and the only one that works identically for a
-#: containerised engine and a native one — both have a cgroup, and neither has
+#: containerised engine and a native one: both have a cgroup, and neither has
 #: to be readable by us for it to be counted.
 #:
 #: `full` means different things at different scopes, and the difference is
 #: worth stating because it inverts the obvious reading. At the system root
 #: (`/proc/pressure/cpu`) the kernel defines CPU `full` as zero by construction
-#: — there is always something runnable somewhere — so a root reading of zero
+#: (there is always something runnable somewhere), so a root reading of zero
 #: says nothing. Inside a cgroup it is a real measurement: every task *in that
 #: cgroup* stalled, which for an engine with the machine to itself is exactly
 #: the quantity wanted. These are read from the engine's own cgroup, so `full`
@@ -682,7 +682,7 @@ def data_dir_of(pid: int) -> str | None:
     """The `--data-dir` the engine was actually started with, from its cmdline.
 
     strawmANN in `cached` or `cold` maps its arenas from a directory given on the
-    command line, and nothing told the harness where — `--storage` and
+    command line, and nothing told the harness where: `--storage` and
     `$STORAGE_DIR` exist for it and `fullrun.py` sets neither for that arm, so the
     storage section read `unknown` on one side and `8.0 GiB` on the other. The
     engine knows: it is on its own cmdline, which this module already opens.
@@ -728,7 +728,7 @@ def store_bytes_for(pid: int, comm: str, path: str | None) -> int | None:
     whole point is a RAM-resident engine against a disk-backed one. The gap was
     wrong: started with no `--data-dir` there is no store, and its size is 0.
 
-    Proven from the engine's cmdline rather than assumed — an engine that *was*
+    Proven from the engine's cmdline rather than assumed: an engine that *was*
     given a `--data-dir` the harness cannot locate is genuinely unmeasured and
     still reports None, because "could not look" and "nothing there" are different
     claims and only one is a result.
@@ -739,7 +739,7 @@ def store_bytes_for(pid: int, comm: str, path: str | None) -> int | None:
         return None                      # containerised; the bind mount is the store
     # No path resolved. `data_dir_of` is the same parse `storage_path_for` just
     # made, so reaching here with a data dir on the command line means the flag
-    # is there and its value is not usable — unmeasured, not zero. And a
+    # is there and its value is not usable: unmeasured, not zero. And a
     # command line that could not be read at all is "could not look", which is
     # not "nothing there" either.
     if _read(f"/proc/{pid}/cmdline") is None:
@@ -790,7 +790,7 @@ def snapshot(override: str | None = None) -> Snapshot | None:
     better message than this could give.
 
     Said twice wrongly before: it claimed to return `{}`, which no caller would
-    have survived — `delta` reads `.io` off it — and it cited a `--dry-run`
+    have survived (`delta` reads `.io` off it), and it cited a `--dry-run`
     flag that no driver in this repository implements.
     """
     procs = engine_processes()
@@ -862,8 +862,8 @@ def _sched_delta(before: Snapshot, after: Snapshot,
     # Coverage is computed the same way whether or not a sampler ran, because
     # it describes the *engine* rather than the instrument: what fraction of
     # the row's CPU the threads alive at the end still account for, and so how
-    # much thread churn there was. Overwriting it with 1.0 on a sampled row —
-    # which this did when the sampler landed — throws away the one signal that
+    # much thread churn there was. Overwriting it with 1.0 on a sampled row
+    # (which this did when the sampler landed) throws away the one signal that
     # says an engine retires threads mid-row, which is what made findings 41
     # visible in the first place.
     out["sched_sampled"] = 1.0 if banked else 0.0
@@ -879,7 +879,7 @@ def _sched_delta(before: Snapshot, after: Snapshot,
 
     if banked:
         # The banked sums counted the threads that exited, so low coverage no
-        # longer means the counters describe an unknown fraction of the row —
+        # longer means the counters describe an unknown fraction of the row,
         # which was the only reason to withhold them. Only the counters the
         # sampler actually banked, though: one it did not read is still the
         # survivors' subtraction and is judged like an unsampled row.

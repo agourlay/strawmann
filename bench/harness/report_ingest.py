@@ -77,7 +77,7 @@ def _ingest_total_row(runs: list[Run], df: pd.DataFrame) -> str:
 
     "Compare the sum, not the upload line" was the lede's advice and the table
     printed neither the sum nor a ratio, so the one comparison the section
-    exists to support was left as arithmetic for the reader — over two rows
+    exists to support was left as arithmetic for the reader, over two rows
     that mean different things on the two engines, which is exactly why the
     advice is there.
 

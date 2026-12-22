@@ -172,7 +172,7 @@ def section_build() -> Section:
         # `--rps` reaping fix (findings 32) made the pin a one-patch fork. So
         # doctor warned "a different load generator is a different benchmark"
         # at the checkout `check_bfb_pin` requires, and would have called the
-        # wrong one pinned — the failure mode a second source of truth has.
+        # wrong one pinned, the failure mode a second source of truth has.
         pin = workloads.BFB_COMMIT
         if rev == pin:
             s.add("bfb", OK, f"{rev} (pinned)")
@@ -315,7 +315,7 @@ def section_datasets(quick: bool) -> Section:
     `datasets.py list --json` rather than the table it prints for people: this
     used to scrape columns out of that table, which made a formatting change a
     silent parse failure. The measured `on_disk_bytes` is the reason to ask at
-    all — the descriptor knows the download size, and the disk also holds what
+    all: the descriptor knows the download size, and the disk also holds what
     was unpacked and converted, which for SIFT1M is 160 MB against 1.2 GB.
     """
     s = Section("Datasets (§4.2)")
@@ -413,7 +413,7 @@ def verdict(sections: list[Section], host: dict, quick: bool) -> list[str]:
         # which opens the template and finds nothing.
         named = sorted(i.name for i in ds.items if i.kind == "links")
         out.append(f"{RED}bfb's shard links dangle for {', '.join(named)}.{OFF} The shards "
-                   "themselves are present and verified, and no other dataset is affected — "
+                   "themselves are present and verified, and no other dataset is affected, "
                    "but bfb reads that corpus through the links, so a row that loads it would "
                    "measure an empty collection. Relink before running it.")
     if not bad and any(i.status == WARN and "declared" not in i.detail

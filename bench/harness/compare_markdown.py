@@ -172,7 +172,7 @@ def environment_note(a_label: str, b_label: str,
         # under test and the client driving it. Reading it as foreign load is a
         # mistake this line invited and one that got made: Qdrant's arm shows
         # 126-133% against strawmANN's 62-66% on the same host, because Qdrant
-        # runs 78 threads to strawmANN's 9 — its own threads, not someone
+        # runs 78 threads to strawmANN's 9, its own threads, not someone
         # else's. Foreign load is measured separately and per row, by the
         # `/proc` sampler that excludes `_OURS`, and lands in `foreign`.
         s = (f"**{names[lbl]}**: §7.1 gate {gate_of(lbl)}, peak system "
@@ -443,7 +443,7 @@ def banners(a_label: str, b_label: str) -> list[str]:
 def unbanded_banner(a_label: str, b_label: str) -> list[str]:
     """Say when no measured spread applies to this dataset's ratios.
 
-    `parity_band` refuses a floor measured on another corpus, which is right —
+    `parity_band` refuses a floor measured on another corpus, which is right:
     run-to-run spread does not carry across a twelvefold change in dimension.
     But refusing it silently leaves `1.00x` and `0.99x` printed bare, and a
     bare ratio reads as a result. On dbpedia-openai-100K three rows sit within
@@ -723,7 +723,7 @@ def conformance_block(a_label: str, b_label: str) -> list[str]:
     result, and the tiers are what license the table: two engines have to be
     shown to answer the same question before their speeds mean anything.
     sift1m's document had them only because §1 was written by hand, so
-    dbpedia-openai-100K — measured later, never hand-annotated — asserted
+    dbpedia-openai-100K (measured later, never hand-annotated) asserted
     nothing at all about d=1536 conformance while printing ratios all the same.
 
     Read from whichever arm ran the differ; it writes one `conformance.json`

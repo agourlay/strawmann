@@ -87,7 +87,7 @@ def phases_of(results: Path, wid: str) -> dict:
 
     It also exposes the bias. `wait_index` sleeps one second *before* its first
     poll and requires three consecutive Green observations, so its floor is
-    three seconds no matter how fast the build is — a 50k build measured here
+    three seconds no matter how fast the build is: a 50k build measured here
     reported 3.008 s against an upload of 0.064 s. `time_to_green_floored`
     marks a row sitting on that floor, where the number is an upper bound on
     the build and a measurement of the polling loop.

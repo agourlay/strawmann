@@ -358,9 +358,9 @@ class WorkloadCase(unittest.TestCase):
         #
         # `run_one` samples the *real* host through `procstat.snapshot()`, so
         # these tests were a function of the operator's process list. Any
-        # process whose `comm` starts with `qdrant` or `strawmann` — including
+        # process whose `comm` starts with `qdrant` or `strawmann` (including
         # this developer's own `qdrant` debug build, which comes and goes as
-        # their tests run — made `storage_path_for` shell out to `docker ps`
+        # their tests run) made `storage_path_for` shell out to `docker ps`
         # (breaking the subprocess-call count two tests assert) and made
         # `provenance.collect` record *that* engine, so `run.json` grew a
         # `qdrant` key and never the `strawmann` one the ISA test looks for.

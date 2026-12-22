@@ -159,7 +159,7 @@ def commit_drift(label: str, rows: dict[str, dict] | None = None) -> str:
 
     One binary, more than one commit label: the run outlasted a commit to the
     tree. Worth printing beside the provenance and not worth refusing, because
-    the engine that served every row is the same one — see `mixed_build_reasons`.
+    the engine that served every row is the same one: see `mixed_build_reasons`.
     """
     if rows is None:
         rows = load(label, required=False)
@@ -217,8 +217,8 @@ def orphaned_row_reasons(label: str) -> list[str]:
     """Rows this label's `run.json` cannot be describing, because they predate it.
 
     `run.json` is rewritten wholesale at the start of an arm and `rows.json` merges
-    in place, so an arm that starts and dies leaves the *metadata* of the new run —
-    gate verdict, host, stamp, timestamps — over the *rows* of the old:
+    in place, so an arm that starts and dies leaves the *metadata* of the new run
+    (gate verdict, host, stamp, timestamps) over the *rows* of the old:
     `qd-dbp100k` once held 26 rows measured 05:00-06:00Z under a `run.json`
     saying the run started at 17:43Z and passed its gate.
 
@@ -257,7 +257,7 @@ def conformance_recovery(a_label: str, b_label: str) -> str:
     """How to license rows that are already measured.
 
     §8's differ runs last, so a run stopped early loses the licence for data that
-    is otherwise complete — which is what happened. The rows
+    is otherwise complete, which is what happened. The rows
     survived; the row that permits quoting them did not.
 
     It is recoverable: the conformance phase starts its own engines and ignores
@@ -266,7 +266,7 @@ def conformance_recovery(a_label: str, b_label: str) -> str:
     it was not done is that nothing said it could be.
 
     **The Qdrant source has to be carried over.** `--qdrant-binary` defaults to the
-    pinned image, and the first version of this command omitted it — so rows from a
+    pinned image, and the first version of this command omitted it, so rows from a
     source-built Qdrant would have been licensed by a conformance row taken against
     `qdrant/qdrant:v1.19.0`. §8 asks for the same build, and nothing downstream
     compares the two version strings, so the substitution would have been silent
@@ -443,7 +443,7 @@ def segment_confound(a_label: str, b_label: str) -> str:
 
     "Not at verified equal recall" is a true refusal and a useless one: it names
     the tier that failed, not the reason. On the dbpedia-openai-1m pair the reason
-    was in `collections.json` in the same report — strawmANN held the one segment
+    was in `collections.json` in the same report: strawmANN held the one segment
     the run asked for and Qdrant held four.
 
     Qdrant searches every *populated* segment at the full `ef` and merges, so N
@@ -451,7 +451,7 @@ def segment_confound(a_label: str, b_label: str) -> str:
     fixed `ef` rises accordingly. The count alone overstates it, though: at
     200,000 x 128 the two segments are one `hnsw` holding every point plus an
     empty appendable, so there is no second graph. At 990,000 x 1536 the five are
-    four populated graphs (188,200/208,600/251,100/342,100) and one empty — a real
+    four populated graphs (188,200/208,600/251,100/342,100) and one empty, a real
     four-to-one.
 
     Said only when the counts differ, so a run that does reach equal segments gets

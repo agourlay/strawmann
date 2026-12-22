@@ -15,7 +15,7 @@ class Gate(StrEnum):
 
     The same argument as `Status` below, for the field beside it: the values
     were spelled out in six files and `Result` typed two of its four state
-    fields. `mixed` is the one that made it worth doing — it is not a value any
+    fields. `mixed` is the one that made it worth doing: it is not a value any
     single row carries, only what an *arm* reads when its rows disagree, and a
     reader written as `gate == "FAIL"` silently treats a half-gated arm as
     passing. `compare.gate_of_rows` is the only thing that produces it.
@@ -78,7 +78,7 @@ class LoadMode(StrEnum):
     closed_loop = "closed-loop"
     upload = "upload"
     #: Not recorded. Rows written before the field existed carry it, and
-    #: `Result` defaulted to a bare `""` — which is why the annotation had to
+    #: `Result` defaulted to a bare `""`, which is why the annotation had to
     #: be widened to `LoadMode | str` and could not say what the field is.
     unset = ""
 
@@ -207,7 +207,7 @@ class IngestFields:
     #: How long the harness waited after this row for the engine's own CPU to
     #: go quiet, and what it was still using when it stopped waiting. Only
     #: upload rows settle; a search row reads `None`. bfb's `index_wait_s`
-    #: above ends at *green*, and green is not idle — see `settle_engine`.
+    #: above ends at *green*, and green is not idle: see `settle_engine`.
     engine_settle_s: float | None = None
     engine_settle_cores: float | None = None
     time_to_green_floored: bool | None = None
@@ -320,14 +320,14 @@ class SchedFields:
     #: 1.0 when `procstat.SchedSampler` banked per-thread counters through the
     #: row, 0.0 when they were summed once at the end. `sched_coverage` means the
     #: same thing either way, so this is what says whether a low coverage came
-    #: with its counters withheld or banked anyway — which a reader comparing
+    #: with its counters withheld or banked anyway, which a reader comparing
     #: `runqueue_wait_s` across rows needs to know.
     sched_sampled: float | None = None
     #: Time the engine was blocked in the block layer, from delay accounting.
     #: `runqueue_wait_s` is runnable-and-not-running; this is not runnable at
     #: all, waiting on a device. `None` where the host has `task_delayacct=0`,
     #: which is the default on most distributions and reports a permanent zero
-    #: — see `procstat.delayacct_on`.
+    #: (see `procstat.delayacct_on`).
     blkio_delay_s: float | None = None
 
 
@@ -397,7 +397,7 @@ class ProvenanceFields:
     #: with nothing to tell them apart.
     when: str = ""
     #: `fullrun.py`'s id for the invocation that measured this row. `when`
-    #: separates days; this separates *runs*, which a timestamp cannot — a
+    #: separates days; this separates *runs*, which a timestamp cannot: a
     #: resumed arm minutes later is one run, a re-run half a day later is not.
     #: `run.json` is rewritten by an arm's last invocation, so without this a
     #: dead arm leaves the new run's gate verdict over the old run's rows.

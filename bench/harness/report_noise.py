@@ -202,7 +202,7 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
     # could plausibly have measured would have cleared it, so the row did not
     # discriminate between "identical" and "one engine twice the other". The
     # sift1m run printed exactly that, from a three-sample rsd where
-    # Qdrant's W3 read 1,368, 2,063 and 1,580 — one unlucky pass, and an rsd
+    # Qdrant's W3 read 1,368, 2,063 and 1,580: one unlucky pass, and an rsd
     # estimated from three points is itself a very noisy number.
     #
     # Past this width the honest report is that the row needs more passes.

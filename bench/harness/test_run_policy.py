@@ -409,7 +409,7 @@ class ConcurrencyKnobTests(unittest.TestCase):
     """`W9_PARALLEL` and `W4_CONNS` change what a row measures.
 
     Both are read once at import, so a test has to reload the module rather
-    than set the variable — which is also the honest shape of the constraint:
+    than set the variable, which is also the honest shape of the constraint:
     these are per-process knobs, not per-row ones.
     """
 

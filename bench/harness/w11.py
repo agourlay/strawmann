@@ -22,7 +22,7 @@ def w11_n() -> int:
     """`W11_N` held at its stated *ratio* to what was actually uploaded.
 
     The ratio is the experiment, and `--dataset` shrinks the collection without
-    anyone touching a knob — so the expectation had to become arithmetic. It was
+    anyone touching a knob, so the expectation had to become arithmetic. It was
     already wrong: on dbpedia-openai-100K the unscaled row appended 200,000
     points to a 100,000-point collection and reported `write overlap 4%`, its
     writer absent for almost all of a row calling itself mixed read/write.

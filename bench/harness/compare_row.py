@@ -60,7 +60,7 @@ RESCORE_CAUSE = ("Rows marked <em>rescore pools differ</em> are refused for one 
 #: 0.0273 against 0.0265, which is *equal* to well inside the tolerance, so the
 #: rule licensed a ratio comparing how fast two engines return the wrong answer.
 #: That was patched with a sentence hard-coded onto W7 saying binary
-#: quantization is unusable "at d=128" — which the dbpedia run then printed
+#: quantization is unusable "at d=128", which the dbpedia run then printed
 #: verbatim under a row whose own recall was 0.9076, and which suppressed a
 #: ratio that qualified. A floor is that sentence stated as a rule, so it fires
 #: on the geometry that earns it and stays quiet on the one that does not.
@@ -200,7 +200,7 @@ class Row:
             return Refused("load modes differ between engines")
         # A filtered-search row whose engine had no payload index measured a
         # full scan. Asked here, with the other gates on the *row*: it is not
-        # about the ratio, and W12 has no ratio to lose — its cells are the
+        # about the ratio, and W12 has no ratio to lose: its cells are the
         # problem, and until this fired they read as filtered-search figures.
         no_index = self._unindexed_filter()
         if no_index:
@@ -270,7 +270,7 @@ class Row:
         # trips a rebuild that outlives it, and the search spends the remainder
         # competing with that -- so the note says what is actually known.
         # Which engines, not how much: the per-engine bracket already carries
-        # each one's `write overlap N%`. Naming them matters — one arm can be
+        # each one's `write overlap N%`. Naming them matters: one arm can be
         # below the floor while the other is not, and a note that says "each
         # row" then describes a row it does not apply to.
         low = [(lbl, r["write_overlap_pct"]) for lbl, r in ((self.a_label, ra), (self.b_label, rb))
@@ -341,7 +341,7 @@ class Row:
         #
         # W7 on sift1m returns 0.0485 against 0.0267: both useless, and
         # further apart than `RECALL_TOL`, so the tolerance arm answered
-        # first and the row read "recall unequal — §7.4 compares at equal
+        # first and the row read "recall unequal: §7.4 compares at equal
         # recall". That describes a comparison that could be repaired by
         # matching the parameters. Nothing can be repaired here: one bit
         # per dimension is 128 bits per SIFT vector and the Hamming
@@ -500,7 +500,7 @@ class Row:
     def _row_flag(r: dict, key: str, table_default: bool) -> bool:
         """A boolean the row records, falling back to §4's table when the row
         predates the field. `or`-ing the two, as `ratio_policy` does, would let
-        the table override a row that recorded `False` on purpose — which is
+        the table override a row that recorded `False` on purpose, which is
         exactly what a row measured *after* filtering is implemented will say.
         """
         v = r.get(key)
@@ -589,7 +589,7 @@ class Row:
         rescores `limit` of them, so at equal nominal parameters they are not
         answering the same question (decisions §5). Three rows carrying a
         sentence each read as three problems, and the first response was to go
-        looking for three bugs — so the row is marked and the sentence is said
+        looking for three bugs, so the row is marked and the sentence is said
         once, by the reader's own document: `RESCORE_CAUSE`.
         """
         if not (self.ra.get("quantization_rescore")
@@ -712,8 +712,8 @@ def payload_indexes(label: str, collection: str) -> list[str] | None:
     `None` covers three cases that a caller must not tell apart by guessing:
     the run predates the field, the read-back failed (`fullrun.capture_collections`
     treats that as provenance and does not fail the arm), or the collection was
-    never created. All three mean the same thing to a filtered-search row —
-    nobody checked — and `Row._unindexed_filter` refuses on all three.
+    never created. All three mean the same thing to a filtered-search row
+    (nobody checked), and `Row._unindexed_filter` refuses on all three.
     """
     doc = read_json(label, "collections.json")
     for c in doc.get("collections") or []:

@@ -29,8 +29,8 @@ from harness_fixtures import (
 class MixedBuildTests(unittest.TestCase):
     """`rows.json` merges in place, so a subset re-run on a rebuilt binary
     leaves a file describing two builds. The check for that keyed on the
-    repository commit, and a run long enough to outlast a commit to the tree —
-    to the harness, or to the docs — has two commit labels and one binary."""
+    repository commit, and a run long enough to outlast a commit to the tree
+    (to the harness, or to the docs) has two commit labels and one binary."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

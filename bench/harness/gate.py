@@ -56,7 +56,7 @@ def gate(lax: bool) -> Gate:
     sequence that produces unpublishable numbers has wasted four hours.
 
     Settles first because this gate can refuse outright, and a run started shortly
-    after a previous one refused at the front door on `load 3.43` — the last run's
+    after a previous one refused at the front door on `load 3.43`: the last run's
     own conformance phase decaying out of the one-minute average.
     """
     settle("the §7.1 gate")
@@ -155,7 +155,7 @@ SETTLE_TARGET_PCT = 6
 
 #: `load1` is a one-minute decaying average, so straight after a heavy phase it
 #: describes work that has already finished. Where it has stopped falling,
-#: waiting longer buys nothing — that is the machine's baseline, and this box
+#: waiting longer buys nothing: that is the machine's baseline, and this box
 #: idles at 5-9% with a desktop on it. Three consecutive readings within this
 #: relative distance of each other count as a plateau.
 SETTLE_PLATEAU_REL = 0.05
@@ -181,7 +181,7 @@ def foreign_load() -> list[str]:
     *list*, thresholded at `FOREIGN_PCT` (5% of one core, deliberately low so load
     made of several small processes gets named); the gate's verdict is
     `foreign_cores` against a whole core summed. So settle waited on things the
-    gate passes without comment — `Xorg(6%)` and an editor — burning the full
+    gate passes without comment (`Xorg(6%)` and an editor) burning the full
     timeout before every gate re-run, twice per arm, on a machine about to be
     called quiescent. Verdict first, list second.
 
@@ -204,7 +204,7 @@ def settle(what: str, timeout_s: float = SETTLE_TIMEOUT_S) -> None:
     """Wait for the load average to describe now, before the gate is asked.
 
     `workloads.py` re-runs the gate on every invocation and overwrites the arm's
-    `env.txt`, and `measure` invokes it twice per arm — the second straight after
+    `env.txt`, and `measure` invokes it twice per arm, the second straight after
     the recall sweeps, the heaviest phase. So the stamp that survives is the one
     taken at the worst moment: that put `FAIL ... load 4.28` into the
     stamp of an arm whose own gate had passed at 1.09.
@@ -272,7 +272,7 @@ def settle(what: str, timeout_s: float = SETTLE_TIMEOUT_S) -> None:
             if busy := foreign_load():
                 why += f", {' '.join(busy)}"
             print(f"!! still {why} after {timeout_s:g}s; measuring {what} "
-                  f"anyway — the gate will record it", flush=True)
+                  f"anyway: the gate will record it", flush=True)
             return
         if not announced:
             print(f"  waiting for the machine to go quiet before {what}: "

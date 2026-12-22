@@ -552,7 +552,7 @@ class ReportHostTests(ReportCase):
     def test_the_filtered_grade_gets_a_matched_recall_table_of_its_own(self):
         """`W12-sel10` is refused a per-row ratio because the engines land just
         outside the recall band at the one `ef` it measures, so the filtered
-        comparison exists only at matched recall — and `frontier_points` needs
+        comparison exists only at matched recall, and `frontier_points` needs
         the ladder rows and the *graded* sweep to build it (findings 48).
 
         The ladder was measured for a run and the page still showed a dash,
@@ -582,7 +582,7 @@ class ReportHostTests(ReportCase):
                      [_row(f"W12-sel10-ef{e}", q, ef=e, collection="bench12")
                       for e, q in ((128, 2000), (256, 1400))]
             # A filtered row is refused a ratio unless the engine's payload
-            # index was *read back* — flags say what was asked, not what was
+            # index was *read back*: flags say what was asked, not what was
             # built (docs/workloads.md W12 point 1). The new table inherits
             # that guard through `matched_recall_refusal`, which is why the
             # fixture has to carry `collections.json`: without it the refusal
@@ -845,14 +845,14 @@ class ReportHostTests(ReportCase):
 
     def test_every_series_trace_carries_the_theme_tag(self):
         """`THEME_JS` re-colours by this tag, so a trace whose colour means the
-        engine must carry one — and one whose colour means something else must
+        engine must carry one, and one whose colour means something else must
         not.
 
         The ambient-load chart used to be the exception: its two colours meant
         clean and contaminated, so tagging it made the theme switch repaint
         Qdrant's clean bars crimson under a caption saying red means another
         process was on the box. It is not an exception any more, because its
-        colour is now the engine and contamination is a hatch — which is also
+        colour is now the engine and contamination is a hatch, which is also
         what let both engines' clean rows stop being the same green.
         """
         with tempfile.TemporaryDirectory() as tmp:
@@ -871,7 +871,7 @@ class ReportHostTests(ReportCase):
         """The chart clips at p99.5; the note must not describe the clip.
 
         Quoting the drawn series' max prints the clip boundary as if it were
-        the slowest request — 16.1 ms for a row whose slowest took 36.2 — and
+        the slowest request (16.1 ms for a row whose slowest took 36.2), and
         the clipped region is exactly where these two engines differ, so the
         chart alone reads as a win for whichever is left-shifted in the body.
         """
@@ -910,7 +910,7 @@ class ReportHostTests(ReportCase):
                          "four encodings, one per collection")
 
     def test_the_wait_chart_reads_positions_not_bar_lengths(self):
-        """Five orders of magnitude, so a log axis — and therefore not bars.
+        """Five orders of magnitude, so a log axis, and therefore not bars.
 
         A bar encodes magnitude as length from zero; on a log axis a bar three
         quarters as long can be a thousandth of the value. Markers encode

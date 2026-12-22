@@ -45,13 +45,13 @@ def _find_bfb(root: Path) -> Path:
 #: Collection settings passed explicitly to every collection-creating row, so
 #: both engines are asked for the same thing and the request is on record. bfb
 #: forwards them into `optimizers_config`/`hnsw_config` in kilobytes; strawmann
-#: accepts the same fields (inert for the thresholds — it always builds the
+#: accepts the same fields (inert for the thresholds: it always builds the
 #: graph). Recorded in `run.json` under `collection`.
 #:
 #: The thresholds mean "index everything, scan nothing", and they are 10 KB
 #: rather than a size chosen per tier because an absolute size stops applying at
-#: the next tier up. Qdrant's own 10,000 KB default left W0 — 1M x d=4, 2 MB per
-#: segment — with no HNSW graph at all, so the row that exists to isolate
+#: the next tier up. Qdrant's own 10,000 KB default left W0 (1M x d=4, 2 MB per
+#: segment) with no HNSW graph at all, so the row that exists to isolate
 #: traversal cost compared a graph against a scan; 1000 KB fixed the 1M tier and
 #: the same bug returned at 100k, unindexing 27,500 of 100,000 points and
 #: reading 6.05x. 10 is Qdrant's floor ("value 1 invalid, must be 10 or larger",
@@ -95,7 +95,7 @@ class Context:
         self.EXACT_QUERIES = int(os.environ.get("EXACT_QUERIES", 2_000))
 
         #: The open-loop arms only. Their length is `-n / offered rate`, so they shorten
-        #: as the engine speeds up — at `QUERIES` the sift1m 90% arm lasted 2.5 s, barely
+        #: as the engine speeds up: at `QUERIES` the sift1m 90% arm lasted 2.5 s, barely
         #: over `MIN_ROW_S`, and a tail percentile wants tens of seconds. 200,000 puts
         #: the arms at ~10-35 s here. Closed-loop rows keep `QUERIES`: they saturate by
         #: construction, so no chosen rate sets their length.
@@ -122,8 +122,8 @@ class Context:
         #: is the ceiling, and `upload_n()` applies it.
         self.UPLOAD_N = int(os.environ.get("UPLOAD_N", 1_000_000))
 
-        #: W11 only. The write volume is a *fraction* of the collection — a fifth
-        #: arriving during the search is the experiment — so a smoke run at reduced
+        #: W11 only. The write volume is a *fraction* of the collection (a fifth
+        #: arriving during the search is the experiment), so a smoke run at reduced
         #: `UPLOAD_N` must scale it. 200k writes into a 50k collection is a far heavier
         #: workload, not a smaller W11: the pending tail dwarfs the graph.
         self.W11_N = int(os.environ.get("W11_N", 200_000))
@@ -193,7 +193,7 @@ class Context:
         #: both figures are right about different things. bfb draws the values *with
         #: replacement* per query, so the row's ten draws over a hundred values cover
         #: `100 * (1 - (1 - 1/100)^10)` = 9.56% on average. `recall.py`'s sweep fixes a
-        #: list of ten *distinct* keywords, which is 10% — measured at 20,023 of
+        #: list of ten *distinct* keywords, which is 10%, measured at 20,023 of
         #: 200,000, against 2,010 for the narrow grade.
         #:
         #: Half a percentage point of selectivity apart, which is inside the
@@ -204,7 +204,7 @@ class Context:
 
         #: W12's collection, sized independently of `UPLOAD_N` because the filtered
         #: row's cost is cardinality against corpus size. Here rather than a literal in
-        #: `table()` so `required_capacity` can see it — as a literal it did not, and a
+        #: `table()` so `required_capacity` can see it: as a literal it did not, and a
         #: smoke run advertised 70,000 and hit the engine's own capacity refusal.
         self.W12_N = int(os.environ.get("W12_N", 200_000))
 
@@ -321,14 +321,14 @@ class Context:
 
         #: Retries before a contaminated row is published contaminated. The load that
         #: reaches a row is a burst rather than a standing process (the gate refuses
-        #: those up front), and a burst can outlast one row — one retry was not enough
+        #: those up front), and a burst can outlast one row: one retry was not enough
         #: on. The asymmetry is stark: a retry costs that row's wall clock,
         #: and not retrying costs the run, since one contaminated row refuses the whole
         #: document.
         self.CONTAMINATED_RETRIES = int(os.environ.get("CONTAMINATED_RETRIES", 3))
 
         #: How many times a §7.1 gate that fails *only* on quiescence is taken again.
-        #: The static checks — governor, boost, SMT, THP, NUMA — describe the machine
+        #: The static checks (governor, boost, SMT, THP, NUMA) describe the machine
         #: and do not change while a run waits; quiescence describes the moment, and a
         #: moment is exactly the thing worth sampling twice.
         self.GATE_RETRIES = int(os.environ.get("GATE_RETRIES", 5))
@@ -362,7 +362,7 @@ def corpus_rows() -> int | None:
     Not the descriptor's `n`, which is the size of the dataset upstream
     publishes: `dbpedia-openai-1m` declares 1,000,000 and its `base.fbin` holds
     990,000, because §4.2's query split is held out of the base. The difference
-    is not cosmetic — bfb is *told* how many points to upload and slices the
+    is not cosmetic: bfb is *told* how many points to upload and slices the
     mmap unchecked (`fbin_reader.rs`), so asking for more than the file holds
     is a read past the end and a panic on the batch that crosses it.
 
@@ -388,7 +388,7 @@ def upload_n() -> int:
     """`UPLOAD_N`, capped at what the corpus holds.
 
     SIFT1M holds exactly 1,000,000 rows, so this was invisible for as long as
-    there was one dataset — the constant and the corpus agreed by coincidence,
+    there was one dataset: the constant and the corpus agreed by coincidence,
     and the comment on W11 below states the coincidence as a fact ("`sift1m.fbin`
     holds exactly UPLOAD_N rows"). Every other corpus is smaller, so `--dataset`
     turned that coincidence into a panic on the first loading row.

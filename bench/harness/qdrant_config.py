@@ -26,7 +26,7 @@ def use_dataset(name: str) -> str:
 
     The mirror of `paths.use_data_dir`. `DATASET` is bound at import, before
     `fullrun.py` has parsed `--dataset`, so a process that imports and only then
-    chooses holds the default — which `fullrun.py` did: every arm it spawned
+    chooses holds the default, which `fullrun.py` did: every arm it spawned
     measured the right corpus while its own `required_capacity()` still answered
     for SIFT1M. Survivable only because SIFT1M needs the most of the three.
 
@@ -85,7 +85,7 @@ def use_segment_policy(name: str) -> str:
     globals cover this process, `$SEGMENT_POLICY` covers the `workloads.py`
     subprocesses `fullrun.py` starts per arm, and doing both in one call is
     what stops them from disagreeing. A run whose two arms disagreed here
-    would not be caught by `compare.py` as a wrong answer — it would be caught
+    would not be caught by `compare.py` as a wrong answer: it would be caught
     as STALE, since the policy is hashed into every row, which is a correct
     refusal of a run that should never have happened.
 
@@ -243,7 +243,7 @@ def payload_m_config() -> str:
 #: 990,000 x 1536 cosine: the collection settles at five, four populated
 #: (188,200/208,600/251,100/342,100 vectors) plus an empty appendable. Qdrant
 #: searches each at the full `ef` and merges, so a nominal `ef` of 128 explores
-#: four graphs against strawmANN's one — which T3 reports as unequal recall, and
+#: four graphs against strawmANN's one, which T3 reports as unequal recall, and
 #: which voided the dbpedia-openai-1m comparative claim (findings 39).
 #:
 #: `default_segment_number` is a target the optimizer cannot reach while a merged

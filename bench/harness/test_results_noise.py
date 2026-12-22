@@ -52,7 +52,7 @@ class NoiseTests(unittest.TestCase):
         It wrote `rsd` and `reps` and nothing else, so a floor folded from a
         run's own repetitions could not say which harness configuration's
         spread it was, and `report.noise_provenance` fell to its "carries no
-        harness stamp" branch — the generic caveat instead of the specific one.
+        harness stamp" branch, the generic caveat instead of the specific one.
         That is the gap the floor had until it was re-derived, in
         the one path that would have put it straight back.
         """
@@ -584,7 +584,7 @@ class NoiseTests(unittest.TestCase):
         Measured on a sift1m pair re-run against a reference of
         10,364 instead of 9,939 reported W4-sat50, W4-sat70 and W4-sat90 as
         `improvement (4.3%)` for *both* engines. The noise floor on those rows is
-        0.00% — bfb delivers the pinned rate to three decimals — which is what
+        0.00% (bfb delivers the pinned rate to three decimals), which is what
         makes the arithmetic exact and the verdict entirely an artefact of the
         instrument. Six green findings, none of them about either engine.
         """

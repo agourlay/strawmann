@@ -329,7 +329,7 @@ def check_paths() -> int:
     bad: list[str] = []
     # Assembled from fragments so this checker does not match itself. The
     # previous pattern anchored on `\d+` after the prefix and so missed a path
-    # written with literal dots in a comment — which is exactly the shape a
+    # written with literal dots in a comment, which is exactly the shape a
     # human types when quoting a path they are half-anonymising, and is how one
     # survived in `regression.py` through every run of this gate.
     session_tmp = "/tmp/" + "claude-"

@@ -70,15 +70,15 @@ def arm_started(results: Path, now: str | None, session: str | None) -> str | No
 
     `provenance.collect` stamps `started` with the time it runs, and `run.json`
     is rewritten wholesale by every `workloads.py` invocation. `fullrun` calls
-    it more than once per arm — the mutating rows are deferred past the recall
-    sweeps and run as a second invocation — so `started` recorded the *last*
+    it more than once per arm (the mutating rows are deferred past the recall
+    sweeps and run as a second invocation), so `started` recorded the *last*
     call. That made a sift1m Qdrant arm look like it ran in seven
     minutes: the field said 21:29:30Z and the arm's first row was measured at
     21:11:46Z.
 
     So the earliest stamp within one `--session` wins, and a new session starts
     over. Keying on the session rather than on the file's existence is what
-    stops a re-run of the same label inheriting the previous run's start —
+    stops a re-run of the same label inheriting the previous run's start:
     tonight's db100k re-run wrote the directory its failed attempt had left.
     """
     prev = results / "run.json"
@@ -98,7 +98,7 @@ def foreign_dataset(results: Path, dataset: str) -> str | None:
 
     `rows.json` merges in place and `run.json` is rewritten wholesale, so a label
     reused for a second corpus ends up holding whichever rows the two runs did
-    not both measure, stamped with the newer dataset — and nothing downstream can
+    not both measure, stamped with the newer dataset, and nothing downstream can
     separate them again. `compare.stale_reasons` compares two *labels*, and both
     halves of this one agree with themselves.
 
@@ -225,7 +225,7 @@ def build_identity(run_meta: dict) -> dict:
         binary = sm.get("binary_sha256")
     else:
         # The image digest where there is one, the binary's sha256 where the
-        # run used `--qdrant-binary`. Same role — which image actually ran —
+        # run used `--qdrant-binary`. Same role (which image actually ran),
         # and §8's sink refuses a row that carries neither, so a native Qdrant
         # would have been unpublishable for want of a fallback rather than for
         # want of an identity.
@@ -407,7 +407,7 @@ def merge_rows(results: Path, out: list[Result]) -> None:
 
 def argument_parser() -> argparse.ArgumentParser:
     # argparse, like every other driver here. Was ~95 lines of hand-rolled argv
-    # scanning plus a separate flag set and usage string — three copies of one
+    # scanning plus a separate flag set and usage string: three copies of one
     # list, which is how `--min-durations` came to run the table without
     # re-running short rows and exit 0. The accepted syntax is unchanged,
     # interspersed flags included.
@@ -442,8 +442,8 @@ def argument_parser() -> argparse.ArgumentParser:
     #: Pins the saturation the open-loop arms are a fraction of, instead of each
     #: engine using its own measured W4. Taken per engine, §4's fractions put the
     #: two arms at two different offered loads, which is the comparison
-    #: `docs/workloads.md` warns against. One reference — the *slower* engine's
-    #: saturation — gives both properties: a fraction of a measured rate, and the
+    #: `docs/workloads.md` warns against. One reference (the *slower* engine's
+    #: saturation) gives both properties: a fraction of a measured rate, and the
     #: same offered load on both sides.
     run.add_argument("--rps-reference", type=float, metavar="QPS",
                      help="the saturation the open-loop rows are a fraction of "
@@ -471,7 +471,7 @@ def argument_parser() -> argparse.ArgumentParser:
     #: passes measure one configuration. The threshold can be straddled: on
     #: W12 settled at 2x in one pass and 4x in another, and the fold
     #: published a median of two configurations. The first pass decides and
-    #: writes the factor; later passes read it. Per arm, not per run — the slower
+    #: writes the factor; later passes read it. Per arm, not per run: the slower
     #: engine's rows are already long enough.
     run.add_argument("--n-pin", metavar="PATH", default=None,
                      help="where --min-duration's per-row factors are kept across passes")
@@ -492,7 +492,7 @@ def argument_parser() -> argparse.ArgumentParser:
                      help="hardware counters per row (default set: %(const)s)")
     #: On by default since 2026-08-28. Measured at roughly `threads x 45 us`
     #: per poll, which at the 250 ms interval is 0.2% of one core for
-    #: strawmANN's nine threads and 1.4% for Qdrant's seventy — and charged to
+    #: strawmANN's nine threads and 1.4% for Qdrant's seventy, and charged to
     #: the client cpuset, not the engine's. Without it the thread-summed
     #: counters are simply missing on any engine that retires threads mid-row,
     #: which is the whole of findings 41's limitation.
@@ -557,7 +557,7 @@ def record_environment(args: argparse.Namespace, results: Path, wanted: set[str]
     env_txt = results / "env.txt"
     gate = run_gate_with_retry()
     # Appended, not overwritten. `fullrun` runs this twice per arm, and the
-    # second invocation used to erase the first's verdict — which is how a run
+    # second invocation used to erase the first's verdict, which is how a run
     # whose search rows were measured under a failed gate came to carry an
     # `env.txt` saying every check passed, and why the evidence of what was busy
     # was gone by the time anyone looked.
@@ -1019,7 +1019,7 @@ def finish_run(results: Path, out: list[Result], label: str, gate_ok: bool, *,
 
     # Non-zero when a row did not measure. This returned 0 unconditionally
     # while three callers tested it, so a run against an engine that was never
-    # up produced 26 FAILED rows and exited 0 — the sift1m run
+    # up produced 26 FAILED rows and exited 0: the sift1m run
     # recorded `qdrant 0/26 ok` for a whole arm. `n/a` is not a failure: it is
     # the engine declining a construct §2 has not built.
     unmeasured = [r.id for r in out if r.status in (Status.failed, Status.no_output)]

@@ -42,7 +42,7 @@ CAVEATS = {
     # row reports its own outcome.
     # One note for both grades: what differs between them is the selectivity,
     # which each row's own purpose states. The clause about recall going
-    # unmeasured is gone as of 2026-09-08 — it is measured per condition, over
+    # unmeasured is gone as of 2026-09-08: it is measured per condition, over
     # a ground truth restricted to the points the filter keeps, and scored
     # against `min(k, |matching set|)`.
     "W12-sel1": "filtered search over a keyword payload index both engines were "

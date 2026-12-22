@@ -70,7 +70,7 @@ def _licence_delta(conf: dict) -> dict | None:
     # §8.9 lists `max|Δscore|` and `p99|Δscore|` as row fields and §8.1 calls
     # value equality within ε "the load-bearing claim". The differ measured
     # both and `Distribution::describe` rendered them into T1's prose, so the
-    # page carried the verdict and not the number behind it — and §8.4's
+    # page carried the verdict and not the number behind it, and §8.4's
     # reason for measuring a distribution rather than a bit ("a run that
     # passes with a max delta 10x worse than yesterday's is a regression")
     # needs the number. A run whose differ predates the structured fields says
@@ -80,7 +80,7 @@ def _licence_delta(conf: dict) -> dict | None:
         # `epsilon_relative` is a *bool* (`tolerance.rs`: `pub relative: bool`)
         # saying which kind of tolerance ε is, not a second ε. Formatted as a
         # number it rendered `True` as `1.000e+00`, so the page claimed a
-        # tolerance of 100% beside a max delta of zero — a plausible-looking
+        # tolerance of 100% beside a max delta of zero, a plausible-looking
         # figure that was a boolean in disguise.
         delta = {"max": conf["max_delta"], "p99": conf.get("p99_delta"),
                  "eps": conf.get("epsilon"),
@@ -230,7 +230,7 @@ def losses(runs: list[Run]) -> list[dict]:
             continue
         # A bullet in the summary is a claim, so it needs a floor to clear.
         # Without this a row with no measured spread was listed as a loss on
-        # the strength of never having been judged — the same trap
+        # the strength of never having been judged, the same trap
         # `ratio_verdict` avoids by refusing to stay silent, inverted.
         if ratio_verdict(jr.id, v, noise).kind != VerdictKind.clears:
             continue

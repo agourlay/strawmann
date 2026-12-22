@@ -141,8 +141,8 @@ class BfbPinTests(unittest.TestCase):
 class PlacementInvariantTests(FullrunCase):
     """§7.4 compares at one residency or not at all.
 
-    The run used to leave each engine at its own default — strawmANN holding
-    anonymous RAM, Qdrant mapping a file — refuse the storage rows, note that
+    The run used to leave each engine at its own default (strawmANN holding
+    anonymous RAM, Qdrant mapping a file), refuse the storage rows, note that
     "residency can move throughput too", and print the throughput ratios
     anyway. The confound was named on the page and bounded nowhere.
     """
@@ -252,8 +252,8 @@ class PlacementInvariantTests(FullrunCase):
 class FullrunRowInvocationTests(FullrunCase):
     """What `fullrun.py` actually asks `workloads.py` for.
 
-    `workloads.py` has had `--min-duration` — re-run a row that came in under
-    `MIN_ROW_S` with more queries — for as long as it has had `MIN_ROW_S`. The
+    `workloads.py` has had `--min-duration` (re-run a row that came in under
+    `MIN_ROW_S` with more queries) for as long as it has had `MIN_ROW_S`. The
     sequence that produces every published table never passed it, so the flag
     protected only a hand invocation, and the run published W10-ef32
     (1.23 s), W10-ef64 (1.59 s) and W13 (0.97 s) with `short (<2 s): the ramp is
@@ -337,7 +337,7 @@ class FullrunRowInvocationTests(FullrunCase):
 
         The dbpedia-openai-1m reference of 3,484 came from a
         perf-less containerised run; Qdrant's real saturation under perf was
-        2,564, and W4-sat90 offered 3,136 to an engine that served 2,542 —
+        2,564, and W4-sat90 offered 3,136 to an engine that served 2,542,
         seven and a half seconds of queue where a p50 should have been.
         """
         self._prev_pair(perf_set="")          # measured with no perf
@@ -760,7 +760,7 @@ class FullrunRowInvocationTests(FullrunCase):
         verdict. The verdict is a whole core summed. A desktop at `Xorg(6%)`
         therefore held settle for its full 300s timeout before every gate
         re-run, twice per arm, and the gate then passed the machine without
-        remark — an hour of a three-rep run spent waiting for a condition
+        remark: an hour of a three-rep run spent waiting for a condition
         nothing was going to refuse.
         """
         setup = importlib.import_module("setup")
@@ -872,14 +872,14 @@ class FullrunPreflightTests(FullrunCase):
 
     def test_a_pinned_bfb_is_not_what_stops_it(self):
         """The check is the run's, not the test's: with the pin satisfied,
-        control reaches `use_dataset` — which this test makes raise."""
+        control reaches `use_dataset`, which this test makes raise."""
         with self.assertRaises(AssertionError):
             self._main(pin=None)
 
     def test_skipping_both_engines_does_not_consult_the_generator(self):
         """`--skip strawmann --skip qdrant` measures no rows, so the load
         generator is not this run's instrument and its commit is not this
-        run's business — a render-only invocation should not need a checkout
+        run's business: a render-only invocation should not need a checkout
         on the pin."""
         with self.assertRaises(AssertionError):
             self._main("--skip", "strawmann", "--skip", "qdrant",
@@ -987,8 +987,8 @@ class DirtyScopeTests(unittest.TestCase):
         """§8 binds a perf row to its conformance run by commit string, and the
         two halves computed `dirty` differently: this module over the build
         inputs, `fullrun.build_identity` over the whole tree. A session's second
-        dataset — run after `render` spliced the first one's tables into
-        README.md — stamped its rows `abc123` and its conformance run
+        dataset (run after `render` spliced the first one's tables into
+        README.md) stamped its rows `abc123` and its conformance run
         `abc123-dirty`, and §8 refused all 24 of them (db100k)."""
         import fullrun
 

@@ -309,7 +309,7 @@ class ReportMetricsTests(ReportCase):
         them), all six PSI figures, the anon/file resident split and every
         hardware counter were absent. A `--reps 3` row would have carried pass
         one's IPC, DRAM traffic and stall time beside a median qps, with
-        `reps: 3` on the row saying all of it was folded — the same shape as
+        `reps: 3` on the row saying all of it was folded, the same shape as
         the recall bug in the test below, in the same function, one field set
         over.
 
@@ -415,7 +415,7 @@ class ReportMetricsTests(ReportCase):
 
         `_median` keeps only numbers, so a counter the scheduler sampler
         produced in one pass of three was medianed over that single value and
-        published on a row stamped `reps: 3` — `qd-dbp100k-perf`'s W8-upload
+        published on a row stamped `reps: 3`: `qd-dbp100k-perf`'s W8-upload
         `ctx_switches_voluntary` is a shipped example. A reader had nothing to
         tell it apart from a three-pass median.
         """
@@ -472,8 +472,8 @@ class ReportMetricsTests(ReportCase):
         columns could not fall out of it. `workloads.py`'s own were hand-typed
         in `_BASE_NUMERIC`, and by a folded row carried pass one's
         `seconds`, `warmup_s`, `load_start`, `load_end`, `qps_bfb_median` and
-        every one of W11's write-overlap figures — 87 values in a 32-row label
-        — beside a median qps, with `reps: 3` saying otherwise. The published
+        every one of W11's write-overlap figures (87 values in a 32-row label)
+        beside a median qps, with `reps: 3` saying otherwise. The published
         W11 note read "write overlap 18.8%, append 21,117 points/s" from one
         pass next to a throughput folded from three.
 
@@ -692,7 +692,7 @@ class ReportMetricsTests(ReportCase):
         # One wild pass must not move the answer: median of 1000/1100/9000.
         # Outlier in the middle pass, not the last: this asserts the median
         # resists it, and an outlier arriving last would also be a monotone
-        # sequence, which `_rep_drift` reports separately (and rightly — a
+        # sequence, which `_rep_drift` reports separately (and rightly: a
         # spread that large is not a noise band). Kept apart so each test says
         # one thing.
         rows, rsd, notes = agg.fold([[row("W3", 1000.0)], [row("W3", 9000.0)],
@@ -708,7 +708,7 @@ class ReportMetricsTests(ReportCase):
         self.assertEqual(rows, [])
         # The refusal is now stated as disagreement rather than as a count of
         # `ok`s, because the count-based form only fired when some pass was
-        # `ok` — three passes that all failed differently slipped through it.
+        # `ok`: three passes that all failed differently slipped through it.
         self.assertIn("statuses disagree", notes[0])
         self.assertIn("FAILED", notes[0])
 

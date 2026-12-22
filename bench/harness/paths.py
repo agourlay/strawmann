@@ -3,7 +3,7 @@
 
 Six files each carried their own `Path.home() / ".cache/strawmann/datasets"`,
 none honouring `XDG_CACHE_HOME`, and a docstring recommending
-`--storage ~/qdrant_storage` — which is how 1.6 GB ended up loose in a home
+`--storage ~/qdrant_storage`, which is how 1.6 GB ended up loose in a home
 directory. Everything written outside the checkout now lives under one root:
 
     $STRAWMANN_CACHE                  default ${XDG_CACHE_HOME:-~/.cache}/strawmann
@@ -36,8 +36,8 @@ look exactly like "nothing is fetched".
 ## Overriding for one run
 
 `use_data_dir` **also exports `$STRAWMANN_DATA`**, so the directory is chosen
-once at the outermost tool and every spawned tool — `workloads.py`,
-`recall.py`, bfb, the conformance binary — agrees without being told again.
+once at the outermost tool and every spawned tool (`workloads.py`,
+`recall.py`, bfb, the conformance binary) agrees without being told again.
 That export is also what lets a directory be shared with bfb or
 vector-db-benchmark, which use the same `<root>/<dataset>/...` layout.
 
@@ -104,7 +104,7 @@ DATA = _root("datasets", "STRAWMANN_DATA", CACHE / "datasets")
 QDRANT_STORAGE = _root("qdrant_storage", "QDRANT_STORAGE", CACHE / "qdrant-storage")
 #: Where strawmANN maps `cached`/`cold` arenas from. Needed because §7.4's
 #: comparison is run at one residency for both engines and the only residency
-#: both can serve is a file-backed one — Qdrant refuses `pinned` for dense
+#: both can serve is a file-backed one: Qdrant refuses `pinned` for dense
 #: vectors outright. Its own store, not Qdrant's, so the two engines' disk
 #: counters describe their own files.
 STRAWMANN_STORAGE = _root("strawmann_storage", "STRAWMANN_STORAGE",

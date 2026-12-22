@@ -152,7 +152,7 @@ class ReportValidationTests(ReportCase):
 
     def test_affinity_cell_distinguishes_per_thread_from_main_only(self):
         """The cores row is the comparison's central fairness fact, and the
-        first version read `/proc/<pid>/status` — the main thread — so it
+        first version read `/proc/<pid>/status` (the main thread), so it
         printed `0-11` for an engine whose workers were pinned to `4-11`."""
         report = self.report
         run = report.Run("a", [], "", True, "h",
@@ -458,7 +458,7 @@ class ReportValidationTests(ReportCase):
 
     def test_segment_claim_finds_qdrant_by_engine_not_by_label(self):
         """A `--dataset` run must relabel both arms, and the split was
-        `label != "strawmann"` — so on `sm-dbp100k` vs `qd-dbp100k` it read the
+        `label != "strawmann"`, so on `sm-dbp100k` vs `qd-dbp100k` it read the
         strawmANN arm's segment count as Qdrant's and published "ef is the same
         unit here" on a run where Qdrant held two segments."""
         report = self.report
@@ -483,7 +483,7 @@ class ReportValidationTests(ReportCase):
 
     def test_per_core_pins_collapse_to_the_range_they_cover(self):
         """strawmANN pins each worker to one core, so the real capture on this
-        host is nine groups — `0-11 x1, 4 x1, 5 x1, ... 11 x1` — true and
+        host is nine groups (`0-11 x1, 4 x1, 5 x1, ... 11 x1`), true and
         unreadable, and it buries what a reader wants: those eight workers
         cover exactly the `4-11` that was requested."""
         report = self.report
@@ -707,7 +707,7 @@ class ReportValidationTests(ReportCase):
 
         Findings 38: `noise.json` here was six passes of strawmANN, giving W3
         an RSD of 0.46%, and it banded a strawmANN-vs-Qdrant ratio on a row
-        where Qdrant's own spread over twelve runs is 13.16% — 934 to 1,806
+        where Qdrant's own spread over twelve runs is 13.16%: 934 to 1,806
         qps. Unlike a missing `dataset`, a missing `arms` cannot mean "maybe
         both": a floor is measured over one label's repetitions.
         """
@@ -854,7 +854,7 @@ class ReportValidationTests(ReportCase):
 
     def test_a_qdrant_binary_older_than_its_checkouts_head_is_recorded_as_such(self):
         """`commit` is read from the checkout at run time, not from the binary,
-        so it names whatever HEAD happens to be — and that was a
+        so it names whatever HEAD happens to be, and that was a
         commit dated a day *after* `target/release/qdrant` was built. `dirty`
         was true and says "this may not be what the commit describes"; it cannot
         say "this certainly is not", and only `binary_sha256` showed the file
