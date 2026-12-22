@@ -142,6 +142,20 @@ fn the_word_tokenizer_splits_on_anything_not_alphanumeric() {
 }
 
 #[test]
+fn a_token_is_cut_to_1024_characters() {
+    let t = Tokenizer::new(TextParams {
+        english_stopwords: false,
+        english_stemmer: false,
+        ..all_on()
+    });
+    let long = "É".repeat(MAX_TOKEN_CHARS + 1);
+    assert_eq!(
+        t.tokens(&format!("{long} tail")),
+        ["é".repeat(MAX_TOKEN_CHARS), "tail".to_string()]
+    );
+}
+
+#[test]
 fn stopwords_are_dropped_before_stemming() {
     let t = Tokenizer::new(all_on());
     assert_eq!(

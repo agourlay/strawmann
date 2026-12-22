@@ -68,6 +68,10 @@ pub struct Tokenizer {
     stemmer: Option<rust_stemmers::Stemmer>,
 }
 
+/// Qdrant cuts every token to this many characters before anything else is
+/// done with it (`MAX_TOKEN_CHARS`, tokens_processor.rs).
+const MAX_TOKEN_CHARS: usize = 1024;
+
 impl Tokenizer {
     pub fn new(params: TextParams) -> Self {
         // Qdrant lowercases the list when the index lowercases tokens
@@ -110,6 +114,10 @@ impl Tokenizer {
             if piece.is_empty() {
                 continue;
             }
+            let piece = match piece.char_indices().nth(MAX_TOKEN_CHARS) {
+                Some((end, _)) => &piece[..end],
+                None => piece,
+            };
             let token = if self.lowercase {
                 piece.to_lowercase()
             } else {
