@@ -296,6 +296,18 @@ class ResultsSinkTests(unittest.TestCase):
         self.assertNotIn("W21 on bench21.", out)
         self.assertNotIn("refused by design", out)
 
+    def test_the_sink_records_the_frequency_the_row_ran_at(self):
+        """`effective_freq` was a column nothing ever filled."""
+        root = Path(self.tmp.name)
+        self._sift_label("arm", [
+            _row("W0", 100.0, ef=None, collection="bench0", perf_cycles=2.2e9,
+                 perf_ref_cycles=1.0e9, perf_ref_hz=2.0e9)])
+        db = self.res.connect(":memory:")
+        self.addCleanup(db.close)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.res.ingest_run(db, "arm", root), 0)
+        self.assertAlmostEqual(db.execute("SELECT effective_freq FROM perf").fetchone()[0], 4.4)
+
     def test_ingest_binds_the_row_to_the_conformance_build(self):
         import contextlib
         import io
