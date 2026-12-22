@@ -58,6 +58,7 @@ from pathlib import Path
 from results_io import read_json, rows_of
 
 from identity import stamp_hash
+from row_schema import LoadMode
 
 ROOT =Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
 RESULTS = ROOT / "bench/results"
@@ -454,7 +455,7 @@ def cmd_compare(args) -> int:
         # floor — zero because the offered rate is pinned, which is what made
         # the arithmetic exact and the finding pure instrument.
         offered = (a[row].get("rps_target"), b[row].get("rps_target"))
-        moved = (a[row].get("load_mode") == "open-loop"
+        moved = (a[row].get("load_mode") == LoadMode.open_loop
                  and all(isinstance(o, (int, float)) for o in offered)
                  and offered[0] != offered[1])
 

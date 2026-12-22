@@ -37,7 +37,7 @@ from row_lookup import (
     ratio_policy_of,
     recall_required_of,
 )
-from workloads import W11_MIN_OVERLAP, Status, stamp_hash
+from workloads import W11_MIN_OVERLAP, LoadMode, Status, stamp_hash
 
 #: Recall@10 within this of each other counts as equal (`results.py compare`
 #: uses the same rule).
@@ -134,7 +134,7 @@ class Row:
         # saturated nor short, so its cell read "offered", both kept up.
         if self.qa is None or self.qb is None:
             return Unavailable()
-        if self.ra.get("load_mode") == "open-loop" or self.id.startswith("W4-sat"):
+        if self.ra.get("load_mode") == LoadMode.open_loop or self.id.startswith("W4-sat"):
             return self._open_loop_ratio()
         # A zero on either side is no ratio (and `band_side` would take
         # log(0) of it), not an infinitely large or small one.

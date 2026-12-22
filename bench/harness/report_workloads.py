@@ -273,7 +273,7 @@ def _lead_row(wid: str, rows: list, jr: compare_row.Row | None, ctx: _SectionCon
     two = ctx.two
     # The open-loop arms offer a fixed rate. Both engines served it, so the lead
     # figure is the *offer*, and "~equal" describes the harness.
-    offered = any(r and r.get("load_mode") == "open-loop" for r in rows)
+    offered = any(r and r.get("load_mode") == workloads.LoadMode.open_loop for r in rows)
     # qps first and always, even where it is a status word rather than a
     # number: "n/a" on a declined construct is the answer, not a gap.
     # An ingest row has no queries per second, and printing its status word
@@ -368,7 +368,7 @@ def _workload_section(wid: str, rows: list, jr: compare_row.Row | None,
     # W12 with `n/a` — M7 is not built — and its "2.2 s" is the
     # time to refuse, not to ingest 200,000 points; the table printed that
     # as ingesting 6.93x faster. No status of `ok` on both sides, no ratios.
-    comparable = ctx.two and all(r and r.get("status") == "ok" for r in rows)
+    comparable = ctx.two and all(r and r.get("status") == workloads.Status.ok for r in rows)
     # The ratio column is always the first engine's advantage: qps over qps,
     # but time over time the other way up (`_compare`). A bare column read
     # 0.83x beside a wall clock the first engine won, so its header says so.
