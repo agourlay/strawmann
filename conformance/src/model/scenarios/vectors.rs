@@ -24,6 +24,7 @@ pub(super) async fn rebuild(env: &mut Fixture<'_>) -> Result<()> {
             metric: trace.metric,
             layout: trace.layout,
             storage: trace.storage,
+            graph: None,
         };
         let mut state = trace.initial();
         let (trigger, prefix) = trace.ops.split_last().context("missing trigger")?;

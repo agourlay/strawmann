@@ -368,6 +368,7 @@ fn default_campaign_exercises_each_profile_and_observation() {
         let t = generate::trace(seed, super::DEFAULT_STEPS, false);
         assert!(t.valid());
         assert_eq!(t.ops.len(), super::DEFAULT_STEPS as usize);
+        assert_eq!(t.graph, matches!(seed, 1 | 4));
         profiles.push((t.layout, t.metric, t.storage));
         stats.push(super::coverage::summarize(&t));
     }
@@ -1048,6 +1049,7 @@ fn a_stale_index_does_not_hide_wrong_vector_storage() {
             metric: Metric::Dot,
             layout: Layout::Dense,
             storage,
+            graph: None,
         }
         .create();
         q::CollectionInfo {

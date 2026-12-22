@@ -14,6 +14,25 @@ pub struct Collection<'a> {
     pub metric: Metric,
     pub layout: Layout,
     pub storage: Storage,
+    pub graph: Option<Graph>,
+}
+
+/// Whose HNSW graph a collection builds, or no graph at all (`m: 0`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Graph {
+    Strawmann,
+    Qdrant,
+}
+
+impl Graph {
+    /// Kilobytes a search scans rather than walks. Qdrant refuses less than
+    /// 10, which covers a whole history: it vacuums graphs but walks none.
+    fn full_scan_threshold(self) -> u64 {
+        match self {
+            Self::Strawmann => 0,
+            Self::Qdrant => 10,
+        }
+    }
 }
 
 pub fn id(key: Id) -> q::PointId {
@@ -266,6 +285,7 @@ pub(super) struct Requests<'a> {
     pub metric: Metric,
     pub layout: Layout,
     pub storage: Storage,
+    pub graph: Option<Graph>,
 }
 
 pub(super) enum Mutation {
@@ -427,6 +447,8 @@ impl Requests<'_> {
         req.params = Some(
             q::SearchParamsBuilder::default()
                 .exact(false)
+                // Every row an 8-bit slot can name.
+                .hnsw_ef(256)
                 .quantization(q::QuantizationSearchParamsBuilder::default().rescore(true))
                 .build(),
         );
@@ -453,7 +475,15 @@ impl Requests<'_> {
         }
         let mut request = q::CreateCollectionBuilder::new(self.name)
             .vectors_config(vectors)
-            .hnsw_config(q::HnswConfigDiffBuilder::default().m(0));
+            .hnsw_config(
+                self.graph
+                    .map_or(q::HnswConfigDiffBuilder::default().m(0), |g| {
+                        q::HnswConfigDiffBuilder::default()
+                            .m(4)
+                            .ef_construct(32)
+                            .full_scan_threshold(g.full_scan_threshold())
+                    }),
+            );
         if self.layout == Layout::Hybrid {
             request = request.sparse_vectors_config(q::SparseVectorConfig {
                 map: HashMap::from([("sparse".into(), q::SparseVectorParams::default())]),
@@ -718,6 +748,7 @@ impl Collection<'_> {
             metric: self.metric,
             layout: self.layout,
             storage: self.storage,
+            graph: self.graph,
         }
     }
     pub async fn create(&self) -> Result<()> {

@@ -461,6 +461,8 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
         _ => (Layout::Vectorless, Metric::Dot),
     };
     let storage = storage(seed, layout, metric);
+    // Coprime with the profiles and the storages, so it meets all of them.
+    let graph = seed % 3 == 1 && matches!(layout, Layout::Dense | Layout::Hybrid);
     let mut g = Generator::with_fields(seed);
     // Independent draws keep extra observations from perturbing later mutations.
     let mut reads = Generator::with_fields(!seed);
@@ -475,8 +477,13 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
     // cold IDs outside the hot pool and cross the post-write page boundary.
     // Every fourth seed holds over 1 KB of vectors, so Optimize gives Qdrant
     // an immutable indexed segment.
-    let cold = if seed % 4 == 2 { 100..196 } else { 200..224 };
-    let mut follow_up = seed.is_multiple_of(2).then(|| Op::Write {
+    // A graph history always does: a vacuum needs 100 points in the graph.
+    let cold = if graph || seed % 4 == 2 {
+        100..196
+    } else {
+        200..224
+    };
+    let mut follow_up = (graph || seed.is_multiple_of(2)).then(|| Op::Write {
         mode: Mode::Upsert,
         rows: (0..16).chain(cold).map(|id| g.row(id, &state)).collect(),
     });
@@ -488,6 +495,16 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
             9 | 37 | 72 | 85 | 97 | 118 => Some(reads.order(&state)),
             64 => Some(checkpoint(&state)),
             40 | 104 => Some(Op::Optimize),
+            // More than a tenth of the graph at once, so a build extends it.
+            // Deleting half vacuums, and the next round brings those back.
+            28 | 60 | 92 | 124 if graph => Some(Op::Write {
+                mode: Mode::Upsert,
+                rows: (220..244).map(|id| g.row(id, &state)).collect(),
+            }),
+            44 | 76 | 108 if graph => Some(Op::Modify {
+                target: Target::Filter(Predicate::Ids((220..232).collect())),
+                change: Change::Delete,
+            }),
             // Crash right after a quantization change, which returns before
             // the segments are rebuilt: at 89 they are indexed (Optimize at
             // 40), so the crash lands mid-optimization, with proxies and
@@ -503,13 +520,17 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
             })
             .filter(|op| state.valid(op)),
             // Search filters may name a live row, so the collection must not be empty.
-            n if n % 16 == 6
-                && state.storage.quantized()
+            n if (n % 16 == 6 || graph && n % 16 == 13)
+                && (graph || state.storage.quantized())
                 && state.layout != Layout::Vectorless
                 && !state.rows.is_empty() =>
             {
                 let mut search = reads.search(&state, metric);
                 search.offset = 0;
+                if n % 16 == 13 {
+                    search.filter = None;
+                    search.limit = 40;
+                }
                 Some(Op::Approximate(search))
             }
             n if n % 16 == 11 => g
@@ -600,6 +621,7 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
         metric,
         layout,
         storage,
+        graph,
         capacity: 256,
         ops,
     };

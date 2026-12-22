@@ -17,6 +17,7 @@ impl Collection<'_> {
             metric: self.metric,
             layout: self.layout,
             storage: state.storage,
+            graph: self.graph,
         };
         fresh.create().await.context("create rebuilt collection")?;
         let result = async {

@@ -10,7 +10,7 @@ use std::time::Duration;
 use super::{
     divergence::Ledger,
     failure::{Failure, Phase},
-    rpc::Collection,
+    rpc::{Collection, Graph},
     state::{Client, Delivery, Dispatch, Op, State},
     trace::Trace,
 };
@@ -182,6 +182,10 @@ impl Target<'_> {
             layout: trace.layout,
             metric: trace.metric,
             storage: trace.storage,
+            graph: trace.graph.then_some(match self {
+                Self::Local(_) => Graph::Strawmann,
+                Self::Reference(_) => Graph::Qdrant,
+            }),
         };
         // Only clean up a collection after an acknowledged create. Never reuse
         // a caller's name, including on a failed or timed-out create.

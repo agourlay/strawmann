@@ -190,20 +190,20 @@ pub(super) fn check_top(
 
 /// Approximate results may prefer the wrong eligible rows, but whatever they
 /// return must be eligible (live, matching filter and threshold), carry the
-/// model's score, appear once and come in score order. The page is full: the
-/// histories disable the graph (`m: 0`), so a scan always finds enough
-/// candidates. Only a threshold may shorten it, as it applies to candidates.
+/// model's score, appear once and come in score order. `full`: nothing hides a
+/// candidate, so only a threshold, which applies to them, may shorten the page.
 pub(super) fn check_approximate(
     metric: Metric,
     scores: Vec<(Id, f32)>,
     search: &Search,
+    full: bool,
     got: &[q::ScoredPoint],
 ) -> Result<()> {
-    let full = scores.len().min(search.limit.into());
+    let page = scores.len().min(search.limit.into());
     invariant!(
         "query length",
-        got.len() == full || (search.threshold.is_some() && got.len() < full),
-        "expected {full}, got {} (threshold {:?})",
+        got.len() == page || ((search.threshold.is_some() || !full) && got.len() < page),
+        "expected {page}, got {} (threshold {:?})",
         got.len(),
         search.threshold
     );
@@ -484,7 +484,14 @@ mod tests {
                 filter: None,
                 with_data: false,
             };
-            check_approximate(Metric::Dot, vec![(0, 3.), (1, 2.), (2, 1.)], &search, got).is_ok()
+            check_approximate(
+                Metric::Dot,
+                vec![(0, 3.), (1, 2.), (2, 1.)],
+                &search,
+                true,
+                got,
+            )
+            .is_ok()
         };
         assert!(check(None, &[hit(1, 2.), hit(2, 1.)]), "a wrong neighbour");
         assert!(!check(None, &[]));

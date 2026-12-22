@@ -16,6 +16,9 @@ pub(super) struct Trace {
     pub layout: Layout,
     #[serde(default, skip_serializing_if = "Storage::is_float32")]
     pub storage: Storage,
+    /// Build an HNSW graph. Without one every search is a scan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graph: bool,
     pub capacity: usize,
     pub ops: Vec<Op>,
 }
@@ -76,6 +79,7 @@ impl Trace {
         let mut timeline = Timeline::default();
         self.version == 1
             && (self.layout == Layout::Dense || self.metric == Metric::Dot)
+            && (!self.graph || matches!(self.layout, Layout::Dense | Layout::Hybrid))
             && self.capacity > 0
             && !self.ops.is_empty()
             && self.ops.iter().all(|op| {

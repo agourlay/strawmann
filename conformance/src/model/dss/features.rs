@@ -49,6 +49,7 @@ fn requests(corpus: bool) -> Requests<'static> {
         metric: Metric::Dot,
         layout: Layout::Hybrid,
         storage: crate::model::state::Storage::Float32,
+        graph: None,
     }
 }
 fn dense() -> Search {

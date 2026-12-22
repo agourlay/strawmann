@@ -111,6 +111,7 @@ pub fn trace(seed: u64) -> Trace {
         version: 1,
         seed,
         metric: Metric::Dot,
+        graph: false,
         layout: Layout::Dense,
         storage: Storage::Float32,
         capacity: 16,

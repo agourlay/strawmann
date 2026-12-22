@@ -1,6 +1,8 @@
 //! The reads that check one operation on a live collection.
 use super::failure::{Phase, Violation, invariant};
-use super::response::{check_approximate, check_facets, check_hits, check_row, check_schema};
+use super::response::{
+    check_approximate, check_facets, check_hits, check_row, check_schema, check_top,
+};
 use super::rpc::{Collection, id};
 use super::state::{Change, Id, Kind, MissingQuery, Op, Predicate, Search, Space, State, Target};
 use anyhow::{Context, Result, ensure};
@@ -219,13 +221,19 @@ impl Collection<'_> {
                     .await
                     .context(Phase::Search)?
                     .result;
-                check_approximate(
-                    self.metric,
-                    search.scores(state, self.metric),
-                    search,
-                    &hits,
-                )
-                .context(Phase::Search)
+                let scores = search.scores(state, self.metric);
+                // The walk is as wide as the collection, so all it may miss
+                // is what a filter or a coarser code hides from it.
+                if self.graph.is_some() && search.filter.is_none() && !state.storage.quantized() {
+                    let limit = search.limit.into();
+                    check_top(self.metric, scores, 0, limit, &hits)
+                        .map(drop)
+                        .context(Phase::Search)
+                } else {
+                    let full = self.graph.is_none() || search.filter.is_none();
+                    check_approximate(self.metric, scores, search, full, &hits)
+                        .context(Phase::Search)
+                }
             }
             Op::QueryBatch { searches, missing } => {
                 self.query_batch(state, searches, *missing).await
