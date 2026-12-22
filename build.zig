@@ -325,6 +325,22 @@ pub fn build(b: *std.Build) void {
     // ---------------------------------------------------------------------
     // Microbenchmarks (§7.2 layers 1 and 2).
     // ---------------------------------------------------------------------
+    // The engine is a module of its own, at the bench's mode: importing `mod`
+    // timed Debug kernels whenever the command carried no `-Doptimize`.
+    const fast_options_mod = buildOptions(b, .{
+        .qdrant_version = qdrant_version,
+        .force_isa = force_isa,
+        .isa_build_name = isa_build_name,
+        .visited_set = visited_set,
+        .live_insert = live_insert,
+        .optimize = .fast,
+    });
+    const fast_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .fast,
+        .imports = &.{.{ .name = "build_options", .module = fast_options_mod }},
+    });
     const bench_micro = b.addExecutable(.{
         .name = "bench-micro",
         .root_module = b.createModule(.{
@@ -333,8 +349,8 @@ pub fn build(b: *std.Build) void {
             // §9: results are only ever quoted from ReleaseFast.
             .optimize = .fast,
             .imports = &.{
-                .{ .name = "strawmann", .module = mod },
-                .{ .name = "build_options", .module = options_mod },
+                .{ .name = "strawmann", .module = fast_mod },
+                .{ .name = "build_options", .module = fast_options_mod },
             },
         }),
     });
@@ -360,8 +376,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .fast,
         .imports = &.{
-            .{ .name = "strawmann", .module = mod },
-            .{ .name = "build_options", .module = options_mod },
+            .{ .name = "strawmann", .module = fast_mod },
+            .{ .name = "build_options", .module = fast_options_mod },
         },
     });
     const graph_diff = b.addExecutable(.{ .name = "graph-diff", .root_module = graph_diff_mod });

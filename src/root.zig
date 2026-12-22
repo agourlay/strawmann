@@ -9,6 +9,10 @@
 
 const std = @import("std");
 
+/// The mode this module was compiled in, which need not be its root's: the
+/// bench tools refuse at comptime an engine that is not ReleaseFast.
+pub const optimize_mode = @import("builtin").mode;
+
 pub const lock = @import("lock.zig");
 pub const wire = @import("wire.zig");
 pub const heap = @import("heap.zig");

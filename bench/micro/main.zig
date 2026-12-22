@@ -35,6 +35,13 @@ const kernels = @import("kernels.zig");
 
 const dist = strawmann.dist;
 
+// §9: numbers come from ReleaseFast. The root is always built so, and once
+// imported an engine module that was not. A test build keeps its assertions.
+comptime {
+    if (!@import("builtin").is_test and strawmann.optimize_mode != .fast)
+        @compileError("the engine module of a bench tool must be ReleaseFast");
+}
+
 /// §7.5's dimension axis: "{d = 128, 384, 768, 1536}".
 const matrix_dims = [_]usize{ 128, 384, 768, 1536 };
 

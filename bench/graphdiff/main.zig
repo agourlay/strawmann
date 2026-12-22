@@ -68,6 +68,13 @@ const Graph = hnsw.Graph;
 const Candidate = heap.Candidate;
 const empty = hnsw.empty_neighbour;
 
+// §9: numbers come from ReleaseFast. The root is always built so, and once
+// imported an engine module that was not. A test build keeps its assertions.
+comptime {
+    if (!@import("builtin").is_test and strawmann.optimize_mode != .fast)
+        @compileError("the engine module of a bench tool must be ReleaseFast");
+}
+
 // ---------------------------------------------------------------------------
 // The corpus
 // ---------------------------------------------------------------------------
