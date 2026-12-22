@@ -2,10 +2,49 @@
 
 use super::{ORACLE_REVISION, TextParams};
 
+/// The checks a text conformance run makes, in the order it makes them: the
+/// three that license strawmANN's rows, then the metamorphic ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextTier {
+    RefusalStatuses,
+    ScoreValue,
+    TieAwareRank,
+    DuplicateTerms,
+    FilterNarrows,
+    LengthIgnored,
+    IdfAlone,
+    DeleteThenCompare,
+}
+
+impl TextTier {
+    /// The tiers that license strawmANN's text rows, in order: T1 is the one
+    /// §8.5 names, exact value equality against the oracle, and T0 comes
+    /// before it.
+    const LICENSING: [TextTier; 3] = [
+        TextTier::RefusalStatuses,
+        TextTier::ScoreValue,
+        TextTier::TieAwareRank,
+    ];
+
+    /// The spelling the row, the console and the hash use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TextTier::RefusalStatuses => "T0 refusal statuses",
+            TextTier::ScoreValue => "T1 score value",
+            TextTier::TieAwareRank => "T2 tie-aware rank",
+            TextTier::DuplicateTerms => "M duplicate query terms",
+            TextTier::FilterNarrows => "M filter narrows, statistics stay",
+            TextTier::LengthIgnored => "M b = 0 ignores length",
+            TextTier::IdfAlone => "M k1 = 0 is idf alone",
+            TextTier::DeleteThenCompare => "M delete then compare",
+        }
+    }
+}
+
 /// One tier's outcome in a text conformance run, as `text-differ` reports it.
 #[derive(Clone, Debug)]
 pub struct TierOutcome {
-    pub tier: &'static str,
+    pub tier: TextTier,
     pub engine: TierEngine,
     pub outcome: Outcome,
     pub detail: String,
@@ -75,7 +114,7 @@ impl serde::Serialize for TierOutcome {
         }
         let (passed, skipped) = self.outcome.wire();
         Wire {
-            tier: self.tier,
+            tier: self.tier.as_str(),
             engine: self.engine.as_str(),
             passed,
             skipped,
@@ -90,11 +129,6 @@ impl serde::Serialize for TierOutcome {
 pub fn text_licenses(tiers: &[TierOutcome]) -> bool {
     tiers.iter().all(|t| t.outcome != Outcome::Fail)
 }
-
-/// The tiers that license strawmANN's text rows, in order: T1 is the one §8.5
-/// names, exact value equality against the oracle, and T0 comes before it.
-pub const LICENSING_TIERS: [&str; 3] =
-    ["T0 refusal statuses", "T1 score value", "T2 tie-aware rank"];
 
 /// What a text conformance run was, for `results.py`'s conformance table:
 /// the vector differ's `ConformanceRow` for the `text` query.
@@ -115,16 +149,16 @@ pub struct TextConformanceRow<'a> {
 }
 
 impl TextConformanceRow<'_> {
-    /// The last of `LICENSING_TIERS` strawmANN passed with every one before it
+    /// The last of `TextTier::LICENSING` strawmANN passed with every one before it
     /// passed too. A tier run for both engines at once counts for strawmANN.
-    pub fn tier_reached(&self) -> Option<&'static str> {
+    pub fn tier_reached(&self) -> Option<TextTier> {
         let mut reached = None;
-        for name in LICENSING_TIERS {
+        for tier in TextTier::LICENSING {
             let mut ran = self
                 .tiers
                 .iter()
                 .filter(|t| {
-                    t.tier == name
+                    t.tier == tier
                         && t.outcome != Outcome::Reported
                         && t.engine.includes_strawmann()
                 })
@@ -132,7 +166,7 @@ impl TextConformanceRow<'_> {
             if ran.peek().is_none() || !ran.all(|t| t.outcome == Outcome::Pass) {
                 break;
             }
-            reached = Some(name);
+            reached = Some(tier);
         }
         reached
     }
@@ -140,15 +174,14 @@ impl TextConformanceRow<'_> {
     /// Whether the row licenses a performance claim: T1 reached, and builds
     /// that are named (`build::identity_known`).
     pub fn licenses_perf(&self) -> bool {
-        let t1 = LICENSING_TIERS
-            .iter()
-            .position(|t| Some(*t) == self.tier_reached());
-        t1.is_some_and(|i| i >= 1)
-            && crate::build::identity_known(
-                self.strawmann_commit,
-                self.qdrant_version,
-                self.isa_build,
-            )
+        matches!(
+            self.tier_reached(),
+            Some(TextTier::ScoreValue | TextTier::TieAwareRank)
+        ) && crate::build::identity_known(
+            self.strawmann_commit,
+            self.qdrant_version,
+            self.isa_build,
+        )
     }
 
     /// Whether the row licenses a strawmANN-vs-Qdrant comparison: every tier
@@ -190,7 +223,7 @@ impl TextConformanceRow<'_> {
         h.write(&self.query_checksum.to_le_bytes());
         h.write(&(self.tiers.len() as u64).to_le_bytes());
         for t in self.tiers {
-            h.write_str(t.tier);
+            h.write_str(t.tier.as_str());
             h.write_str(t.engine.as_str());
             let (passed, skipped) = t.outcome.wire();
             h.write(&[u8::from(passed), u8::from(skipped)]);

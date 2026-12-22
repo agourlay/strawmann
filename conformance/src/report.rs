@@ -179,7 +179,7 @@ pub fn text_tier_line(t: &text::TierOutcome) -> String {
             text::Outcome::Pass => "PASS",
             text::Outcome::Fail => "FAIL",
         },
-        t.tier,
+        t.tier.as_str(),
         t.engine.as_str(),
         t.detail
     )
@@ -193,7 +193,7 @@ pub fn text_verdict_lines(conf: &text::TextConformanceRow) -> Vec<String> {
         .tiers
         .iter()
         .filter(|t| t.outcome == text::Outcome::Fail)
-        .map(|t| format!("{} failed on {}", t.tier, t.engine.as_str()))
+        .map(|t| format!("{} failed on {}", t.tier.as_str(), t.engine.as_str()))
         .collect();
     let unset =
         crate::build::unset_builds(conf.strawmann_commit, conf.qdrant_version, conf.isa_build);
@@ -201,7 +201,7 @@ pub fn text_verdict_lines(conf: &text::TextConformanceRow) -> Vec<String> {
     vec![
         format!(
             "conformance tier reached: {}",
-            conf.tier_reached().unwrap_or("none")
+            conf.tier_reached().map_or("none", text::TextTier::as_str)
         ),
         format!("conformance hash: {:016x}", conf.hash()),
         if conf.licenses_comparative() {
@@ -230,7 +230,7 @@ pub fn text_row_json(
     let t1 = conf
         .tiers
         .iter()
-        .find(|t| t.tier == "T1 score value" && t.engine == text::TierEngine::Strawmann);
+        .find(|t| t.tier == text::TextTier::ScoreValue && t.engine == text::TierEngine::Strawmann);
     let params = conf.params;
     serde_json::json!({
         "hash": format!("{:016x}", conf.hash()),
@@ -240,7 +240,7 @@ pub fn text_row_json(
         "qdrant_version": conf.qdrant_version,
         "strawmann_commit": conf.strawmann_commit,
         "isa_build": conf.isa_build,
-        "tier_reached": conf.tier_reached(),
+        "tier_reached": conf.tier_reached().map(text::TextTier::as_str),
         "licenses_perf": conf.licenses_perf(),
         "base_checksum": format!("{:016x}", conf.corpus_checksum),
         "detail": t1.map(|t| t.detail.clone()).unwrap_or_default(),
@@ -307,7 +307,7 @@ mod tests {
     }
 
     fn outcome(
-        tier: &'static str,
+        tier: text::TextTier,
         engine: text::TierEngine,
         o: text::Outcome,
     ) -> text::TierOutcome {
@@ -315,7 +315,7 @@ mod tests {
             tier,
             engine,
             outcome: o,
-            detail: format!("{tier} on {}", engine.as_str()),
+            detail: format!("{} on {}", tier.as_str(), engine.as_str()),
         }
     }
 
@@ -469,47 +469,62 @@ mod tests {
     #[test]
     fn a_text_tier_line_marks_reported_tiers_as_notes() {
         let line = text_tier_line(&outcome(
-            "T1 score value",
+            text::TextTier::ScoreValue,
             text::TierEngine::Qdrant,
             text::Outcome::Reported,
         ));
         assert!(line.starts_with("NOTE T1 score value "));
         assert!(line.ends_with("qdrant    T1 score value on qdrant"));
         assert!(
-            text_tier_line(&outcome("T0", text::TierEngine::Both, text::Outcome::Pass))
-                .starts_with("PASS ")
+            text_tier_line(&outcome(
+                text::TextTier::RefusalStatuses,
+                text::TierEngine::Both,
+                text::Outcome::Pass
+            ))
+            .starts_with("PASS ")
         );
         assert!(
-            text_tier_line(&outcome("T0", text::TierEngine::Both, text::Outcome::Fail))
-                .starts_with("FAIL ")
+            text_tier_line(&outcome(
+                text::TextTier::RefusalStatuses,
+                text::TierEngine::Both,
+                text::Outcome::Fail
+            ))
+            .starts_with("FAIL ")
         );
     }
 
     #[test]
     fn a_text_tier_keeps_its_passed_and_skipped_keys() {
-        let v = |o| serde_json::to_value(outcome("T1", text::TierEngine::Qdrant, o)).unwrap();
+        let v = |o| {
+            serde_json::to_value(outcome(
+                text::TextTier::ScoreValue,
+                text::TierEngine::Qdrant,
+                o,
+            ))
+            .unwrap()
+        };
         let keys = |o| (v(o)["passed"].clone(), v(o)["skipped"].clone());
         assert_eq!(keys(text::Outcome::Pass), (true.into(), false.into()));
         assert_eq!(keys(text::Outcome::Fail), (false.into(), false.into()));
         assert_eq!(keys(text::Outcome::Reported), (false.into(), true.into()));
-        assert_eq!(v(text::Outcome::Pass)["detail"], "T1 on qdrant");
+        assert_eq!(v(text::Outcome::Pass)["detail"], "T1 score value on qdrant");
     }
 
     #[test]
     fn a_reported_text_tier_does_not_block_the_licence() {
         let reported = outcome(
-            "M delete then compare",
+            text::TextTier::DeleteThenCompare,
             text::TierEngine::Qdrant,
             text::Outcome::Reported,
         );
         let passed = outcome(
-            "T1 score value",
+            text::TextTier::ScoreValue,
             text::TierEngine::Strawmann,
             text::Outcome::Pass,
         );
         assert!(text::text_licenses(&[passed.clone(), reported]));
         let failed = outcome(
-            "T2 tie-aware rank",
+            text::TextTier::TieAwareRank,
             text::TierEngine::Strawmann,
             text::Outcome::Fail,
         );
@@ -520,12 +535,12 @@ mod tests {
     fn the_text_row_reads_strawmanns_t1_and_names_its_tolerance() {
         let tiers = [
             outcome(
-                "T1 score value",
+                text::TextTier::ScoreValue,
                 text::TierEngine::Qdrant,
                 text::Outcome::Pass,
             ),
             outcome(
-                "T1 score value",
+                text::TextTier::ScoreValue,
                 text::TierEngine::Strawmann,
                 text::Outcome::Pass,
             ),
@@ -586,7 +601,7 @@ mod tests {
         };
         assert!(last(&named).contains("§7.4: LICENSES"));
         let failed = [outcome(
-            "T2 tie-aware rank",
+            text::TextTier::TieAwareRank,
             text::TierEngine::Qdrant,
             text::Outcome::Fail,
         )];

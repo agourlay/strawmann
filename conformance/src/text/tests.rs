@@ -1,7 +1,7 @@
 use super::files::checksum_bytes;
 use super::*;
 
-fn outcome(tier: &'static str, engine: TierEngine, pass: bool) -> TierOutcome {
+fn outcome(tier: TextTier, engine: TierEngine, pass: bool) -> TierOutcome {
     TierOutcome {
         tier,
         engine,
@@ -31,32 +31,35 @@ fn row(tiers: &[TierOutcome]) -> TextConformanceRow<'_> {
 #[test]
 fn a_text_row_licenses_perf_from_strawmanns_t1_and_named_builds() {
     let full = [
-        outcome("T0 refusal statuses", TierEngine::Both, true),
-        outcome("T1 score value", TierEngine::Strawmann, true),
-        outcome("T2 tie-aware rank", TierEngine::Strawmann, true),
-        outcome("T1 score value", TierEngine::Qdrant, false),
+        outcome(TextTier::RefusalStatuses, TierEngine::Both, true),
+        outcome(TextTier::ScoreValue, TierEngine::Strawmann, true),
+        outcome(TextTier::TieAwareRank, TierEngine::Strawmann, true),
+        outcome(TextTier::ScoreValue, TierEngine::Qdrant, false),
     ];
     let r = row(&full);
-    assert_eq!(r.tier_reached(), Some("T2 tie-aware rank"));
+    assert_eq!(r.tier_reached(), Some(TextTier::TieAwareRank));
     assert!(
         r.licenses_perf(),
         "Qdrant's own tiers license nothing about strawmANN"
     );
 
     let t2_failed = [
-        outcome("T0 refusal statuses", TierEngine::Both, true),
-        outcome("T1 score value", TierEngine::Strawmann, true),
-        outcome("T2 tie-aware rank", TierEngine::Strawmann, false),
+        outcome(TextTier::RefusalStatuses, TierEngine::Both, true),
+        outcome(TextTier::ScoreValue, TierEngine::Strawmann, true),
+        outcome(TextTier::TieAwareRank, TierEngine::Strawmann, false),
     ];
-    assert_eq!(row(&t2_failed).tier_reached(), Some("T1 score value"));
+    assert_eq!(row(&t2_failed).tier_reached(), Some(TextTier::ScoreValue));
     assert!(row(&t2_failed).licenses_perf());
 
     let t1_failed = [
-        outcome("T0 refusal statuses", TierEngine::Both, true),
-        outcome("T1 score value", TierEngine::Strawmann, false),
-        outcome("T2 tie-aware rank", TierEngine::Strawmann, true),
+        outcome(TextTier::RefusalStatuses, TierEngine::Both, true),
+        outcome(TextTier::ScoreValue, TierEngine::Strawmann, false),
+        outcome(TextTier::TieAwareRank, TierEngine::Strawmann, true),
     ];
-    assert_eq!(row(&t1_failed).tier_reached(), Some("T0 refusal statuses"));
+    assert_eq!(
+        row(&t1_failed).tier_reached(),
+        Some(TextTier::RefusalStatuses)
+    );
     assert!(!row(&t1_failed).licenses_perf());
 
     let mut anonymous = row(&full);
@@ -66,8 +69,8 @@ fn a_text_row_licenses_perf_from_strawmanns_t1_and_named_builds() {
 
 #[test]
 fn a_text_rows_hash_moves_with_every_outcome_and_build() {
-    let pass = [outcome("T1 score value", TierEngine::Strawmann, true)];
-    let fail = [outcome("T1 score value", TierEngine::Strawmann, false)];
+    let pass = [outcome(TextTier::ScoreValue, TierEngine::Strawmann, true)];
+    let fail = [outcome(TextTier::ScoreValue, TierEngine::Strawmann, false)];
     let base = row(&pass).hash();
     // The value itself: rows already published carry it. Rows before
     // 2026-12-14 carry 0xc275_a308_e400_f11b, from before the strings
@@ -464,4 +467,25 @@ fn a_truth_reads_its_files_in_row_order_and_names_them() {
     let err = read_corpus(&corpus).err().unwrap();
     assert!(format!("{err:#}").contains("line 2"), "{err:#}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every recorded row is bound to its tiers' names, so a respelt one would make
+/// an old row's hash unreproducible.
+#[test]
+fn the_tier_names_and_the_row_hash_are_the_recorded_ones() {
+    let names = [
+        (TextTier::RefusalStatuses, "T0 refusal statuses"),
+        (TextTier::ScoreValue, "T1 score value"),
+        (TextTier::TieAwareRank, "T2 tie-aware rank"),
+        (TextTier::DuplicateTerms, "M duplicate query terms"),
+        (TextTier::FilterNarrows, "M filter narrows, statistics stay"),
+        (TextTier::LengthIgnored, "M b = 0 ignores length"),
+        (TextTier::IdfAlone, "M k1 = 0 is idf alone"),
+        (TextTier::DeleteThenCompare, "M delete then compare"),
+    ];
+    for (tier, name) in names {
+        assert_eq!(tier.as_str(), name);
+    }
+    let tiers = names.map(|(t, _)| outcome(t, TierEngine::Both, true));
+    assert_eq!(row(&tiers).hash(), 2_684_904_294_089_927_940);
 }
