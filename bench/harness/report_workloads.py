@@ -70,7 +70,7 @@ EXTENSIVE = {"wall clock", "cpu", "waiting for a core", "migrations",
 
 #: Durations that bfb's 3 s polling floor can cut: a floored cell is an upper
 #: bound, so a ratio against it is not a measurement (Quora's `6.34x`).
-FLOORABLE = {"  of which index wait", "time to Green"}
+FLOORABLE = {"time to Green"}
 
 
 def _ratio_meaningful(name: str, rows: list) -> bool:
@@ -106,8 +106,6 @@ WORKLOAD_METRICS: list[tuple[str, object, object, str]] = [
     # Green and fast to upload read exactly like its opposite.
     ("  of which upload", lambda r: f"{r['upload_s']:,.1f} s" if r.get("upload_s") else "-",
      lambda r: r.get("upload_s"), "down"),
-    ("  of which index wait", lambda r: f"{r['index_wait_s']:,.1f} s" if r.get("index_wait_s") else "-",
-     lambda r: r.get("index_wait_s"), "down"),
     # `time_to_green_floored` is the *flag* (bfb's 3 s polling floor was hit);
     # the duration is `index_wait_s`. Formatting the flag with `:,.1f` printed
     # `1.0 s` for every floored row and nothing for the rest.
@@ -158,6 +156,9 @@ def _compare(x, y, direction: str) -> str:
     A `flat` metric gets nothing by construction, and so does a comparison
     against zero: strawmANN writes 0 bytes to disk, and "infinitely better" is
     not a number a table should print.
+
+    No colour and no arrow: the noise floor is a spread of qps, so nothing
+    judged these. Only the headline ratio has a verdict (`ratio_class`).
     """
     if direction == "flat" or x is None or y is None:
         return ""
@@ -170,8 +171,7 @@ def _compare(x, y, direction: str) -> str:
     ratio = x / y if direction == "up" else y / x
     if 0.98 <= ratio <= 1.02:
         return '<span class="muted">~equal</span>'
-    klass = "up" if ratio > 1 else "down"
-    return f'<span class="{klass}">{compare_row.fmt_ratio(ratio)}</span>'
+    return compare_row.fmt_ratio(ratio)
 
 
 def _row_config(rows: list) -> str:
