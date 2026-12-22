@@ -36,6 +36,15 @@ const GatedCtx = struct {
     }
 };
 
+/// `requestPredicate` for a caller that only asks which points are admitted,
+/// not how many an index selected. Inline, so that the searches it feeds
+/// compile to the code they had with these lines written out.
+pub inline fn requestFilter(ctx: *Context, coll: *core.Collection, filter_opt: *const ?core.payload.Filter, state: *PredicateState) ?index.hnsw.Index.Filter {
+    var filter: ?index.hnsw.Index.Filter = null;
+    if (requestPredicate(ctx, coll, filter_opt, state)) |prepared| filter = prepared.filter;
+    return filter;
+}
+
 /// Combine the query filter, prefetch exclusions and group round. An
 /// additional predicate makes the size of the selection unknown.
 pub fn requestPredicate(ctx: *Context, coll: *core.Collection, filter_opt: *const ?core.payload.Filter, state: *PredicateState) ?Prepared {

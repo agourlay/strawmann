@@ -35,6 +35,7 @@ const max_limit_text = workspace_mod.max_limit_text;
 const pageWant = workspace_mod.pageWant;
 const pathFailure = reply_mod.pathFailure;
 const refuse = reply_mod.refuse;
+const requestFilter = predicate_mod.requestFilter;
 const requestPredicate = predicate_mod.requestPredicate;
 
 /// `Query`: one `QueryPoints`, answered as a `QueryBatch` of one is, its
@@ -284,10 +285,9 @@ fn textSearchOne(
     if (!std.math.isFinite(k1) or k1 < 0) return refuse(.invalid_argument, "`k` must be non-negative");
     if (!std.math.isFinite(b) or b < 0 or b > 1) return refuse(.invalid_argument, "`b` must be within [0, 1]");
 
-    // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
+    // SAFETY: `requestFilter` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
-    var pred: ?index.hnsw.Index.Filter = null;
-    if (requestPredicate(ctx, coll, &filter_opt, &pred_state)) |prepared| pred = prepared.filter;
+    const pred = requestFilter(ctx, coll, &filter_opt, &pred_state);
 
     const scratch = ctx.workspace.ensureText(ctx.engine.alloc) catch
         return refuse(.internal, "workspace allocation failed");
@@ -534,10 +534,9 @@ fn distinctStageHits(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) 
 fn sampleSearchOne(ctx: *Context, coll: *core.Collection, filter_opt: ?core.payload.Filter, want: usize) Searched {
     const ws = &ctx.workspace;
     ws.ensureSample(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
-    // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
+    // SAFETY: `requestFilter` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
-    var pred: ?index.hnsw.Index.Filter = null;
-    if (requestPredicate(ctx, coll, &filter_opt, &pred_state)) |prepared| pred = prepared.filter;
+    const pred = requestFilter(ctx, coll, &filter_opt, &pred_state);
     const picks = core.scroll.sampleRandom(coll, ws.sample_prng.random(), pred, ws.sample_seen, ws.sample_out[0..want]);
     for (picks, ws.results[0..picks.len]) |off, *c| c.* = .{ .id = off, .score = 1 };
     return .{ .ok = ws.results[0..picks.len] };
@@ -728,10 +727,9 @@ fn sparseSearchOne(
     if (!std.mem.eql(u8, q.using orelse "", sp.name)) {
         return refuse(.invalid_argument, "Wrong input: a sparse query needs `using` to name the sparse vector");
     }
-    // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
+    // SAFETY: `requestFilter` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
-    var pred: ?index.hnsw.Index.Filter = null;
-    if (requestPredicate(ctx, coll, &filter_opt, &pred_state)) |prepared| pred = prepared.filter;
+    const pred = requestFilter(ctx, coll, &filter_opt, &pred_state);
 
     ctx.workspace.ensureSparseBuffers(ctx.engine.alloc) catch return refuse(.internal, "workspace allocation failed");
     const scratch = ctx.workspace.ensureSparseScratch(ctx.engine.alloc, coll.config.capacity) catch
