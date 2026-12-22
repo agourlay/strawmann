@@ -153,13 +153,7 @@ pub(super) fn check_top(
     limit: usize,
     got: &[q::ScoredPoint],
 ) -> Result<Vec<Id>> {
-    scores.sort_by(|a, b| {
-        if metric.higher_is_better() {
-            b.1.total_cmp(&a.1)
-        } else {
-            a.1.total_cmp(&b.1)
-        }
-    });
+    super::rerank::best_first(metric, &mut scores);
     let count = scores.len().saturating_sub(offset).min(limit);
     invariant!(
         "query length",
@@ -348,16 +342,7 @@ impl Collection<'_> {
     ) -> Result<()> {
         let queries = searches.iter().map(|search| self.query(search)).collect();
         let results = if let Some(m) = missing {
-            super::batch::with_missing(
-                self.client,
-                self.name,
-                queries,
-                m.slot.into(),
-                m.space.name(),
-                id(m.id),
-                m.kind,
-            )
-            .await?
+            super::batch::with_missing(self.client, self.name, queries, m).await?
         } else {
             self.client
                 .query_batch(q::QueryBatchPoints {

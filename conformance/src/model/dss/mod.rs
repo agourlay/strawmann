@@ -200,11 +200,10 @@ impl History {
             .iter()
             .map(|r| {
                 let calls: Vec<_> = r.calls.iter().map(Call::wire).collect();
-                if reduce {
-                    json!({"parallel":self.version>=3,"explore":self.exploring,"options":r.options,"shared":r.shared,"calls":calls,"prefer":r.replay})
-                } else {
-                    json!({"parallel":self.version>=3,"explore":self.exploring,"options":r.options,"shared":r.shared,"calls":calls,"replay":r.replay})
-                }
+                let mut round = json!({"parallel":self.version>=3,"explore":self.exploring,"options":r.options,"shared":r.shared,"calls":calls});
+                // A reduced history may no longer reach every recorded event.
+                round[if reduce { "prefer" } else { "replay" }] = json!(r.replay);
+                round
             })
             .collect();
         json!({"seed": self.seed, "workload": self.seeds.map(|s| s.workload), "rounds":rounds})

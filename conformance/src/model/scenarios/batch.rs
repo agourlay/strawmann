@@ -1,5 +1,8 @@
 use super::{Fixture, dense, point, q, query, ranked, records, status, write};
-use crate::model::{batch::with_missing, state::MissingKind};
+use crate::model::{
+    batch::with_missing,
+    state::{MissingKind, MissingQuery, Space},
+};
 use anyhow::{Result, ensure};
 pub(super) async fn check(env: &mut Fixture<'_>, local: bool) -> Result<()> {
     let name = env.dense().await?;
@@ -53,10 +56,14 @@ pub(super) async fn check(env: &mut Fixture<'_>, local: bool) -> Result<()> {
     let last = c.query(valid[1].clone()).await?.result;
     ranked(&first, &[(1, 2.), (2, 1.)])?;
     ranked(&last, &[(2, 3.), (1, 1.)])?;
-    for i in 0..=2 {
-        let id = q::PointId::from(999_u64);
-        let slots =
-            with_missing(c, &name, valid.to_vec(), i, "main", id, MissingKind::Point).await?;
+    for slot in 0..=2 {
+        let missing = MissingQuery {
+            slot,
+            kind: MissingKind::Point,
+            id: 200,
+            space: Space::Main,
+        };
+        let slots = with_missing(c, &name, valid.to_vec(), missing).await?;
         for (hits, expected) in slots.iter().zip([&first, &last]) {
             ensure!(
                 hits.iter()

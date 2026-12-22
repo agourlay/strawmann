@@ -6,16 +6,20 @@ use anyhow::Result;
 use qdrant_client::qdrant as q;
 use std::collections::BTreeSet;
 
+pub(super) fn best_first(metric: Metric, scores: &mut [(Id, f32)]) {
+    scores.sort_by(|a, b| {
+        if metric.higher_is_better() {
+            b.1.total_cmp(&a.1)
+        } else {
+            a.1.total_cmp(&b.1)
+        }
+    });
+}
+
 impl Search {
     fn candidates(&self, state: &State, metric: Metric) -> Vec<(Id, f32)> {
         let mut scores = self.scores(state, metric);
-        scores.sort_by(|a, b| {
-            if metric.higher_is_better() {
-                b.1.total_cmp(&a.1)
-            } else {
-                a.1.total_cmp(&b.1)
-            }
-        });
+        best_first(metric, &mut scores);
         scores
     }
 

@@ -1,8 +1,9 @@
 //! The pinned Rust client does not yet expose BatchErrorMode or BatchResult.error.
 //! Use its existing prost types for all fields except the two missing extensions.
+use super::rpc::id;
 use super::runner::status;
 use super::runner::{Phase, Violation};
-use super::state::MissingKind;
+use super::state::{MissingKind, MissingQuery};
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use qdrant_client::{Qdrant, qdrant as q};
@@ -39,25 +40,27 @@ struct QueryError {
     id: Option<q::PointId>,
 }
 
+/// Put a search by an ID that `missing` says is not there in its slot.
+fn insert_missing(name: &str, queries: &mut Vec<q::QueryPoints>, missing: MissingQuery) {
+    queries.insert(
+        missing.slot.into(),
+        q::QueryPointsBuilder::new(name)
+            .using(missing.space.name())
+            .query(id(missing.id))
+            .limit(1)
+            .build(),
+    );
+}
+
 /// Submit identical inputs under both policies. An invalid query must reject
 /// the default request, and only its own slot under FailQuery.
 pub(super) async fn with_missing(
     client: &Qdrant,
     name: &str,
     mut queries: Vec<q::QueryPoints>,
-    index: usize,
-    space: &str,
-    id: q::PointId,
-    kind: MissingKind,
+    missing: MissingQuery,
 ) -> Result<Vec<Vec<q::ScoredPoint>>> {
-    queries.insert(
-        index,
-        q::QueryPointsBuilder::new(name)
-            .using(space)
-            .query(id.clone())
-            .limit(1)
-            .build(),
-    );
+    insert_missing(name, &mut queries, missing);
     let result = client
         .query_batch(q::QueryBatchPoints {
             collection_name: name.into(),
@@ -87,22 +90,21 @@ pub(super) async fn with_missing(
         .await
         .context(Phase::QueryBatch)?
         .into_inner();
-    verify_missing(reply, count, index, id, kind)
+    verify_missing(
+        reply,
+        count,
+        missing.slot.into(),
+        id(missing.id),
+        missing.kind,
+    )
 }
 
 pub(super) fn fail_query(
     name: &str,
     mut queries: Vec<q::QueryPoints>,
-    missing: super::state::MissingQuery,
+    missing: MissingQuery,
 ) -> Vec<u8> {
-    queries.insert(
-        missing.slot.into(),
-        q::QueryPointsBuilder::new(name)
-            .using(missing.space.name())
-            .query(super::rpc::id(missing.id))
-            .limit(1)
-            .build(),
-    );
+    insert_missing(name, &mut queries, missing);
     Request {
         collection: name.into(),
         queries,
@@ -116,19 +118,13 @@ pub(super) fn fail_query(
 pub(super) fn check_response(
     bytes: &[u8],
     searches: usize,
-    missing: Option<super::state::MissingQuery>,
+    missing: Option<MissingQuery>,
     elapsed_ms: u32,
 ) -> Result<Vec<Vec<q::ScoredPoint>>> {
     let reply = Reply::decode(bytes)?;
     ensure!(reply.time == f64::from(elapsed_ms) / 1000., "batch latency");
     match missing {
-        Some(m) => verify_missing(
-            reply,
-            searches + 1,
-            m.slot.into(),
-            super::rpc::id(m.id),
-            m.kind,
-        ),
+        Some(m) => verify_missing(reply, searches + 1, m.slot.into(), id(m.id), m.kind),
         None => checked_slots(reply.slots, searches, None),
     }
 }

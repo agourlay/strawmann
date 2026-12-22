@@ -170,8 +170,7 @@ pub(super) enum Mutation {
     DropIndex(q::DeleteFieldIndexCollection),
     CreateVector(q::CreateVectorNameRequest),
     DropVector(q::DeleteVectorNameRequest),
-    Optimize(Box<q::UpdateCollection>),
-    Quantize(Box<q::UpdateCollection>),
+    UpdateCollection(Box<q::UpdateCollection>),
 }
 
 impl Requests<'_> {
@@ -222,9 +221,7 @@ impl Requests<'_> {
             Storage::Float32 => main,
             Storage::Float16 => main.datatype(q::Datatype::Float16),
             Storage::Uint8 => main.datatype(q::Datatype::Uint8),
-            Storage::Scalar => main.quantization_config(
-                q::ScalarQuantizationBuilder::default().r#type(q::QuantizationType::Int8.into()),
-            ),
+            Storage::Scalar => main.quantization_config(scalar()),
             Storage::Binary => main.quantization_config(q::BinaryQuantizationBuilder::default()),
         };
         if self.layout != Layout::Vectorless {
@@ -456,8 +453,10 @@ impl Requests<'_> {
                 vector_name,
                 ..Default::default()
             }),
-            Op::Optimize => Mutation::Optimize(Box::new(optimize(self.name))),
-            Op::Quantize { storage } => Mutation::Quantize(Box::new(quantize(self.name, *storage))),
+            Op::Optimize => Mutation::UpdateCollection(Box::new(optimize(self.name))),
+            Op::Quantize { storage } => {
+                Mutation::UpdateCollection(Box::new(quantize(self.name, *storage)))
+            }
             Op::Dispatch(_) => unreachable!("dispatch handled by runner"),
             Op::Order(_)
             | Op::Rerank { .. }
@@ -529,12 +528,7 @@ impl Collection<'_> {
                 );
                 return Ok(());
             }
-            Mutation::Optimize(r) => {
-                let done = c.update_collection(*r).await?.result;
-                ensure!(done, "collection update not acknowledged");
-                return Ok(());
-            }
-            Mutation::Quantize(r) => {
+            Mutation::UpdateCollection(r) => {
                 let done = c.update_collection(*r).await?.result;
                 ensure!(done, "collection update not acknowledged");
                 return Ok(());
@@ -564,17 +558,16 @@ impl Collection<'_> {
     }
 }
 
-/// Merge into one segment and index it whatever its size, and vacuum any
-/// deletion once a segment holds 100 vectors (Qdrant's smallest allowed).
-/// Qdrant then holds an immutable indexed segment, and later writes leave
-/// outdated copies there. Strawmann applies the vacuum settings and accepts
-/// the segment settings, which do not change what a read returns.
+fn scalar() -> q::ScalarQuantizationBuilder {
+    q::ScalarQuantizationBuilder::default().r#type(q::QuantizationType::Int8.into())
+}
+
+/// The runtime form of a storage. The datatype is fixed at create, so for
+/// those storages it only states that nothing is quantized.
 fn quantization(storage: Storage) -> q::quantization_config_diff::Quantization {
     use q::quantization_config_diff::Quantization;
     match storage {
-        Storage::Scalar => q::ScalarQuantizationBuilder::default()
-            .r#type(q::QuantizationType::Int8.into())
-            .into(),
+        Storage::Scalar => scalar().into(),
         Storage::Binary => q::BinaryQuantizationBuilder::default().into(),
         Storage::Float32 | Storage::Float16 | Storage::Uint8 => {
             Quantization::Disabled(q::Disabled {})
@@ -601,6 +594,11 @@ pub(super) fn quantize(name: &str, storage: Storage) -> q::UpdateCollection {
         .build()
 }
 
+/// Merge into one segment and index it whatever its size, and vacuum any
+/// deletion once a segment holds 100 vectors (Qdrant's smallest allowed).
+/// Qdrant then holds an immutable indexed segment, and later writes leave
+/// outdated copies there. Strawmann applies the vacuum settings and accepts
+/// the segment settings, which do not change what a read returns.
 pub(super) fn optimize(name: &str) -> q::UpdateCollection {
     q::UpdateCollectionBuilder::new(name)
         .optimizers_config(
