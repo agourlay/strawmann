@@ -196,13 +196,9 @@ pub async fn run_filtered_truth(a: FilteredTruthRun) -> anyhow::Result<()> {
     anyhow::ensure!(!a.values.is_empty(), "--values needs at least one value");
     let m = a.metric;
     let wanted: std::collections::HashSet<String> = a.values.iter().cloned().collect();
-    let condition = format!("{} in {{{}}}", a.field, {
-        let mut v = a.values.clone();
-        v.sort();
-        v.join(",")
-    });
+    let condition = oracle::condition_in(&a.field, &a.values);
 
-    let eng = engine::Engine::connect_quiet("strawmann", &a.engine)?;
+    let eng = engine::Engine::connect_quiet("engine", &a.engine)?;
     let mut matching: Vec<u32> = Vec::new();
     let mut scanned: usize = 0;
     let t = std::time::Instant::now();

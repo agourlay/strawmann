@@ -71,7 +71,7 @@ pub async fn run_scroll_check(
     page: u32,
     max_points: usize,
 ) -> anyhow::Result<()> {
-    let eng = engine::Engine::connect_quiet("strawmann", url)?;
+    let eng = engine::Engine::connect_quiet("engine", url)?;
     let mut seen: usize = 0;
     let mut pages: usize = 0;
     let mut last: Option<u64> = None;

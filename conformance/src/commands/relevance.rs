@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 pub struct RelevanceRun {
     #[arg(long, default_value = "http://localhost:6334")]
     pub engine: String,
-    #[arg(long, default_value = "strawmann")]
+    /// What to call the engine; strawmANN and Qdrant both serve on 6334, so
+    /// nothing is assumed.
+    #[arg(long, default_value = "engine")]
     pub label: String,
     /// The corpus (`fbin`, `fvecs` or `npy`). Under `--dataset-tests` it
     /// defaults to the `vectors.npy` beside the tests file.
@@ -133,15 +135,21 @@ impl RelevanceRun {
             .map(|rescore| engine::QuantSearch::Quantized { rescore })
     }
 
-    /// The condition this sweep searches under, spelled exactly the way
-    /// `oracle::compute_filtered` spells it so the two can be compared.
+    /// The condition this sweep searches under, `None` when it sends none.
     fn condition(&self) -> Option<String> {
         if self.filter_values.is_empty() {
             return None;
         }
-        let mut v = self.filter_values.clone();
-        v.sort();
-        Some(format!("{} in {{{}}}", self.filter_field, v.join(",")))
+        Some(oracle::condition_in(
+            &self.filter_field,
+            &self.filter_values,
+        ))
+    }
+
+    /// The `ef` values to sweep. `--exact` never reads one, so it is one scan
+    /// and one point, not the same scan once per default.
+    fn sweep_ef(&self) -> &[u64] {
+        if self.exact { &[0] } else { &self.ef }
     }
 
     /// The filter the search carries, or `None` for an unfiltered sweep.
@@ -476,7 +484,7 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
         "ef", "recall@1", "recall@10", "recall@100", "mrde"
     );
     let mut points: Vec<RecallPoint> = Vec::new();
-    for (ei, &e) in r.ef.iter().enumerate() {
+    for (ei, &e) in r.sweep_ef().iter().enumerate() {
         let hnsw_ef = if e == 0 { None } else { Some(e) };
         let t = std::time::Instant::now();
         // A per-query list wins over one shared filter. A quantized sweep
@@ -656,6 +664,32 @@ fn write_per_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(extra: &[&str]) -> RelevanceRun {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            run: RelevanceRun,
+        }
+        let argv = ["t", "--base", "b", "--queries", "q", "--ground-truth", "g"];
+        <Cli as clap::Parser>::try_parse_from(argv.iter().chain(extra))
+            .unwrap()
+            .run
+    }
+
+    #[test]
+    fn an_exact_control_is_one_scan() {
+        assert_eq!(run(&[]).sweep_ef(), [32, 64, 128, 256, 512]);
+        assert_eq!(run(&["--exact"]).sweep_ef(), [0]);
+    }
+
+    #[test]
+    fn a_sweep_and_its_truth_spell_a_condition_alike() {
+        let r = run(&["--filter-field", "k", "--filter-values", "b,a"]);
+        assert_eq!(r.condition().as_deref(), Some("k in {a,b}"));
+        let swapped = ["a".to_string(), "b".to_string()];
+        assert_eq!(r.condition(), Some(oracle::condition_in("k", &swapped)));
+    }
 
     #[test]
     fn an_unmeasured_recall_prints_as_not_applicable() {

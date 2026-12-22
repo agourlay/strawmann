@@ -286,6 +286,15 @@ mod nan_as_null {
     }
 }
 
+/// A `field in {values}` condition as a filtered truth records it and a
+/// filtered sweep asks for it: compared as strings, so spelled once, values in
+/// order.
+pub fn condition_in(field: &str, values: &[String]) -> String {
+    let mut v = values.to_vec();
+    v.sort();
+    format!("{field} in {{{}}}", v.join(","))
+}
+
 /// §4.3: "Ground truth is cached per `(dataset, subset size, metric)` and
 /// recomputed when any of those change."
 pub fn cache_key(dataset: &str, subset: usize, metric: Metric, k: usize) -> String {
