@@ -56,6 +56,7 @@ pub const Error = error{
 /// The seqlock that lets a search read a row without the write lock once
 /// rows can be overwritten in place.
 pub const RowVersions = @import("row_versions.zig").RowVersions;
+pub const Changes = @import("changes.zig").Changes;
 const read_guard = @import("read_guard.zig");
 pub const SearchGuard = read_guard.SearchGuard;
 const Readers = read_guard.Readers;
@@ -172,6 +173,8 @@ pub const Collection = struct {
     drop_requested: std.atomic.Value(bool) = .init(false),
     /// What a lock-free reader of a row checks once rows can be overwritten.
     versions: RowVersions = .{},
+    /// What a filtered search checks its hits against once it is done.
+    changes: Changes = .{},
 
     lifecycle: GraphLifecycle = .{},
 
@@ -503,6 +506,8 @@ pub const Collection = struct {
         };
         c.dropScrollOrder();
         c.operation_id += 1;
+        if (overwrites) c.changes.begin(c.operation_id);
+        defer if (overwrites) c.changes.end();
         for (prepared) |pt| c.commitPoint(pt);
     }
 
@@ -517,6 +522,9 @@ pub const Collection = struct {
     fn commitPoint(self: *Collection, point: PreparedPoint) void {
         const off = point.mutation.offset();
         const changes = point.patch orelse columns.Mask.all();
+        // Before any change to the point (`Changes`).
+        self.markChanged(off);
+        RowVersions.fence();
         const has_dense = if (changes.dense) point.has_dense else self.hasDense(off);
         const has_sparse = if (changes.sparse) point.pairs != null else self.hasSparse(off);
         if (!has_dense) self.optional_dense.store(true, .release);
@@ -526,7 +534,6 @@ pub const Collection = struct {
             column.replace(self.alloc, off, if (point.extra.len > 0) point.extra[i] else .none);
         }
         if (point.patch == null) self.payload.commitReplacement(off, point.payload);
-        self.markChanged(off);
         const vec = point.vec;
         const slot = point.slot;
         switch (point.preprocessing) {
@@ -621,6 +628,10 @@ pub const Collection = struct {
 
     /// The caller holds write_lock over both selection and mutation.
     pub fn removeVectorsLocked(self: *Collection, off: u32, mask: columns.Mask) void {
+        self.changes.begin(self.operation_id + 1);
+        defer self.changes.end();
+        @atomicStore(u64, &self.point_versions[off], self.operation_id + 1, .release);
+        RowVersions.fence();
         var presence = @atomicLoad(columns.Presence, &self.presence[off], .acquire);
         if (mask.dense) {
             self.optional_dense.store(true, .release);
@@ -634,7 +645,6 @@ pub const Collection = struct {
         for (self.extra, 0..) |*column, i| if (mask.extra & columns.Mask.bit(i) != 0) {
             column.replace(self.alloc, off, .none);
         };
-        @atomicStore(u64, &self.point_versions[off], self.operation_id + 1, .release);
     }
 
     pub fn deleteLocked(self: *Collection, id: ExternalId) bool {

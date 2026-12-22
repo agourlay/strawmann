@@ -71,8 +71,33 @@ pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, 
 /// query but the response encoding, so a fanned-out batch and the sequential
 /// path answer a query identically.
 ///
-/// Aligned because the graph walk is inlined here: see `dot_f32.Dot.call`.
-pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) align(64) Searched {
+/// A filtered search whose hits were overwritten meanwhile runs again: the
+/// filter may have seen the old payload and the score the new vector.
+pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) Searched {
+    // Prefetch stages are searches of their own.
+    if (q.filter_raw == null or q.prefetch_len > 0) return searchOnce(ctx, coll, q, want);
+    for (0..max_repeats) |_| {
+        const since = coll.changes.mark();
+        const found = searchOnce(ctx, coll, q, want);
+        if (!coll.changes.any(since)) return found;
+        const hits = switch (found) {
+            .ok => |hits| hits,
+            .refused => return found,
+        };
+        for (hits) |hit| {
+            if (core.Changes.touched(since, coll.pointVersion(hit.id))) break;
+        } else return found;
+    }
+    return searchOnce(ctx, coll, q, want);
+}
+
+/// Clients that overwrite the hits faster than a search takes could repeat it
+/// for ever. The answer after this many attempts stands as it is.
+const max_repeats = 16;
+
+/// Aligned because the graph walk is inlined here: see `dot_f32.Dot.call`. Not
+/// inlined itself, or the walk would move into `searchOne`, which is not.
+noinline fn searchOnce(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) align(64) Searched {
     if (q.lookup) |l| {
         const other = ctx.engine.acquire(l.collection) orelse return refuse(.not_found, "lookup collection not found");
         other.release();
@@ -264,6 +289,6 @@ fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: ms
     };
 }
 
-test "searchOne starts on a cache line (findings 69)" {
-    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&searchOne) % 64);
+test "searchOnce starts on a cache line (findings 69)" {
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&searchOnce) % 64);
 }

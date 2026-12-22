@@ -21,6 +21,7 @@ pub const IdSpace = ids.IdSpace;
 pub const Collection = collection.Collection;
 pub const Config = collection.Config;
 pub const Status = collection.Status;
+pub const Changes = @import("changes.zig").Changes;
 
 test {
     std.testing.refAllDecls(@This());
