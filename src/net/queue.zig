@@ -117,7 +117,10 @@ test "close drains accepted work and refuses later pushes" {
     var q: Queue(u32, 2) = .{};
     try std.testing.expect(q.push(42));
     q.close();
+    // Refused, so `dispatch` answers the request instead of stranding it in
+    // a queue no worker will drain again.
     try std.testing.expect(!q.push(43));
+    try std.testing.expect(q.isClosed());
     try std.testing.expectEqual(@as(?u32, 42), q.pop());
     try std.testing.expect(q.pop() == null);
 }

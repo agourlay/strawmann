@@ -266,8 +266,8 @@ pub const Connection = struct {
 
     /// A slot for a new stream `id`. Its one caller, `headersTarget`, has
     /// already looked `id` up: a stream id in use reuses its slot there.
-    pub fn openStream(self: *Connection, id: u31) Error!usize {
-        if (self.goaway_received) return Error.RefusedStream;
+    pub fn openStream(self: *Connection, id: u31) error{RefusedStream}!usize {
+        if (self.goaway_received) return error.RefusedStream;
 
         // Bounded by `usable_streams`, not by the array length: a slot without
         // a request buffer would accept HEADERS and then fail on the first DATA
@@ -282,7 +282,7 @@ pub const Connection = struct {
                 return i;
             }
         }
-        return Error.RefusedStream;
+        return error.RefusedStream;
     }
 
     pub fn closeStream(self: *Connection, idx: usize) void {
@@ -613,13 +613,10 @@ pub const Connection = struct {
             return .{ .reject = .stream_closed };
         } else {
             self.last_stream_id = stream_id;
-            const i = self.openStream(stream_id) catch |e| switch (e) {
-                // Legal and retryable, much better than stalling the client.
-                // The block is still decoded (RFC 9113 §4.3), then the RST
-                // goes out from `finishHeaders`.
-                Error.RefusedStream => return .{ .reject = .refused_stream },
-                else => return e,
-            };
+            // Legal and retryable, much better than stalling the client. The
+            // block is still decoded (RFC 9113 §4.3), then the RST goes out
+            // from `finishHeaders`.
+            const i = self.openStream(stream_id) catch return .{ .reject = .refused_stream };
             return .{ .stream = i };
         }
     }

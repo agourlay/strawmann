@@ -33,12 +33,6 @@ const linux = std.os.linux;
 const h2 = @import("h2.zig");
 const grpc = @import("grpc.zig");
 
-pub const Error = error{
-    ListenFailed,
-    EpollFailed,
-    OutOfConnections,
-};
-
 /// A unit of work handed to the worker pool.
 pub const Request = struct {
     conn: *Connection,
@@ -182,7 +176,7 @@ pub const IoThread = struct {
     // SAFETY: set by the server before the thread starts.
     submit: *Queue(Request, submit_capacity) = undefined,
 
-    /// Counters exported via the §5.7 side channel.
+    /// Counters for the stats line the server prints as it stops.
     stats: Stats = .{},
 
     pub const Stats = struct {
@@ -476,10 +470,11 @@ pub const Server = struct {
         for (self.io) |*t| {
             for (t.conns) |*c| {
                 if (c.state == .free) continue;
-                // Tell the peer which streams were seen, so a client with
-                // requests in flight can retry them elsewhere instead of
-                // reporting a bare connection reset. Best effort: the socket
-                // is non-blocking and its buffer may be full.
+                // Say the close is deliberate and which streams were seen,
+                // instead of a bare connection reset: a request on a later
+                // stream was never read and is safe to retry (RFC 9113
+                // §6.8), one at or below it may have run. Best effort: the
+                // socket is non-blocking and its buffer may be full.
                 //
                 // Only when nothing is half-written: a GOAWAY spliced into a
                 // partially sent frame is a framing error, and the peer would
@@ -751,7 +746,7 @@ fn ioMain(server: *Server, index: usize) void {
                     const c = &t.conns[ci];
                     if (c.state != .open) continue;
                     if (ev.events & (linux.EPOLL.HUP | linux.EPOLL.ERR) != 0) {
-                        closeConn(t, c, ci);
+                        closeConn(t, c);
                         continue;
                     }
                     if (ev.events & linux.EPOLL.OUT != 0) flushOut(t, c, ci);
@@ -779,14 +774,14 @@ fn ioMain(server: *Server, index: usize) void {
             // means IN, and paused implies a partial flush left OUT armed.
             std.debug.assert(c.state != .open or !c.paused or c.out.len > c.out_sent);
             // The peer said GOAWAY and everything it was owed is on the wire.
-            if (c.state == .open and c.h2c.goaway_received and drained(c)) closeConn(t, c, ci);
+            if (c.state == .open and c.h2c.goaway_received and drained(c)) closeConn(t, c);
             if (c.state == .open and idleExpired(c, now, server.config)) {
                 if (c.h2c.preface_seen) {
                     // Best effort: the connection closes either way.
                     c.h2c.sendGoaway(&c.out, .no_error) catch |ge| std.log.debug("GOAWAY before idle close: {t}", .{ge});
                     flushOut(t, c, ci);
                 }
-                closeConn(t, c, ci);
+                closeConn(t, c);
             }
         }
     }
@@ -802,9 +797,8 @@ fn ioMain(server: *Server, index: usize) void {
 
 /// The connection has been quiet past its timeout and may be closed without
 /// dropping anything: before the preface there is nothing to drop; after it,
-/// it must be `drained`.
+/// it must be `drained`. Asked of `.open` connections only.
 fn idleExpired(c: *const Connection, now: u64, config: Config) bool {
-    if (c.state == .closing) return false;
     if (!c.h2c.preface_seen or !c.h2c.settings_seen) {
         const since_accept_ms = (now -| c.accepted_ns) / std.time.ns_per_ms;
         return config.preface_timeout_ms != 0 and since_accept_ms >= config.preface_timeout_ms;
@@ -915,7 +909,7 @@ pub const Memory = struct {
 
     pub fn close(self: Memory) void {
         const c = self.connection();
-        closeConn(c.owner, c, self.slot);
+        closeConn(c.owner, c);
     }
 
     pub fn receive(self: Memory, input: []const u8) !void {
@@ -945,8 +939,7 @@ pub const Memory = struct {
     }
 };
 
-fn closeConn(t: *IoThread, c: *Connection, ci: usize) void {
-    _ = ci;
+fn closeConn(t: *IoThread, c: *Connection) void {
     if (c.state != .open) return;
 
     // A worker may still hold pointers into this connection's buffers. Closing
@@ -985,11 +978,11 @@ fn readConn(server: *Server, t: *IoThread, c: *Connection, ci: usize) void {
     while (true) {
         if (c.in_len == c.in.len) break; // buffer full; drain by parsing first
         const got = sys.read(c.fd, c.in[c.in_len..]) catch {
-            closeConn(t, c, ci);
+            closeConn(t, c);
             return;
         } orelse break;
         if (got == 0) {
-            closeConn(t, c, ci);
+            closeConn(t, c);
             return;
         }
         c.in_len += got;
@@ -1006,7 +999,7 @@ fn parseInput(server: *Server, t: *IoThread, c: *Connection, ci: usize) void {
     var pos: usize = 0;
     if (!c.h2c.preface_seen) {
         const consumed = c.h2c.consumePreface(c.in[0..c.in_len]) catch {
-            closeConn(t, c, ci);
+            closeConn(t, c);
             return;
         } orelse {
             compact(c, 0);
@@ -1018,7 +1011,7 @@ fn parseInput(server: *Server, t: *IoThread, c: *Connection, ci: usize) void {
         // ever did, as the preface failure above is: a peer that never sees our
         // SETTINGS waits on them, and the connection would hang without a word.
         c.h2c.sendInitialFrames(&c.out) catch {
-            closeConn(t, c, ci);
+            closeConn(t, c);
             return;
         };
     }
@@ -1045,7 +1038,7 @@ fn parseInput(server: *Server, t: *IoThread, c: *Connection, ci: usize) void {
             // not the peer can be told why.
             c.h2c.sendGoaway(&c.out, code) catch |ge| std.log.debug("GOAWAY before close: {t}", .{ge});
             flushOut(t, c, ci);
-            closeConn(t, c, ci);
+            closeConn(t, c);
             return;
         };
         if (r.consumed == 0) break; // need more bytes
@@ -1188,7 +1181,7 @@ fn flushOut(t: *IoThread, c: *Connection, ci: usize) void {
     while (true) {
         while (c.out_sent < c.out.len) {
             const wrote = sys.write(c.fd, c.out.written()[c.out_sent..]) catch {
-                closeConn(t, c, ci);
+                closeConn(t, c);
                 return;
             } orelse {
                 // Socket buffer full: wait for writability rather than spinning.
@@ -1232,19 +1225,6 @@ fn wantEvents(c: *const Connection, want_out: bool) u32 {
 
 const testing = std.testing;
 const hpack = @import("hpack.zig");
-
-test "queue refuses pushes once closed, and drains what was pushed before" {
-    var q: Queue(u32, 4) = .{};
-    try testing.expect(q.push(1));
-    q.close();
-    // Refused, so `dispatch` answers the request instead of stranding it in
-    // a queue no worker will drain again.
-    try testing.expect(!q.push(2));
-    try testing.expect(q.isClosed());
-    // What was in flight before the close is still handed out.
-    try testing.expectEqual(@as(u32, 1), q.pop().?);
-    try testing.expectEqual(@as(?u32, null), q.pop());
-}
 
 test "queue is FIFO and reports fullness rather than blocking the producer" {
     var q: Queue(u32, 4) = .{};

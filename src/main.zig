@@ -447,38 +447,37 @@ test "the CLI's connection default is the server's" {
 /// streams that can never be opened.
 pub const max_streams_limit: usize = net.h2.max_streams;
 
-/// The three thread and stream counts a value of zero (or, for streams, an
-/// excess) turns into a hang rather than an error: no I/O thread means
-/// nothing to `join`, no worker means every request queues forever.
-fn validateCounts(io_threads: usize, workers: usize, streams: usize, build_threads: usize, capacity: usize, connections: usize) error{ NoIoThreads, NoWorkers, TooManyStreams, NoBuildThreads, NoCapacity, NoConnections }!void {
-    if (io_threads == 0) return error.NoIoThreads;
-    if (workers == 0) return error.NoWorkers;
-    if (streams == 0 or streams > max_streams_limit) return error.TooManyStreams;
+/// The counts a value of zero (or, for streams, an excess) turns into a hang
+/// rather than an error: no I/O thread means nothing to `join`, no worker
+/// means every request queues forever.
+fn validateCounts(o: Options) error{ NoIoThreads, NoWorkers, TooManyStreams, NoBuildThreads, NoCapacity, NoConnections }!void {
+    if (o.io_threads == 0) return error.NoIoThreads;
+    if (o.workers == 0) return error.NoWorkers;
+    if (o.streams_per_conn == 0 or o.streams_per_conn > max_streams_limit) return error.TooManyStreams;
     // No slot to accept into: every client is closed before its preface.
-    if (connections == 0) return error.NoConnections;
+    if (o.connections_per_io == 0) return error.NoConnections;
     // Not because zero hangs — `extendParallel` clamps with `@max(1, threads)`
     // and builds on one. That clamp is the reason to refuse it here: §7.1
     // wants the banner to be what a result row records, and `build_threads=0`
     // printed beside a build that ran on one thread is a declared value that
     // did not happen.
-    if (build_threads == 0) return error.NoBuildThreads;
+    if (o.build_threads == 0) return error.NoBuildThreads;
     // A collection with room for no point: every upsert would be refused.
-    if (capacity == 0) return error.NoCapacity;
+    if (o.capacity == 0) return error.NoCapacity;
 }
 
 test "--io-threads, --workers, --streams and --connections refuse the values that hang or overflow" {
-    const d: Options = .{};
-    try validateCounts(d.io_threads, d.workers, d.streams_per_conn, d.build_threads, d.capacity, d.connections_per_io);
-    try validateCounts(1, 1, 1, 1, 1, 1);
-    try validateCounts(1, 1, max_streams_limit, 1, 1, 1);
-    try std.testing.expectError(error.NoIoThreads, validateCounts(0, 8, 32, 8, 1, 1));
-    try std.testing.expectError(error.NoWorkers, validateCounts(1, 0, 32, 8, 1, 1));
-    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 0, 8, 1, 1));
-    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, max_streams_limit + 1, 8, 1, 1));
-    try std.testing.expectError(error.TooManyStreams, validateCounts(1, 8, 4096, 8, 1, 1));
-    try std.testing.expectError(error.NoBuildThreads, validateCounts(1, 8, 32, 0, 1, 1));
-    try std.testing.expectError(error.NoCapacity, validateCounts(1, 8, 32, 8, 0, 1));
-    try std.testing.expectError(error.NoConnections, validateCounts(1, 8, 32, 8, 1, 0));
+    try validateCounts(.{});
+    try validateCounts(.{ .io_threads = 1, .workers = 1, .streams_per_conn = 1, .build_threads = 1, .capacity = 1, .connections_per_io = 1 });
+    try validateCounts(.{ .streams_per_conn = max_streams_limit });
+    try std.testing.expectError(error.NoIoThreads, validateCounts(.{ .io_threads = 0 }));
+    try std.testing.expectError(error.NoWorkers, validateCounts(.{ .workers = 0 }));
+    for ([_]usize{ 0, max_streams_limit + 1, 4096 }) |n| {
+        try std.testing.expectError(error.TooManyStreams, validateCounts(.{ .streams_per_conn = n }));
+    }
+    try std.testing.expectError(error.NoBuildThreads, validateCounts(.{ .build_threads = 0 }));
+    try std.testing.expectError(error.NoCapacity, validateCounts(.{ .capacity = 0 }));
+    try std.testing.expectError(error.NoConnections, validateCounts(.{ .connections_per_io = 0 }));
     // The --help text states the same bound.
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
@@ -545,7 +544,7 @@ fn parseOptions(args: []const [:0]const u8, out: *Io.Writer, w: *Io.Writer) !?Op
         }
     }
 
-    validateCounts(opts.io_threads, opts.workers, opts.streams_per_conn, opts.build_threads, opts.capacity, opts.connections_per_io) catch |e| {
+    validateCounts(opts) catch |e| {
         switch (e) {
             error.NoIoThreads => try w.print("error: --io-threads must be at least 1\n", .{}),
             error.NoWorkers => try w.print("error: --workers must be at least 1, or no request is ever served\n", .{}),
@@ -765,8 +764,8 @@ pub fn main(init: std.process.Init) !void {
         var buf: [512]u8 = undefined;
         const line = std.mem.print(
             &buf,
-            "\nstats: accepted={d} connections_refused={d} requests={d} submit_full={d}\n",
-            .{ st.accepted, st.connections_refused, st.requests, st.submit_full },
+            "\nstats: accepted={d} connections_refused={d} requests={d} submit_full={d} pauses={d} bytes_in={d} bytes_out={d}\n",
+            .{ st.accepted, st.connections_refused, st.requests, st.submit_full, st.pauses, st.bytes_in, st.bytes_out },
         ) catch "";
         // A closing stats line on stdout, after the banner; a failed write
         // has nowhere to go.
