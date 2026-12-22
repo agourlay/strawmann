@@ -191,14 +191,14 @@ test "a full-text match reads an indexed field with the index's tokenizer, and t
     try store.createTextIndex(testing.allocator, "t", .{ .english_stemmer = true, .scoring = false, .phrase_matching = true }, 8, &deleted);
     var stemmed = textFilter("t", "running", .all);
     store.bindIndexes(&stemmed);
-    try testing.expect(stemmed.must[0].match.text.opts.english_stemmer);
+    try testing.expect(stemmed.must[0].reads.text.english_stemmer);
     const sel = select(&store, &stemmed, &bits, 8).?;
     try testing.expectEqual(@as(usize, 3), sel.count);
     for (0..8) |i| try testing.expectEqual(i == 0 or i == 1 or i == 3, testBit(&bits, @intCast(i)));
     // The field `u` is not indexed: the condition binds nothing there.
     var other = textFilter("u", "running", .all);
     store.bindIndexes(&other);
-    try testing.expect(!other.must[0].match.text.opts.english_stemmer);
+    try testing.expect(other.must[0].reads == .raw);
 
     // `any` reads every token's postings, a phrase the rarest token's, and
     // each candidate is decided on its text.
@@ -679,7 +679,7 @@ test "a text match ORed with another condition keeps both on a text index, and n
             var f = textFilter("k", "run", .all);
             f.must[0].or_match = case[0];
             store.bindIndexes(&f);
-            try testing.expectEqual(indexed, f.must[0].match.text.indexed);
+            try testing.expectEqual(indexed, f.must[0].reads == .text);
             for (case[1], 0..) |want, off| try testing.expectEqual(want, store.matches(@intCast(off), &f));
             var bits: [1]u64 = undefined;
             try testing.expect(select(&store, &f, &bits, 4) == null);

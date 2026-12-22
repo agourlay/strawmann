@@ -109,6 +109,12 @@ pub const Reads = union(enum) {
     /// when every string the condition lists is one (`listsUuids`): Qdrant's
     /// uuid index declines any other and the payload answers.
     uuid,
+    /// A full-text match on a field with a text index, tokenized by the
+    /// index's options. As Qdrant's index reads a field, every string the
+    /// path reaches is one document (an array's elements together, a phrase
+    /// never spanning two), where unindexed each string is matched alone
+    /// (`ValueChecker` per element).
+    text: @import("../text/text.zig").tokenizer.Options,
 };
 
 /// Whether `m` compares strings, every one of them a UUID.
@@ -384,14 +390,14 @@ fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
         var v = ConditionVisitor{ .match = .{ .is_empty = false } };
         return !object.visit(c.key, rest, &v);
     }
-    if (c.match == .text and c.match.text.indexed) {
+    if (c.reads == .text) {
         // SAFETY: its one field is `init`ed on the next line.
         var v: IndexedTextVisitor = undefined;
-        v.m.init(c.match.text);
+        v.m.init(c.match.text, c.reads.text);
         if (object.visit(c.key, rest, &v)) return true;
         // The text index holds the strings alone: the other condition reads
         // the values. Neither admits a missing one.
-        var other = ConditionVisitor{ .match = c.or_match orelse return false, .reads = c.reads };
+        var other = ConditionVisitor{ .match = c.or_match orelse return false };
         return object.visit(c.key, rest, &other);
     }
     var v = ConditionVisitor{ .match = c.match, .or_match = c.or_match, .reads = c.reads };
@@ -546,7 +552,7 @@ fn valueMatchesAt(value: []const u8, m: Match, reads: Reads) bool {
                 // `Range<DateTimePayloadType>::check_match`: a string
                 // that does not parse is no match.
                 .datetime => |dr| if (parseDatetime(s)) |v| if (dr.contains(v)) return true,
-                .text => |tm| if (textMatches(s, tm)) return true,
+                .text => |tm| if (textMatches(s, tm, null)) return true,
                 else => {},
             },
             .integer => |v| switch (m) {

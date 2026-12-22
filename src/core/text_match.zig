@@ -10,7 +10,7 @@ pub const TextKind = enum { all, any, phrase };
 
 /// A full-text match, as Qdrant answers it: the query and the stored string
 /// are tokenized alike and their tokens compared. With a text index on the
-/// field both go through the index's tokenizer (`Store.bindText`), without
+/// field both go through the index's tokenizer (`Reads.text`), without
 /// one through Qdrant's default, `word` lowercased
 /// (`DEFAULT_UNINDEXED_TEXT_TOKENIZER`, condition_checker.rs). A query with
 /// no token matches nothing. The `word` tokenizer tokenizes documents,
@@ -18,12 +18,6 @@ pub const TextKind = enum { all, any, phrase };
 pub const TextMatch = struct {
     query: []const u8,
     kind: TextKind,
-    opts: text.tokenizer.Options = .{},
-    /// Bound to a text index: as Qdrant's index reads a field, every string
-    /// the path reaches is one document (an array's elements together, a
-    /// phrase never spanning two), where unindexed each string is matched
-    /// alone (`ValueChecker` per element).
-    indexed: bool = false,
 
     /// The query's tokens as a field tokenizing by `opts` is asked for them:
     /// a phrase is split as a document is, the rest as a filter's query.
@@ -45,7 +39,8 @@ pub const max_text_query_bytes = 2048;
 /// stems into scratch, which a token past 1 KiB spills to the page
 /// allocator; otherwise nothing is allocated.
 pub const TextMatcher = struct {
-    tm: TextMatch,
+    kind: TextKind,
+    opts: text.tokenizer.Options,
     // SAFETY: only the bytes behind the first `nq` tokens are read.
     qbuf: [2 * max_text_query_bytes]u8 = undefined,
     // SAFETY: only the first `nq` entries are read.
@@ -55,15 +50,17 @@ pub const TextMatcher = struct {
     /// when the last j + 1 tokens are the phrase's first j + 1.
     state: u64 = 0,
 
-    /// Tokenize the query. A query with no token, or one that does not fit,
-    /// leaves `nq` 0, which matches nothing.
-    pub fn init(self: *TextMatcher, tm: TextMatch) void {
-        self.* = .{ .tm = tm };
-        if (tm.kind == .phrase and tm.indexed and !tm.opts.phrase_matching) return;
+    /// Tokenize the query by `index`, the options of the field's text index,
+    /// or by the default ones without an index. A query with no token, or
+    /// one that does not fit, leaves `nq` 0, which matches nothing, as does
+    /// a phrase asked of an index that keeps no positions.
+    pub fn init(self: *TextMatcher, tm: TextMatch, index: ?text.tokenizer.Options) void {
+        self.* = .{ .kind = tm.kind, .opts = index orelse .{} };
+        if (index) |opts| if (tm.kind == .phrase and !opts.phrase_matching) return;
         // SAFETY: an allocator's backing store, written before it is read.
         var scratch: [2048]u8 = undefined;
         var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
-        var it = tm.queryTokens(bfa.allocator(), tm.opts);
+        var it = tm.queryTokens(bfa.allocator(), self.opts);
         defer it.deinit();
         var used: usize = 0;
         var n: usize = 0;
@@ -84,18 +81,18 @@ pub const TextMatcher = struct {
         const full: u64 = if (nq == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(nq)) - 1;
         const last: u64 = @as(u64, 1) << @intCast(nq - 1);
         // A phrase does not continue across strings.
-        if (self.tm.kind == .phrase) self.state = 0;
+        if (self.kind == .phrase) self.state = 0;
         // SAFETY: an allocator's backing store, written before it is read.
         var scratch: [2048]u8 = undefined;
         var bfa = std.heap.BufferFirstAllocator.init(&scratch, std.heap.page_allocator);
-        var it = text.tokenizer.TokenIterator.init(bfa.allocator(), self.tm.opts, doc);
+        var it = text.tokenizer.TokenIterator.init(bfa.allocator(), self.opts, doc);
         defer it.deinit();
         while (it.next() catch return false) |t| {
             var eq: u64 = 0;
             for (self.qtok[0..nq], 0..) |q, j| {
                 if (std.mem.eql(u8, q, t)) eq |= @as(u64, 1) << @intCast(j);
             }
-            switch (self.tm.kind) {
+            switch (self.kind) {
                 .any => if (eq != 0) return true,
                 .all => {
                     self.state |= eq;
@@ -112,11 +109,12 @@ pub const TextMatcher = struct {
     }
 };
 
-/// Whether the string `doc` alone satisfies `tm`.
-pub fn textMatches(doc: []const u8, tm: TextMatch) bool {
+/// Whether the string `doc` alone satisfies `tm`, tokenized as
+/// `TextMatcher.init` says.
+pub fn textMatches(doc: []const u8, tm: TextMatch, index: ?text.tokenizer.Options) bool {
     // SAFETY: `init` writes every field.
     var m: TextMatcher = undefined;
-    m.init(tm);
+    m.init(tm, index);
     return m.feed(doc);
 }
 
@@ -141,18 +139,19 @@ test "a full-text match: every token, any token, or the phrase in order, as Qdra
         .{ .q = "", .kind = .any, .want = false },
         .{ .q = "", .kind = .phrase, .want = false },
     }) |c| {
-        try testing.expectEqual(c.want, textMatches(doc, .{ .query = c.q, .kind = c.kind }));
+        try testing.expectEqual(c.want, textMatches(doc, .{ .query = c.q, .kind = c.kind }, null));
     }
     // A repeated token: the phrase restarts inside a run of it.
-    try testing.expect(textMatches("a a a b", .{ .query = "a a b", .kind = .phrase }));
-    try testing.expect(!textMatches("a b a b", .{ .query = "a a b", .kind = .phrase }));
+    try testing.expect(textMatches("a a a b", .{ .query = "a a b", .kind = .phrase }, null));
+    try testing.expect(!textMatches("a b a b", .{ .query = "a a b", .kind = .phrase }, null));
+    const code = text.tokenizer.Options{ .kind = .code, .phrase_matching = true };
     // The `code` tokenizer's joined identifiers are next to no other token.
     for ([_][]const u8{ "http server id", "getusername", "httpserverid" }) |q| {
-        try testing.expect(textMatches("httpServer_id getUserName", .{ .query = q, .kind = .phrase, .opts = .{ .kind = .code } }));
+        try testing.expect(textMatches("httpServer_id getUserName", .{ .query = q, .kind = .phrase }, code));
     }
-    try testing.expect(!textMatches("httpServer_id getUserName", .{ .query = "httpserverid getusername", .kind = .phrase, .opts = .{ .kind = .code } }));
-    try testing.expect(!textMatches("httpServer_id getUserName", .{ .query = "name httpserver", .kind = .phrase, .opts = .{ .kind = .code } }));
+    try testing.expect(!textMatches("httpServer_id getUserName", .{ .query = "httpserverid getusername", .kind = .phrase }, code));
+    try testing.expect(!textMatches("httpServer_id getUserName", .{ .query = "name httpserver", .kind = .phrase }, code));
     // Without lowercase the case must agree.
-    try testing.expect(!textMatches(doc, .{ .query = "fox", .kind = .all, .opts = .{ .lowercase = false } }));
-    try testing.expect(textMatches(doc, .{ .query = "Fox", .kind = .all, .opts = .{ .lowercase = false } }));
+    try testing.expect(!textMatches(doc, .{ .query = "fox", .kind = .all }, .{ .lowercase = false }));
+    try testing.expect(textMatches(doc, .{ .query = "Fox", .kind = .all }, .{ .lowercase = false }));
 }

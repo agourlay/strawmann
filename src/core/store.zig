@@ -152,12 +152,9 @@ pub const Store = struct {
         c.reads = switch (f.index) {
             .integer => |ix| .{ .integer = ix.mode },
             .uuid => if (filter_mod.listsUuids(c.match)) .uuid else .raw,
+            .text => |ti| if (c.match == .text) .{ .text = ti.opts } else .raw,
             else => .raw,
         };
-        if (f.index == .text and c.match == .text) {
-            c.match.text.opts = f.index.text.opts;
-            c.match.text.indexed = true;
-        }
     }
 
     // Nested predicates evaluate relative paths, but their indexes
