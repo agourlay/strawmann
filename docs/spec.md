@@ -808,7 +808,7 @@ CI: metamorphic + T0 + T1 on a 100k slice per commit; full T0-T4 against the pin
 strawmann/
   build.zig, build.zig.zon
   src/
-    main.zig, root.zig, lock.zig, sysinfo.zig, threads.zig, parallel.zig, wire.zig
+    main.zig, options.zig, pinning.zig, root.zig, lock.zig, sysinfo.zig, threads.zig, parallel.zig, wire.zig
     net/      epoll loop, native h2 + hpack, grpc framing, fuzzers (fuzz.zig)
     proto/    hand-written codecs (messages.zig, filter.zig, collection_config.zig; wire.zig sits in src/)
     api/      RPC handlers, request validation, status mapping, e2e tests

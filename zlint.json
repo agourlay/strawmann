@@ -14,7 +14,7 @@
     "    and friends. §6.6.3 requires each kernel be a real symbol so objdump can find",
     "    it and docs/asm/ can be diffed; C-ABI exports are snake_case by convention and",
     "    Zig follows C for extern/export. Every one there is deliberate. The eighth is",
-    "    a false positive: `engineDefault` in src/main.zig returns a value whose type",
+    "    a false positive: `engineDefault` in src/options.zig returns a value whose type",
     "    is computed, and zlint reads the computed type as the function returning one.",
     "",
     "  duplicate-case (6 hits since v0.10.0): it now flags switch arms with identical",
