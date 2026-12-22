@@ -95,7 +95,8 @@ ignore = [
 [lint.isort]
 known-first-party = ["paths", "workloads", "compare", "compare_row",
                      "compare_licence", "compare_markdown", "compare_landing",
-                     "compare_notes", "recall", "regression",
+                     "compare_notes", "compare_ratio", "compare_recall", "compare_splice",
+                     "row_lookup", "recall", "regression",
                      "procstat", "provenance", "report", "report_data",
                      "report_charts", "results", "aggregate", "setup",
                      "row_schema", "bfb_output", "host_load",

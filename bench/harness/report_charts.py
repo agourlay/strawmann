@@ -35,13 +35,13 @@ from report_data import (
     BUILD_ROWS,
     ENCODINGS,
     Run,
-    describe,
     frontier_points,
     run_colour,
     run_meta_tag,
     segment_note,
 )
 from report_throughput import chart_row_ids
+from row_lookup import describe
 
 #: Tick labels for an axis whose values run into the thousands: `41901` reads
 #: as `40k`. d3's SI format, which is what plotly's `tickformat` speaks.

@@ -120,23 +120,31 @@ from compare_markdown import (  # noqa: F401  re-exported: `compare.X` is the ca
     variant_text,
     wrap,
 )
-from compare_row import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
+from compare_notes import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
+    trim_row_note,
+    with_folded_overlap,
+)
+from compare_ratio import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
+    Ratio,
+    band_side,
+)
+from compare_recall import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
     _RECALL_CACHE,
+    recall_at,
+    recall_key_of,
+)
+from compare_row import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
     RECALL_FLOOR,
     RECALL_TOL,
     RESCORE_CAUSE,
-    Ratio,
     Row,
-    band_side,
-    collection_of,
     joined,
     parity_band,
     payload_indexes,
-    recall_at,
-    recall_key_of,
+)
+from row_lookup import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
+    collection_of,
     recall_required_of,
-    trim_row_note,
-    with_folded_overlap,
 )
 
 

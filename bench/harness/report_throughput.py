@@ -11,11 +11,13 @@ import re
 import pandas as pd
 
 import compare_markdown
+import compare_ratio
 import compare_row
 from compare_notes import RESCORE_DIFFER, Note, NoteKind, note
 from report_counters import _engine_grouped
-from report_data import UPLOAD_ROWS, Run, describe, pair_rows, ratio_value
+from report_data import Run, pair_rows, ratio_value
 from report_noise import VerdictKind, load_noise, ratio_verdict, reps_of
+from row_lookup import UPLOAD_ROWS, describe
 from workloads import Status
 
 #: W16's caveat: its filters are not ours, and its recall is not bfb's.
@@ -803,7 +805,7 @@ def _ingest_total_row(runs: list[Run], df: pd.DataFrame) -> str:
     # ratio does not survive it: so no ratio here either.
     ratio = totals[1] / totals[0] if totals[0] and not floored else None
     # No floor, so no arrow (`ratio_class`): the column header says so.
-    tail = (f'<td class="num">{compare_row.fmt_ratio(ratio)}</td>'
+    tail = (f'<td class="num">{compare_ratio.fmt_ratio(ratio)}</td>'
             if ratio else "<td></td>")
     return (f'<tr><td class="wid">{" + ".join(INGEST_SUM)}</td>'
             f'<td class="desc"><b>upload and index, together</b></td>{cells}{tail}</tr>')

@@ -510,14 +510,14 @@ def ingest_run(db, label: str, root: Path) -> int:
     # read through `recall.load_recall`, which also checks the fields inside
     # the file; a row whose collection has no sweep gets NULL, and the sink's
     # qps-without-recall rule then applies to it.
-    import compare_row
-    compare._RECALL_CACHE.clear()
+    import compare_recall
+    compare_recall._RECALL_CACHE.clear()
 
     def recall_for(r: dict) -> dict | None:
         # Exact rows have no ef. Conformance checked them against the oracle.
         if r.get("exact"):
             return {"recall_at_1": 1.0, "recall_at_10": 1.0}
-        return compare_row.recall_point(label, dataset, r, r.get("id", ""))
+        return compare_recall.recall_point(label, dataset, r, r.get("id", ""))
 
     expected_stamp = stamp_hash(meta["harness"]) if meta.get("harness") else None
     accepted = rejected = 0

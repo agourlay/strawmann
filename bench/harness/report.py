@@ -73,9 +73,7 @@ from report_data import (  # noqa: F401
     ROOT,
     SERIES,
     SERIES_DARK,
-    UPLOAD_ROWS,
     Run,
-    describe,
     frontier_points,
     gate_pass_of,
     glance_of,
@@ -169,6 +167,7 @@ from report_workloads import (  # noqa: F401  re-exported
     collection_table,
     workload_sections,
 )
+from row_lookup import UPLOAD_ROWS, describe  # noqa: F401
 from workloads import Direction, Gate, Status  # noqa: F401  re-exported
 
 

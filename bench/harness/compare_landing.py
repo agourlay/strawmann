@@ -24,7 +24,8 @@ from compare_markdown import (
     text_index_note,
     unsettled,
 )
-from compare_row import Ratio, fmt_ratio, joined
+from compare_ratio import Ratio, fmt_ratio
+from compare_row import joined
 
 #: A text panel's rows: W15's, with its judged corpus's nDCG@10 as a caption.
 LANDING_TEXT_ROWS = [

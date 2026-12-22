@@ -11,14 +11,16 @@ from typing import NamedTuple
 import pandas as pd
 
 import compare_markdown
+import compare_ratio
 import compare_row
 import procstat
 import workloads
 from report_counters import _faults_cell
-from report_data import Run, describe, pair_rows, ratio_value, row_bracket_s
+from report_data import Run, pair_rows, ratio_value, row_bracket_s
 from report_noise import load_noise, reps_of
 from report_resources import placements_of
 from report_throughput import band_label, caveat_span, note_span, ratio_class
+from row_lookup import describe
 
 # --------------------------------------------------------------------------
 # Per-workload sections: one table each, metric down and engine across
@@ -171,7 +173,7 @@ def _compare(x, y, direction: str) -> str:
     ratio = x / y if direction == "up" else y / x
     if 0.98 <= ratio <= 1.02:
         return '<span class="muted">~equal</span>'
-    return compare_row.fmt_ratio(ratio)
+    return compare_ratio.fmt_ratio(ratio)
 
 
 def _row_config(rows: list) -> str:

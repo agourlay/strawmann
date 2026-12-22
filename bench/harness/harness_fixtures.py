@@ -38,8 +38,8 @@ def _reload(root: Path):
     # The `compare_*` modules bind ROOT from `compare_licence` by name, so they
     # follow it, and `compare`, which re-exports them all, comes last.
     for name in ("procstat", "provenance", "workloads", "recall", "regression",
-                 "compare_licence", "compare_row", "report_data", "compare_markdown",
-                 "compare_landing", "compare"):
+                 "compare_licence", "row_lookup", "compare_recall", "compare_row", "report_data",
+                 "compare_markdown", "compare_landing", "compare"):
         if name in sys.modules:
             mods[name] = importlib.reload(sys.modules[name])
         else:

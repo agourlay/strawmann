@@ -14,7 +14,6 @@ import procstat
 import workloads
 from report_data import (
     Run,
-    describe,
     frontier_points,
     is_text_pair,
     matched_ratios,
@@ -27,6 +26,7 @@ from report_latency import _us, open_loop_is_instrument_limited, open_loop_misma
 from report_noise import VerdictKind, load_noise, ratio_verdict
 from report_resources import has_writers, placement_refusal, written_before_writers
 from report_throughput import INGEST_SUM, SWEEP_ID, _ingest_totals
+from row_lookup import describe
 from workloads import Direction
 
 

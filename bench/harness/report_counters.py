@@ -11,7 +11,8 @@ from collections.abc import Callable, Iterable, Iterator
 import perfstat
 
 import procstat
-from report_data import Run, describe, measured_row, row_bracket_s
+from report_data import Run, measured_row, row_bracket_s
+from row_lookup import describe
 
 
 def _row_ids(runs: list[Run]) -> list[str]:

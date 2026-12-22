@@ -33,7 +33,9 @@ from compare_licence import (
     tier_passed,
 )
 from compare_notes import Note
-from compare_row import RECALL_TOL, fmt_ratio, joined, purpose_of
+from compare_ratio import fmt_ratio
+from compare_row import RECALL_TOL, joined
+from row_lookup import purpose_of
 
 
 def scope_line(a_label: str, b_label: str) -> str:

@@ -10,6 +10,7 @@ and nowhere else, and readers ask the kind.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -226,3 +227,65 @@ def _short(n: Note) -> str:
         case NoteKind.recall_unequal:
             return f"recall differs: {n['a']:.4f} vs {n['b']:.4f}"
     return _render(n)
+
+
+#: Clauses a stored row note no longer needs to carry, because the row-level
+#: policy note says each of them once for both engines. The note lives in
+#: `rows.json`, so rows measured before `workloads.py` stopped writing them
+#: still have them and the front page is generated from those rows.
+_REDUNDANT_CLAUSES = (
+    # The complement of `write overlap N%`, plus the rebuild explanation the
+    # policy note now carries.
+    re.compile(r";?\s*append finished [\d.]+ s before the search did"
+               r"(\s*\([^)]*\))?"),
+    # "no recall join" says this in the policy note.
+    re.compile(r";?\s*recall not measured"),
+    # The policy note names the workload; the per-engine bracket carries numbers.
+    re.compile(r"concurrent append of synthetic vectors;?\s*"),
+)
+
+#: The one part of "search finished N s before the append did (P% of the
+#: append was covered)" that nothing else says. It was stripped whole as the
+#: complement of `write overlap`, which it is not: overlap is the share of the
+#: *search* that ran under the writer, 100% on every W11 row, and this is the
+#: share of the *write* the search was there for, 11% on strawmANN's
+#: W11-steady. The front page read "mixed read/write: [append 2,000 points/s]"
+#: with nothing saying most of the append landed after the search ended.
+_COVERAGE = re.compile(r"(;?\s*)search finished [\d.]+ s before the append did"
+                       r"\s*\((\d+)% of the append was covered\)")
+
+_COVERAGE_ANY = re.compile(r";?\s*search finished [\d.]+ s before the append did"
+                           r"(\s*\([^)]*\))?")
+
+
+def with_folded_overlap(note: str, row: dict) -> str:
+    """The note's W11 figures as the row's own folded numbers.
+
+    A folded row keeps pass 1's note text and medians the numbers, so 0925's
+    strawmANN W11 printed "write overlap 82%" (pass 1) beside "the last 19%"
+    (100 minus the median, 81.0): 101% of one row. 0927's Qdrant W11 printed
+    pass 1's "append 2,440 points/s" beside a folded `background_pps` of
+    2,758, so the rate and the append's coverage are rewritten as well, and
+    laion 1003's Qdrant W11-steady printed pass 1's "(7,523 over the whole
+    search)" beside a folded 7,576, so that figure is too.
+    """
+    if (pct := row.get("write_overlap_pct")) is not None:
+        note = re.sub(r"write overlap \d+(?:\.\d+)?%", f"write overlap {pct:.0f}%", note)
+    if (pps := row.get("background_pps")) is not None:
+        note = re.sub(r"append [\d,]+ points/s", f"append {pps:,.0f} points/s", note)
+    if (whole := row.get("qps_search")) is not None:
+        note = re.sub(r"\([\d,]+ over the whole search\)",
+                      f"({whole:,.0f} over the whole search)", note)
+    if (cov := row.get("append_covered_pct")) is not None:
+        note = re.sub(r"\(\d+% of the append was covered\)",
+                      f"({cov:.0f}% of the append was covered)", note)
+    return note
+
+
+def trim_row_note(note: str) -> str:
+    """A stored row note with the clauses the policy note repeats removed."""
+    note = _COVERAGE.sub(r"\1search covered \2% of the append", note)
+    note = _COVERAGE_ANY.sub("", note)
+    for pat in _REDUNDANT_CLAUSES:
+        note = pat.sub("", note)
+    return note.strip().strip(";").strip()

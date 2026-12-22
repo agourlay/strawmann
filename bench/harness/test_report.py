@@ -991,11 +991,10 @@ class ReportHostTests(ReportCase):
 
     def test_reader_text_names_no_harness_collection(self):
         """"~1% of bench12" and "search bench2 while" in every row title."""
-        rd = importlib.import_module("report_data")
+        lookup = importlib.import_module("row_lookup")
         for wid in ("W12-sel1", "W11"):
-            self.assertNotRegex(rd.describe(wid), r"\bbench\w+")
-        cr = importlib.import_module("compare_row")
-        self.assertEqual(cr.reader_purpose("search bench2 while (~1% of bench12)"),
+            self.assertNotRegex(lookup.describe(wid), r"\bbench\w+")
+        self.assertEqual(lookup.reader_purpose("search bench2 while (~1% of bench12)"),
                          "search the collection while (~1% of the collection)")
 
     def test_an_unjudged_ratio_draws_no_arrow(self):
@@ -1081,13 +1080,13 @@ class ReportHostTests(ReportCase):
     def test_every_upload_only_row_is_an_upload_row(self):
         """A hand list stopped at W16-upload, so W17 to W28's upload rows
         printed as throughput rows and missed the ingest table."""
-        import report_data
+        import row_lookup
         import workloads
         for t in workloads.FEATURE_TABLES.values():
             for w in t():
                 self.assertEqual(w.id in self.report.UPLOAD_ROWS, w.upload_only, w.id)
                 # And is described, `FEATURES` or not: the page printed bare ids.
-                self.assertTrue(report_data.describe(w.id), w.id)
+                self.assertTrue(row_lookup.describe(w.id), w.id)
 
     def test_an_upload_row_is_described_as_an_upload(self):
         """The ingest table called W6-upload "search, SQ8 scalar quantization"."""
@@ -1103,7 +1102,7 @@ class ReportHostTests(ReportCase):
         was = workloads.DATASET
         try:
             workloads.use_dataset("arguana")
-            ids = sys.modules["report_data"]._upload_rows()
+            ids = sys.modules["row_lookup"]._upload_rows()
         finally:
             workloads.use_dataset(was)
         self.assertIn("W15-upload", ids)

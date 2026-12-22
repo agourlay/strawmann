@@ -8,11 +8,6 @@ refusals; the thresholds and the parity band are the rules it applies.
 
 from __future__ import annotations
 
-import math
-import re
-from dataclasses import dataclass
-from enum import StrEnum
-
 import recall as recall_mod
 import regression
 from compare_licence import (
@@ -24,7 +19,24 @@ from compare_licence import (
     stale_reasons,
     t3_split,
 )
-from compare_notes import RESCORE_DIFFER, RESCORE_MATCH, Note, NoteKind, note
+from compare_notes import (
+    RESCORE_DIFFER,
+    RESCORE_MATCH,
+    Note,
+    NoteKind,
+    note,
+    trim_row_note,
+    with_folded_overlap,
+)
+from compare_ratio import ComparisonStatus, Measured, Outcome, Ratio, Refused, Unavailable, band_side
+from compare_recall import recall_at, recall_key_of
+from row_lookup import (
+    collection_of,
+    needs_payload_index_of,
+    payload_index_suppressed_of,
+    ratio_policy_of,
+    recall_required_of,
+)
 from workloads import W11_MIN_OVERLAP, Status, stamp_hash
 
 #: Recall@10 within this of each other counts as equal (`results.py compare`
@@ -63,64 +75,6 @@ SATURATED_P50_US = 1_000_000.0
 #: counts as having served it. 5% short is the load generator or the engine
 #: failing to keep up, and either way the row is not "both engines kept up".
 SERVED_FRACTION = 0.95
-
-
-def fmt_ratio(v: float) -> str:
-    """A ratio as every table prints it: three significant figures from 10x
-    up, two decimals below. "18,908.49x" carried six digits of a figure whose
-    first two were the finding."""
-    if v >= 100:
-        return f"{v:,.0f}x"
-    return f"{v:.1f}x" if v >= 10 else f"{v:.2f}x"
-
-
-class Ratio(str):
-    """`Row.ratio`: the cell's text (`1.23x`, `parity`, `saturated`, `-`)
-    with the original number retained for calculations."""
-    value: float | None
-
-    @classmethod
-    def measured(cls, value: float) -> Ratio:
-        r = super().__new__(cls, fmt_ratio(value))
-        r.value = value
-        return r
-
-    @classmethod
-    def of(cls, text: str) -> Ratio:
-        """Read a preformatted cell, including legacy report input."""
-        if isinstance(text, cls):
-            return text
-        r = super().__new__(cls, text)
-        try:
-            r.value = float(text[:-1].replace(",", "")) if text.endswith("x") else None
-        except ValueError:
-            r.value = None
-        return r
-
-
-@dataclass(frozen=True)
-class Refused:
-    reason: str
-
-
-@dataclass(frozen=True)
-class Measured:
-    value: float
-
-
-class ComparisonStatus(StrEnum):
-    parity = "parity"
-    saturated = "saturated"
-    short = "short of offer"
-    offered = "offered"
-
-
-@dataclass(frozen=True)
-class Unavailable:
-    """Missing or incomparable ratio. Individual measurements may still be useful."""
-
-
-Outcome = Measured | Refused | Unavailable | ComparisonStatus
 
 
 class Row:
@@ -683,62 +637,6 @@ class Row:
         return " ".join(str(n) for n in self.notes)
 
 
-def _table() -> list:
-    """§4's rows from `workloads.table`, imported here rather than at the top
-    with the rest, or [] where `workloads` cannot be imported at all."""
-    try:
-        from workloads import table
-    except ImportError:  # pragma: no cover - only if run from outside bench/harness
-        return []
-    return table()
-
-
-def recall_required_of() -> dict[str, bool]:
-    """Which rows §7.4's rule applies to, from §4's table.
-
-    A ratio needs equal recall wherever recall is defined: an approximate
-    search of the dataset's queries. Exempt, and saying why: W0 (d=4 random
-    plumbing floor, no relevance), exact rows (recall 1.0 by construction on
-    both sides), scroll (no ranking). A row not in the table is not exempt.
-    """
-    out = {}
-    for w in _table():
-        if w.upload_only:
-            continue
-        # W16 searches through bfb's config file, which spells no `--search`.
-        # Filed as "not a search", it skipped the equal-recall rule, and laion
-        # 1112 printed 1.17x at recall 0.9551 against 0.9710.
-        searches = "--search" in w.args or w.dataset_tests == "search"
-        exempt = (w.id == "W0" or "--search-exact" in w.args or "--scroll" in w.args
-                  or not searches)
-        out[w.id] = not exempt
-    return out
-
-
-def recall_key_of(row: dict, wid: str) -> tuple[str | None, int | None, bool]:
-    """(collection, ef, joinable) for a row: from the row itself when it says,
-    from §4's table otherwise. `ef` is the row's own and never the table's:
-    the table's `ef` today is not what a row measured before it was stated."""
-    coll = row.get("collection") or collection_of().get(wid)
-    ef = row.get("ef")
-    joinable = row.get("recall_joinable", True) and recall_joinable_of().get(wid, True)
-    return coll, ef, joinable
-
-
-def quant_key_of(row: dict) -> recall_mod.QuantParams:
-    """The quantization search parameters the row sent; the sweep must match.
-
-    From the row only, never from today's table: a row that predates the
-    field sent whatever it sent, and stamping W7's oversampling onto it would
-    join a sweep to a measurement it does not describe.
-
-    `recall.QuantParams`, not a second unnamed pair of the same two values:
-    §6.7's join key is one thing, and it was spelled `(float | None, bool |
-    None)` in this module and named in that one."""
-    return recall_mod.QuantParams(row.get("quantization_oversampling"),
-                                  row.get("quantization_rescore"))
-
-
 def joined(a_label: str, b_label: str,
            a: dict[str, dict], b: dict[str, dict],
            stale: bool | None = None) -> list[Row]:
@@ -782,19 +680,6 @@ def joined(a_label: str, b_label: str,
     return out
 
 
-def band_side(ratio: float, band: float) -> int:
-    """+1 above `band`, -1 below it, 0 inside: symmetric in log space.
-
-    `abs(ratio - 1) <= band` was not: at band 0.21 it called 0.80x parity and
-    the same pair swapped, 1.25x, a ratio. strawmANN is column a, so Qdrant
-    leads were absorbed into parity more easily than strawmANN's. Here 1.21x
-    and 1/1.21x sit on the band's two edges alike.
-    """
-    edge = math.log1p(band)
-    x = math.log(ratio)
-    return (x > edge) - (x < -edge)
-
-
 def parity_band(wid: str, a_label: str, b_label: str) -> float | None:
     """Half-width of the band in which a ratio is no measured difference.
 
@@ -817,91 +702,6 @@ def parity_band(wid: str, a_label: str, b_label: str) -> float | None:
     return regression.noise_band(rsd, arms=2)
 
 
-_RECALL_CACHE: dict[tuple, dict[int, dict]] = {}
-
-
-def recall_sweep(label: str, dataset: str, collection: str,
-                 oversampling: float | None = None,
-                 rescore: bool | None = None,
-                 grade: str | None = None,
-                 acorn: bool | None = None) -> dict[int, dict]:
-    key = (label, dataset, collection, oversampling, rescore, grade, acorn)
-    if key not in _RECALL_CACHE:
-        _RECALL_CACHE[key] = recall_mod.load_recall(label, dataset, collection,
-                                                    oversampling, rescore, grade, acorn)
-    return _RECALL_CACHE[key]
-
-
-def recall_point(label: str, dataset: str, row: dict, wid: str) -> dict | None:
-    # W15 has no `ef`: its recall is the text-relevance run of the row's own
-    # k1/b/filter variant (`recall.load_text_recall`, the sink's join too).
-    if wid.startswith("W15"):
-        return recall_mod.load_text_recall(label, dataset, wid)
-    coll, ef, joinable = recall_key_of(row, wid)
-    if not coll or ef is None or not joinable:
-        return None
-    # The grade comes off the row id: a filtered row is joined only to the
-    # sweep of its own condition (W12 point 3), and an unfiltered row only to
-    # an unfiltered sweep.
-    return recall_sweep(label, dataset, coll, *quant_key_of(row),
-                        grade=recall_mod.grade_of(wid), acorn=row.get("acorn")).get(int(ef))
-
-
-def recall_at(label: str, dataset: str, row: dict, wid: str) -> float | None:
-    point = recall_point(label, dataset, row, wid)
-    return None if point is None else point.get("recall_at_10")
-
-
-#: Rows §4's table no longer carries, and what they were. A result set is an
-#: archive: `W4-rps500` was a real row measured at a constant 500/s before the
-#: arms became §4's fractions of measured saturation, and a table rendered over
-#: that archive must still name it. Without this the regenerated block printed
-#: those three rows with an empty description, which reads as a row nobody
-#: bothered to describe rather than a row the table has moved on from.
-RETIRED_PURPOSES = {
-    "W4-rps500": "search, fixed 500/s (open loop, pre-§4 constant rate)",
-    "W4-rps1000": "search, fixed 1000/s (open loop, pre-§4 constant rate)",
-    "W4-rps2000": "search, fixed 2000/s (open loop, pre-§4 constant rate)",
-}
-
-
-#: A harness collection name (`bench2`, `bench12`, `bench14t1`) in prose.
-_COLLECTION_NAME = re.compile(r"\bbench\w+\b")
-
-
-def reader_purpose(text: str) -> str:
-    """§4's purpose as a reader gets it: "~1% of bench12" and "search bench2
-    while" named a harness collection the page never introduces. The
-    collection table keeps the names, where they are the subject."""
-    return _COLLECTION_NAME.sub("the collection", text)
-
-
-def purpose_of() -> dict[str, str]:
-    """§4's own name for each row, read from the one definition of the table,
-    plus the retired ids an archived result set may still contain, as a
-    reader gets it (`reader_purpose`)."""
-    return {k: reader_purpose(v)
-            for k, v in {**RETIRED_PURPOSES, **{w.id: w.purpose for w in _table()}}.items()}
-
-
-def collection_of() -> dict[str, str]:
-    """Which collection each row searches, from §4's one definition."""
-    rows = _table()
-    if not rows:
-        return {}
-    from workloads import collection_of as _coll
-    out = {}
-    for w in rows:
-        c = _coll(w)
-        if c:
-            out[w.id] = c
-    return out
-
-
-def recall_joinable_of() -> dict[str, bool]:
-    return {w.id: w.recall_joinable for w in _table()}
-
-
 def payload_indexes(label: str, collection: str) -> list[str] | None:
     """Payload fields the engine said it had indexed on `collection`, as read
     back by `collection-info`, or `None` when this run has no answer for it.
@@ -918,86 +718,3 @@ def payload_indexes(label: str, collection: str) -> list[str] | None:
             idx = c.get("payload_indexes")
             return list(idx) if isinstance(idx, list) else None
     return None
-
-
-def needs_payload_index_of() -> dict[str, bool]:
-    """`Workload.needs_payload_index` per row, for rows measured before it was
-    recorded — the same fallback `ratio_policy_of` exists for, and for the same
-    reason: the check must cover the results already on disk."""
-    return {w.id: w.needs_payload_index for w in _table() if w.needs_payload_index}
-
-
-def payload_index_suppressed_of() -> dict[str, bool]:
-    """`payload_index_suppressed` per row, the same fallback for rows on disk."""
-    rows = _table()
-    if not rows:
-        return {}
-    from workloads import payload_index_suppressed
-    return {w.id: True for w in rows if payload_index_suppressed(w)}
-
-
-def ratio_policy_of() -> dict[str, str]:
-    """`Workload.ratio_policy` per row, for rows measured before it was recorded."""
-    return {w.id: w.ratio_policy for w in _table() if w.ratio_policy}
-
-
-#: Clauses a stored row note no longer needs to carry, because the row-level
-#: policy note says each of them once for both engines. The note lives in
-#: `rows.json`, so rows measured before `workloads.py` stopped writing them
-#: still have them and the front page is generated from those rows.
-_REDUNDANT_CLAUSES = (
-    # The complement of `write overlap N%`, plus the rebuild explanation the
-    # policy note now carries.
-    re.compile(r";?\s*append finished [\d.]+ s before the search did"
-               r"(\s*\([^)]*\))?"),
-    # "no recall join" says this in the policy note.
-    re.compile(r";?\s*recall not measured"),
-    # The policy note names the workload; the per-engine bracket carries numbers.
-    re.compile(r"concurrent append of synthetic vectors;?\s*"),
-)
-
-
-#: The one part of "search finished N s before the append did (P% of the
-#: append was covered)" that nothing else says. It was stripped whole as the
-#: complement of `write overlap`, which it is not: overlap is the share of the
-#: *search* that ran under the writer, 100% on every W11 row, and this is the
-#: share of the *write* the search was there for, 11% on strawmANN's
-#: W11-steady. The front page read "mixed read/write: [append 2,000 points/s]"
-#: with nothing saying most of the append landed after the search ended.
-_COVERAGE = re.compile(r"(;?\s*)search finished [\d.]+ s before the append did"
-                       r"\s*\((\d+)% of the append was covered\)")
-_COVERAGE_ANY = re.compile(r";?\s*search finished [\d.]+ s before the append did"
-                           r"(\s*\([^)]*\))?")
-
-
-def with_folded_overlap(note: str, row: dict) -> str:
-    """The note's W11 figures as the row's own folded numbers.
-
-    A folded row keeps pass 1's note text and medians the numbers, so 0925's
-    strawmANN W11 printed "write overlap 82%" (pass 1) beside "the last 19%"
-    (100 minus the median, 81.0): 101% of one row. 0927's Qdrant W11 printed
-    pass 1's "append 2,440 points/s" beside a folded `background_pps` of
-    2,758, so the rate and the append's coverage are rewritten as well, and
-    laion 1003's Qdrant W11-steady printed pass 1's "(7,523 over the whole
-    search)" beside a folded 7,576, so that figure is too.
-    """
-    if (pct := row.get("write_overlap_pct")) is not None:
-        note = re.sub(r"write overlap \d+(?:\.\d+)?%", f"write overlap {pct:.0f}%", note)
-    if (pps := row.get("background_pps")) is not None:
-        note = re.sub(r"append [\d,]+ points/s", f"append {pps:,.0f} points/s", note)
-    if (whole := row.get("qps_search")) is not None:
-        note = re.sub(r"\([\d,]+ over the whole search\)",
-                      f"({whole:,.0f} over the whole search)", note)
-    if (cov := row.get("append_covered_pct")) is not None:
-        note = re.sub(r"\(\d+% of the append was covered\)",
-                      f"({cov:.0f}% of the append was covered)", note)
-    return note
-
-
-def trim_row_note(note: str) -> str:
-    """A stored row note with the clauses the policy note repeats removed."""
-    note = _COVERAGE.sub(r"\1search covered \2% of the append", note)
-    note = _COVERAGE_ANY.sub("", note)
-    for pat in _REDUNDANT_CLAUSES:
-        note = pat.sub("", note)
-    return note.strip().strip(";").strip()

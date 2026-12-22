@@ -9,10 +9,11 @@ from enum import StrEnum
 
 import compare_licence
 import compare_markdown
-import compare_row
+import compare_ratio
 import regression
 from regression import SIGMA, noise_band
-from report_data import UPLOAD_ROWS, Run
+from report_data import Run
+from row_lookup import UPLOAD_ROWS
 
 
 def noise_refusal(runs: list) -> str | None:
@@ -223,7 +224,7 @@ def ratio_verdict(wid: str, ratio: float | None, noise: dict[str, float],
     measured = SIGMA * (2 ** 0.5) * noise[wid]
     what = ("minimum reportable effect" if band > measured + 1e-12
             else "measured noise floor")
-    if compare_row.band_side(ratio, band) != 0:
+    if compare_ratio.band_side(ratio, band) != 0:
         return Verdict(f"clears the ±{band * 100:.0f}% {what}", VerdictKind.clears, band)
     # A band this wide is not a verdict, it is an admission.
     #

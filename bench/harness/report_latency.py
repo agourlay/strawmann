@@ -10,7 +10,8 @@ import html
 import compare_markdown
 import workloads
 from report_counters import _engine_grouped
-from report_data import UPLOAD_ROWS, Run, describe, measured_row
+from report_data import Run, measured_row
+from row_lookup import UPLOAD_ROWS, describe
 
 #: Percentiles the latency table shows, and the field they are stored under.
 LAT_COLS = [("p50", "p50_us"), ("p95", "p95_us"), ("p99", "p99_us"),
