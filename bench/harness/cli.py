@@ -47,6 +47,7 @@ from runner import (
     contaminated_action,
     env_hash_of_gate,
     min_duration_action,
+    remeasure,
     run_gate_with_retry,
     run_one,
     settle_for_retry,
@@ -776,6 +777,96 @@ def report_row(w: Workload, r: Result) -> None:
         print("       this row is not comparable to one taken on an idle host")
 
 
+class NPins:
+    """`--n-pin`: the `-n` factor each row of an arm settled on, written by its
+    first pass and read by the later ones, so the passes fold one configuration.
+
+    Only `--min-duration` produces the verdict the file records, and only the
+    default `--n-factor` may be overridden by it. Without the first guard a hand
+    run that omitted `--min-duration` would write 1 for every row, and the pass
+    that read it would skip the escalation entirely and publish short rows as
+    the ramp measurements the flag exists to prevent. Without the second an
+    explicit `--n-factor 4` would be silently discarded by a stale pin, and a
+    flag quietly ignored is worse than one refused.
+    """
+
+    def __init__(self, path: str | None, min_duration: bool, n_factor: int):
+        self.path = Path(path) if path else None
+        self.active = min_duration and n_factor == 1
+        self.factors: dict[str, int] = {}
+        if self.path is not None and self.path.exists():
+            try:
+                self.factors = {k: int(v) for k, v in json.loads(self.path.read_text()).items()}
+            except (json.JSONDecodeError, OSError, TypeError, ValueError):
+                self.factors = {}
+        if self.factors and not self.active:
+            why = ("--n-factor was given explicitly" if n_factor != 1
+                   else "this run has no --min-duration verdict to pin")
+            print(f"  ignoring the -n pin in {self.path}: {why}")
+        elif self.factors:
+            print(f"  -n factors pinned from this arm's first pass: "
+                  f"{', '.join(f'{k} x{v}' for k, v in sorted(self.factors.items()) if v > 1) or 'all 1x'}")
+
+    def of(self, wid: str) -> int | None:
+        return self.factors.get(wid) if self.active else None
+
+    def settle(self, wid: str, factor: int) -> None:
+        """Record what a row ended up measuring. Written per row rather than at
+        the end, so a run that dies mid-table still pins what it finished."""
+        if self.path is None or not self.active:
+            return
+        self.factors[wid] = factor
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self.factors, indent=1, sort_keys=True))
+        except OSError as exc:
+            print(f"    !! could not write -n pin to {self.path}: {exc}")
+
+
+@dataclasses.dataclass(frozen=True)
+class OfferedLoad:
+    """An open-loop row's load: what was offered, what it was a fraction of,
+    and whether that was pinned or this engine's own. The report can only
+    refuse a cross-arm latency read if the row says which it used."""
+
+    rate: int
+    saturation: float
+    source: RpsSource
+
+    def stamp(self, row: Result, w: Workload) -> Result:
+        return dataclasses.replace(row, rps_target=self.rate, rps_fraction=w.rps_fraction,
+                                   saturation_qps=self.saturation,
+                                   rps_reference_source=self.source)
+
+
+def offered_load(w: Workload, own: float | None,
+                 reference: float | None) -> tuple[Workload, OfferedLoad | None]:
+    """`w` at its fraction of saturation, or no load when nothing measured one.
+
+    The pinned `reference` wins over `own`, this engine's measured saturation:
+    it is what makes the two engines' arms the *same* offered load, which is the
+    property the constants had and the per-engine reading loses.
+    """
+    # A pinned reference above what this engine just measured turns the
+    # high arms into queues: the p50 that comes back is the queue's. On
+    # W4-sat90 offered 3,136/s against a 2,564/s saturation
+    # and returned 7.5 s. Said when the arm resolves and the run could
+    # still be stopped, not only in the row's note afterwards.
+    if reference is not None:
+        rate = w.rps_fraction * reference
+        if own and reference > own and rate > own:
+            print(f"    !! offering {rate:,.0f}/s ({w.rps_fraction:.0%} of the "
+                  f"pinned {reference:,.0f}) to an engine that measured "
+                  f"{own:,.0f}/s at {SATURATION_ROW}: this arm will queue, and "
+                  f"its percentiles will be the queue's rather than the "
+                  f"engine's", flush=True)
+    saturation = reference or own
+    w, rate = resolve_rps(w, saturation)
+    if rate is None:
+        return w, None
+    return w, OfferedLoad(rate, saturation, RpsSource.pinned if reference else RpsSource.own)
+
+
 def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
     session = args.session
     if session:
@@ -816,29 +907,7 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
     common = bfb_common()
 
     rows = [w for w in workloads if not wanted or w.id in wanted]
-    # `--min-duration`'s verdict from this arm's first pass, if there was one.
-    n_pin_path = Path(n_pin) if (n_pin := getattr(args, "n_pin", None)) else None
-    n_pins: dict[str, int] = {}
-    if n_pin_path is not None and n_pin_path.exists():
-        try:
-            n_pins = {k: int(v) for k, v in json.loads(n_pin_path.read_text()).items()}
-        except (json.JSONDecodeError, OSError, TypeError, ValueError):
-            n_pins = {}
-    # Only `--min-duration` produces the verdict this file records, and only
-    # the default `--n-factor` may be overridden by it. Without the first guard
-    # a hand run that omitted `--min-duration` would write 1 for every row, and
-    # the pass that read it would skip the escalation entirely and publish
-    # short rows as the ramp measurements the flag exists to prevent. Without
-    # the second an explicit `--n-factor 4` would be silently discarded by a
-    # stale pin, and a flag quietly ignored is worse than one refused.
-    pinning = args.min_duration and n_factor == 1
-    if n_pins and not pinning:
-        why = ("--n-factor was given explicitly" if n_factor != 1
-               else "this run has no --min-duration verdict to pin")
-        print(f"  ignoring the -n pin in {n_pin_path}: {why}")
-    elif n_pins:
-        print(f"  -n factors pinned from this arm's first pass: "
-              f"{', '.join(f'{k} x{v}' for k, v in sorted(n_pins.items()) if v > 1) or 'all 1x'}")
+    pins = NPins(getattr(args, "n_pin", None), args.min_duration, n_factor)
     out: list[Result] = []
     declined: dict[str, tuple[str, str]] = {}
 
@@ -857,28 +926,10 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
             print(f"\n=== {w.id} ===\n    n/a, not run: {why}")
             record(unmeasured_row(w.id, Status.not_applicable, stamp, build, detail=why))
             continue
-        rate, sat = None, None
+        load = None
         if w.rps_fraction is not None:
-            # The pinned reference wins where one was given: it is what makes
-            # the two engines' arms the *same* offered load, which is the
-            # property the constants had and the per-engine reading loses.
-            sat = rps_reference or saturation_qps(out, results)
-            # A pinned reference above what this engine just measured turns the
-            # high arms into queues: the p50 that comes back is the queue's. On
-            # W4-sat90 offered 3,136/s against a 2,564/s saturation
-            # and returned 7.5 s. Said when the arm resolves and the run could
-            # still be stopped, not only in the row's note afterwards.
-            if rps_reference is not None:
-                own = saturation_qps(out, results)
-                offered_rate = w.rps_fraction * rps_reference
-                if own and rps_reference > own and offered_rate > own:
-                    print(f"    !! offering {offered_rate:,.0f}/s ({w.rps_fraction:.0%} of the "
-                          f"pinned {rps_reference:,.0f}) to an engine that measured "
-                          f"{own:,.0f}/s at {SATURATION_ROW}: this arm will queue, and "
-                          f"its percentiles will be the queue's rather than the "
-                          f"engine's", flush=True)
-            w, rate = resolve_rps(w, sat)
-            if rate is None:
+            w, load = offered_load(w, saturation_qps(out, results), rps_reference)
+            if load is None:
                 print(f"\n=== {w.id} ===\n    skipped: no measured "
                       f"{SATURATION_ROW} to take {w.rps_fraction:.0%} of")
                 record(unmeasured_row(
@@ -890,90 +941,56 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
                            f"constant")))
                 continue
         print(f"\n=== {w.id} ===\n    {' '.join(w.args)}")
-        if rate is not None:
-            src = ("--rps-reference" if rps_reference
+        if load is not None:
+            src = ("--rps-reference" if load.source == RpsSource.pinned
                    else f"this label's measured {SATURATION_ROW}")
-            print(f"    offering {rate:,}/s = {w.rps_fraction:.0%} of "
-                  f"{sat:,.0f} qps ({src})")
+            print(f"    offering {load.rate:,}/s = {w.rps_fraction:.0%} of "
+                  f"{load.saturation:,.0f} qps ({src})")
         if w.background:
             print(f"    concurrently: {' '.join(w.background)}")
-        def offered(row: Result, rate=rate, w=w, sat=sat) -> Result:
-            # What was offered, what it was a fraction of, and whether the
-            # reference was pinned or this engine's own — the report can only
-            # refuse a cross-arm latency read if the row says which it used.
-            # Applied to every measurement, not the first: the retry loops below
-            # rebind `r`, and a re-measured open-loop row used to publish with no
-            # target at all.
-            if rate is None:
-                return row
-            return dataclasses.replace(
-                row, rps_target=rate, rps_fraction=w.rps_fraction,
-                saturation_qps=sat,
-                rps_reference_source=RpsSource.pinned if rps_reference else RpsSource.own)
-
-        # A pinned row measures what the first pass settled on, so the passes
-        # fold one configuration. Both guards matter: without the first, a hand
-        # run without `--min-duration` writes 1 for every row and later passes
-        # skip the escalation entirely; without the second, an explicit
-        # `--n-factor 4` is silently discarded by a stale pin.
-        pinned = n_pins.get(w.id) if pinning else None
+        pinned = pins.of(w.id)
         base_factor = pinned if pinned is not None else n_factor
         req = RowRequest(w, uri, results, common, storage, base_factor, stamp, build,
                          warmup, perf_set, sched_sampler)
-        r = offered(run_one(req))
+
+        def measure(factor: int, req=req, w=w, load=load) -> Result:
+            # Every measurement says what it was offered, not the first alone: a
+            # re-measured open-loop row used to publish with no target at all.
+            row = run_one(dataclasses.replace(req, n_factor=factor))
+            return row if load is None else load.stamp(row, w)
+
+        def with_more_queries(r: Result, tries: int, base=base_factor, measure=measure) -> Result:
+            factor = base * (2 ** tries)
+            print(f"    short row ({r.duration_s:.2f} s < {MIN_ROW_S:.0f} s); "
+                  f"re-running with -n x{factor}")
+            return measure(factor)
+
+        r, tries = measure(base_factor), 0
         # `--min-duration`: a search row that came in under MIN_ROW_S is run
         # again with more queries rather than published as a ramp measurement.
         # Twice at most; a row that is still short at 4x is reported short.
         # Never a row with a concurrent writer: re-running W11 appends the
         # same id range again, which overwrites, and the second search is
         # against a collection the first one already changed.
-        tries = 0
-        while pinned is None and args.min_duration:
-            action = min_duration_action(w, r, tries)
-            if action is None:
-                break
-            if action != "rerun":
-                print(f"    {action}")
-                r = dataclasses.replace(r, notes="; ".join(n for n in (r.notes, action) if n))
-                break
-            tries += 1
-            factor = base_factor * (2 ** tries)
-            print(f"    short row ({r.duration_s:.2f} s < {MIN_ROW_S:.0f} s); "
-                  f"re-running with -n x{factor}")
-            r = offered(run_one(dataclasses.replace(req, n_factor=factor)))
-
-        # What this row ended up measuring, for the passes that follow. Written
-        # per row rather than at the end, so a run that dies mid-table still
-        # pins what it finished.
+        if pinned is None and args.min_duration:
+            r, tries = remeasure(w, r, min_duration_action, with_more_queries)
         final_factor = base_factor * (2 ** tries)
         # Only a row that measured: a failed one has no verdict, and pinning its
         # 1x stopped the next pass into the label from ever escalating it (the
         # scifact smoke run, rerun after every W15 row failed on usage).
-        if n_pin_path is not None and pinning and not w.upload_only and r.status == Status.ok:
-            n_pins[w.id] = final_factor
-            try:
-                n_pin_path.parent.mkdir(parents=True, exist_ok=True)
-                n_pin_path.write_text(json.dumps(n_pins, indent=1, sort_keys=True))
-            except OSError as exc:
-                print(f"    !! could not write -n pin to {n_pin_path}: {exc}")
+        if not w.upload_only and r.status == Status.ok:
+            pins.settle(w.id, final_factor)
+
+        def once_quiet(r: Result, tries: int, factor=final_factor, measure=measure) -> Result:
+            print(f"    contaminated ({r.foreign}); re-measuring "
+                  f"({tries} of {CTX.CONTAMINATED_RETRIES})")
+            settle_for_retry()
+            return measure(factor)
 
         # A row measured under foreign load is refused a ratio, and one of them
         # refuses the whole document. Measuring it again is cheap next to
         # losing the run; `contaminated_action` carries the guards.
-        dirty_tries = 0
-        while True:
-            action = contaminated_action(w, r, dirty_tries)
-            if action is None:
-                break
-            if action != "rerun":
-                print(f"    {action}")
-                r = dataclasses.replace(r, notes="; ".join(n for n in (r.notes, action) if n))
-                break
-            dirty_tries += 1
-            print(f"    contaminated ({r.foreign}); re-measuring "
-                  f"({dirty_tries} of {CTX.CONTAMINATED_RETRIES})")
-            settle_for_retry()
-            r = offered(run_one(dataclasses.replace(req, n_factor=final_factor)))
+        r, _ = remeasure(w, r, contaminated_action, once_quiet)
         record(r)
         if (w.upload_only and r.status == Status.not_applicable
                 and (made := created_collection_of(w)) is not None):

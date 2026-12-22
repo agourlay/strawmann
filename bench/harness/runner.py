@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import perfstat
@@ -75,11 +76,41 @@ _RPS = re.compile(r"Median rps: ([0-9.]+)")
 _UNIMPL = "Operation is not implemented or not supported"
 
 
-def min_duration_action(w: Workload, r: Result, tries: int) -> str | None:
+@dataclasses.dataclass(frozen=True)
+class Rerun:
+    """A retry policy's verdict: measure the row again."""
+
+
+@dataclasses.dataclass(frozen=True)
+class KeepRow:
+    """A retry policy's verdict: publish the row as it is, saying `why`."""
+
+    why: str
+
+
+def remeasure(w: Workload, r: Result,
+              judge: Callable[[Workload, Result, int], Rerun | KeepRow | None],
+              again: Callable[[Result, int], Result]) -> tuple[Result, int]:
+    """`r`, measured `again` for as long as `judge` says `Rerun`, and how many
+    times that was. `judge` gets the re-runs so far, `again` its own number."""
+    tries = 0
+    while True:
+        match judge(w, r, tries):
+            case None:
+                return r, tries
+            case KeepRow(why):
+                print(f"    {why}")
+                return dataclasses.replace(r, notes="; ".join(n for n in (r.notes, why) if n)), tries
+            case Rerun():
+                tries += 1
+                r = again(r, tries)
+
+
+def min_duration_action(w: Workload, r: Result, tries: int) -> Rerun | KeepRow | None:
     """What `--min-duration` does with a row that came in under `MIN_ROW_S`.
 
-    `"rerun"`, a reason it is *not* re-run, or None when the row is not short
-    (or has already been re-run twice: a row still short at 4x is reported
+    `Rerun`, `KeepRow` with why it is *not* re-run, or None when the row is not
+    short (or has already been re-run twice: a row still short at 4x is reported
     short). A row with a concurrent writer is never re-run: a second pass of
     W11 appends the same id range again, which overwrites rather than appends,
     and searches a collection the first pass already changed.
@@ -88,12 +119,12 @@ def min_duration_action(w: Workload, r: Result, tries: int) -> str | None:
             or w.upload_only):
         return None
     if w.background:
-        return (f"short row ({r.duration_s:.2f} s < {MIN_ROW_S:.0f} s) but not re-run: "
-                f"{w.id} mutates its collection, so a second pass would re-append the "
-                f"same ids and search a different corpus")
+        return KeepRow(f"short row ({r.duration_s:.2f} s < {MIN_ROW_S:.0f} s) but not re-run: "
+                       f"{w.id} mutates its collection, so a second pass would re-append the "
+                       f"same ids and search a different corpus")
     if tries >= 2:
         return None
-    return "rerun"
+    return Rerun()
 
 
 #: How long to wait for the box to go quiet before re-measuring a contaminated
@@ -220,10 +251,10 @@ def settle_for_retry() -> None:
          lambda: print("      waiting for the box to go quiet", flush=True))
 
 
-def contaminated_action(w: Workload, r: Result, tries: int) -> str | None:
+def contaminated_action(w: Workload, r: Result, tries: int) -> Rerun | KeepRow | None:
     """What to do with a row that had another process on the box while it ran.
 
-    `"rerun"`, a reason it is not, or None when the row is clean.
+    `Rerun`, `KeepRow` with why not, or None when the row is clean.
 
     A contaminated row is not a slightly worse measurement: the calibration in
     `docs/validation.md` puts 18 foreign cores at +41% and 3 at +11%, and the
@@ -242,13 +273,13 @@ def contaminated_action(w: Workload, r: Result, tries: int) -> str | None:
     if r.status != Status.ok or not r.foreign or w.upload_only:
         return None
     if w.background:
-        return (f"contaminated ({r.foreign}) but not re-run: {w.id} mutates its "
-                f"collection, so a second pass would re-append the same ids and "
-                f"search a different corpus")
+        return KeepRow(f"contaminated ({r.foreign}) but not re-run: {w.id} mutates its "
+                       f"collection, so a second pass would re-append the same ids and "
+                       f"search a different corpus")
     if tries >= CTX.CONTAMINATED_RETRIES:
-        return (f"contaminated ({r.foreign}) on every one of "
-                f"{CTX.CONTAMINATED_RETRIES + 1} attempts")
-    return "rerun"
+        return KeepRow(f"contaminated ({r.foreign}) on every one of "
+                       f"{CTX.CONTAMINATED_RETRIES + 1} attempts")
+    return Rerun()
 
 
 #: How quiet the engine has to get after an upload before the next row starts,

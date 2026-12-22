@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -472,7 +474,7 @@ class WorkloadTests(WorkloadCase):
         self.assertEqual(int(args[args.index("-n") + 1]), w.QUERIES,
                          "the filtered row searches the full query set")
         short = w.Result("W12-sel1", w.Status.ok, 3, 0, 0, "", qps=1.0, duration_s=1.96)
-        self.assertEqual(w.min_duration_action(t["W12-sel1"], short, 0), "rerun",
+        self.assertEqual(w.min_duration_action(t["W12-sel1"], short, 0), w.Rerun(),
                          "and if it ever is short again, it is still re-run")
 
     def test_the_mixed_rows_spread_their_append_across_the_search(self):
@@ -639,14 +641,26 @@ class WorkloadTests(WorkloadCase):
         self.assertEqual(t["W11"].ratio_policy, "search-during-write; no recall join")
         self.assertEqual(t["W3"].ratio_policy, "")
         short = w.Result("x", w.Status.ok, 1, 0, 0, "", qps=1.0, duration_s=0.5)
-        self.assertEqual(w.min_duration_action(t["W3"], short, 0), "rerun")
+        self.assertEqual(w.min_duration_action(t["W3"], short, 0), w.Rerun())
         self.assertIsNone(w.min_duration_action(t["W3"], short, 2))
         self.assertIsNone(w.min_duration_action(t["W3"], w.Result("x", w.Status.ok, 3, 0, 0, "",
                                                                      qps=1.0, duration_s=3.0), 0))
         why = w.min_duration_action(t["W11"], short, 0)
-        self.assertIsNotNone(why)
-        self.assertNotEqual(why, "rerun")
-        self.assertIn("re-append", why)
+        self.assertIsInstance(why, w.KeepRow)
+        self.assertIn("re-append", why.why)
+
+    def test_a_row_is_measured_again_until_its_policy_stops(self):
+        w = self.w
+        short = w.Result("x", w.Status.ok, 1, 0, 0, "", notes="n")
+        asked = []
+
+        def judge(_w, _r, tries):
+            return w.Rerun() if tries < 2 else w.KeepRow("still short")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            r, tries = w.remeasure(w.by_id()["W3"], short, judge,
+                                   lambda r, n: asked.append(n) or r)
+        self.assertEqual((asked, tries, r.notes), ([1, 2], 2, "n; still short"))
+        self.assertEqual(out.getvalue(), "    still short\n")
 
     def test_n_of_and_quant_of(self):
         w = self.w
