@@ -1,6 +1,7 @@
 //! What an engine says its collection actually is.
 
 use super::{Engine, EngineKind};
+use qdrant_client::qdrant::{CollectionStatus, Datatype, Distance, Memory};
 
 const QDRANT_GRPC: u16 = 6334;
 const QDRANT_REST: u16 = 6333;
@@ -149,8 +150,7 @@ impl Engine {
         payload_indexes.sort_unstable();
         Ok(serde_json::json!({
             "collection": name,
-            "status": match r.status { 1 => "green", 2 => "yellow", 3 => "red",
-                                       4 => "grey", _ => "unknown" },
+            "status": status_name(r.status()),
             "segments_count": r.segments_count,
             "points_count": r.points_count,
             "indexed_vectors_count": r.indexed_vectors_count,
@@ -159,9 +159,7 @@ impl Engine {
             // Names, not tags. A report showing `distance: 2` asks its reader
             // to know the protobuf enum by heart, which is a worse failure than
             // omitting the field.
-            "distance": vp.as_ref().map(|v| match v.distance {
-                1 => "cosine", 2 => "euclid", 3 => "dot", 4 => "manhattan", _ => "unknown",
-            }),
+            "distance": vp.as_ref().map(|v| distance_name(v.distance())),
             // §5.5's residency, and the field both engines already speak:
             // strawmANN writes `coll.config.placement` here and Qdrant its
             // `Memory`. Capturing it is what stops an I/O or RSS comparison
@@ -169,13 +167,8 @@ impl Engine {
             // strawmANN defaults to `pinned` (anonymous memory) and Qdrant to
             // `cached` (mmap), and `pinned` is not available to Qdrant for
             // dense vectors at all.
-            "placement": vp.as_ref().and_then(|v| v.memory).map(|m| match m {
-                1 => "cold", 2 => "cached", 3 => "pinned", _ => "unknown",
-            }),
-            "datatype": vp.as_ref().and_then(|v| v.datatype).map(|d| match d {
-                0 => "default", 1 => "float32", 2 => "uint8", 3 => "float16",
-                4 => "turbo4", _ => "unknown",
-            }),
+            "placement": vp.as_ref().and_then(|v| v.memory).map(placement_name),
+            "datatype": vp.as_ref().and_then(|v| v.datatype).map(datatype_name),
             // Which payload fields the engine says it *actually* indexed, not
             // which ones the run asked for. W12 is a filtered search, and
             // Qdrant picks its search path by filter cardinality rather than by
@@ -196,6 +189,46 @@ impl Engine {
     }
 }
 
+fn status_name(status: CollectionStatus) -> &'static str {
+    match status {
+        CollectionStatus::Green => "green",
+        CollectionStatus::Yellow => "yellow",
+        CollectionStatus::Red => "red",
+        CollectionStatus::Grey => "grey",
+        CollectionStatus::UnknownCollectionStatus => "unknown",
+    }
+}
+
+fn distance_name(distance: Distance) -> &'static str {
+    match distance {
+        Distance::Cosine => "cosine",
+        Distance::Euclid => "euclid",
+        Distance::Dot => "dot",
+        Distance::Manhattan => "manhattan",
+        Distance::UnknownDistance => "unknown",
+    }
+}
+
+fn placement_name(memory: i32) -> &'static str {
+    match Memory::try_from(memory) {
+        Ok(Memory::Cold) => "cold",
+        Ok(Memory::Cached) => "cached",
+        Ok(Memory::Pinned) => "pinned",
+        Ok(Memory::Unknown) | Err(_) => "unknown",
+    }
+}
+
+fn datatype_name(datatype: i32) -> &'static str {
+    match Datatype::try_from(datatype) {
+        Ok(Datatype::Default) => "default",
+        Ok(Datatype::Float32) => "float32",
+        Ok(Datatype::Uint8) => "uint8",
+        Ok(Datatype::Float16) => "float16",
+        Ok(Datatype::Turbo4) => "turbo4",
+        Ok(Datatype::Turbo8 | Datatype::Turbo16) | Err(_) => "unknown",
+    }
+}
+
 /// The vector a report describes when a collection has several. Map order
 /// changes from one process to the next, so take the first name.
 fn first_named<V>(vectors: &std::collections::HashMap<String, V>) -> Option<&V> {
@@ -205,6 +238,7 @@ fn first_named<V>(vectors: &std::collections::HashMap<String, V>) -> Option<&V> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qdrant_client::qdrant::{CollectionInfo, VectorParams};
 
     fn telemetry(points: &[u64]) -> serde_json::Value {
         let segs: Vec<_> = points
@@ -244,6 +278,47 @@ mod tests {
     #[test]
     fn telemetry_is_only_asked_of_qdrants_grpc_port() {
         assert!(rest_get("http://127.0.0.1:6335", "/telemetry").is_err());
+    }
+
+    #[test]
+    fn a_report_names_every_value_the_client_knows() {
+        // By wire number: the harness reads these strings back.
+        let status = |status| {
+            status_name(
+                CollectionInfo {
+                    status,
+                    ..Default::default()
+                }
+                .status(),
+            )
+        };
+        assert_eq!(
+            [0, 1, 2, 3, 4, 9].map(status),
+            ["unknown", "green", "yellow", "red", "grey", "unknown"]
+        );
+        let distance = |distance| {
+            distance_name(
+                VectorParams {
+                    distance,
+                    ..Default::default()
+                }
+                .distance(),
+            )
+        };
+        assert_eq!(
+            [0, 1, 2, 3, 4, 9].map(distance),
+            ["unknown", "cosine", "euclid", "dot", "manhattan", "unknown"]
+        );
+        assert_eq!(
+            [0, 1, 2, 3, 9].map(placement_name),
+            ["unknown", "cold", "cached", "pinned", "unknown"]
+        );
+        assert_eq!(
+            [0, 1, 2, 3, 4, 99].map(datatype_name),
+            [
+                "default", "float32", "uint8", "float16", "turbo4", "unknown"
+            ]
+        );
     }
 
     #[test]

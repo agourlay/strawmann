@@ -23,7 +23,7 @@ use crate::oracle::Metric;
 use crate::score::Returned;
 use qdrant_client::qdrant::point_id::PointIdOptions;
 use qdrant_client::qdrant::{
-    CreateCollectionBuilder, DeleteCollectionBuilder, Distance, Filter,
+    CollectionStatus, CreateCollectionBuilder, DeleteCollectionBuilder, Distance, Filter,
     OptimizersConfigDiffBuilder, PointId, PointStruct, QueryBatchPointsBuilder, QueryPointsBuilder,
     RetrievedPoint, ScoredPoint, ScrollPointsBuilder, SearchParamsBuilder, UpsertPointsBuilder,
     VectorParamsBuilder,
@@ -588,7 +588,9 @@ impl Engine {
         let mut greens = 0;
         while std::time::Instant::now() < deadline {
             let info = self.client.collection_info(name).await?;
-            let green = info.result.as_ref().map(|r| r.status == 1).unwrap_or(false);
+            let green = info
+                .result
+                .is_some_and(|r| r.status() == CollectionStatus::Green);
             if green {
                 greens += 1;
                 if greens >= 3 {
