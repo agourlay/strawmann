@@ -701,7 +701,14 @@ fn offline_schedule_requires_a_seed_and_excludes_live_modes() {
     };
     assert!(parse(&["--simulate", "0", "--print-trace"]).is_ok());
     assert!(parse(&["--print-trace"]).is_err());
-    for flag in ["--seed", "--steps", "--seeds", "--replay", "--qdrant"] {
+    for flag in [
+        "--seed",
+        "--steps",
+        "--seeds",
+        "--replay",
+        "--qdrant",
+        "--qdrant-binary",
+    ] {
         assert!(parse(&["--simulate", "0", "--print-trace", flag, "1"]).is_err());
     }
     assert!(parse(&["--simulate", "0", "--scenario", "all"]).is_err());

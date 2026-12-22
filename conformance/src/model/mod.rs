@@ -74,10 +74,10 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["seed", "steps", "seeds", "replay", "scenario"])]
     simulate: Option<u64>,
     /// Print the simulated history as JSON without starting any servers.
-    #[arg(long, requires = "simulate", conflicts_with = "qdrant")]
+    #[arg(long, requires = "simulate", conflicts_with_all = ["qdrant", "qdrant_binary"])]
     print_trace: bool,
     /// Run in-process server schedules with the supplied strawmann-sim binary.
-    #[arg(long, conflicts_with_all = ["simulate", "scenario", "steps", "binary", "qdrant"])]
+    #[arg(long, conflicts_with_all = ["simulate", "scenario", "steps", "binary", "qdrant", "qdrant_binary"])]
     dss: Option<PathBuf>,
     /// Keep the generated operations fixed across schedule seeds.
     #[arg(long, requires = "dss", conflicts_with = "replay")]

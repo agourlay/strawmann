@@ -611,7 +611,13 @@ mod tests {
         assert!(parse(&["--seed", "0", "--seeds", "32", "--dss-coverage"]).is_ok());
         assert!(parse(&["--workload-seed", "9", "--dss-coverage"]).is_err());
         assert!(parse(&["--replay", "trace.json"]).is_ok());
-        for option in ["--qdrant", "--binary", "--steps", "--simulate"] {
+        for option in [
+            "--qdrant",
+            "--qdrant-binary",
+            "--binary",
+            "--steps",
+            "--simulate",
+        ] {
             assert!(parse(&[option, "1"]).is_err());
         }
     }
