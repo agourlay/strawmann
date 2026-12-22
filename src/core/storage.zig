@@ -481,10 +481,8 @@ fn checked(rc: usize, e: Error) Error!usize {
     };
 }
 
-pub const PathBuf = [512]u8;
-
-/// `path` with the terminator a syscall needs, or null past `PathBuf`.
-pub fn pathZ(buf: *PathBuf, path: []const u8) ?[*:0]const u8 {
+/// `path` with the terminator a syscall needs, or null when it does not fit.
+pub fn pathZ(buf: *[512]u8, path: []const u8) ?[*:0]const u8 {
     if (path.len >= buf.len) return null;
     return (std.mem.printSentinel(buf, "{s}", .{path}, 0) catch return null).ptr;
 }
@@ -496,7 +494,7 @@ pub fn pathZ(buf: *PathBuf, path: []const u8) ?[*:0]const u8 {
 /// upsert never triggers block allocation mid-benchmark, which would appear as
 /// an unexplained latency spike in W1.
 pub fn openSized(path: []const u8, size: usize, create: bool) Error!linux.fd_t {
-    var buf: PathBuf = undefined;
+    var buf: [512]u8 = undefined;
     const path_z = pathZ(&buf, path) orelse return Error.OpenFailed;
     const flags: linux.O = if (create)
         .{ .ACCMODE = .RDWR, .CREAT = true }
@@ -536,7 +534,7 @@ fn preallocate(fd: linux.fd_t, size: usize) Error!void {
 /// For data that lives only as long as the process holds it, a graph mapped
 /// under a placement (`collection.mapGraph`).
 pub fn openUnnamed(dir: []const u8, size: usize) Error!linux.fd_t {
-    var buf: PathBuf = undefined;
+    var buf: [512]u8 = undefined;
     const dir_z = pathZ(&buf, dir) orelse return Error.OpenFailed;
     // Linux's `O_TMPFILE` is `__O_TMPFILE | O_DIRECTORY`; std's `TMPFILE` is
     // the first bit alone, which the kernel refuses.
@@ -701,7 +699,7 @@ pub fn arenaFileSize(capacity: usize, stride: usize) usize {
 /// `openSized` does not truncate, and `fallocate` does not zero what is already
 /// allocated. Also the tests' cleanup.
 pub fn removeFile(path: []const u8) void {
-    var buf: PathBuf = undefined;
+    var buf: [512]u8 = undefined;
     _ = linux.unlink(pathZ(&buf, path) orelse return);
 }
 

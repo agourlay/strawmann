@@ -48,7 +48,7 @@ pub const Persistence = struct {
 
     /// Create the directory if absent.
     fn ensureDir(dir: []const u8) !void {
-        var buf: storage.PathBuf = undefined;
+        var buf: [512]u8 = undefined;
         const rc = std.os.linux.mkdir(storage.pathZ(&buf, dir) orelse return error.PathTooLong, 0o755);
         switch (std.os.linux.errno(rc)) {
             .SUCCESS, .EXIST => {},

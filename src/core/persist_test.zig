@@ -574,7 +574,7 @@ test "an optional file that is there but cannot be opened fails the load" {
             ok.deinit();
         }
         // A link to itself, which not even root can open.
-        var zbuf: storage.PathBuf = undefined;
+        var zbuf: [512]u8 = undefined;
         const z = storage.pathZ(&zbuf, path).?;
         try testing.expectEqual(.SUCCESS, linux.errno(linux.symlink(z, z)));
         defer storage.removeFile(path);
