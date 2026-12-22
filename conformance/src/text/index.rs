@@ -170,6 +170,18 @@ impl Bm25Index {
     }
 }
 
+/// What a ranking was asked under, and how closely it must follow the oracle's.
+#[derive(Clone, Copy)]
+pub struct RankingRule<'a> {
+    pub k1: f64,
+    pub b: f64,
+    pub limit: usize,
+    /// Scores this close (relative) are a tie.
+    pub tie_epsilon: f64,
+    /// The points the queries' filter keeps; `None` without one.
+    pub allowed: Option<&'a dyn Fn(usize) -> bool>,
+}
+
 /// One engine's ranking for one query against the oracle's.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RankCheck {
@@ -204,22 +216,25 @@ impl Bm25Index {
     }
 
     /// Check `got` against `want`, the oracle's top list for `query` under the
-    /// same `k1`, `b` and candidate set. Equal scores may come back in any
+    /// same `rule`. Equal scores may come back in any
     /// order and either of two tied points may take the last place: what must
     /// hold is that the oracle's score of the i-th returned point is the i-th
     /// truth score. That alone passes a tied point returned twice, or one the
     /// filter `allowed` excludes, so both are checked beside it.
-    #[allow(clippy::too_many_arguments)]
     pub fn check_ranking(
         &self,
         query: &str,
         want: &[(u32, f64)],
         got: &crate::score::Returned,
-        k1: f64,
-        b: f64,
-        tie_epsilon: f64,
-        allowed: Option<&dyn Fn(usize) -> bool>,
+        rule: &RankingRule,
     ) -> RankCheck {
+        let RankingRule {
+            k1,
+            b,
+            tie_epsilon,
+            allowed,
+            ..
+        } = *rule;
         let terms = self.tokenizer.query_terms(query);
         let mut out = RankCheck::default();
         if got.ids.len() != want.len() {

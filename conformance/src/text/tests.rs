@@ -333,6 +333,16 @@ fn agreement_scores_every_returned_point_against_the_oracle() {
     );
 }
 
+fn rule(allowed: Option<&dyn Fn(usize) -> bool>) -> RankingRule<'_> {
+    RankingRule {
+        k1: DEFAULT_K1,
+        b: DEFAULT_B,
+        limit: 10,
+        tie_epsilon: 1e-9,
+        allowed,
+    }
+}
+
 #[test]
 fn a_ranking_check_accepts_ties_reordered_and_nothing_else() {
     use crate::score::Returned;
@@ -350,9 +360,7 @@ fn a_ranking_check_accepts_ties_reordered_and_nothing_else() {
             .map(|&i| idx.score(i as usize, &["a".to_string()], DEFAULT_K1, DEFAULT_B))
             .collect(),
     };
-    let check = |ids: &[u32]| {
-        idx.check_ranking("a", &want, &as_ret(ids), DEFAULT_K1, DEFAULT_B, 1e-9, None)
-    };
+    let check = |ids: &[u32]| idx.check_ranking("a", &want, &as_ret(ids), &rule(None));
     assert!(!check(&[0, 1, 2]).rank_mismatch);
     assert!(
         !check(&[1, 0, 2]).rank_mismatch,
@@ -364,7 +372,7 @@ fn a_ranking_check_accepts_ties_reordered_and_nothing_else() {
         ids: vec![0, 1, 2],
         scores: as_ret(&[0, 1, 2]).scores.iter().map(|s| s * 1.01).collect(),
     };
-    let c = idx.check_ranking("a", &want, &off, DEFAULT_K1, DEFAULT_B, 1e-9, None);
+    let c = idx.check_ranking("a", &want, &off, &rule(None));
     assert!(!c.rank_mismatch && (c.max_rel_delta - 0.01).abs() < 1e-9);
     // Point 0 twice carries the truth's scores and is not its points.
     assert!(check(&[0, 0, 2]).rank_mismatch, "a point returned twice");
@@ -390,15 +398,7 @@ fn a_filtered_out_point_that_ties_is_no_answer() {
             ids: ids.to_vec(),
             scores: vec![score; ids.len()],
         };
-        let c = idx.check_ranking(
-            "a",
-            &truth.hits[0],
-            &got,
-            DEFAULT_K1,
-            DEFAULT_B,
-            1e-9,
-            Some(&even),
-        );
+        let c = idx.check_ranking("a", &truth.hits[0], &got, &rule(Some(&even)));
         let a = agreement(&idx, &truth, &qs, &[got], 2, 1e-6, Some(&even));
         (c.rank_mismatch, a.recall)
     };

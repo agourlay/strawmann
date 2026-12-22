@@ -43,7 +43,7 @@ mod truth;
 
 pub use agreement::agreement;
 pub use files::{read_corpus, read_qrels, read_queries};
-pub use index::Bm25Index;
+pub use index::{Bm25Index, RankingRule};
 pub use row::{Outcome, TextConformanceRow, TextTier, TierEngine, TierOutcome, text_licenses};
 pub use truth::{Bm25Settings, Bm25Truth};
 

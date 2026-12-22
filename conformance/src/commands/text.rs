@@ -176,15 +176,7 @@ pub(super) fn load_text_inputs(
     let (queries, query_checksum) = text::read_queries(&t.queries)?;
     let index = text::Bm25Index::build(params, &docs);
     let truth = match truth_path {
-        Some(path) => load_bm25_truth(
-            path,
-            params,
-            t.k1,
-            t.b,
-            limit,
-            corpus_checksum,
-            query_checksum,
-        )?,
+        Some(path) => load_bm25_truth(path, &t.settings(limit), corpus_checksum, query_checksum)?,
         None => text::Bm25Truth::from_index(
             &index,
             t.settings(limit),
@@ -253,16 +245,18 @@ pub fn run_bm25_truth(a: Bm25TruthRun) -> anyhow::Result<()> {
 /// A `bm25-truth` file, refused when it was computed for anything other than
 /// this run's corpus, queries, tokenizer, `k1`/`b` and at least its depth
 /// (§4.3: a truth speaks for what it was computed from and nothing else).
-#[allow(clippy::too_many_arguments)]
 fn load_bm25_truth(
     path: &std::path::Path,
-    params: text::TextParams,
-    k1: f64,
-    b: f64,
-    limit: usize,
+    settings: &text::Bm25Settings,
     corpus_checksum: u64,
     query_checksum: u64,
 ) -> anyhow::Result<text::Bm25Truth> {
+    let text::Bm25Settings {
+        params,
+        k1,
+        b,
+        limit,
+    } = *settings;
     let truth: text::Bm25Truth = serde_json::from_slice(
         &std::fs::read(path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?,
     )

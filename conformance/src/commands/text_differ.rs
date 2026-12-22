@@ -6,10 +6,12 @@ use super::text::{
     read_judgements,
 };
 use crate::common::write_json;
+use crate::engine::Engine;
 use crate::report::{connect_both, text_row_json, text_tier_line, text_verdict_lines};
 use crate::{relevance, text};
+use qdrant_client::qdrant::Filter;
 use std::path::PathBuf;
-use text::{Outcome, TextTier, TierEngine, TierOutcome, text_licenses};
+use text::{Outcome, RankingRule, TextTier, TierEngine, TierOutcome, text_licenses};
 
 /// `text-differ`'s arguments.
 #[derive(clap::Args)]
@@ -53,6 +55,19 @@ pub struct TextDifferRun {
     pub json: Option<PathBuf>,
 }
 
+impl TextDifferRun {
+    /// The rule of the run's own queries. The metamorphic tiers change it.
+    fn rule(&self) -> RankingRule<'static> {
+        RankingRule {
+            k1: self.text.k1,
+            b: self.text.b,
+            limit: self.limit,
+            tie_epsilon: self.tie_epsilon,
+            allowed: None,
+        }
+    }
+}
+
 /// One engine's rankings over a query set against the truth's.
 #[derive(Debug, Default)]
 struct RankingCheck {
@@ -79,6 +94,16 @@ impl RankingCheck {
         self.values_hold(value_epsilon) && self.ranks_hold()
     }
 
+    /// The detail of a tier that judges both values and ranks at once.
+    fn off_detail(&self, queries: usize) -> String {
+        format!(
+            "{} of {queries} queries off, max relative |Δscore| {:.3e}{}",
+            self.rank_mismatches,
+            self.max_rel,
+            self.nothing_note()
+        )
+    }
+
     /// What a verdict's detail adds when there was nothing to judge.
     fn nothing_note(&self) -> &'static str {
         if self.scored == 0 {
@@ -90,22 +115,18 @@ impl RankingCheck {
 }
 
 /// T1 and T2 of one engine's rankings over `queries` against `want`, both
-/// under the filter `allowed`.
-#[allow(clippy::too_many_arguments)]
+/// under `rule`.
 fn text_tiers(
     index: &text::Bm25Index,
     queries: &[String],
     want: &[Vec<(u32, f64)>],
     got: &[relevance::Returned],
-    k1: f64,
-    b: f64,
-    allowed: Option<&dyn Fn(usize) -> bool>,
-    a: &TextDifferRun,
+    rule: &RankingRule,
 ) -> RankingCheck {
     let mut out = RankingCheck::default();
     for (q, query) in queries.iter().enumerate() {
-        let w = &want[q][..want[q].len().min(a.limit)];
-        let c = index.check_ranking(query, w, &got[q], k1, b, a.tie_epsilon, allowed);
+        let w = &want[q][..want[q].len().min(rule.limit)];
+        let c = index.check_ranking(query, w, &got[q], rule);
         out.max_rel = out.max_rel.max(c.max_rel_delta);
         out.rank_mismatches += usize::from(c.rank_mismatch);
         out.non_matching += usize::from(c.non_matching);
@@ -114,253 +135,298 @@ fn text_tiers(
     out
 }
 
+/// What the tiers of one run read.
+struct TextDiffer<'a> {
+    run: &'a TextDifferRun,
+    engines: &'a [Engine; 2],
+    inputs: &'a TextInputs,
+}
+
+/// T1 and T2 of both engines, in `connect_both`'s order.
+struct ScoredRun {
+    tiers: Vec<TierOutcome>,
+    results: Vec<Vec<relevance::Returned>>,
+    strawmann_max_rel: f64,
+}
+
+/// One metamorphic property: the queries sent, the rule and filter they go
+/// under, and the oracle's answer to the unchanged queries under that rule.
+struct Metamorphic<'a> {
+    tier: TextTier,
+    sent: &'a [String],
+    rule: RankingRule<'a>,
+    filter: Option<&'a Filter>,
+}
+
+impl TextDiffer<'_> {
+    /// The first queries, which the metamorphic tiers run over.
+    fn metamorphic_queries(&self) -> &[String] {
+        let queries = &self.inputs.queries;
+        &queries[..queries.len().min(self.run.metamorphic_queries)]
+    }
+
+    /// `queries` on `eng` under `rule`, with `filter` the engine-side form of
+    /// `rule.allowed`.
+    #[allow(clippy::cast_possible_truncation)]
+    async fn ask(
+        &self,
+        eng: &Engine,
+        queries: &[String],
+        rule: &RankingRule<'_>,
+        filter: Option<&Filter>,
+    ) -> anyhow::Result<Vec<relevance::Returned>> {
+        eng.query_text_filtered(
+            &self.run.collection,
+            &self.run.field,
+            queries,
+            rule.limit as u64,
+            rule.k1 as f32,
+            rule.b as f32,
+            filter,
+        )
+        .await
+    }
+
+    /// T0: the two refusals a text query has, answered with the same status.
+    async fn refusal_statuses(&self) -> TierOutcome {
+        let probe = self.inputs.queries.first().map_or("alpha", String::as_str);
+        let collection = &self.run.collection;
+        let mut statuses = Vec::new();
+        for eng in self.engines {
+            statuses.push((
+                eng.text_query_status(collection, None, probe).await,
+                eng.text_query_status(collection, Some("no_such_field"), probe)
+                    .await,
+            ));
+        }
+        TierOutcome {
+            tier: TextTier::RefusalStatuses,
+            engine: TierEngine::Both,
+            outcome: Outcome::of(
+                statuses[0] == statuses[1] && statuses[0].0 != 0 && statuses[0].1 != 0,
+            ),
+            detail: format!(
+                "no `using`: strawmann {} qdrant {}; field without a text index: strawmann {} qdrant {}",
+                statuses[0].0, statuses[1].0, statuses[0].1, statuses[1].1
+            ),
+        }
+    }
+
+    /// T1 and T2 over the whole query set.
+    async fn score_and_rank(&self) -> anyhow::Result<ScoredRun> {
+        let TextInputs {
+            queries,
+            index,
+            truth,
+            ..
+        } = self.inputs;
+        let value_epsilon = self.run.value_epsilon;
+        let rule = self.run.rule();
+        let mut out = ScoredRun {
+            tiers: Vec::new(),
+            results: Vec::new(),
+            strawmann_max_rel: 0.0,
+        };
+        for eng in self.engines {
+            let got = self.ask(eng, queries, &rule, None).await?;
+            let c = text_tiers(index, queries, &truth.hits, &got, &rule);
+            let engine = TierEngine::from(eng.kind().await?);
+            if engine == TierEngine::Strawmann {
+                out.strawmann_max_rel = c.max_rel;
+            }
+            out.tiers.push(TierOutcome {
+                tier: TextTier::ScoreValue,
+                engine,
+                outcome: Outcome::of(c.values_hold(value_epsilon)),
+                detail: format!(
+                    "max relative |Δscore| {:.3e} (ε {:.0e}); {} points hold no query term{}",
+                    c.max_rel,
+                    value_epsilon,
+                    c.non_matching,
+                    c.nothing_note()
+                ),
+            });
+            out.tiers.push(TierOutcome {
+                tier: TextTier::TieAwareRank,
+                engine,
+                outcome: Outcome::of(c.ranks_hold()),
+                detail: format!(
+                    "{} of {} queries outside the truth's score sequence{}",
+                    c.rank_mismatches,
+                    queries.len(),
+                    c.nothing_note()
+                ),
+            });
+            out.results.push(got);
+        }
+        Ok(out)
+    }
+
+    /// Each metamorphic property against the oracle under the same change.
+    async fn metamorphic(&self) -> anyhow::Result<Vec<TierOutcome>> {
+        let index = &self.inputs.index;
+        let queries = self.metamorphic_queries();
+        let doubled: Vec<String> = queries.iter().map(|q| format!("{q} {q}")).collect();
+        let even = parity_filter("keyword_0");
+        let even_only = |p: usize| p.is_multiple_of(2);
+        let rule = self.run.rule();
+        let plain = |tier, rule| Metamorphic {
+            tier,
+            sent: queries,
+            rule,
+            filter: None,
+        };
+        let properties = [
+            Metamorphic {
+                sent: &doubled,
+                ..plain(TextTier::DuplicateTerms, rule)
+            },
+            Metamorphic {
+                filter: Some(&even),
+                ..plain(
+                    TextTier::FilterNarrows,
+                    RankingRule {
+                        allowed: Some(&even_only),
+                        ..rule
+                    },
+                )
+            },
+            plain(
+                TextTier::LengthIgnored,
+                RankingRule {
+                    k1: 2.0,
+                    b: 0.0,
+                    ..rule
+                },
+            ),
+            plain(TextTier::IdfAlone, RankingRule { k1: 0.0, ..rule }),
+        ];
+        let wants = properties
+            .each_ref()
+            .map(|p| oracle_rankings(index, queries, &p.rule));
+        let mut tiers = Vec::new();
+        for eng in self.engines {
+            let engine = TierEngine::from(eng.kind().await?);
+            for (p, want) in properties.iter().zip(&wants) {
+                let got = self.ask(eng, p.sent, &p.rule, p.filter).await?;
+                let c = text_tiers(index, queries, want, &got, &p.rule);
+                tiers.push(TierOutcome {
+                    tier: p.tier,
+                    engine,
+                    outcome: Outcome::of(c.holds(self.run.value_epsilon)),
+                    detail: c.off_detail(queries.len()),
+                });
+            }
+        }
+        Ok(tiers)
+    }
+
+    /// Delete then compare, last: it changes both collections. Every tenth
+    /// point goes; the oracle is rebuilt without them, rows unchanged.
+    /// strawmANN keeps exact statistics and is held to it; Qdrant's immutable
+    /// index keeps a deleted point's df until a rebuild (decisions.md), so its
+    /// line is reported and gates nothing.
+    async fn delete_then_compare(&self) -> anyhow::Result<Vec<TierOutcome>> {
+        let docs = &self.inputs.docs;
+        let queries = self.metamorphic_queries();
+        let rule = self.run.rule();
+        let gone: Vec<u64> = (0..docs.len() as u64).step_by(10).collect();
+        let mut kept_docs = docs.clone();
+        for &g in &gone {
+            kept_docs[g as usize].clear();
+        }
+        let after = text::Bm25Index::build(self.run.text.params(), &kept_docs);
+        let want = oracle_rankings(&after, queries, &rule);
+        let mut tiers = Vec::new();
+        for eng in self.engines {
+            eng.delete_points(&self.run.collection, &gone).await?;
+            let got = self.ask(eng, queries, &rule, None).await?;
+            let c = text_tiers(&after, queries, &want, &got, &rule);
+            let pass = c.holds(self.run.value_epsilon);
+            let engine = TierEngine::from(eng.kind().await?);
+            let reported = engine == TierEngine::Qdrant;
+            tiers.push(TierOutcome {
+                tier: TextTier::DeleteThenCompare,
+                engine,
+                outcome: if reported {
+                    Outcome::Reported
+                } else {
+                    Outcome::of(pass)
+                },
+                detail: format!(
+                    "{} of {} points deleted; {}{}",
+                    gone.len(),
+                    docs.len(),
+                    c.off_detail(queries.len()),
+                    match (reported, pass) {
+                        (true, true) => "; agreed, reported only: Qdrant's immutable segments keep a deleted point's df until a rebuild",
+                        (true, false) => "; reported only: Qdrant's immutable segments keep a deleted point's df until a rebuild",
+                        _ => "",
+                    }
+                ),
+            });
+        }
+        Ok(tiers)
+    }
+}
+
+/// The oracle's ranking of each query under `rule`.
+fn oracle_rankings(
+    index: &text::Bm25Index,
+    queries: &[String],
+    rule: &RankingRule,
+) -> Vec<Vec<(u32, f64)>> {
+    queries
+        .iter()
+        .map(|q| index.search(q, rule.k1, rule.b, rule.limit, rule.allowed))
+        .collect()
+}
+
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
     anyhow::ensure!(
         a.metamorphic_queries > 0,
         "--metamorphic-queries 0 would pass the metamorphic tiers on nothing"
     );
-    let TextInputs {
-        docs,
-        corpus_checksum,
-        queries,
-        query_checksum,
-        index,
-        truth,
-    } = load_text_inputs(&a.text, a.truth.as_deref(), a.limit, None)?;
+    let inputs = load_text_inputs(&a.text, a.truth.as_deref(), a.limit, None)?;
+    let queries = inputs.queries.len();
     let params = a.text.params();
     // Before the upload, which a bad file would otherwise waste.
     let qrels = match &a.qrels {
-        Some(p) => Some(read_judgements(p, queries.len(), &a.text.queries)?),
+        Some(p) => Some(read_judgements(p, queries, &a.text.queries)?),
         None => None,
     };
     let engines = connect_both(&a.strawmann, &a.qdrant).await?;
     for eng in &engines {
         if a.skip_upload {
             let held = eng.count(&a.collection).await?;
-            check_reusable(&eng.label, held, docs.len())?;
+            check_reusable(&eng.label, held, inputs.docs.len())?;
         } else {
-            load_text_collection(eng, &a.collection, &a.field, params, &docs, 900).await?;
+            load_text_collection(eng, &a.collection, &a.field, params, &inputs.docs, 900).await?;
         }
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let (k1, b) = (a.text.k1 as f32, a.text.b as f32);
-    let mut tiers: Vec<TierOutcome> = Vec::new();
-
-    // T0: the two refusals a text query has, answered with the same status.
-    let probe = queries.first().map_or("alpha", String::as_str);
-    let mut statuses = Vec::new();
-    for eng in &engines {
-        statuses.push((
-            eng.text_query_status(&a.collection, None, probe).await,
-            eng.text_query_status(&a.collection, Some("no_such_field"), probe)
-                .await,
-        ));
-    }
-    tiers.push(TierOutcome {
-        tier: TextTier::RefusalStatuses,
-        engine: TierEngine::Both,
-        outcome: Outcome::of(statuses[0] == statuses[1] && statuses[0].0 != 0 && statuses[0].1 != 0),
-        detail: format!(
-            "no `using`: strawmann {} qdrant {}; field without a text index: strawmann {} qdrant {}",
-            statuses[0].0, statuses[1].0, statuses[0].1, statuses[1].1
-        ),
-    });
-
-    // T1 and T2 over the whole query set.
-    let mut results = Vec::new();
-    let mut strawmann_max_rel = 0.0f64;
-    for eng in &engines {
-        let got = eng
-            .query_text(&a.collection, &a.field, &queries, a.limit as u64, k1, b)
-            .await?;
-        let c = text_tiers(
-            &index,
-            &queries,
-            &truth.hits,
-            &got,
-            a.text.k1,
-            a.text.b,
-            None,
-            &a,
-        );
-        let side = TierEngine::from(eng.kind().await?);
-        if side == TierEngine::Strawmann {
-            strawmann_max_rel = c.max_rel;
-        }
-        tiers.push(TierOutcome {
-            tier: TextTier::ScoreValue,
-            engine: side,
-            outcome: Outcome::of(c.values_hold(a.value_epsilon)),
-            detail: format!(
-                "max relative |Δscore| {:.3e} (ε {:.0e}); {} points hold no query term{}",
-                c.max_rel,
-                a.value_epsilon,
-                c.non_matching,
-                c.nothing_note()
-            ),
-        });
-        tiers.push(TierOutcome {
-            tier: TextTier::TieAwareRank,
-            engine: side,
-            outcome: Outcome::of(c.ranks_hold()),
-            detail: format!(
-                "{} of {} queries outside the truth's score sequence{}",
-                c.rank_mismatches,
-                queries.len(),
-                c.nothing_note()
-            ),
-        });
-        results.push(got);
-    }
-    let same_order = results[0]
+    let differ = TextDiffer {
+        run: &a,
+        engines: &engines,
+        inputs: &inputs,
+    };
+    let mut tiers = vec![differ.refusal_statuses().await];
+    let scored = differ.score_and_rank().await?;
+    tiers.extend(scored.tiers);
+    tiers.extend(differ.metamorphic().await?);
+    tiers.extend(differ.delete_then_compare().await?);
+    let same_order = scored.results[0]
         .iter()
-        .zip(&results[1])
+        .zip(&scored.results[1])
         .filter(|(x, y)| x.ids == y.ids)
         .count();
-
-    // Metamorphic, over the first queries: each against the oracle under the
-    // same change.
-    let mq: Vec<String> = queries
-        .iter()
-        .take(a.metamorphic_queries)
-        .cloned()
-        .collect();
-    let doubled: Vec<String> = mq.iter().map(|q| format!("{q} {q}")).collect();
-    let even = parity_filter("keyword_0");
-    let even_only = |p: usize| p.is_multiple_of(2);
-    let oracle =
-        |k: f64, bb: f64, allowed: Option<&dyn Fn(usize) -> bool>| -> Vec<Vec<(u32, f64)>> {
-            mq.iter()
-                .map(|q| index.search(q, k, bb, a.limit, allowed))
-                .collect()
-        };
-    let unfiltered = oracle(a.text.k1, a.text.b, None);
-    let kept: Option<&dyn Fn(usize) -> bool> = Some(&even_only);
-    let filtered = oracle(a.text.k1, a.text.b, kept);
-    let b0 = oracle(2.0, 0.0, None);
-    let k0 = oracle(0.0, a.text.b, None);
-    for eng in &engines {
-        let side = TierEngine::from(eng.kind().await?);
-        let lim = a.limit as u64;
-        let runs = [
-            (
-                TextTier::DuplicateTerms,
-                eng.query_text(&a.collection, &a.field, &doubled, lim, k1, b)
-                    .await?,
-                &unfiltered,
-                a.text.k1,
-                a.text.b,
-                None,
-            ),
-            (
-                TextTier::FilterNarrows,
-                eng.query_text_filtered(&a.collection, &a.field, &mq, lim, k1, b, Some(&even))
-                    .await?,
-                &filtered,
-                a.text.k1,
-                a.text.b,
-                kept,
-            ),
-            (
-                TextTier::LengthIgnored,
-                eng.query_text(&a.collection, &a.field, &mq, lim, 2.0, 0.0)
-                    .await?,
-                &b0,
-                2.0,
-                0.0,
-                None,
-            ),
-            (
-                TextTier::IdfAlone,
-                eng.query_text(&a.collection, &a.field, &mq, lim, 0.0, b)
-                    .await?,
-                &k0,
-                0.0,
-                a.text.b,
-                None,
-            ),
-        ];
-        for (name, got, want, kk, bb, allowed) in runs {
-            let c = text_tiers(&index, &mq, want, &got, kk, bb, allowed, &a);
-            tiers.push(TierOutcome {
-                tier: name,
-                engine: side,
-                outcome: Outcome::of(c.holds(a.value_epsilon)),
-                detail: format!(
-                    "{} of {} queries off, max relative |Δscore| {:.3e}{}",
-                    c.rank_mismatches,
-                    mq.len(),
-                    c.max_rel,
-                    c.nothing_note()
-                ),
-            });
-        }
-    }
-    // Delete then compare, last: it changes both collections. Every tenth
-    // point goes; the oracle is rebuilt without them, rows unchanged.
-    // strawmANN keeps exact statistics and is held to it; Qdrant's immutable
-    // index keeps a deleted point's df until a rebuild (decisions.md), so its
-    // line is reported and gates nothing.
-    let gone: Vec<u64> = (0..docs.len() as u64).step_by(10).collect();
-    let mut kept_docs = docs.clone();
-    for &g in &gone {
-        kept_docs[g as usize].clear();
-    }
-    let after = text::Bm25Index::build(params, &kept_docs);
-    let after_truth: Vec<Vec<(u32, f64)>> = mq
-        .iter()
-        .map(|q| after.search(q, a.text.k1, a.text.b, a.limit, None))
-        .collect();
-    for eng in &engines {
-        eng.delete_points(&a.collection, &gone).await?;
-        let got = eng
-            .query_text(&a.collection, &a.field, &mq, a.limit as u64, k1, b)
-            .await?;
-        let c = text_tiers(
-            &after,
-            &mq,
-            &after_truth,
-            &got,
-            a.text.k1,
-            a.text.b,
-            None,
-            &a,
-        );
-        let pass = c.holds(a.value_epsilon);
-        let side = TierEngine::from(eng.kind().await?);
-        let reported = side == TierEngine::Qdrant;
-        tiers.push(TierOutcome {
-            tier: TextTier::DeleteThenCompare,
-            engine: side,
-            outcome: if reported {
-                Outcome::Reported
-            } else {
-                Outcome::of(pass)
-            },
-            detail: format!(
-                "{} of {} points deleted; {} of {} queries off, max relative |Δscore| {:.3e}{}{}",
-                gone.len(),
-                docs.len(),
-                c.rank_mismatches,
-                mq.len(),
-                c.max_rel,
-                c.nothing_note(),
-                match (reported, pass) {
-                    (true, true) => "; agreed, reported only: Qdrant's immutable segments keep a deleted point's df until a rebuild",
-                    (true, false) => "; reported only: Qdrant's immutable segments keep a deleted point's df until a rebuild",
-                    _ => "",
-                }
-            ),
-        });
-    }
 
     // Semantic relevance, reported, not gated: two tied points may differ in
     // judgement, so a legitimate tie swap can move nDCG.
     let mut semantic = Vec::new();
     if let Some(qrels) = &qrels {
-        for (eng, got) in engines.iter().zip(&results) {
-            let s = relevance::evaluate_semantic(qrels, got, queries.len());
+        for (eng, got) in engines.iter().zip(&scored.results) {
+            let s = relevance::evaluate_semantic(qrels, got, queries);
             semantic.push(serde_json::json!({ "engine": eng.label, "ndcg_at_10": s.ndcg_at_10, "mrr_at_10": s.mrr_at_10 }));
         }
     }
@@ -370,8 +436,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         println!("{}", text_tier_line(t));
     }
     println!(
-        "engines agree on the exact order of {same_order}/{} queries (ties may differ)",
-        queries.len()
+        "engines agree on the exact order of {same_order}/{queries} queries (ties may differ)"
     );
     for s in &semantic {
         println!("semantic: {s}");
@@ -393,8 +458,8 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         qdrant_version: &build.qdrant_version,
         strawmann_commit: &build.strawmann_commit,
         isa_build: &build.isa_build,
-        corpus_checksum,
-        query_checksum,
+        corpus_checksum: inputs.corpus_checksum,
+        query_checksum: inputs.query_checksum,
         tiers: &tiers,
     };
     for line in text_verdict_lines(&conf) {
@@ -403,9 +468,9 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
     if let Some(path) = &a.json {
         let row = text_row_json(
             &conf,
-            strawmann_max_rel,
+            scored.strawmann_max_rel,
             same_order,
-            queries.len(),
+            queries,
             &semantic,
         );
         write_json(path, &row)?;
@@ -443,6 +508,7 @@ mod tests {
     #[test]
     fn a_query_set_that_returns_nothing_passes_no_text_tier() {
         let a = differ_run(&[]);
+        let rule = a.rule();
         let index = text::Bm25Index::build(a.text.params(), &[vec!["alpha beta".to_string()]]);
         let run = |queries: &[&str], got: &[relevance::Returned]| {
             let queries: Vec<String> = queries.iter().map(|q| (*q).to_string()).collect();
@@ -450,7 +516,7 @@ mod tests {
                 .iter()
                 .map(|q| index.search(q, 1.2, 0.75, 10, None))
                 .collect();
-            text_tiers(&index, &queries, &want, got, 1.2, 0.75, None, &a)
+            text_tiers(&index, &queries, &want, got, &rule)
         };
         let none = relevance::Returned {
             ids: vec![],

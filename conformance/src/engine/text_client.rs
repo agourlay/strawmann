@@ -77,21 +77,8 @@ impl Engine {
     }
 
     /// BM25 over `field`'s text index for each query, in order: Qdrant dev's
-    /// `Query.text` with `k1` and `b` sent explicitly.
-    pub async fn query_text(
-        &self,
-        name: &str,
-        field: &str,
-        queries: &[String],
-        limit: u64,
-        k1: f32,
-        b: f32,
-    ) -> anyhow::Result<Vec<Returned>> {
-        self.query_text_filtered(name, field, queries, limit, k1, b, None)
-            .await
-    }
-
-    /// `query_text` under `filter`, which narrows the candidates.
+    /// `Query.text` with `k1` and `b` sent explicitly, under `filter` when one
+    /// is given, which narrows the candidates.
     #[allow(clippy::too_many_arguments)]
     pub async fn query_text_filtered(
         &self,
