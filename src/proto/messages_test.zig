@@ -1434,3 +1434,10 @@ test "a formula condition of a slice or of no variant is refused, not trapped on
     try testing.expectError(DecodeError.Unimplemented, messages.decodeFormula("\x0a\x0a\x1a\x08\x22\x06\x12\x04\x42\x02\x08\x02", &f));
     try testing.expectError(DecodeError.InvalidArgument, messages.decodeFormula("\x0a\x02\x1a\x00", &f));
 }
+
+test "QueryGroups defaults to 10 groups of 3, as Qdrant's code and not its proto comments" {
+    var r = Reader.init("\x6a\x01a");
+    const g = try messages.QueryPointGroups.decode(&r);
+    try testing.expectEqual(10, g.query.limit);
+    try testing.expectEqual(3, g.group_size);
+}

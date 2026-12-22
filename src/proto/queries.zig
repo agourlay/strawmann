@@ -746,10 +746,13 @@ pub const QueryPointGroups = struct {
     lookup: ?WithLookup = null,
     query: QueryPoints = .{},
     group_by: []const u8 = &.{},
-    group_size: u64 = 10,
+    /// Qdrant's code answers 10 groups of 3 (`DEFAULT_LIMIT`,
+    /// `DEFAULT_GROUP_SIZE`, collection_query.rs at 534611115); the comments
+    /// in points.proto say the reverse.
+    group_size: u64 = 3,
 
     pub fn decode(r: *Reader) DecodeError!QueryPointGroups {
-        var out: QueryPointGroups = .{ .query = .{ .limit = 3 } };
+        var out: QueryPointGroups = .{ .query = .{ .limit = 10 } };
         const q = &out.query;
         while (!r.atEnd()) {
             const t = try r.tag();
