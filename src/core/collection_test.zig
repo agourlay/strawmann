@@ -1099,7 +1099,7 @@ test "a first overwrite waits for the searches already running, not for a search
     var v = [_]f32{ 1, 2, 3, 4 };
     _ = try c.upsert(.{ .num = 0 }, &v);
     // A reader that always holds a guard: it begins the next before it ends
-    // the last, so `active_searches` never reads zero while it runs.
+    // the last, so `readers.active` never reads zero while it runs.
     const Reader = struct {
         fn run(coll: *Collection, stop: *std.atomic.Value(bool)) void {
             var held = SearchGuard.begin(coll);
@@ -1114,7 +1114,7 @@ test "a first overwrite waits for the searches already running, not for a search
     var stop = std.atomic.Value(bool).init(false);
     const t = try std.Thread.spawn(.{}, Reader.run, .{ &c, &stop });
     // Long enough that the reader is inside its loop.
-    while (c.active_searches.load(.acquire) == 0) std.atomic.spinLoopHint();
+    while (c.readers.active.load(.acquire) == 0) std.atomic.spinLoopHint();
     const Stopper = struct {
         fn run(s: *std.atomic.Value(bool)) void {
             const until = monotonicNs() + 3 * std.time.ns_per_s;
@@ -1133,7 +1133,7 @@ test "a first overwrite waits for the searches already running, not for a search
     st.join();
     try testing.expect(!stopped_first);
     try testing.expect(waited < std.time.ns_per_s);
-    try testing.expectEqual(@as(usize, 0), c.searches_before_in_place.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.readers.before_in_place.load(.acquire));
 }
 
 test "upsert stores vectors retrievably and densely" {

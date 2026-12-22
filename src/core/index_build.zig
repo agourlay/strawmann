@@ -40,7 +40,7 @@ pub fn reclaimRetired(coll: *Collection) usize {
     // drainer or the next rebuild.
     // seq_cst: the writer half of the store-buffering pair `SearchGuard.begin`
     // describes, against the publication a few lines above the call site.
-    if (coll.active_searches.load(.seq_cst) != 0) return 0;
+    if (coll.readers.active.load(.seq_cst) != 0) return 0;
     return coll.freeRetired();
 }
 

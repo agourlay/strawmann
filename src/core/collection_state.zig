@@ -77,6 +77,9 @@ pub const Error = error{
 /// The seqlock that lets a search read a row without the write lock once
 /// rows can be overwritten in place.
 pub const RowVersions = @import("row_versions.zig").RowVersions;
+const read_guard = @import("read_guard.zig");
+pub const SearchGuard = read_guard.SearchGuard;
+const Readers = read_guard.Readers;
 
 const BuildHook = if (@import("builtin").is_test) ?*const fn (*Collection) void else void;
 
@@ -244,25 +247,13 @@ pub const Collection = struct {
     /// W11 ("mixed read/write"), which is a workload the spec explicitly runs.
     ///
     /// Retired entries are freed by `reclaimRetired`, from the build thread
-    /// after the next publish, once `active_searches` reads zero; whatever is
+    /// after the next publish, once `readers.active` reads zero; whatever is
     /// still here at `deinit` is freed there, when no searches can be running.
     retired_graphs: std.ArrayList(*hnsw.Graph) = .empty,
     retired_quant: std.ArrayList(*QuantizedIndex) = .empty,
-    /// Searches currently inside `search` or `searchQuantized`.
-    ///
-    /// The reclamation rule in one sentence: a search increments this *before*
-    /// reading `graph` or `quant`, so once the counter reaches zero after a
-    /// replacement has been published, every search that could still be
-    /// holding the old pointer has finished and it can be freed.
-    ///
-    /// This is quiescent-state reclamation with a single counter rather than
-    /// epochs or hazard pointers. It is enough here because there is exactly
-    /// one writer (the build thread), replacements are rare, and the readers
-    /// are short: the longest is W9's exact scan at ~28 ms.
-    active_searches: std.atomic.Value(usize) = .init(0),
-    /// The searches among `active_searches` that began before
-    /// `versions.in_place` was set (`SearchGuard.before_in_place`).
-    searches_before_in_place: std.atomic.Value(usize) = .init(0),
+    /// The searches and scrolls in flight, which decide when a replaced graph,
+    /// store or scroll order can be freed.
+    readers: Readers = .{},
     /// One reference per request and one for the engine registry.
     users: std.atomic.Value(usize) = .init(0),
     /// Cancel outstanding indexing when the registry reference is dropped.
@@ -692,7 +683,7 @@ pub const Collection = struct {
     pub fn publishBatch(c: *Collection, prepared: []const PreparedPoint, overwrites: bool) Error!void {
         // Drain pre-overwrite readers before locking the payload index.
         // A reader may itself be waiting to acquire its shared side.
-        if (overwrites) beginInPlace(c);
+        if (overwrites) c.readers.beginInPlace(&c.versions);
         const indexed = c.payload.fields.items.len != 0;
         if (indexed) c.payload.index_lock.lock();
         defer if (indexed) c.payload.index_lock.unlock();
@@ -793,7 +784,7 @@ pub const Collection = struct {
     /// In the common case, a write with no concurrent scroll, that is
     /// immediately.
     pub fn dropScrollOrder(self: *Collection) void {
-        self.scroll_state.retire(self.alloc, &self.active_searches);
+        self.scroll_state.retire(self.alloc, &self.readers.active);
     }
 
     /// `CreateFieldIndex`: index `name` as `kind` over every point so far.
@@ -957,7 +948,7 @@ pub const Collection = struct {
 ///
 /// Held under `SearchGuard` for the same reason `search` is: this thread
 /// holds the write lock, not the guard, and `reclaimRetired` frees a retired
-/// store as soon as `active_searches` is zero. Loading the store here and
+/// store as soon as `readers.active` is zero. Loading the store here and
 /// encoding into it while the build thread swapped and reclaimed it was a
 /// write into freed memory. The guard cannot deadlock against
 /// `beginInPlace`'s drain: that drain runs on this same thread, earlier in
@@ -992,96 +983,6 @@ fn noteOverwrite(self: *Collection, offset: u32, vec: []const f32) void {
 /// collection has no `Io` to thread through; the raw clock is what a build
 /// timer needs anyway (§7.2 wants build time as a first-class W2 measurement).
 pub const monotonicNs = @import("../sysinfo.zig").monotonicNs;
-
-/// Announce that rows are no longer write-once, before the first one is.
-///
-/// The order matters and the other one has a hole in it. Setting the flag
-/// *after* the first in-place write leaves every reader already inside a score
-/// unguarded for exactly the write that needs guarding. Setting it first and
-/// then draining the searches that are already running closes it: after this
-/// returns, every search that starts will check the version, and every search
-/// that could have skipped the check has finished.
-///
-/// The drain costs one wait, once per collection, on the first update. Called
-/// with the write lock held, so only one thread can be here.
-///
-/// The flag and the counter are a store-buffering pair (Dekker): this thread
-/// publishes the flag then reads the counter, a search increments the counter
-/// (`SearchGuard.begin`) then reads the flag (`Probe.scoreNode`). With a
-/// release store here and an acquire load there, x86 may let this thread's
-/// store sit in its store buffer past its own load, so both sides read the
-/// old value: the drain sees zero while a search that will never check the
-/// version is inside. So the publish is a seq_cst read-modify-write and the
-/// counter read after it is seq_cst, and the reader's two accesses are
-/// seq_cst as well, which is the four-way ordering the store-buffering
-/// litmus test needs. Zig has no `@fence` (0.16, 0.17); a seq_cst RMW is the
-/// portable spelling of the full barrier, and on x86 the reader's cost is
-/// nil (a locked RMW already is one, a seq_cst load is a plain load).
-///
-/// It drains `searches_before_in_place`, not `active_searches`: only the
-/// searches that began before the flag can skip the check, and under a
-/// saturating search load the total never reads zero, so waiting for it
-/// held the first overwrite (and the write lock) for as long as the load ran.
-fn beginInPlace(self: *Collection) void {
-    if (self.versions.in_place.load(.monotonic)) return;
-    _ = self.versions.in_place.swap(true, .seq_cst);
-    while (self.searches_before_in_place.load(.seq_cst) != 0) std.Thread.yield() catch |e| std.log.debug("yield: {t}", .{e});
-}
-
-/// Marks a search as in flight, so a rebuild knows when its predecessor's
-/// graph is unreachable.
-///
-/// Acquired *before* the collection's `graph` or `quant` pointer is read and
-/// released after the last use of either. Both orderings matter: the acquire
-/// on entry pairs with the release on exit so the reclaiming thread cannot
-/// observe zero while a reader is still inside.
-pub const SearchGuard = struct {
-    coll: *const Collection,
-    /// Counted in `searches_before_in_place`: begun while rows were still
-    /// write-once, so a first overwrite must wait for it (`beginInPlace`).
-    before_in_place: bool = false,
-
-    pub fn begin(coll: *const Collection) SearchGuard {
-        // Cast away const: the counter is the one part of a collection that a
-        // *reader* mutates, which is what makes an otherwise immutable-during-
-        // search structure reclaimable at all.
-        const mutable: *Collection = @constCast(coll);
-        // seq_cst, not acquire, and the same is required of what it pairs
-        // with. Three reclamation rules have this shape: a reader bumps this
-        // counter and *then* loads a pointer the writer may be replacing,
-        // while the writer replaces the pointer and *then* reads this counter
-        // to decide the old one is unreachable. That is store buffering, and
-        // acquire/release does not forbid the outcome that breaks it -- the
-        // reader seeing the old pointer while the writer sees a zero count,
-        // and freeing it underneath. Only seq_cst on all four accesses does,
-        // so `publishedGraph`, `Collection.quant`, `Scroll.published` and the
-        // two counter loads (`reclaimRetired`, `Scroll.retire`) are seq_cst
-        // as well. On x86 every one of them is the instruction it already
-        // was, a locked RMW or a plain mov; the guarantee is for the weaker
-        // models the source is written against, not for this host.
-        //
-        // The fourth instance is `beginInPlace`'s, whose other half is the
-        // load of `versions.in_place` in `Probe.scoreNode`.
-        _ = mutable.active_searches.fetchAdd(1, .seq_cst);
-        // Once rows are overwritten in place every search checks versions,
-        // and nothing waits for it. Before that, the same store-buffering
-        // pair as above: count first, then read the flag, and stand down if
-        // it was already set.
-        if (coll.versions.in_place.load(.monotonic)) return .{ .coll = coll };
-        _ = mutable.searches_before_in_place.fetchAdd(1, .seq_cst);
-        if (coll.versions.in_place.load(.seq_cst)) {
-            _ = mutable.searches_before_in_place.fetchSub(1, .release);
-            return .{ .coll = coll };
-        }
-        return .{ .coll = coll, .before_in_place = true };
-    }
-
-    pub fn end(self: SearchGuard) void {
-        const mutable: *Collection = @constCast(self.coll);
-        if (self.before_in_place) _ = mutable.searches_before_in_place.fetchSub(1, .release);
-        _ = mutable.active_searches.fetchSub(1, .release);
-    }
-};
 
 /// The graph a search may traverse, or null. Loaded once per query, under
 /// the caller's `SearchGuard`; a rebuild publishes with a release store.

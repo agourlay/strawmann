@@ -17,7 +17,7 @@ pub const ScrollOrder = struct {
 ///
 /// One owner because the two are one invariant: an order is retired rather
 /// than freed while a reader may be inside a page, and freed only once
-/// `active_searches` is zero. That rule lived in `dropScrollOrder`, twelve
+/// `readers.active` is zero. That rule lived in `dropScrollOrder`, twelve
 /// hundred lines from the two `Collection` fields it governed, and `deinit`
 /// open-coded half of it. Nothing else on `Collection` could tell you the
 /// two fields had to move together.
@@ -39,7 +39,7 @@ pub const Scroll = struct {
     }
 
     /// Unpublish the current order, and free anything retired that no reader
-    /// can still be inside. `readers` is `active_searches`, read *here*, after
+    /// can still be inside. `readers` is `readers.active`, read *here*, after
     /// the swap: it used to arrive as a value sampled before it, and a scroll
     /// that took its guard and loaded the order in that gap had the order
     /// freed under its binary search. `reclaimRetired` reads its counter after

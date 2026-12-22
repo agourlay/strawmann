@@ -4,12 +4,12 @@
 //! file's concerns: a published, snapshot-ordered id list with its own
 //! reclamation rule, touching no distance kernel, no graph and no quantized
 //! store. It still needs six fields off a collection (`alloc`, `id_space`,
-//! `deleted`, `write_lock`, `active_searches`, `scroll_state`), so the
+//! `deleted`, `write_lock`, `readers.active`, `scroll_state`), so the
 //! operations take a `*Collection`; the dependency runs one way, since nothing
 //! here owns a collection back and `Scroll` is a plain field on it.
 //!
 //! The reclamation rule is why this is a file and not a section. It is
-//! `active_searches`-gated quiescence -- the same discipline
+//! `readers.active`-gated quiescence -- the same discipline
 //! `Collection.retired_graphs` uses and a *different instance* of it -- and
 //! the two were interleaved across 3,700 lines where neither could be read
 //! without tripping over the other.
@@ -67,7 +67,7 @@ pub const Scroll = scroll_state.Scroll;
 ///
 /// The caller must hold `SearchGuard` for as long as it uses the result, and
 /// must **not** hold it while this builds: `beginInPlace` drains
-/// `searches_before_in_place` with the write lock held, so a guard-holder waiting for
+/// `readers.before_in_place` with the write lock held, so a guard-holder waiting for
 /// the write lock here would deadlock against the first in-place upsert.
 /// `scroll` does the dance; test callers with no concurrent writer need not.
 pub fn scrollOrder(coll: *Collection) ![]const u32 {

@@ -97,8 +97,8 @@ pub fn quiescent(workers: *Workers, engine: *Engine, keep: bool) !void {
         }
     }
     for (engine.collections.items) |coll| {
-        if (coll.users.load(.acquire) != 1 or coll.active_searches.load(.acquire) != 0 or
-            coll.searches_before_in_place.load(.acquire) != 0) return error.LeakedHandle;
+        if (coll.users.load(.acquire) != 1 or coll.readers.active.load(.acquire) != 0 or
+            coll.readers.before_in_place.load(.acquire) != 0) return error.LeakedHandle;
         if (coll.index_state.load(.acquire) == .building or coll.lifecycle.drain_running.load(.acquire) or
             coll.overwrite_log.active) return error.StrandedBackgroundWork;
         var live: usize = 0;
