@@ -393,6 +393,7 @@ fn default_campaign_exercises_each_profile_and_observation() {
         "{typed:?}"
     );
     assert!(stats.iter().map(|c| c.two_part_hits).sum::<usize>() > 7);
+    assert!(stats.iter().map(|c| c.element_filters).sum::<usize>() > 3);
     assert!(stats.iter().any(|c| c.split_ties > 0));
     assert!(stats.iter().any(|c| c.dependent_batches > 0));
     assert!(stats.iter().any(|c| c.batch_errors > 0));

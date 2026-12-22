@@ -41,6 +41,8 @@ pub struct Coverage {
     /// whether the field was indexed.
     pub typed: BTreeSet<(Field, bool)>,
     pub two_part_hits: usize,
+    /// Nested filters that an index of elements answered for some rows only.
+    pub element_filters: usize,
 }
 
 impl Coverage {
@@ -49,6 +51,12 @@ impl Coverage {
             self.typed(state, inner);
         } else if let Predicate::MinShould { conditions, .. } = filter {
             conditions.iter().for_each(|c| self.typed(state, c));
+        } else if let Predicate::Element(_) = filter {
+            let hits = state.selected(Some(filter)).len();
+            let kind = state.field_indexes.get(&Field::Items);
+            if hits > 0 && hits < state.rows.len() && kind == Some(&super::fields::Kind::Elements) {
+                self.element_filters += 1;
+            }
         } else if let Predicate::Field { field, parts } = filter {
             let hits = state.selected(Some(filter)).len();
             if hits > 0 && hits < state.rows.len() {

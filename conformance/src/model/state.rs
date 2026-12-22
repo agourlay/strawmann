@@ -293,6 +293,8 @@ pub enum Predicate {
         field: Field,
         parts: Vec<Part>,
     },
+    /// A nested filter: one element of the items meets every part.
+    Element(Vec<Part>),
 }
 
 impl Predicate {
@@ -317,6 +319,10 @@ impl Predicate {
                 let indexed = state.field_indexes.contains_key(field);
                 fields::valid(*field, parts, state.portable && indexed)
             }
+            Self::Element(parts) => {
+                let index = state.field_indexes.get(&Field::Items).copied();
+                fields::valid_together(index.filter(|_| state.portable), parts)
+            }
             Self::Tag(_)
             | Self::Prefix(_)
             | Self::AtLeast(_)
@@ -335,6 +341,10 @@ impl Predicate {
                 parts,
                 p.fields.get(field),
             ),
+            Self::Element(parts) => {
+                let field = Field::Items;
+                fields::one_element(indexes.get(&field).copied(), parts, p.fields.get(&field))
+            }
             Self::Except(tags) => p.tag.as_ref().is_some_and(|t| !tags.contains(t)),
             Self::Ids(ids) => ids.contains(&row.id),
             Self::Not(condition) => !condition.matches(row, indexes),

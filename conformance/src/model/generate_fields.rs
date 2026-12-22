@@ -89,7 +89,7 @@ fn typed(rng: &mut ChaCha8Rng, field: Field) -> Value {
                 json!({"lon": 1.0}),
             ],
         ),
-        Field::Items => (0..rng.random_range(0..3))
+        Field::Items => (0..rng.random_range(0..4))
             .map(|_| match rng.random_range(0..5) {
                 0 => json!({}),
                 1 => json!({"n": null}),
@@ -258,6 +258,26 @@ fn whole(rng: &mut ChaCha8Rng) -> Part {
     }
 }
 
+/// A condition on what the list's elements hold, or on one of them.
+fn on_items(rng: &mut ChaCha8Rng, state: &State) -> Predicate {
+    let field = Field::Items;
+    loop {
+        let one = own(rng, field);
+        let drawn = match rng.random_range(0..6) {
+            way @ 0..=2 => Predicate::Field {
+                field,
+                parts: vec![if way == 0 { one } else { whole(rng) }],
+            },
+            3 => Predicate::Element(vec![one]),
+            4 => Predicate::Element(vec![one, own(rng, field)]),
+            _ => Predicate::Element(vec![one, whole(rng)]),
+        };
+        if drawn.valid(state, 0) {
+            return drawn;
+        }
+    }
+}
+
 /// A condition on a field some live row holds when there is one.
 pub fn condition(rng: &mut ChaCha8Rng, state: &State) -> Predicate {
     let live: Vec<Field> = state
@@ -272,6 +292,9 @@ pub fn condition(rng: &mut ChaCha8Rng, state: &State) -> Predicate {
         1..=3 if !live.is_empty() => pick(rng, &live),
         _ => pick(rng, &Field::ALL),
     };
+    if field == Field::Items {
+        return on_items(rng, state);
+    }
     let mut parts = match rng.random_range(0..5) {
         0 => vec![whole(rng)],
         _ => vec![own(rng, field)],
@@ -288,20 +311,37 @@ pub fn condition(rng: &mut ChaCha8Rng, state: &State) -> Predicate {
 }
 
 /// A condition that some rows meet and others do not, if a few draws find one.
+/// Half the time on an index of elements when there is one.
 pub fn telling(rng: &mut ChaCha8Rng, state: &State) -> Predicate {
-    let mut last = condition(rng, state);
+    let apart = state.field_indexes.get(&Field::Items) == Some(&Kind::Elements);
+    let items = apart && rng.random();
+    let mut draw = || {
+        if items {
+            on_items(rng, state)
+        } else {
+            condition(rng, state)
+        }
+    };
+    let mut last = draw();
     for _ in 0..16 {
         let hits = state.selected(Some(&last)).len();
         if hits > 0 && hits < state.rows.len() {
             break;
         }
-        last = condition(rng, state);
+        last = draw();
     }
     last
 }
 
-/// Create an index twice as often as dropping one.
+/// Create an index twice as often as dropping one. Only the items have a kind
+/// of their own, so it comes back soon.
 pub fn index(rng: &mut ChaCha8Rng, state: &State) -> Op {
+    if !state.field_indexes.contains_key(&Field::Items) && rng.random_ratio(1, 6) {
+        return Op::FieldIndex {
+            field: Field::Items,
+            kind: Some(Kind::Elements),
+        };
+    }
     let mut field = pick(rng, &Field::ALL);
     if state.field_indexes.contains_key(&field) && rng.random() {
         field = pick(rng, &Field::ALL);

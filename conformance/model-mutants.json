@@ -39,8 +39,7 @@
     "file": "src/core/store.zig",
     "old": "        c.per_element = f.nested and c.match != .values_count;",
     "new": "        c.per_element = f.nested;",
-    "bug": "e4dcf08",
-    "missed": "histories create no nested index"
+    "bug": "e4dcf08"
   },
   {
     "name": "uuid-index-compares-spelling",
@@ -139,5 +138,12 @@
     "old": "            if (result.result == .failure) return result;",
     "new": "            if (pass == .check and result.result == .failure) return result;",
     "bug": "never landed: a batch is only refused midway in a race"
+  },
+  {
+    "name": "nested-filter-mixes-index-and-payload",
+    "file": "src/core/store.zig",
+    "old": "if (whole) .indexes else .payload",
+    "new": "if (whole) .indexes else .indexes",
+    "bug": "found by the model tester when it first built nested indexes"
   }
 ]

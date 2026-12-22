@@ -20,6 +20,7 @@ fn encode(m: Mutation) -> Rpc {
         Mutation::Remove(r) => ("remove", r.encode_to_vec()),
         Mutation::Clear(r) => ("clear", r.encode_to_vec()),
         Mutation::CreateIndex(r) => ("create_index", r.encode_to_vec()),
+        Mutation::CreateElementIndex(r) => ("create_index", r.encode_to_vec()),
         Mutation::DropIndex(r) => ("drop_index", r.encode_to_vec()),
         Mutation::CreateVector(r) => ("create_vector", r.encode_to_vec()),
         Mutation::DropVector(r) => ("drop_vector", r.encode_to_vec()),

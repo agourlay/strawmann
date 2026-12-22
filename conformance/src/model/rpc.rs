@@ -5,8 +5,10 @@ use super::state::{
     Space, Storage, Target, Vector,
 };
 use anyhow::{Context, Result, ensure};
-use qdrant_client::{Qdrant, qdrant as q};
+use prost::Message;
+use qdrant_client::{Qdrant, QdrantError, qdrant as q};
 use std::collections::{BTreeSet, HashMap};
+use tonic::codegen::http::uri::PathAndQuery;
 
 pub struct Collection<'a> {
     pub client: &'a Qdrant,
@@ -90,7 +92,12 @@ pub fn filter(f: &Predicate) -> q::Filter {
                 ),
             ]),
         )],
-        Predicate::Field { field, parts } => vec![field_condition(*field, parts).into()],
+        Predicate::Field { field, parts } => vec![field_condition(field.path(), parts).into()],
+        Predicate::Element(parts) => {
+            let each = |p| field_condition("n", std::slice::from_ref(p)).into();
+            let all: Vec<C> = parts.iter().map(each).collect();
+            vec![C::nested(Field::Items.name(), q::Filter::must(all))]
+        }
         Predicate::Ids(ids) => vec![C::has_id(ids.iter().copied().map(id))],
         Predicate::Except(tags) => vec![C::matches(
             "tag",
@@ -120,7 +127,7 @@ pub fn filter(f: &Predicate) -> q::Filter {
 impl Kind {
     fn wire(self) -> q::FieldType {
         match self {
-            Self::Integer => q::FieldType::Integer,
+            Self::Integer | Self::Elements => q::FieldType::Integer,
             Self::Float => q::FieldType::Float,
             Self::Keyword => q::FieldType::Keyword,
             Self::Text => q::FieldType::Text,
@@ -132,7 +139,7 @@ impl Kind {
 
     pub(super) fn schema(self) -> q::PayloadSchemaType {
         match self {
-            Self::Integer => q::PayloadSchemaType::Integer,
+            Self::Integer | Self::Elements => q::PayloadSchemaType::Integer,
             Self::Float => q::PayloadSchemaType::Float,
             Self::Keyword => q::PayloadSchemaType::Keyword,
             Self::Text => q::PayloadSchemaType::Text,
@@ -143,10 +150,10 @@ impl Kind {
     }
 }
 
-fn field_condition(field: Field, parts: &[Part]) -> q::FieldCondition {
+fn field_condition(key: &str, parts: &[Part]) -> q::FieldCondition {
     use q::r#match::MatchValue;
     let mut out = q::FieldCondition {
-        key: field.path().into(),
+        key: key.into(),
         ..Default::default()
     };
     let point = |p: Point| {
@@ -288,6 +295,42 @@ pub(super) struct Requests<'a> {
     pub graph: Option<Graph>,
 }
 
+/// `CreateFieldIndexCollection` with `IntegerIndexParams.nested`, which the
+/// pinned client predates.
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct ElementIndex {
+    #[prost(string, tag = "1")]
+    collection_name: String,
+    #[prost(bool, optional, tag = "2")]
+    wait: Option<bool>,
+    #[prost(string, tag = "3")]
+    field_name: String,
+    #[prost(int32, optional, tag = "4")]
+    field_type: Option<i32>,
+    #[prost(message, optional, tag = "5")]
+    params: Option<IndexParams>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct IndexParams {
+    #[prost(message, optional, tag = "2")]
+    integer: Option<IntegerParams>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct IntegerParams {
+    #[prost(string, optional, tag = "7")]
+    nested: Option<String>,
+}
+
+impl ElementIndex {
+    async fn send(self, client: &Qdrant) -> Result<q::PointsOperationResponse> {
+        let mut rpc = super::batch::connect(client).await?;
+        let path = PathAndQuery::from_static("/qdrant.Points/CreateFieldIndex");
+        let codec = tonic_prost::ProstCodec::<Self, q::PointsOperationResponse>::default();
+        let reply = rpc.unary(tonic::Request::new(self), path, codec).await;
+        Ok(reply.map_err(QdrantError::from)?.into_inner())
+    }
+}
+
 pub(super) enum Mutation {
     Upsert(q::UpsertPoints),
     Batch(q::UpdateBatchPoints),
@@ -299,6 +342,7 @@ pub(super) enum Mutation {
     Remove(q::DeletePayloadPoints),
     Clear(q::ClearPayloadPoints),
     CreateIndex(q::CreateFieldIndexCollection),
+    CreateElementIndex(ElementIndex),
     DropIndex(q::DeleteFieldIndexCollection),
     CreateVector(q::CreateVectorNameRequest),
     DropVector(q::DeleteVectorNameRequest),
@@ -353,6 +397,7 @@ impl Mutation {
             }),
             Self::Batch(_)
             | Self::CreateIndex(_)
+            | Self::CreateElementIndex(_)
             | Self::DropIndex(_)
             | Self::CreateVector(_)
             | Self::DropVector(_)
@@ -740,6 +785,20 @@ impl Requests<'_> {
                     ..Default::default()
                 })
             }
+            Op::FieldIndex {
+                kind: Some(Kind::Elements),
+                ..
+            } => Mutation::CreateElementIndex(ElementIndex {
+                collection_name,
+                wait,
+                field_name,
+                field_type: Some(kind as i32),
+                params: Some(IndexParams {
+                    integer: Some(IntegerParams {
+                        nested: Some(Field::Items.name().into()),
+                    }),
+                }),
+            }),
             Op::RankIndex { enabled: true }
             | Op::Index { enabled: true }
             | Op::FieldIndex { kind: Some(_), .. } => {
@@ -889,6 +948,7 @@ impl Collection<'_> {
             Mutation::Remove(r) => c.delete_payload(r).await?,
             Mutation::Clear(r) => c.clear_payload(r).await?,
             Mutation::CreateIndex(r) => c.create_field_index(r).await?,
+            Mutation::CreateElementIndex(r) => r.send(c).await?,
             Mutation::DropIndex(r) => c.delete_field_index(r).await?,
             Mutation::CreateVector(r) => c.create_vector_name(r).await?,
             Mutation::DropVector(r) => c.delete_vector_name(r).await?,

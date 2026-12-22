@@ -24,6 +24,9 @@ pub enum Field {
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Integer,
+    /// An integer index that keeps each element of the list apart, which the
+    /// protocol calls nested.
+    Elements,
     Float,
     Keyword,
     Text,
@@ -74,7 +77,7 @@ impl Field {
             Self::When => &[Kind::Datetime],
             Self::Place => &[Kind::Geo],
             Self::Uid => &[Kind::Uuid],
-            Self::Items => &[Kind::Integer],
+            Self::Items => &[Kind::Integer, Kind::Elements],
         }
     }
 }
@@ -237,7 +240,7 @@ impl Part {
                 self,
                 Self::Is(_) | Self::Any(_) | Self::Except(_) | Self::Prefix(_) | Self::Substring(_)
             ),
-            Kind::Integer => matches!(
+            Kind::Integer | Kind::Elements => matches!(
                 self,
                 Self::IsInt(_) | Self::AnyInt(_) | Self::ExceptInt(_) | Self::Range(_)
             ),
@@ -302,7 +305,7 @@ impl Part {
     /// value it does not hold.
     fn indexed(&self, kind: Kind, v: &Value) -> bool {
         match kind {
-            Kind::Integer => integer(v).is_some_and(|n| {
+            Kind::Integer | Kind::Elements => integer(v).is_some_and(|n| {
                 if let Self::Range(b) = self {
                     // Both sides doubled: exact, where an f64 would round.
                     b.each(i128::from).contains(&(2 * i128::from(n)))
@@ -353,19 +356,47 @@ pub fn valid(field: Field, parts: &[Part], single: bool) -> bool {
             || (!single && field != Field::Items && parts.iter().all(|p| p.slot() != Slot::Whole)))
 }
 
+fn elements(value: Option<&Value>) -> impl Iterator<Item = &Value> {
+    value.and_then(Value::as_array).into_iter().flatten()
+}
+
+/// Whether one element of the items meets every part. Only an index that keeps
+/// elements apart can answer, and it counts no values: a count sends every part
+/// beside it to the payload.
+pub fn one_element(kind: Option<Kind>, parts: &[Part], value: Option<&Value>) -> bool {
+    let kind = kind.filter(|k| serves_together(*k, parts));
+    elements(value).any(|e| parts.iter().all(|p| p.on(kind, e.get("n"))))
+}
+
+fn serves_together(kind: Kind, parts: &[Part]) -> bool {
+    kind == Kind::Elements && !parts.iter().any(|p| matches!(p, Part::Count(_)))
+}
+
+/// `one_element` takes conditions of one part each. Qdrant can draw the
+/// candidates of a filter from an index that does not serve it whole, and loses
+/// the points it lacks for these three: it answers them, and their negation,
+/// without the same points. `beside` is that index, when Qdrant is compared.
+pub fn valid_together(beside: Option<Kind>, parts: &[Part]) -> bool {
+    let loses = |p: &Part| matches!(p, Part::Range(_) | Part::Empty(true) | Part::Null(false));
+    !parts.is_empty()
+        && parts.iter().all(Part::valid)
+        && (beside.is_none_or(|k| serves_together(k, parts)) || !parts.iter().any(loses))
+}
+
 /// Whether a payload value satisfies the condition, given the field's index.
 pub fn matches(field: Field, kind: Option<Kind>, parts: &[Part], value: Option<&Value>) -> bool {
     let found: Vec<&Value> = match field {
-        Field::Items => {
-            let elements = value.and_then(Value::as_array).into_iter().flatten();
-            elements.filter_map(|v| v.get("n")).collect()
-        }
+        Field::Items => elements(value).filter_map(|v| v.get("n")).collect(),
         Field::Num | Field::Word | Field::Text | Field::When | Field::Place | Field::Uid => {
             value.into_iter().collect()
         }
     };
     let each = |p: &Part| found.iter().any(|v| p.on(kind, Some(v)));
     parts.iter().any(|p| {
+        // Each element has a value or not, a null or not. No element, neither.
+        if let (Part::Empty(_) | Part::Null(_), Some(Kind::Elements)) = (p, kind) {
+            return elements(value).any(|e| p.on(None, e.get("n")));
+        }
         if found.is_empty() {
             return p.on(None, None);
         }
@@ -516,6 +547,66 @@ mod tests {
                 assert_eq!(got, indexed[i], "{part:?} {v} indexed");
             }
         }
+    }
+
+    #[test]
+    fn an_index_of_elements_answers_for_each_but_does_not_count() {
+        let none = Part::Count(Bounds {
+            lt: Some(1),
+            ..Default::default()
+        });
+        let values = [
+            json!([{"n": 1}, {}]),
+            json!([{"n": 1.0}, {"n": null}]),
+            json!([{}]),
+            json!([]),
+        ];
+        let kind = Some(Kind::Elements);
+        for (part, want) in [
+            (Part::Empty(true), [true, true, true, false]),
+            (Part::Empty(false), [true, true, false, false]),
+            (Part::Null(true), [false, true, false, false]),
+            (Part::Null(false), [true, true, true, false]),
+            (none.clone(), [false, true, true, true]),
+            (Part::IsInt(1), [true, true, false, false]),
+        ] {
+            for (v, want) in values.iter().zip(want) {
+                assert_eq!(on(Field::Items, kind, &part, v), want, "{part:?} {v}");
+            }
+        }
+        let one = Part::IsInt(1);
+        let filled = Part::Empty(false);
+        let few = Part::Count(Bounds {
+            lte: Some(1),
+            ..Default::default()
+        });
+        let together = |kind, parts: &[&Part], v| {
+            let parts: Vec<_> = parts.iter().copied().cloned().collect();
+            one_element(kind, &parts, Some(v))
+        };
+        // Not on two elements at once.
+        assert!(!together(kind, &[&one, &none], &values[0]));
+        assert!(together(kind, &[&one, &filled], &values[1]));
+        // Without the index, or beside a count, 1.0 is not the integer 1.
+        assert!(!together(Some(Kind::Integer), &[&one, &filled], &values[1]));
+        assert!(!together(kind, &[&one, &few], &values[1]));
+    }
+
+    #[test]
+    fn a_comparison_leaves_out_what_qdrant_answers_by_its_plan() {
+        let missing = [Part::Empty(true)];
+        let counted = [
+            Part::Empty(true),
+            Part::Count(Bounds {
+                lt: Some(2),
+                ..Default::default()
+            }),
+        ];
+        assert!(valid_together(None, &counted));
+        assert!(valid_together(Some(Kind::Elements), &missing));
+        assert!(!valid_together(Some(Kind::Elements), &counted));
+        assert!(!valid_together(Some(Kind::Integer), &missing));
+        assert!(valid_together(Some(Kind::Integer), &[Part::IsInt(1)]));
     }
 
     #[test]
