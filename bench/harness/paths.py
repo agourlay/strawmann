@@ -218,9 +218,10 @@ def _entry(name: str) -> dict:
 #: files are `datasets.py`'s `text/` and `bfb/`.
 TEXT_FORMATS = frozenset({"beir"})
 
-#: A text point's vector: strawmANN's collections require one (Qdrant's do not),
-#: both engines hold the same, and the text query never reads it
-#: (`datasets.TEXT_PLACEHOLDER`, conformance's `engine.rs`).
+#: A text point's vector: a placeholder both engines hold and the text query
+#: never reads (`datasets.TEXT_PLACEHOLDER`, conformance's `engine.rs`). Neither
+#: engine requires one; it stays because it is what the published W15 uploads
+#: sent.
 TEXT_PLACEHOLDER_DIM = 4
 TEXT_PLACEHOLDER_METRIC = "dot"
 

@@ -59,10 +59,11 @@ from typing import NamedTuple
 
 from results_io import read_json, rows_of
 
+import paths
 from identity import stamp_hash
 from row_schema import LoadMode
 
-ROOT =Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+ROOT = paths.checkout_root()
 RESULTS = ROOT / "bench/results"
 DEFAULT_NOISE = RESULTS / "noise.json"
 

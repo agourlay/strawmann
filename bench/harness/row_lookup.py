@@ -7,6 +7,7 @@ import contextlib
 import re
 
 import workloads
+from workload_types import DatasetOperation
 
 
 def recall_required_of() -> dict[str, bool]:
@@ -24,7 +25,7 @@ def recall_required_of() -> dict[str, bool]:
         # W16 searches through bfb's config file, which spells no `--search`.
         # Filed as "not a search", it skipped the equal-recall rule, and laion
         # 1112 printed 1.17x at recall 0.9551 against 0.9710.
-        searches = "--search" in w.args or w.dataset_tests == "search"
+        searches = "--search" in w.args or w.dataset_tests == DatasetOperation.search
         exempt = (w.id == "W0" or "--search-exact" in w.args or "--scroll" in w.args
                   or not searches)
         out[w.id] = not exempt

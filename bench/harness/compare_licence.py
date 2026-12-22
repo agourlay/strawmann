@@ -8,18 +8,17 @@ here, and `compare_markdown` and `compare_landing` render what both say.
 
 from __future__ import annotations
 
-import os
 import re
 import shlex
 from enum import StrEnum
-from pathlib import Path
 
 import results_io
 
+import paths
 import regression
 from workloads import BUILD_KEYS, STAMP_KEYS, Gate
 
-ROOT = Path(os.environ.get("STRAWMANN_ROOT", Path(__file__).resolve().parents[2]))
+ROOT = paths.checkout_root()
 
 
 def load(label: str, required: bool = True) -> dict[str, dict]:

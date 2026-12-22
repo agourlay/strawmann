@@ -19,7 +19,6 @@ import contextlib
 import itertools
 import json
 import math
-import os
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -31,12 +30,13 @@ import results_io
 import compare_licence
 import compare_ratio
 import compare_row
+import paths
 import recall as recall_mod
 from row_lookup import UPLOAD_ROWS
 from workloads import Gate, Status
 
 HERE = Path(__file__).resolve().parent
-ROOT = Path(os.environ.get("STRAWMANN_ROOT", HERE.parents[1]))
+ROOT = paths.checkout_root()
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 #: Zig's amber for strawmANN, Qdrant's own crimson for Qdrant. Two hues rather
