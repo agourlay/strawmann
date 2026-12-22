@@ -1239,8 +1239,11 @@ pub const rebuild_ratio: f64 = 0.10;
 /// Reads `graph_count`, not `graph`: this runs on request threads with no
 /// `SearchGuard`, and the graph itself may be retired and freed underneath.
 pub fn needsRebuild(coll: *const Collection) bool {
-    const total = coll.id_space.count();
+    // The graph's count first. Points are only added, so the total read after
+    // it covers it; read the other way round, an upsert and the drain that
+    // linked it could land in between and leave `covered_n > total`.
     const covered_n = coll.graph_count.load(.acquire);
+    const total = coll.id_space.count();
     if (covered_n == 0) return total > 0;
     std.debug.assert(covered_n <= total);
     if (vacuumDue(coll)) return true;

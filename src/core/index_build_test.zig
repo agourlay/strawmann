@@ -1145,6 +1145,28 @@ test "the drainer leaves a tail past the rebuild ratio to the rebuild" {
     try testing.expect(!c.lifecycle.drain_running.load(.acquire));
 }
 
+test "needsRebuild never sees a graph ahead of the collection it covers" {
+    // An upsert and the drain that links it, over and over, under a reader
+    // on another thread, as `status` is. It trapped with the counts loaded
+    // in the other order.
+    const n = 200_000;
+    var c = try makeCollection(1, .dot, n);
+    defer c.deinit();
+    const Reader = struct {
+        fn run(coll: *Collection, stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) _ = needsRebuild(coll);
+        }
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &c, &stop });
+    defer reader.join();
+    defer stop.store(true, .release);
+    for (1..n + 1) |i| {
+        c.id_space.next.store(i, .release);
+        c.graph_count.store(i, .release);
+    }
+}
+
 test "a drain that fails gives its chunk back to the tail" {
     if (build_options.live_insert) return error.SkipZigTest;
     const dim = 4;
