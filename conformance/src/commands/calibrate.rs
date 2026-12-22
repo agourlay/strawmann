@@ -5,7 +5,7 @@ use crate::common::{read_pair, write_file};
 use crate::engine::{self, SearchOpts};
 use crate::oracle;
 use anyhow::Context;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `calibrate`'s arguments.
 #[derive(clap::Args)]
@@ -55,11 +55,7 @@ pub fn run_calibrate(a: CalibrateRun) -> anyhow::Result<()> {
     let table = crate::score::tolerance::Table {
         entries: vec![eps.clone()],
     };
-    let md = match std::fs::read_to_string(&out) {
-        Ok(existing) => table.merge_markdown(&existing),
-        Err(_) => table.to_markdown(),
-    };
-    write_file(&out, md)?;
+    write_file(&out, merged_table(&table, &out)?)?;
     println!("wrote {}", out.display());
     // The mirror in `CALIBRATED` is hand-maintained and has drifted
     // from the document before; the exact entry is printed so it is
@@ -67,6 +63,17 @@ pub fn run_calibrate(a: CalibrateRun) -> anyhow::Result<()> {
     println!("add to `CALIBRATED` in conformance/src/score/tolerance.rs:");
     println!("{}", eps.rust_literal());
     Ok(())
+}
+
+/// `table` merged into the document at `out`, or on its own when there is no
+/// document. Only a missing file means that: any other read error is the
+/// caller's, since writing the table alone drops every other row.
+fn merged_table(table: &crate::score::tolerance::Table, out: &Path) -> anyhow::Result<String> {
+    match std::fs::read_to_string(out) {
+        Ok(existing) => Ok(table.merge_markdown(&existing)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(table.to_markdown()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", out.display())),
+    }
 }
 
 /// §8.4 steps 1 and 2: measure an engine's disagreement with *itself* across
@@ -106,6 +113,9 @@ fn spread(
     paths: &[PathBuf],
 ) -> anyhow::Result<crate::score::tolerance::Distribution> {
     let len = arms.first().map_or(0, Vec::len);
+    // An empty spread reads as "bit-identical", and `calibrate` would file the
+    // §8.4 floor as a measured cell.
+    anyhow::ensure!(len > 0, "the arms hold no scores, so there is no spread");
     for (a, p) in arms.iter().zip(paths) {
         anyhow::ensure!(
             a.len() == len,
@@ -218,6 +228,26 @@ mod tests {
         // §8.4's method is "measure the spread"; one arm has none.
         let err = spread_across_arms(&[PathBuf::from("a.json")]).unwrap_err();
         assert!(err.to_string().contains("at least two"));
+    }
+
+    #[test]
+    fn arms_without_scores_are_no_measurement() {
+        let paths = [PathBuf::from("a.json"), PathBuf::from("b.json")];
+        let err = spread(&[vec![], vec![]], &paths).unwrap_err();
+        assert!(err.to_string().contains("no scores"), "{err}");
+    }
+
+    #[test]
+    fn only_a_missing_table_starts_a_new_one() {
+        let dir = std::env::temp_dir().join(format!("calibrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = crate::score::tolerance::Table { entries: vec![] };
+        assert!(merged_table(&table, &dir.join("new.md")).is_ok());
+        // Unreadable is not absent: here, a file that is not UTF-8.
+        let bad = dir.join("bad.md");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        assert!(merged_table(&table, &bad).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

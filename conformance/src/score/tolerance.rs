@@ -301,34 +301,22 @@ pub fn calibrate(
     strawmann_spread: Distribution,
     multiple: f64,
 ) -> Epsilon {
-    let relative = tolerance_kind(metric) == ToleranceKind::Relative;
-    let q = if relative {
-        qdrant_spread.max_relative
-    } else {
-        qdrant_spread.max
-    };
-    let s = if relative {
-        strawmann_spread.max_relative
-    } else {
-        strawmann_spread.max
-    };
-
     // §8.4 says a multiple of the larger of the two. The floor exists for the
     // degenerate case where both spreads measured exactly zero — which happens
     // when every ISA arm produced bit-identical results, and an ε of exactly 0
     // would then fail on the first legitimate rounding difference.
-    let floor = expected_summation_error(dim);
-    let value = (multiple * q.max(s)).max(floor);
-
-    Epsilon {
+    let mut eps = Epsilon {
         metric,
         dim,
-        value,
-        relative,
+        value: expected_summation_error(dim),
+        relative: tolerance_kind(metric) == ToleranceKind::Relative,
         qdrant_spread,
         strawmann_spread,
         multiple,
-    }
+    };
+    let (q, s) = eps.spreads();
+    eps.value = eps.value.max(multiple * q.max(s));
+    eps
 }
 
 /// The calibrated cells recorded in `docs/tolerance.md`, as data.
