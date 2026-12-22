@@ -483,6 +483,27 @@ test "prefix and except matches distinguish case, missing fields and excluded va
     try testing.expect(!store.matches(1, &f));
 }
 
+test "except admits any element that is not null nor excepted, a list in a list included" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    var store = try Store.init(testing.allocator, 1);
+    defer store.deinit(testing.allocator);
+    const red = v.str("red");
+    for ([_]struct { []const u8, bool }{
+        .{ v.list(&.{v.list(&.{red})}), true },
+        .{ v.list(&.{ red, pt.Vb.nul }), false },
+        .{ v.list(&.{ red, v.dbl(1) }), true },
+        .{ v.list(&.{}), false },
+        .{ v.obj(&.{}), true },
+    }) |case| {
+        try store.set(testing.allocator, 0, v.payload(&.{.{ "a", case[0] }}), 3);
+        var f = keywordFilter("a", "");
+        f.must[0].match = .{ .except_keywords = "\x0a\x03red" };
+        try testing.expectEqual(case[1], store.matches(0, &f));
+    }
+}
+
 test "slices partition numeric and UUID point IDs" {
     for ([_]@import("ids.zig").ExternalId{ .{ .num = 0 }, .{ .num = 47 }, .{ .uuid = 0x5c4704cd90984c78a401ac7d3f26735f } }) |id| {
         var count: usize = 0;

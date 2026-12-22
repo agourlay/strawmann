@@ -525,8 +525,28 @@ fn valueMatches(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) bool 
                 else => unreachable,
             };
         },
+        .except_keywords, .except_integers => return exceptMatches(value, m) catch false,
         else => return valueMatchesAt(value, m, mode),
     }
+}
+
+/// Whether a value, or an element of a list, is none of the excepted ones: a
+/// null is not, and anything of another type is, a list in a list included.
+fn exceptMatches(value: []const u8, m: Match) wire.Error!bool {
+    const top = try decode(value);
+    if (top != .list) return notExcepted(top, m);
+    var it = Elems.init(top.list);
+    while (try it.next()) |elem| if (notExcepted(try decode(elem), m)) return true;
+    return false;
+}
+
+fn notExcepted(d: value_mod.Decoded, m: Match) bool {
+    return switch (d) {
+        .null => false,
+        .string => |s| m != .except_keywords or !repeatedStringsContain(m.except_keywords, s),
+        .integer => |v| m != .except_integers or !repeatedIntegersContain(m.except_integers, v),
+        else => true,
+    };
 }
 
 /// Which key kinds a payload index holds (`Store.keyIndexKinds`).
@@ -582,12 +602,6 @@ fn valueMatchesAt(value: []const u8, m: Match, mode: ?value_mod.IntegerMode) boo
     var it = Scalars.init(value) catch return false;
     while (it.next() catch return false) |item| {
         const d: value_mod.Decoded = if (indexed) .{ .integer = value_mod.indexedInteger(item) orelse continue } else item;
-        // Except is existential over non-null elements, including unlike types.
-        switch (m) {
-            .except_keywords => |list| if (d != .null and (d != .string or !repeatedStringsContain(list, d.string))) return true,
-            .except_integers => |list| if (d != .null and (d != .integer or !repeatedIntegersContain(list, d.integer))) return true,
-            else => {},
-        }
         switch (d) {
             .@"struct" => |raw| if (m == .geo) {
                 const point = @import("geo.zig").Point.fromPayload(raw) orelse continue;
