@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 
 import recall as recall_mod
+from compare_ratio import ComparisonStatus
 from report_data import (
     Run,
     frontier_points,
@@ -36,7 +37,7 @@ def joined_verdicts(runs: list[Run]) -> dict[str, str | None]:
         # Parity is a comparison with a verdict, not a refusal: hatching it
         # drew rows the table compares as rows it declines to.
         refusal = None
-        if ratio_value(jr.ratio) is None and jr.ratio != "parity":
+        if ratio_value(jr.ratio) is None and jr.ratio != ComparisonStatus.parity:
             refusal = (jr.refusal or "; ".join(n.text for n in jr.notes)
                        or "not comparable")
         out[jr.id] = refusal

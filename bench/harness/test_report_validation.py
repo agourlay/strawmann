@@ -613,9 +613,22 @@ class ReportValidationTests(ReportCase):
             self.assertTrue(setup.cpu_is_online(gov(1)))
             self.assertFalse(setup.cpu_is_online(gov(2)))
 
+    def test_a_total_or_a_floored_duration_is_not_always_comparable(self):
+        """Quora's `6.34x` was read against bfb's polling floor, and FiQA's
+        `cpu 0.78x` against twice the queries."""
+        metric = {m.name: m for m in self.report.WORKLOAD_METRICS}
+        same = [{"n_queries": 5}, {"n_queries": 5}]
+        uneven = [{"n_queries": 5}, {"n_queries": 10}]
+        floored = [{"time_to_green_floored": True}, {}]
+        for name, on_uneven, on_floored in (("cpu", False, True), ("client p99", True, True),
+                                            ("time to Green", True, False)):
+            m = metric[name]
+            self.assertEqual([m.comparable(r) for r in (same, uneven, floored)],
+                             [True, on_uneven, on_floored], name)
+
     def test_time_to_green_reads_index_wait(self):
-        fmt = next(f for name, f, _, _ in self.report.WORKLOAD_METRICS if name == "time to Green")
-        raw = next(r for name, _, r, _ in self.report.WORKLOAD_METRICS if name == "time to Green")
+        green = next(m for m in self.report.WORKLOAD_METRICS if m.name == "time to Green")
+        fmt, raw = green.text, green.raw
         # A real-shaped W2 row: the flag is a bool, the duration is index_wait_s.
         w2 = {"id": "W2", "status": "ok", "wall_s": 41.2, "upload_s": 38.1, "index_wait_s": 3.01,
               "time_to_green_floored": True}

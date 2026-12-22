@@ -13,6 +13,7 @@ import pandas as pd
 import compare_markdown
 import compare_row
 from compare_notes import NoteKind, note
+from compare_ratio import ComparisonStatus
 from report_cells import RESCORE_FOOTNOTE, caveat_span, note_span, ratio_cell, short_notes
 from report_data import Run, pair_rows, ratio_value
 from report_noise import VerdictKind, load_noise, ratio_verdict, reps_of
@@ -105,7 +106,7 @@ def _sweep_row(fam: str, members: list[str], a: str, b: str | None, df: pd.DataF
             # Parity is a verdict (measured, and inside the noise band), not a
             # refusal: laion 0927 read "2 of 5 points not compared" beside two
             # sweep rows the full table printed as parity.
-            if v is None and jr is not None and jr.ratio == "parity":
+            if v is None and jr is not None and jr.ratio == ComparisonStatus.parity:
                 parity += 1
                 tips.append(f"ef={ef} parity")
                 continue
@@ -263,7 +264,7 @@ def compact_throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
     top = _pair_banners(a, b)
     foot = (f'<p class="note">{RESCORE_FOOTNOTE}</p>' if any_rescore else "")
     # The word alone, with no note in this table to say what it means.
-    if any(jr.ratio == "parity" for w, jr in joined_rows.items() if w in order):
+    if any(jr.ratio == ComparisonStatus.parity for w, jr in joined_rows.items() if w in order):
         foot += f'<p class="note">{PARITY_FOOTNOTE}</p>'
     return (f'{top}<div class="tablewrap"><table class="throughput stack"><thead><tr>{head}</tr>'
             f'</thead><tbody>{"".join(body)}</tbody></table></div>{foot}')

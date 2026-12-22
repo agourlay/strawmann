@@ -6,6 +6,9 @@ configuration, and the collections it ran against.
 from __future__ import annotations
 
 import html
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import NamedTuple
 
 import pandas as pd
@@ -34,8 +37,90 @@ def _dur(v) -> str:
     return "-" if v is None else compare_markdown.fmt_us(v)
 
 
-def _lat(r: dict, key: str):
-    return (r.get("latency") or {}).get(key)
+class Better(StrEnum):
+    """Which way a metric is better, so which engine's figure goes on top."""
+    higher = "higher"
+    lower = "lower"
+    #: No direction: `queries sent` is an input, and a ratio of inputs
+    #: describes the harness.
+    neither = "neither"
+
+
+def _cpu(r: dict):
+    v = (r.get("cpu_user_s") or 0) + (r.get("cpu_system_s") or 0)
+    return v or None
+
+
+def _pct_of_wall(r: dict) -> str:
+    cpu = (r.get("cpu_user_s") or 0) + (r.get("cpu_system_s") or 0)
+    wall = row_bracket_s(r)
+    return f"{cpu / wall * 100:,.0f}%" if cpu and wall else "-"
+
+
+def _bytes(n) -> str:
+    """`procstat.human_bytes`, but "-" for an unrecorded figure, so a row
+    neither engine recorded is skipped rather than read "unknown unknown"."""
+    return "-" if n is None or pd.isna(n) else procstat.human_bytes(n)
+
+
+def _seconds(v) -> str:
+    return f"{v:,.1f} s" if v else "-"
+
+
+def _count(v) -> str:
+    return "-" if v is None else f"{v:,.0f}"
+
+
+@dataclass(frozen=True)
+class Metric:
+    """One row of a per-workload table.
+
+    The comparison column reads `raw`, never the formatted cell: `422 µs`
+    against `6.23 ms` is a real 14.8x that string parsing refused, because the
+    two cells had chosen different units. Comparing what is displayed rather
+    than what was measured is a bug waiting for a unit change.
+    """
+    name: str
+    #: The measured value, or None: what is compared, and what `fmt` writes.
+    raw: Callable[[dict], float | None]
+    fmt: Callable[[float | None], str] = _count
+    better: Better = Better.lower
+    #: Writes the cell from the whole row, for one that says more than `raw`.
+    cell: Callable[[dict], str] | None = None
+    #: Decided by §5.5's placement rather than by the engine: an engine mapping
+    #: a file writes bytes and holds page cache for that reason. Compared only
+    #: where both engines are known to have served from the same placement.
+    placement_sensitive: bool = False
+    #: A total over the row rather than a rate, so the ratio is only the
+    #: engines' when both sent the same number of queries. Per-arm `-n` pinning
+    #: can give one twice the other's: FiQA's W15-b0 read `cpu 0.78x` with
+    #: 100,000 queries against 50,000, where per query strawmANN used 291 µs
+    #: to Qdrant's 450 µs.
+    extensive: bool = False
+    #: A duration bfb's 3 s polling floor can cut: a floored cell is an upper
+    #: bound, so a ratio against it is not a measurement (Quora's `6.34x`).
+    floorable: bool = False
+
+    def text(self, r: dict) -> str:
+        return self.cell(r) if self.cell else self.fmt(self.raw(r))
+
+    def comparable(self, rows: list) -> bool:
+        """Whether a ratio of these rows' values is one of the engines'."""
+        if self.extensive and len({r.get("n_queries") for r in rows if r}) > 1:
+            return False
+        return not (self.floorable and any(r and r.get("time_to_green_floored") for r in rows))
+
+
+def _latency(name: str, key: str) -> Metric:
+    return Metric(name, lambda r: (r.get("latency") or {}).get(key), _dur)
+
+
+def _green_cell(r: dict) -> str:
+    """`time_to_green_floored` is the *flag* (bfb's 3 s polling floor was hit);
+    the duration is `index_wait_s`. Formatting the flag with `:,.1f` printed
+    `1.0 s` for every floored row and nothing for the rest."""
+    floored = " (at bfb's polling floor)" if r.get("time_to_green_floored") else ""
+    return f"{r['index_wait_s']:,.1f} s{floored}" if r.get("index_wait_s") else "-"
 
 
 #: What each per-workload table shows, in the order a reader needs it: the
@@ -46,123 +131,53 @@ def _lat(r: dict, key: str):
 #: the change: the joined table put twenty workloads down the page and every
 #: metric across it, so comparing two engines on one workload meant reading
 #: along a wide row and comparing two numbers separated by four columns.
-#: `(label, format, raw, direction)`. The comparison column reads `raw`, never
-#: the formatted cell: `422 µs` against `6.23 ms` is a real 14.8x that string
-#: parsing refused, because the two cells had chosen different units. Comparing
-#: what is displayed rather than what was measured is a bug waiting for a unit
-#: change. `flat` means no direction — `queries sent` is an input, and a ratio
-#: of inputs describes the harness.
-def _cpu(r: dict):
-    v = (r.get("cpu_user_s") or 0) + (r.get("cpu_system_s") or 0)
-    return v or None
-
-
-#: Rows whose value is decided by §5.5's placement rather than by the engine:
-#: an engine mapping a file writes bytes and holds page cache for that reason.
-#: Their comparison is suppressed unless both engines are known to have served
-#: from the same placement.
-PLACEMENT_SENSITIVE = {"peak RSS", "disk written", "disk read"}
-
-#: Totals over the row rather than rates, so their ratio is only the engines'
-#: when both sent the same number of queries. Per-arm `-n` pinning can give
-#: one twice the other's: FiQA's W15-b0 read `cpu 0.78x` with 100,000 queries
-#: against 50,000, where per query strawmANN used 291 µs to Qdrant's 450 µs.
-EXTENSIVE = {"wall clock", "cpu", "waiting for a core", "migrations",
-             "disk written", "disk read"}
-
-#: Durations that bfb's 3 s polling floor can cut: a floored cell is an upper
-#: bound, so a ratio against it is not a measurement (Quora's `6.34x`).
-FLOORABLE = {"time to Green"}
-
-
-def _ratio_meaningful(name: str, rows: list) -> bool:
-    """Whether `name`'s comparison column means anything for these rows."""
-    if name in EXTENSIVE:
-        sent = {r.get("n_queries") for r in rows if r}
-        if len(sent) > 1:
-            return False
-    return not (name in FLOORABLE and any(r and r.get("time_to_green_floored") for r in rows))
-
-def _bytes(n) -> str:
-    """`procstat.human_bytes`, but "-" for an unrecorded figure, so a row
-    neither engine recorded is skipped rather than read "unknown unknown"."""
-    return "-" if n is None or pd.isna(n) else procstat.human_bytes(n)
-
-
-WORKLOAD_METRICS: list[tuple[str, object, object, str]] = [
-    ("client p50", lambda r: _dur(_lat(r, "client_p50_us")),
-     lambda r: _lat(r, "client_p50_us"), "down"),
-    ("client p99", lambda r: _dur(_lat(r, "client_p99_us")),
-     lambda r: _lat(r, "client_p99_us"), "down"),
-    ("client p99.9", lambda r: _dur(_lat(r, "client_p999_us")),
-     lambda r: _lat(r, "client_p999_us"), "down"),
-    ("server p50", lambda r: _dur(_lat(r, "server_p50_us")),
-     lambda r: _lat(r, "server_p50_us"), "down"),
-    ("server p99", lambda r: _dur(_lat(r, "server_p99_us")),
-     lambda r: _lat(r, "server_p99_us"), "down"),
-    ("wall clock", lambda r: f"{r['wall_s']:,.1f} s" if r.get("wall_s") else "-",
-     lambda r: r.get("wall_s"), "down"),
+WORKLOAD_METRICS = [
+    _latency("client p50", "client_p50_us"),
+    _latency("client p99", "client_p99_us"),
+    _latency("client p99.9", "client_p999_us"),
+    _latency("server p50", "server_p50_us"),
+    _latency("server p99", "server_p99_us"),
+    Metric("wall clock", lambda r: r.get("wall_s"), _seconds, extensive=True),
     # What an ingest row is actually about, and what it showed none of: the
     # split between pushing the points and waiting for the index. `wall clock`
     # is their sum plus the harness's own overhead, so a row that is slow to
     # Green and fast to upload read exactly like its opposite.
-    ("  of which upload", lambda r: f"{r['upload_s']:,.1f} s" if r.get("upload_s") else "-",
-     lambda r: r.get("upload_s"), "down"),
-    # `time_to_green_floored` is the *flag* (bfb's 3 s polling floor was hit);
-    # the duration is `index_wait_s`. Formatting the flag with `:,.1f` printed
-    # `1.0 s` for every floored row and nothing for the rest.
-    ("time to Green", lambda r: (f"{r['index_wait_s']:,.1f} s"
-                                 + (" (at bfb's polling floor)" if r.get("time_to_green_floored") else "")
-                                 if r.get("index_wait_s") else "-"),
-     lambda r: r.get("index_wait_s"), "down"),
-    ("queries sent", lambda r: f"{r['n_queries']:,.0f}" if r.get("n_queries") else "-",
-     lambda r: None, "flat"),
-    ("cpu", lambda r: f"{_cpu(r):,.1f} s" if _cpu(r) else "-", _cpu, "down"),
-    # A lambda, not the name: the table is built at import and
-    # `_pct_of_wall` is defined below it, so the lookup has to wait.
-    ("cpu, % of wall", lambda r: _pct_of_wall(r), lambda r: None, "flat"),  # noqa: PLW0108
-    ("waiting for a core", lambda r: (compare_markdown.fmt_us(r["runqueue_wait_s"] * 1e6)
-                                      if r.get("runqueue_wait_s") is not None else "-"),
-     lambda r: r.get("runqueue_wait_s"), "down"),
-    ("migrations", lambda r: (f"{r['migrations']:,.0f}"
-                              if r.get("migrations") is not None else "-"),
-     lambda r: r.get("migrations"), "down"),
+    Metric("  of which upload", lambda r: r.get("upload_s"), _seconds),
+    Metric("time to Green", lambda r: r.get("index_wait_s"), cell=_green_cell, floorable=True),
+    Metric("queries sent", lambda r: r.get("n_queries") or None, better=Better.neither),
+    Metric("cpu", _cpu, _seconds, extensive=True),
+    Metric("cpu, % of wall", lambda r: None, better=Better.neither, cell=_pct_of_wall),
+    Metric("waiting for a core", lambda r: r.get("runqueue_wait_s"),
+           lambda v: _dur(None if v is None else v * 1e6), extensive=True),
+    Metric("migrations", lambda r: r.get("migrations"), extensive=True),
     # No comparison column. The cell is two numbers and the ratio was computed
     # from one of them: W6 showed `105,601 / 0` against `426,480 / 295,895`
     # labelled 4.04x, which is the minor-fault ratio sitting under a cell whose
     # larger figure is the major-fault count. The pair is the reading (see
     # `_faults_cell`), and there is no single ratio of a pair. Major faults are
-    # also decided by §5.5's placement — an engine mapping a file faults for
-    # that reason — so the comparison this row wants is the one
-    # `PLACEMENT_SENSITIVE` suppresses anyway.
-    ("faults min/maj", lambda r: _faults_cell(r)[0],
-     lambda r: None, "flat"),
-    ("peak RSS", lambda r: _bytes(r.get("rss_peak_bytes")),
-     lambda r: r.get("rss_peak_bytes"), "down"),
-    ("disk written", lambda r: _bytes(r.get("disk_write_bytes")),
-     lambda r: r.get("disk_write_bytes"), "flat"),
-    ("disk read", lambda r: _bytes(r.get("disk_read_bytes")),
-     lambda r: r.get("disk_read_bytes"), "flat"),
+    # also decided by §5.5's placement, so the comparison this row wants is the
+    # one `placement_sensitive` suppresses anyway.
+    Metric("faults min/maj", lambda r: None, better=Better.neither,
+           cell=lambda r: _faults_cell(r)[0]),
+    Metric("peak RSS", lambda r: r.get("rss_peak_bytes"), _bytes, placement_sensitive=True),
+    Metric("disk written", lambda r: r.get("disk_write_bytes"), _bytes, Better.neither,
+           placement_sensitive=True, extensive=True),
+    Metric("disk read", lambda r: r.get("disk_read_bytes"), _bytes, Better.neither,
+           placement_sensitive=True, extensive=True),
 ]
 
 
-def _pct_of_wall(r: dict) -> str:
-    cpu = (r.get("cpu_user_s") or 0) + (r.get("cpu_system_s") or 0)
-    wall = row_bracket_s(r)
-    return f"{cpu / wall * 100:,.0f}%" if cpu and wall else "-"
-
-
-def _compare(x, y, direction: str) -> str:
+def _compare(x, y, better: Better) -> str:
     """`x` against `y`, from the measured values.
 
-    A `flat` metric gets nothing by construction, and so does a comparison
+    A metric with no direction gets nothing by construction, and so does a comparison
     against zero: strawmANN writes 0 bytes to disk, and "infinitely better" is
     not a number a table should print.
 
     No colour and no arrow: the noise floor is a spread of qps, so nothing
     judged these. Only the headline ratio has a verdict (`ratio_class`).
     """
-    if direction == "flat" or x is None or y is None:
+    if better == Better.neither or x is None or y is None:
         return ""
     try:
         x, y = float(x), float(y)
@@ -170,7 +185,7 @@ def _compare(x, y, direction: str) -> str:
         return ""
     if x == 0 or y == 0:
         return ""
-    ratio = x / y if direction == "up" else y / x
+    ratio = x / y if better == Better.higher else y / x
     if 0.98 <= ratio <= 1.02:
         return '<span class="muted">~equal</span>'
     return compare_ratio.fmt_ratio(ratio)
@@ -283,12 +298,12 @@ def _lead_row(wid: str, rows: list, jr: compare_row.Row | None, ctx: _SectionCon
         texts = [f'{r["qps"]:,.0f}' if r and r.get("qps") is not None
                  else (r.get("status", "-") if r else "-") for r in rows]
         lead_raw = [r.get("qps") if r else None for r in rows]
-        lead, lead_dir = "qps", "up"
+        lead, lead_better = "qps", Better.higher
     else:
         texts = [(f"{r['wall_s']:,.1f} s" if r and r.get("wall_s") else
                   (r.get("status", "-") if r else "-")) for r in rows]
         lead_raw = [r.get("wall_s") if r else None for r in rows]
-        lead, lead_dir = "wall clock", "down"
+        lead, lead_better = "wall clock", Better.lower
     cells = "".join(f'<td class="num"><b>{t}</b></td>' for t in texts)
     # A refusal in `compare.Row` (STALE, contaminated, unstamped, unequal
     # recall, W11's policy) is a refusal here too. This cell used to divide
@@ -304,7 +319,7 @@ def _lead_row(wid: str, rows: list, jr: compare_row.Row | None, ctx: _SectionCon
                     f'{html.escape(jr.ratio)}</span>' if v is not None
                     else f'<span class="muted">{html.escape(jr.ratio)}</span>')
     else:
-        lead_cmp = "" if offered or not two else _compare(lead_raw[0], lead_raw[1], lead_dir)
+        lead_cmp = "" if offered or not two else _compare(lead_raw[0], lead_raw[1], lead_better)
     cmp_ = (f'<td class="num">{lead_cmp}</td>' if comparable or refused
             else ("<td></td>" if two else ""))
     return lead, f'<tr><td class="desc"><b>{lead}</b></td>{cells}{cmp_}</tr>', comparable
@@ -317,7 +332,7 @@ def _recall_row(jr: compare_row.Row | None, ctx: _SectionContext, comparable: bo
     rec = [jr.rec_a, jr.rec_b][:len(ctx.runs)]
     texts = [f"{x:.4f}" if x is not None else "-" for x in rec]
     cells = "".join(f'<td class="num">{t}</td>' for t in texts)
-    cmp_ = (f'<td class="num">{_compare(rec[0], rec[1], "up")}</td>' if comparable
+    cmp_ = (f'<td class="num">{_compare(rec[0], rec[1], Better.higher)}</td>' if comparable
             else ("<td></td>" if ctx.two else ""))
     return f'<tr><td class="desc">recall@10</td>{cells}{cmp_}</tr>'
 
@@ -325,19 +340,19 @@ def _recall_row(jr: compare_row.Row | None, ctx: _SectionContext, comparable: bo
 def _metric_rows(rows: list, lead: str, ctx: _SectionContext, comparable: bool) -> list[str]:
     """The `WORKLOAD_METRICS` this row measured, the headline excepted."""
     body = []
-    for name, fn_, raw_, direction in WORKLOAD_METRICS:
-        vals = [fn_(r) if r else "-" for r in rows]
-        raws = [raw_(r) if r else None for r in rows]
+    for m in WORKLOAD_METRICS:
+        vals = [m.text(r) if r else "-" for r in rows]
         if all(v == "-" for v in vals):
             continue
-        if name == lead:          # already the headline
+        if m.name == lead:          # already the headline
             continue
         cells = "".join(f'<td class="num">{v}</td>' for v in vals)
-        ok = (comparable and (ctx.same_placement or name not in PLACEMENT_SENSITIVE)
-              and _ratio_meaningful(name, rows))
-        cmp_ = (f'<td class="num">{_compare(raws[0], raws[1], direction)}</td>' if ok
+        ok = (comparable and (ctx.same_placement or not m.placement_sensitive)
+              and m.comparable(rows))
+        raws = [m.raw(r) if r else None for r in rows]
+        cmp_ = (f'<td class="num">{_compare(raws[0], raws[1], m.better)}</td>' if ok
                 else ("<td></td>" if ctx.two else ""))
-        body.append(f'<tr><td class="desc">{name}</td>{cells}{cmp_}</tr>')
+        body.append(f'<tr><td class="desc">{m.name}</td>{cells}{cmp_}</tr>')
     return body
 
 
