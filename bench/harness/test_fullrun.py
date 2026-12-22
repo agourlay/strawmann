@@ -77,6 +77,8 @@ class BfbPinTests(unittest.TestCase):
                     why = workloads.check_bfb_pin()
                     self.assertIsNotNone(why)
                     self.assertIn(head[:8], why)
+                    # The pin is a draft's head: fetching `dev` does not bring it.
+                    self.assertIn(f"fetch origin {workloads.BFB_REF}", why)
                     # A mismatch is a refusal, not a caveat -- unless asked.
                     with mock.patch.dict(os.environ, {"BFB_PIN_LAX": "1"}):
                         self.assertIsNone(workloads.check_bfb_pin())

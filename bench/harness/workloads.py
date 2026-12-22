@@ -144,6 +144,7 @@ from bfb_pin import (  # noqa: E402, F401  re-exported
     BFB_CLIENT,
     BFB_COMMIT,
     BFB_PIN,
+    BFB_REF,
     HARNESS_CLIENT,
     check_bfb_pin,
     stale_bfb_binary,

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import perfstat
 import results_io
-from bfb_pin import BFB_CLIENT, BFB_COMMIT, BFB_PIN, HARNESS_CLIENT, check_bfb_pin
+from bfb_pin import BFB_CLIENT, BFB_COMMIT, BFB_PIN, BFB_REF, HARNESS_CLIENT, check_bfb_pin
 from commands import SATURATION_ROW, resolve_rps, saturation_qps, with_placement
 from context import CTX, corpus_rows, upload_n, w12_n
 from qdrant_config import (
@@ -804,7 +804,7 @@ def run_rows(args: argparse.Namespace, workloads: list[Workload]) -> int:
     if not CTX.BFB.exists():
         print(f"bfb not built at {CTX.BFB}", file=sys.stderr)
         print("  git clone -b dev https://github.com/qdrant/bfb && cd bfb", file=sys.stderr)
-        print(f"  git checkout {BFB_COMMIT}", file=sys.stderr)
+        print(f"  git fetch origin {BFB_REF} && git checkout {BFB_COMMIT}", file=sys.stderr)
         print("  cargo build --release", file=sys.stderr)
         return 1
     if why := check_bfb_pin():

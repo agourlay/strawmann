@@ -124,6 +124,11 @@ BFB_PIN = ("qdrant/bfb#198 @ 4a5ae54 (mmr and formula, stacked on #197's --delet
            "update, #185's text requests and #172, findings 32's --rps reaping fix)")
 
 
+#: What to fetch for the pinned commit. A draft's head is on no branch of
+#: qdrant/bfb, so fetching `dev` does not bring it; back to `dev` when it merges.
+BFB_REF = "pull/198/head"
+
+
 #: The short hash inside `BFB_PIN`, which is what the checkout is checked
 #: against. Written once, parsed once, rather than repeated.
 BFB_COMMIT = "4a5ae54"
@@ -195,9 +200,9 @@ def check_bfb_pin() -> str | None:
         return stale_bfb_binary(repo)
     why = (f"bfb at {repo} is {head[:8]}, and this harness is pinned to "
            f"{BFB_PIN}.\n  Every row would be stamped with a commit that did not "
-           f"produce it.\n  `git -C {repo} fetch origin dev && git -C {repo} "
-           f"checkout {BFB_COMMIT} && cargo build --release` — it is plain "
-           f"upstream now.\n  (or BFB_PIN_LAX=1 to measure with this one anyway)")
+           f"produce it.\n  `git -C {repo} fetch origin {BFB_REF} && git -C {repo} "
+           f"checkout {BFB_COMMIT} && cargo build --release --manifest-path "
+           f"{repo}/Cargo.toml`\n  (or BFB_PIN_LAX=1 to measure with this one anyway)")
     if os.environ.get("BFB_PIN_LAX"):
         print(f"!! {why}", file=sys.stderr)
         return None

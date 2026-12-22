@@ -163,8 +163,10 @@ def section_build() -> Section:
     cands += [ROOT.parent / "bfb/target/release/bfb", Path.home() / "Workspace/bfb/target/release/bfb"]
     hit = next((c for c in cands if c.exists()), None)
     if hit:
-        code, out = run(["git", "-C", str(hit.parents[2]), "rev-parse", "--short", "HEAD"], 20)
-        rev = out.strip() if code == 0 else "?"
+        code, out = run(["git", "-C", str(hit.parents[2]), "rev-parse", "HEAD"], 20)
+        # As long as the pin: `--short` picks its own length, and a longer one
+        # never matched.
+        rev = out.strip()[:len(workloads.BFB_COMMIT)] if code == 0 else "?"
         # `workloads.BFB_COMMIT`, not a copy of it. This held the literal
         # `8b6dec0a`, the upstream commit the pin was based on while the
         # `--rps` reaping fix (findings 32) made the pin a one-patch fork. So
@@ -172,14 +174,15 @@ def section_build() -> Section:
         # at the checkout `check_bfb_pin` requires, and would have called the
         # wrong one pinned — the failure mode a second source of truth has.
         pin = workloads.BFB_COMMIT
-        if rev and pin.startswith(rev):
-            s.add("bfb", OK, f"dev @ {rev} (pinned)")
+        if rev == pin:
+            s.add("bfb", OK, f"{rev} (pinned)")
         else:
-            s.add("bfb", WARN, f"at {rev}, pinned is {pin[:len(rev) or 7]}",
+            s.add("bfb", WARN, f"at {rev}, pinned is {pin}",
                   "a different load generator is a different benchmark")
     else:
         s.add("bfb", BAD, "not built",
-              f"git clone -b dev https://github.com/qdrant/bfb && "
+              f"git clone https://github.com/qdrant/bfb && cd bfb && "
+              f"git fetch origin {workloads.BFB_REF} && "
               f"git checkout {workloads.BFB_COMMIT} && cargo build --release")
 
     venv = ROOT / "bench/.venv"
@@ -213,6 +216,9 @@ def section_host(quick: bool) -> tuple[Section, dict]:
         elif t.startswith("FAIL"):
             s.add(label(t[4:]), BAD, t[4:].strip()[:70])
             checks += 1
+        elif t.startswith("warn "):
+            # What would end a night run part way; not a verdict on the host.
+            s.add(label(t[5:]), WARN, t[5:].strip()[:70])
     if not checks:
         s.add("gate", BAD, "bench/setup.py check produced nothing", out.strip()[:120])
     m = re.search(r"environment hash: ([0-9a-f]+)", out)

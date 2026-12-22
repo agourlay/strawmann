@@ -374,6 +374,17 @@ class DoctorVerdictTests(unittest.TestCase):
                     d.Section("Datasets (§4.2)", datasets)]
         return "\n".join(d.verdict(sections, {"gate_pass": gate, "env_hash": "h"}, False))
 
+    def test_the_gate_s_warnings_are_shown_and_are_not_failures(self):
+        """`setup.py check` warns of what ends a night part way (linger off,
+        a delegation the upgrade timer takes back), and the doctor dropped it."""
+        d = self.doc
+        gate = "  ok   governor=performance\n  warn linger is off for someone\n"
+        with mock.patch.object(d, "run", return_value=(0, gate)):
+            section, facts = d.section_host(quick=False)
+        self.assertEqual([i.status for i in section.items], [d.OK, d.WARN])
+        self.assertIn("linger is off", section.items[1].detail)
+        self.assertTrue(facts["gate_pass"])
+
     def test_a_dangling_link_is_not_reported_as_a_digest_failure(self):
         d = self.doc
         out = self._verdict([d.Item("sift1m", d.OK),
