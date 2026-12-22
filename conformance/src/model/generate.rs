@@ -14,6 +14,8 @@ pub(super) struct Generator {
     /// Draws for the typed fields, kept apart so that they do not shift the
     /// rest of a history. `None` leaves those fields out.
     typed: Option<ChaCha8Rng>,
+    /// A bit per `kind` that `next` does not make.
+    off: u32,
 }
 
 impl Generator {
@@ -21,6 +23,7 @@ impl Generator {
         Self {
             rng: ChaCha8Rng::seed_from_u64(seed),
             typed: None,
+            off: 0,
         }
     }
 
@@ -28,6 +31,16 @@ impl Generator {
         Self {
             typed: Some(ChaCha8Rng::seed_from_u64(seed ^ 0xF1E1D)),
             ..Self::new(seed)
+        }
+    }
+
+    /// One of `next`'s choices, passing over the kinds that are turned off.
+    fn choice(&mut self) -> u32 {
+        loop {
+            let choice = self.rng.random_range(0..CHOICES);
+            if self.off & (1 << kind(choice)) == 0 {
+                return choice;
+            }
         }
     }
 
@@ -236,11 +249,7 @@ impl Generator {
             self.rng.random_range(0..16)
         };
         // As the model empties, raise the chance of repopulation.
-        let choice = if !live {
-            0
-        } else {
-            self.rng.random_range(0..31)
-        };
+        let choice = if !live { 0 } else { self.choice() };
         // When the last vector name is absent, keep exercising payload
         // changes, filters and schema transitions without inventing a space.
         let choice = match choice {
@@ -357,6 +366,34 @@ impl Generator {
             _ => Op::Search(self.search(state, metric)),
         }
     }
+}
+
+/// How many values `Generator::next` chooses among.
+const CHOICES: u32 = 31;
+
+/// The kind of operation a choice makes, named by its first choice.
+fn kind(choice: u32) -> u32 {
+    match choice {
+        0..=3 => 0,
+        4..=6 => 4,
+        7..=8 => 7,
+        18..=20 => 18,
+        21..=23 => 21,
+        26..=27 => 26,
+        29..=30 => 29,
+        _ => choice,
+    }
+}
+
+/// How many steps a history keeps the same kinds turned off.
+const SPELL: u32 = 64;
+
+/// The kinds to turn off for a spell: each one half the time, but never all.
+/// With every kind on, one undoes what another built up: a history has to go
+/// without deletes to fill, or without writes to run on tombstones.
+fn turned_off(rng: &mut ChaCha8Rng) -> u32 {
+    let off = rng.random::<u32>();
+    off & !(1 << kind(rng.random_range(0..CHOICES)))
 }
 
 // Do not consume any random draws to construct the checkpoint. Each probe
@@ -488,7 +525,12 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
         rows: (0..16).chain(cold).map(|id| g.row(id, &state)).collect(),
     });
     let mut wal = Wal::default();
+    // Half the seeds. The others keep every kind on throughout.
+    let mut spells = (matches!(seed % 4, 0 | 3)).then(|| ChaCha8Rng::seed_from_u64(seed ^ 0x5BE11));
     for step in 0..steps {
+        if let Some(rng) = spells.as_mut().filter(|_| step.is_multiple_of(SPELL)) {
+            g.off = turned_off(rng);
+        }
         let scheduled = match step % 128 {
             8 | 96 => Some(Op::RankIndex { enabled: true }),
             84 | 127 => Some(Op::RankIndex { enabled: false }),
@@ -629,4 +671,35 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
     // even after reduction drops writes or shrinks a batch.
     trace.capacity = trace.capacity.max(trace.write_rows());
     trace
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kind_turned_off_is_never_chosen() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        for seed in 0..200 {
+            let mut g = Generator::new(seed);
+            g.off = turned_off(&mut rng);
+            for _ in 0..50 {
+                let choice = g.choice();
+                assert_eq!(g.off & (1 << kind(choice)), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn some_spells_go_without_deletes_or_plain_writes() {
+        let state = |seed| {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            turned_off(&mut rng)
+        };
+        let off: Vec<_> = (0..32).map(state).collect();
+        for kind in [0, 13] {
+            assert!(off.iter().any(|o| o & (1 << kind) != 0));
+            assert!(off.iter().any(|o| o & (1 << kind) == 0));
+        }
+    }
 }
