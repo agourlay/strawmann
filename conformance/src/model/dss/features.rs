@@ -107,8 +107,16 @@ impl Models {
             Probe::Create => !main,
             Probe::CreateCorpus => !corpus,
             Probe::Live(op) => {
-                main && !matches!(op, Op::Rebuild { .. } | Op::Dispatch(_) | Op::Select { .. })
-                    && self.main.valid(op)
+                main && !matches!(
+                    op,
+                    Op::Rebuild { .. }
+                        | Op::Dispatch(_)
+                        | Op::Select { .. }
+                        | Op::Approximate(_)
+                        | Op::Optimize
+                        | Op::Quantize { .. }
+                        | Op::Restart
+                ) && self.main.valid(op)
                     && op.unambiguous(&self.main, Metric::Dot)
             }
             Probe::Corpus(op) => {
@@ -336,6 +344,24 @@ mod tests {
             .unwrap();
         pair.calls.swap(0, 1);
         assert!(!h.valid());
+    }
+
+    #[test]
+    fn operations_without_a_simulator_request_are_refused() {
+        let mut m = Models::default();
+        m.apply(&Probe::Create);
+        assert!(m.accepts(&Probe::Live(Op::Search(dense()))));
+        for op in [
+            Op::Approximate(dense()),
+            Op::Optimize,
+            Op::Quantize {
+                storage: crate::model::state::Storage::Scalar,
+            },
+            Op::Restart,
+        ] {
+            assert!(m.main.valid(&op));
+            assert!(!m.accepts(&Probe::Live(op.clone())), "{op:?}");
+        }
     }
 
     #[test]
