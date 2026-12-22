@@ -124,24 +124,26 @@ pub const Spec = struct {
     /// path on Intel and cost measurably even on Zen 5, so a byte-filled arena
     /// timed the microcode assist rather than the kernel.
     elem: Elem,
+    /// What the query buffer holds: `elem`, except fp32 for the asymmetric
+    /// SQ8 kernels and for PQ, whose query is the lookup table.
+    query_elem: Elem,
     /// Score one vector. Returns f64 so every encoding can share the signature
     /// without the sink being optimised away differently per type.
     score: *const fn (query: *const anyopaque, arena: [*]const u8, offset: usize, dim: usize) f64,
 };
 
-/// Element type of a spec's arena (and, unless noted, of its query).
+/// Element type of a spec's arena, and of its query.
 pub const Elem = enum {
     /// Finite normal fp32, uniform in [-1, 1].
     f32,
     /// Finite normal fp16, uniform in [-1, 1].
     f16,
-    /// Random bytes: SQ8 / uint8 codes; the query is fp32 (asymmetric) or
-    /// i8/u8 codes (symmetric, whole-vector u8).
+    /// Random bytes: SQ8 / uint8 codes, or an i8 query.
     u8,
     /// Random bits, whole u64 words.
     bits,
-    /// PQ codes, one centroid index in [0, 256) per subquantizer; the query
-    /// is the `m x 256` fp32 lookup table.
+    /// PQ codes, one centroid index in [0, 256) per subquantizer. As a query,
+    /// the `m x 256` fp32 lookup table.
     pq8,
 };
 
@@ -373,6 +375,10 @@ fn typedSpec(
         .stride = stride,
         .payload = dim * @sizeOf(V),
         .elem = elem,
+        .query_elem = if (Q == V) elem else switch (Q) {
+            f32 => .f32,
+            else => @compileError("no query fill for " ++ @typeName(Q)),
+        },
         .score = S.score,
     };
 }
@@ -422,6 +428,7 @@ pub fn euclidU8Spec(dim: usize) Spec {
         .stride = Layout.typed(dim, .uint8),
         .payload = dim,
         .elem = .u8,
+        .query_elem = .u8,
         .score = S.score,
     };
 }
@@ -439,6 +446,7 @@ pub fn dotI8SymSpec(dim: usize) Spec {
         .stride = Layout.sq8(dim),
         .payload = dim,
         .elem = .u8,
+        .query_elem = .u8,
         .score = S.score,
     };
 }
@@ -464,6 +472,7 @@ pub fn hammingSpec(dim: usize) Spec {
         .stride = Layout.binary(dim),
         .payload = words * 8,
         .elem = .bits,
+        .query_elem = .bits,
         .score = S.score,
     };
 }
@@ -485,6 +494,7 @@ pub fn pqAdc8Spec(m_count: usize) Spec {
         .stride = Layout.pq8(m_count),
         .payload = m_count,
         .elem = .pq8,
+        .query_elem = .pq8,
         .score = S.score,
     };
 }
@@ -616,6 +626,16 @@ test "the dependent loop scores through an opaque function pointer, not a compti
     const spec = hammingSpec(64);
     try std.testing.expect(@TypeOf(spec.score) == *const fn (*const anyopaque, [*]const u8, usize, usize) f64);
     try std.testing.expectEqual(@as(usize, 1), dependentStep(spec.score(&[_]u64{0}, @ptrCast(&[_]u64{0}), 0, 64)));
+}
+
+test "an asymmetric kernel's query is filled as fp32, a symmetric one's as its codes" {
+    for ([_]Spec{ dotI8AsymSpec(64), euclidI8AsymSpec(64) }) |s| {
+        try std.testing.expectEqual(Elem.u8, s.elem);
+        try std.testing.expectEqual(Elem.f32, s.query_elem);
+    }
+    for ([_]Spec{ dotF32Spec(64), dotF16Spec(64), euclidU8Spec(64), dotI8SymSpec(64), hammingSpec(64), pqAdc8Spec(8) }) |s| {
+        try std.testing.expectEqual(s.elem, s.query_elem);
+    }
 }
 
 test "randomOrder is a permutation" {

@@ -16,6 +16,8 @@
 //!   bench-micro --pin <cpu>    pin to this CPU (default: the CPU we start on)
 //!   bench-micro --no-pin       run unpinned; the output says so
 //!   bench-micro --quick        d=128 only, fewer evaluations: a smoke run
+//!                              (the kernel layer's, so not with `hw` alone)
+//!   bench-micro --help         this list
 //!
 //! Any other argument is refused, with this list.
 //!
@@ -65,8 +67,17 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
+    var buf: [1 << 16]u8 = undefined;
+    var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
+    const w = &fw.interface;
+
+    const usage = "usage: bench-micro [hw] [kernels] [--pin <cpu> | --no-pin] [--quick]\n";
     const opts = parseArgs(args[1..]) catch |e| {
-        std.debug.print("bench-micro: {s}\nusage: bench-micro [hw] [kernels] [--pin <cpu> | --no-pin] [--quick]\n", .{@errorName(e)});
+        if (e == error.HelpRequested) {
+            try w.writeAll(usage);
+            return w.flush();
+        }
+        std.debug.print("bench-micro: {s}\n{s}", .{ @errorName(e), usage });
         std.process.exit(2);
     };
     const want_hw = opts.hw;
@@ -74,10 +85,6 @@ pub fn main(init: std.process.Init) !void {
     const quick = opts.quick;
     const pin = opts.pin;
     const no_pin = opts.no_pin;
-
-    var buf: [1 << 16]u8 = undefined;
-    var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
-    const w = &fw.interface;
 
     // Aggregate bandwidth first, while the process can still use every core.
     const aggregate = if (want_hw) strawmann.sysinfo.probe(std.heap.page_allocator) else null;
@@ -131,6 +138,8 @@ fn parseArgs(args: []const []const u8) !Options {
             named_kernels = true;
         } else if (std.mem.eql(u8, a, "--quick")) {
             o.quick = true;
+        } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            return error.HelpRequested;
         } else if (std.mem.eql(u8, a, "--no-pin")) {
             o.no_pin = true;
         } else if (std.mem.eql(u8, a, "--pin")) {
@@ -144,6 +153,8 @@ fn parseArgs(args: []const []const u8) !Options {
         o.hw = named_hw;
         o.kernels = named_kernels;
     }
+    // It shortens the kernel matrix; the hardware layer would run in full.
+    if (o.quick and !o.kernels) return error.QuickNeedsKernels;
     return o;
 }
 
@@ -162,6 +173,8 @@ test "bench-micro arguments: layers, refusals" {
     try t.expect(p.quick);
     try t.expectError(error.UnknownArgument, parseArgs(&.{"--json"}));
     try t.expectError(error.UnknownArgument, parseArgs(&.{"--qiuck"}));
+    try t.expectError(error.HelpRequested, parseArgs(&.{"--help"}));
+    try t.expectError(error.QuickNeedsKernels, parseArgs(&.{ "hw", "--quick" }));
     try t.expectError(error.MissingPinArgument, parseArgs(&.{"--pin"}));
     try t.expectError(error.InvalidPinArgument, parseArgs(&.{ "--pin", "x" }));
     try t.expectError(error.PinAndNoPinConflict, parseArgs(&.{ "--pin", "1", "--no-pin" }));
@@ -328,7 +341,7 @@ fn hardwareBaseline(w: *Io.Writer, host: Host) !void {
         try w.print("\n  Knee at ~{d} concurrent misses; peak {d:.2} GB/s.\n\n", .{ knee, peak });
         try w.print("  §5.2 models 10-16 outstanding line fills and derives ~8.5 GB/s.\n", .{});
         try w.print("  At {d} chains, the concurrency an M=16 HNSW expansion supplies -\n", .{m_default});
-        try w.print("  this host measures {d:.2} GB/s, which matches the model closely.\n", .{at_m});
+        try w.print("  this host measures {d:.2} GB/s, {d:.2}x the model.\n", .{ at_m, at_m / 8.5 });
         try w.print("  But the core saturates at ~{d} misses and {d:.2} GB/s.\n\n", .{ knee, peak });
         try w.print("  ==> HEADROOM: {d:.1}x between what M=16 supplies and what the\n", .{peak / at_m});
         try w.print("      core can sustain. §5.2 calls software prefetch of the\n", .{});
@@ -485,11 +498,10 @@ fn benchOne(
     // codes) and PQ (the query is the m x 256 fp32 lookup table).
     const query_bytes = try alloc.alignedAlloc(u8, .@"64", @max(64, dim * 4 + 256 * 4 * dim));
     defer alloc.free(query_bytes);
-    const asym = std.mem.eql(u8, spec.name, "dot_i8_asym") or std.mem.eql(u8, spec.name, "euclid_i8_asym");
-    switch (spec.elem) {
+    switch (spec.query_elem) {
         .f32 => fillArena(query_bytes[0 .. dim * 4], .f32, rnd),
         .f16 => fillArena(query_bytes[0 .. dim * 2], .f16, rnd),
-        .u8 => if (asym) fillArena(query_bytes[0 .. dim * 4], .f32, rnd) else fillArena(query_bytes[0..@max(64, dim)], .u8, rnd),
+        .u8 => fillArena(query_bytes[0..@max(64, dim)], .u8, rnd),
         .bits => fillArena(query_bytes[0..@max(64, spec.stride)], .bits, rnd),
         .pq8 => fillArena(query_bytes[0 .. dim * 256 * 4], .f32, rnd),
     }

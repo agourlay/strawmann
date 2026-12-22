@@ -829,7 +829,9 @@ fn parseArgs(argv: []const []const u8) !Args {
                 return args[idx.*];
             }
         }.next;
-        if (std.mem.eql(u8, arg, "--histogram")) {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return error.HelpRequested;
+        } else if (std.mem.eql(u8, arg, "--histogram")) {
             a.histogram = true;
         } else if (std.mem.eql(u8, arg, "--stable-levels")) {
             a.stable_levels = true;
@@ -972,7 +974,15 @@ fn arrivalOrder(
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(arena);
+    var buf: [1 << 16]u8 = undefined;
+    var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
+    const w = &fw.interface;
+
     const args = parseArgs(argv) catch |err| {
+        if (err == error.HelpRequested) {
+            try w.writeAll(usage);
+            return w.flush();
+        }
         std.debug.print("graph-diff: {s}\n\n{s}", .{ @errorName(err), usage });
         return err;
     };
@@ -980,10 +990,6 @@ pub fn main(init: std.process.Init) !void {
     var gpa_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer _ = gpa_state.deinit();
     const alloc = gpa_state.allocator();
-
-    var buf: [1 << 16]u8 = undefined;
-    var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
-    const w = &fw.interface;
 
     var corpus = try Corpus.open(args.vectors, args.kernel, args.limit);
     defer corpus.close();
@@ -1284,6 +1290,7 @@ test "the argument parser refuses what it cannot measure" {
     const ladder = try parseArgs(&.{ "g", "v.fbin", "--ef", "128,256,512" });
     try testing.expectEqual(@as(usize, 3), ladder.n_ef);
     try testing.expectEqual(@as(usize, 512), ladder.ef[ladder.n_ef - 1]);
+    try testing.expectError(error.HelpRequested, parseArgs(&.{ "g", "--help" }));
     try testing.expectError(error.ShuffleBatchZero, parseArgs(&.{ "g", "v.fbin", "--shuffle", "0" }));
     const stable = try parseArgs(&.{ "g", "v.fbin", "--shuffle", "100", "--stable-levels" });
     try testing.expect(stable.stable_levels and stable.shuffle == 100);
