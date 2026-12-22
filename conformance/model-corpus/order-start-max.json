@@ -1,0 +1,15 @@
+{
+  "version": 1, "capacity": 256, "seed": 0, "metric": "dot",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":1,"payload":{"rank":9223372036854775807},"vectors":{}},
+      {"id":2,"payload":{"rank":9223372036854775807},"vectors":{}},
+      {"id":3,"payload":{"rank":-9223372036854775808},"vectors":{}},
+      {"id":4,"payload":{"rank":1},"vectors":{}}
+    ]},
+    {"op":"rank_index","enabled":true},
+    {"op":"order","direction":"desc","start":9223372036854775807,"page":3},
+    {"op":"order","direction":"asc","start":9223372036854775807,"page":3},
+    {"op":"order","direction":"desc","start":-9223372036854775808,"page":3}
+  ]
+}

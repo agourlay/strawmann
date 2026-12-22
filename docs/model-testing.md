@@ -199,7 +199,7 @@ The CI run saves diagnostics in `conformance/target/model-failures/`. For a dire
 scripts/model_mutants.py --only 'geo|uuid'
 ```
 
-It is not part of the gate. Run it after changing the generator, and add a mutant when a bug that the tester missed is fixed. When the code a mutant edits moves, `scripts-unit` fails until its text is updated.
+It is not part of the gate. A mutant that random histories catch only on some seeds needs a corpus history of its own. Run it after changing the generator, and add a mutant when a bug that the tester missed is fixed. When the code a mutant edits moves, `scripts-unit` fails until its text is updated.
 
 ## Qdrant comparison
 

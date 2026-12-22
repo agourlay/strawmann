@@ -219,7 +219,7 @@ impl Generator {
                 let near = self.rng.random_range(-3..=4);
                 let far = self.typed.as_mut().and_then(|rng| {
                     let far = rng.random_ratio(1, 4);
-                    far.then(|| generate_fields::big_rank(rng))
+                    far.then(|| generate_fields::far_start(rng, state))
                 });
                 far.unwrap_or(near)
             }),

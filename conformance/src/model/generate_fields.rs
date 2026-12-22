@@ -26,8 +26,20 @@ fn big(rng: &mut ChaCha8Rng) -> i64 {
 /// Qdrant rounds an integer `start_from` to an `f64` (a TODO in `OrderBy`),
 /// so a rank past 2^53 can miss its own page there. These cannot: the largest
 /// rounds up and saturates back to itself, the others are exact.
-pub fn big_rank(rng: &mut ChaCha8Rng) -> i64 {
+fn big_rank(rng: &mut ChaCha8Rng) -> i64 {
     pick(rng, &[EXACT, -EXACT, i64::MAX, i64::MIN])
+}
+
+/// A start past 2^53, a stored rank's own when there is one: only then can
+/// rounding the start or the rank lose a row.
+pub fn far_start(rng: &mut ChaCha8Rng, state: &State) -> i64 {
+    let ranks = state.rows.values().filter_map(|r| r.payload.rank);
+    let far: Vec<i64> = ranks.filter(|n| n.unsigned_abs() >= 1 << 53).collect();
+    if far.is_empty() {
+        big_rank(rng)
+    } else {
+        pick(rng, &far)
+    }
 }
 
 fn word(rng: &mut ChaCha8Rng) -> String {
