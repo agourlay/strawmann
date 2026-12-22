@@ -426,10 +426,14 @@ pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
     first
         .checked_add(u64::from(count - 1))
         .context("seed overflow")?;
+    // Refuse before the simulation rather than after it.
+    if let Some(path) = &args.save_dss {
+        ensure!(!path.exists(), "{} already exists", path.display());
+    }
     let mut coverage = audit::Coverage::default();
     for index in 0..count {
         let mut history: History = if let Some(path) = &args.replay {
-            let history: History = serde_json::from_slice(&fs::read(path)?)?;
+            let history: History = super::read_json(path)?;
             history.validate_replay()?;
             history
         } else {
@@ -447,7 +451,9 @@ pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
             })?;
         }
         if let Some(path) = &args.save_dss {
-            fs::File::create_new(path)?.write_all(&serde_json::to_vec_pretty(&history)?)?;
+            fs::File::create_new(path)
+                .with_context(|| format!("create {}", path.display()))?
+                .write_all(&serde_json::to_vec_pretty(&history)?)?;
         }
         println!(
             "DSS seed {} passed {} events",

@@ -62,6 +62,7 @@ pub struct Args {
     /// First seed. Subsequent seeds increment by one.
     #[arg(long, default_value_t = 0, conflicts_with = "replay")]
     seed: u64,
+    /// How many seeds to run.
     #[arg(long,default_value_t=DEFAULT_SEEDS,value_parser=clap::value_parser!(u32).range(1..),conflicts_with="replay")]
     seeds: u32,
     /// Operations per seed.
@@ -110,8 +111,24 @@ pub struct Args {
     /// Maximum fresh trials to reduce a failing prefix. Zero disables reduction.
     #[arg(long, default_value_t = 64,value_parser=clap::value_parser!(u32).range(0..=64))]
     shrink_attempts: u32,
+    /// Directory that receives a failure's trace, error and manifest.
     #[arg(long, default_value = "target/model-failures")]
     artifacts: PathBuf,
+}
+
+impl Args {
+    /// The command that repeats a failure from its saved trace on `target`.
+    fn replay_command(&self, target: &Target<'_>, file: &Path) -> String {
+        let reference = match (target, &self.qdrant_binary) {
+            (Target::Local(_), _) => String::new(),
+            (Target::Reference(_), Some(binary)) => format!("--qdrant-binary {binary:?} "),
+            (Target::Reference(url), None) => format!("--qdrant {url} "),
+        };
+        format!(
+            "cargo run --locked -- model --binary {:?} {reference}--replay {file:?}",
+            self.binary
+        )
+    }
 }
 
 impl Trace {
@@ -178,7 +195,7 @@ impl Trace {
     }
 
     fn load(path: &Path) -> Result<Self> {
-        let trace: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let trace: Self = read_json(path)?;
         ensure!(
             trace.valid(),
             "invalid operations or unsupported trace version in {}",
@@ -186,6 +203,11 @@ impl Trace {
         );
         Ok(trace)
     }
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
 }
 
 /// Only a recorded model mismatch is recoverable between generated seeds.
@@ -243,7 +265,8 @@ async fn check(args: &Args, trace: &Trace, target: &Target<'_>) -> Result<()> {
         &dir,
         serde_json::json!({
             "target":label, "step":prefix.ops.len(), "seed":trace.seed,"capacity":trace.capacity,
-            "layout":trace.layout,"metric":trace.metric,"version":trace.version,
+            "layout":trace.layout,"metric":trace.metric,"storage":trace.storage,
+            "version":trace.version,
             "shrink_attempts":args.shrink_attempts,
         }),
     )?;
@@ -306,13 +329,8 @@ async fn check(args: &Args, trace: &Trace, target: &Target<'_>) -> Result<()> {
         eprintln!("trace {}", serde_json::to_string(&reduced)?);
     }
     Err(Mismatch(format!(
-        "{label} mismatch. Replay with cargo run --locked -- model --binary {:?} {}--replay {:?}",
-        args.binary,
-        match target {
-            Target::Reference(_) => "--qdrant-binary <PATH> ",
-            Target::Local(_) => "",
-        },
-        file
+        "{label} mismatch. Replay with {}",
+        args.replay_command(target, &file)
     ))
     .into())
 }
@@ -454,7 +472,7 @@ async fn campaign(args: Args) -> Result<()> {
         args.seeds,
         started.elapsed(),
         args.budget,
-        !failures.is_empty(),
+        directed.is_err() || !failures.is_empty(),
     ) {
         let Some(next) = args.seed.checked_add(ran) else {
             break;

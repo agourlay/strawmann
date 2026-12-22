@@ -761,6 +761,59 @@ fn offline_schedule_requires_a_seed_and_excludes_live_modes() {
     assert!(parse(&["--simulate", "0", "--scenario", "all"]).is_err());
 }
 
+fn model_args(args: &[&str]) -> super::Args {
+    use clap::Parser;
+    let argv = ["conformance", "model"]
+        .into_iter()
+        .chain(args.iter().copied());
+    let crate::Command::Model(args) = crate::Cli::try_parse_from(argv).unwrap().command else {
+        unreachable!()
+    };
+    args
+}
+
+#[test]
+fn the_replay_command_names_the_reference_that_failed() {
+    use super::runner::Target;
+    let file = Path::new("t.json");
+    let owned = model_args(&["--qdrant-binary", "/opt/qdrant"]);
+    let url = Target::Reference("http://127.0.0.1:1");
+    let command = owned.replay_command(&url, file);
+    assert!(
+        command.contains("--qdrant-binary \"/opt/qdrant\" "),
+        "{command}"
+    );
+    // The private server's port dies with the run.
+    assert!(!command.contains("http://"), "{command}");
+    let external = model_args(&["--qdrant", "http://127.0.0.1:1"]);
+    let command = external.replay_command(&url, file);
+    assert!(
+        command.contains("--qdrant http://127.0.0.1:1 "),
+        "{command}"
+    );
+    let local = owned.replay_command(&Target::Local(Path::new("s")), file);
+    assert!(!local.contains("qdrant"), "{local}");
+}
+
+#[test]
+fn a_file_that_cannot_be_loaded_is_named() {
+    let missing = Path::new("no-such-trace.json");
+    let error = format!("{:#}", Trace::load(missing).unwrap_err());
+    assert!(error.contains("no-such-trace.json"), "{error}");
+    let wrong = Path::new(env!("CARGO_MANIFEST_DIR")).join("model-divergences.json");
+    let error = format!("{:#}", Trace::load(&wrong).unwrap_err());
+    assert!(error.contains("model-divergences.json"), "{error}");
+}
+
+#[test]
+fn an_existing_schedule_file_is_refused_before_simulating() {
+    let taken = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    // The simulator does not exist, so reaching it would be another error.
+    let args = model_args(&["--dss", "no-such-simulator", "--save-dss", taken]);
+    let error = super::dss::run(&args, Path::new("no-such-simulator")).unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error:#}");
+}
+
 #[test]
 fn budget_extends_fixed_seeds_until_deadline_or_first_mismatch() {
     use super::another_seed;
