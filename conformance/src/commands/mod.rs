@@ -9,3 +9,4 @@ pub mod oracle;
 pub mod relevance;
 mod scratch;
 pub mod text;
+pub mod text_fixtures;

@@ -51,9 +51,12 @@ use commands::oracle::{
 };
 use commands::relevance::{RelevanceRun, run_relevance};
 use commands::text::{
-    Bm25TruthRun, StemVocabularyRun, TextDifferRun, TextRelevanceRun, TokenSampleRun,
-    UnicodeTablesRun, run_bm25_truth, run_stem_vocabulary, run_text_differ, run_text_relevance,
-    run_token_sample, run_unicode_tables,
+    Bm25TruthRun, TextDifferRun, TextRelevanceRun, run_bm25_truth, run_text_differ,
+    run_text_relevance,
+};
+use commands::text_fixtures::{
+    StemVocabularyRun, TokenSampleRun, UnicodeTablesRun, run_stem_vocabulary, run_token_sample,
+    run_unicode_tables,
 };
 use std::path::PathBuf;
 
