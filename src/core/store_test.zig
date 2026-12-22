@@ -589,6 +589,29 @@ test "indexed membership counts live points once through repeated writes and rep
     try testing.expectEqual(0, store.field("k").?.points);
 }
 
+test "an except an index answers reads only the values it holds" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    const values = [_][]const u8{ v.str("blue"), v.int(1), v.dbl(2), v.list(&.{v.list(&.{v.str("blue")})}), v.list(&.{ v.str("red"), v.int(2) }) };
+    for ([_]struct { filter_mod.Match, field_index_mod.ScalarKind, [5]bool }{
+        .{ .{ .except_keywords = "\x0a\x03red" }, .keyword, .{ true, false, false, false, false } },
+        .{ .{ .except_integers = "\x08\x01" }, .integer, .{ false, false, true, false, true } },
+        // An index of another type leaves the condition to the payload.
+        .{ .{ .except_integers = "\x08\x01" }, .keyword, .{ true, false, true, true, true } },
+    }) |case| {
+        var store = try Store.init(testing.allocator, values.len);
+        defer store.deinit(testing.allocator);
+        for (values, 0..) |value, i| try store.set(testing.allocator, @intCast(i), v.payload(&.{.{ "k", value }}), 3);
+        try store.createIndex(testing.allocator, "k", case[1], values.len);
+        var f = FlatFilter{};
+        try f.addPath(.must, .{ .key = "k", .match = case[0] });
+        try testing.expect(f.needsBinding());
+        store.bindFlat(&f);
+        for (case[2], 0..) |want, off| try testing.expectEqual(want, store.matches(@intCast(off), &f));
+    }
+}
+
 test "a flat condition on a nested index is answered per element, but for a count, whatever is beside it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -638,7 +661,7 @@ test "a uuid index compares UUIDs, not their spelling, unless a listed string is
         .{ .{ .keyword = upper }, @splat(false), .{ true, true, false, false } },
         .{ .{ .keyword = "red" }, .{ false, false, false, true }, .{ false, false, false, true } },
         .{ .{ .keywords = v.wrap(1, upper) }, @splat(false), .{ true, true, false, false } },
-        .{ .{ .except_keywords = v.wrap(1, upper) }, @splat(true), .{ false, false, true, true } },
+        .{ .{ .except_keywords = v.wrap(1, upper) }, @splat(true), .{ false, false, true, false } },
         .{ .{ .keywords = "\x0a\x03red\x0a\x24" ++ lower }, .{ true, false, false, true }, .{ true, false, false, true } },
     };
     for ([_]bool{ false, true }) |indexed| {

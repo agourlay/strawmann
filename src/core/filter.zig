@@ -109,6 +109,8 @@ pub const Reads = union(enum) {
     /// when every string the condition lists is one (`listsUuids`): Qdrant's
     /// uuid index declines any other and the payload answers.
     uuid,
+    /// An `except` a keyword index answers: from the strings, all it holds.
+    strings,
     /// A full-text match on a field with a text index, tokenized by the
     /// index's options. As Qdrant's index reads a field, every string the
     /// path reaches is one document (an array's elements together, a phrase
@@ -156,10 +158,12 @@ pub const Condition = struct {
 
     pub fn needsBinding(self: Condition) bool {
         return switch (self.match) {
+            // An index answers an `except` from the values it holds alone.
+            .except_keywords, .except_integers => true,
             .text, .integer, .integers, .range, .is_empty, .all_empty, .is_null => true,
             // A string that is no UUID reads alike under every index, and
             // most are not: they skip the copy of the filter binding takes.
-            .keyword, .keywords, .except_keywords => listsUuids(self.match),
+            .keyword, .keywords => listsUuids(self.match),
             else => self.or_match != null and self.or_match.? == .range,
         };
     }
@@ -559,25 +563,35 @@ fn valueMatches(value: []const u8, m: Match, reads: Reads) bool {
                 else => unreachable,
             };
         },
-        .except_keywords, .except_integers => return exceptMatches(value, m, reads == .uuid) catch false,
+        .except_keywords, .except_integers => return exceptMatches(value, m, reads) catch false,
         else => return valueMatchesAt(value, m, reads),
     }
 }
 
 /// Whether a value, or an element of a list, is none of the excepted ones: a
-/// null is not, and anything of another type is, a list in a list included.
-fn exceptMatches(value: []const u8, m: Match, uuids: bool) wire.Error!bool {
+/// null is not, and anything of another type is, a list in a list included,
+/// unless an index answers: it holds no such value.
+fn exceptMatches(value: []const u8, m: Match, reads: Reads) wire.Error!bool {
     const top = try decode(value);
-    if (top != .list) return notExcepted(top, m, uuids);
+    if (top != .list) return notExcepted(top, m, reads);
     var it = Elems.init(top.list);
-    while (try it.next()) |elem| if (notExcepted(try decode(elem), m, uuids)) return true;
+    while (try it.next()) |elem| if (notExcepted(try decode(elem), m, reads)) return true;
     return false;
 }
 
-fn notExcepted(d: value_mod.Decoded, m: Match, uuids: bool) bool {
+fn notExcepted(d: value_mod.Decoded, m: Match, reads: Reads) bool {
+    switch (reads) {
+        .integer => |mode| if (m == .except_integers and mode != .range_only) {
+            const n = value_mod.indexedInteger(d) orelse return false;
+            return !repeatedIntegersContain(m.except_integers, n);
+        },
+        .strings => if (d != .string) return false,
+        .uuid => if (d != .string or ids.parseUuidLenient(d.string) == null) return false,
+        .raw, .text => {},
+    }
     return switch (d) {
         .null => false,
-        .string => |s| m != .except_keywords or !repeatedStringsContain(m.except_keywords, s, uuids),
+        .string => |s| m != .except_keywords or !repeatedStringsContain(m.except_keywords, s, reads == .uuid),
         .integer => |v| m != .except_integers or !repeatedIntegersContain(m.except_integers, v),
         else => true,
     };

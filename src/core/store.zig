@@ -161,6 +161,7 @@ pub const Store = struct {
         c.reads = switch (f.index) {
             .integer => |ix| .{ .integer = ix.mode },
             .uuid => if (filter_mod.listsUuids(c.match)) .uuid else .raw,
+            .keyword => if (c.match == .except_keywords) .strings else .raw,
             .text => |ti| if (c.match == .text) .{ .text = ti.opts } else .raw,
             else => .raw,
         };
