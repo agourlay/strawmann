@@ -91,9 +91,10 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
         toPointId(n, &uuid_buf).encode(&w) catch return err(req, .internal, "response buffer overflow");
         w.endNested(nested) catch return err(req, .internal, "response buffer overflow");
     }
+    const choice = predicate_mod.bindFilter(coll, filter_opt);
     for (page.ids) |id| {
         const off = coll.liveOffset(id) orelse continue;
-        output.retrieved(&w, 2, coll, off, sp.with_payload, sp.payload_selector, vectors, null) catch return err(req, .resource_exhausted, "scroll response exceeds the buffer");
+        output.retrieved(&w, 2, coll, off, sp.with_payload, sp.payload_selector, vectors, if (choice) |*f| f else null) catch return err(req, .resource_exhausted, "scroll response exceeds the buffer");
     }
     // `time` is field 3 here, not the 2 every other response in §12 uses, and
     // the worker appends it after the handler returns.
@@ -120,17 +121,47 @@ fn scrollOrdered(ctx: *Context, req: *const server.Request, coll: *core.Collecti
     };
     ctx.workspace.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
         return err(req, .internal, "workspace allocation failed");
-    const rows = switch (order.orderedRows(ctx, coll, &plan, &filter_opt, sp.limit)) {
-        .ok => |r| r,
-        .refused => |f| return err(req, f.status, f.message),
-    };
     var w = wire.Writer.init(out.available());
-    const vectors = output.resolve(coll, sp.with_vectors).?;
-    for (rows) |row| {
-        output.retrieved(&w, 2, coll, row.off, sp.with_payload, sp.payload_selector, vectors, row.value) catch return err(req, .resource_exhausted, "scroll response exceeds the buffer");
-    }
+    const page: OrderedPage = .{ .ctx = ctx, .coll = coll, .sp = &sp, .plan = &plan, .filter = &filter_opt };
+    // A write between the choice of the rows and their encoding may move a
+    // row within the order. The page is then read again with writes held off.
+    const refused = page.write(&w, false) catch |e| retry: {
+        if (e != error.Moved) return err(req, .resource_exhausted, "scroll response exceeds the buffer");
+        coll.write_lock.lock();
+        defer coll.write_lock.unlock();
+        w = wire.Writer.init(out.available());
+        break :retry page.write(&w, true) catch return err(req, .resource_exhausted, "scroll response exceeds the buffer");
+    };
+    if (refused) |f| return err(req, f.status, f.message);
     if (reply_mod.queryExpired(req, sp.timeout)) |failure| return failure;
     var completion = ok(req, out.commit(w.pos));
     completion.result.success.time_field = 3;
     return completion;
 }
+
+const OrderedPage = struct {
+    ctx: *Context,
+    coll: *core.Collection,
+    sp: *const msg.ScrollPoints,
+    plan: *const order.OrderPlan,
+    filter: *const ?core.payload.Filter,
+
+    /// `held` when the caller holds the writer lock for the whole page.
+    fn write(self: *const OrderedPage, w: *wire.Writer, held: bool) (wire.Writer.Error || error{Moved})!?reply_mod.QueryFailure {
+        const coll = self.coll;
+        const rows = switch (order.orderedRows(self.ctx, coll, self.plan, self.filter, self.sp.limit)) {
+            .ok => |r| r,
+            .refused => |f| return f,
+        };
+        const vectors = output.resolve(coll, self.sp.with_vectors).?;
+        const choice = predicate_mod.bindFilter(coll, self.filter.*);
+        for (rows) |row| {
+            if (!held) coll.write_lock.lock();
+            defer if (!held) coll.write_lock.unlock();
+            if (!output.stands(coll, row.off, if (choice) |*f| f else null)) continue;
+            if (!core.order.holds(coll, &self.plan.order, self.plan.kind, row.off, row.value)) return error.Moved;
+            try output.livePoint(w, 2, coll, row.off, self.sp.with_payload, self.sp.payload_selector, vectors, row.value);
+        }
+        return null;
+    }
+};

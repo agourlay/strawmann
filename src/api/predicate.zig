@@ -131,6 +131,13 @@ fn preparedTree(ctx: *Context, coll: *core.Collection, f: *const core.payload.Fi
     return .{ .filter = .{ .pred = core.payload.BitsCtx.pred, .ctx = &state.bits }, .selected = selected, .bound = bound };
 }
 
+/// `f` ready for `matchesPoint`, bound to the collection's indexes.
+pub fn bindFilter(coll: *const core.Collection, f: ?core.payload.Filter) ?core.payload.Filter {
+    var copy = f orelse return null;
+    if (copy.needsBinding()) coll.payload.bindIndexes(&copy);
+    return copy;
+}
+
 pub fn matchesPoint(coll: *const core.Collection, f: *const core.payload.Filter, off: u32) bool {
     return f.matchesPoint(coll.payload.get(off), .{
         .id = coll.id_space.external(off),

@@ -5,17 +5,34 @@ const qry = @import("../proto/queries.zig");
 const core = @import("../core/core.zig");
 const wire = @import("../wire.zig");
 const points = @import("points.zig");
+const predicate = @import("predicate.zig");
 const Writer = wire.Writer;
 
 const selector_mod = @import("vector_selector.zig");
 pub const Projection = selector_mod.Projection;
 pub const resolve = selector_mod.resolve;
-pub fn retrieved(w: *Writer, field: u32, coll: *core.Collection, off: u32, with_payload: bool, selector: ?qry.PayloadSelector, vectors: Projection, value: ?core.payload.OrderValue) Writer.Error!void {
+
+/// `choice` is the filter a scroll picked the point by. A write may have
+/// changed the point since, so it is tested again with the row it answers.
+pub fn retrieved(w: *Writer, field: u32, coll: *core.Collection, off: u32, with_payload: bool, selector: ?qry.PayloadSelector, vectors: Projection, choice: ?*const core.payload.Filter) Writer.Error!void {
     // A replacement may free sparse storage or overwrite a dense row.
     // Read the payload inside the same critical section as the vectors.
-    if (vectors.requested) coll.write_lock.lock();
-    defer if (vectors.requested) coll.write_lock.unlock();
-    if (coll.deleted.isSet(off)) return;
+    const locked = vectors.requested or choice != null;
+    if (locked) coll.write_lock.lock();
+    defer if (locked) coll.write_lock.unlock();
+    if (!stands(coll, off, choice)) return;
+    try livePoint(w, field, coll, off, with_payload, selector, vectors, null);
+}
+
+/// Whether the point is live and `choice` admits it. With a filter the caller
+/// holds the writer lock.
+pub fn stands(coll: *const core.Collection, off: u32, choice: ?*const core.payload.Filter) bool {
+    if (coll.deleted.isSet(off)) return false;
+    return if (choice) |f| predicate.matchesPoint(coll, f, off) else true;
+}
+
+/// One live point. The caller holds the writer lock if vectors are requested.
+pub fn livePoint(w: *Writer, field: u32, coll: *core.Collection, off: u32, with_payload: bool, selector: ?qry.PayloadSelector, vectors: Projection, value: ?core.payload.OrderValue) Writer.Error!void {
     var uuid: [36]u8 = undefined;
     const nested = try w.beginNested(field, 3);
     const point: msg.RetrievedPoint = .{

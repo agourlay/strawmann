@@ -162,6 +162,21 @@ pub fn collect(coll: *const Collection, s: *Scratch, alloc: std.mem.Allocator, o
     if (g.err) return error.OutOfMemory;
 }
 
+/// Whether `off` has the value `held` in the field `order` reads.
+pub fn holds(coll: *const Collection, order: *const Order, kind: Kind, off: u32, held: Value) bool {
+    const Find = struct {
+        want: Value,
+        found: bool = false,
+
+        pub fn value(self: *@This(), v: Value, _: payload.OrderKey) void {
+            if (std.meta.eql(v, self.want)) self.found = true;
+        }
+    };
+    var find = Find{ .want = held };
+    payload.forEachOrderValue(coll.payload.get(off), order.first, order.steps, kind, &find);
+    return find.found;
+}
+
 /// The first `limit` of the rows `collect` gathered, in order.
 pub fn finish(coll: *const Collection, s: *Scratch, order: *const Order, limit: usize) []const Row {
     const rows = sortDistinct(coll, order.dir, s.rows.items);
@@ -397,6 +412,9 @@ test "order: an overwrite's stale entry and a deleted point give no row, a filte
     defer s.deinit(testing.allocator);
     var buf: [16][2]f64 = undefined;
     var asc = Order{ .first = "k", .steps = &.{} };
+    // What a scroll asks again before it answers a row it chose earlier.
+    try testing.expect(!holds(&c, &asc, .integer, 2, .{ .int = 2 }));
+    try testing.expect(holds(&c, &asc, .integer, 2, .{ .int = 100 }));
     try expectRows(try both(&c, &s, &asc, .integer, null, 10, &buf), &.{ .{ 0, 0 }, .{ 1, 1 }, .{ 3, 3 }, .{ 5, 5 }, .{ 6, 6 }, .{ 7, 7 }, .{ 2, 100 } });
     const Odd = struct {
         fn pred(_: *const anyopaque, off: u32) bool {
