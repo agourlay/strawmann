@@ -694,6 +694,8 @@ pub struct TextAgreement {
 
 /// Compare `returned[q]` with the truth for each query. `index` recomputes the
 /// oracle's score of any point an engine returns, inside the truth or not.
+/// `allowed` is the filter the queries carried: a point it excludes is a miss,
+/// whatever its score.
 pub fn agreement(
     index: &Bm25Index,
     truth: &Bm25Truth,
@@ -701,6 +703,7 @@ pub fn agreement(
     returned: &[crate::score::Returned],
     limit: usize,
     tie_epsilon: f64,
+    allowed: Option<&dyn Fn(usize) -> bool>,
 ) -> TextAgreement {
     let mut out = TextAgreement {
         queries: queries.len(),
@@ -740,7 +743,7 @@ pub fn agreement(
                     want.len() == limit
                         && crate::oracle::ties_at_cut(oracle, k, k.abs() * tie_epsilon)
                 });
-            if hit && seen.insert(id) {
+            if hit && allowed.is_none_or(|f| f(id as usize)) && seen.insert(id) {
                 hits += 1;
             }
         }
@@ -785,7 +788,8 @@ pub struct RankCheck {
     pub max_rel_delta: f64,
     /// The returned points, read through the oracle's scores, are not the
     /// truth's score sequence within `tie_epsilon`: a point missing, an extra
-    /// one, or an order that is not a tie reshuffled (T2).
+    /// one, a repeated or filtered-out one, or an order that is not a tie
+    /// reshuffled (T2).
     pub rank_mismatch: bool,
     /// A returned point holding none of the query's terms.
     pub non_matching: bool,
@@ -813,7 +817,9 @@ impl Bm25Index {
     /// same `k1`, `b` and candidate set. Equal scores may come back in any
     /// order and either of two tied points may take the last place: what must
     /// hold is that the oracle's score of the i-th returned point is the i-th
-    /// truth score.
+    /// truth score. That alone passes a tied point returned twice, or one the
+    /// filter `allowed` excludes, so both are checked beside it.
+    #[allow(clippy::too_many_arguments)]
     pub fn check_ranking(
         &self,
         query: &str,
@@ -822,13 +828,18 @@ impl Bm25Index {
         k1: f64,
         b: f64,
         tie_epsilon: f64,
+        allowed: Option<&dyn Fn(usize) -> bool>,
     ) -> RankCheck {
         let terms = self.tokenizer.query_terms(query);
         let mut out = RankCheck::default();
         if got.ids.len() != want.len() {
             out.rank_mismatch = true;
         }
-        for (i, (_, score, oracle)) in self.rescore(&terms, got, k1, b).enumerate() {
+        let mut seen: HashSet<u32> = HashSet::with_capacity(got.ids.len());
+        for (i, (id, score, oracle)) in self.rescore(&terms, got, k1, b).enumerate() {
+            if !seen.insert(id) || allowed.is_some_and(|f| !f(id as usize)) {
+                out.rank_mismatch = true;
+            }
             let Some(oracle) = oracle else {
                 out.non_matching = true;
                 out.rank_mismatch = true;

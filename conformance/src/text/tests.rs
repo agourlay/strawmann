@@ -263,7 +263,7 @@ fn agreement_scores_every_returned_point_against_the_oracle() {
         ids: want.iter().map(|h| h.0).collect(),
         scores: want.iter().map(|h| f64::from(h.1 as f32)).collect(),
     };
-    let a = agreement(&index, &truth, &qs, &[exact], 2, 1e-6);
+    let a = agreement(&index, &truth, &qs, &[exact], 2, 1e-6, None);
     assert_eq!((a.exact_order, a.short_lists, a.non_matching), (1, 0, 0));
     assert!((a.recall - 1.0).abs() < 1e-12);
     assert!(a.max_rel_delta < 1e-6 && a.max_rel_delta > 0.0);
@@ -285,7 +285,7 @@ fn agreement_scores_every_returned_point_against_the_oracle() {
         .collect();
     let rel: Vec<f64> = abs.iter().zip(want).map(|(d, h)| d / h.1).collect();
     let max = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
-    let a = agreement(&index, &truth, &qs, &[off], 2, 1e-6);
+    let a = agreement(&index, &truth, &qs, &[off], 2, 1e-6, None);
     assert_eq!(a.scored_points, 2);
     assert_eq!((a.max_abs_delta, a.p99_abs_delta), (max(&abs), max(&abs)));
     assert_eq!((a.max_rel_delta, a.p99_rel_delta), (max(&rel), max(&rel)));
@@ -293,7 +293,7 @@ fn agreement_scores_every_returned_point_against_the_oracle() {
         ids: Vec::new(),
         scores: Vec::new(),
     };
-    let none = agreement(&index, &truth, &qs, &[empty], 2, 1e-6);
+    let none = agreement(&index, &truth, &qs, &[empty], 2, 1e-6, None);
     assert_eq!(
         (none.scored_points, none.max_abs_delta, none.p99_rel_delta),
         (0, 0.0, 0.0)
@@ -303,7 +303,7 @@ fn agreement_scores_every_returned_point_against_the_oracle() {
         ids: vec![want[0].0, 4],
         scores: vec![want[0].1, 1.0],
     };
-    let a = agreement(&index, &truth, &qs, &[wrong], 2, 1e-6);
+    let a = agreement(&index, &truth, &qs, &[wrong], 2, 1e-6, None);
     assert_eq!((a.exact_order, a.non_matching), (0, 1));
     assert!((a.recall - 0.5).abs() < 1e-12);
     let short = Returned {
@@ -311,7 +311,7 @@ fn agreement_scores_every_returned_point_against_the_oracle() {
         scores: vec![want[0].1],
     };
     assert_eq!(
-        agreement(&index, &truth, &qs, &[short], 2, 1e-6).short_lists,
+        agreement(&index, &truth, &qs, &[short], 2, 1e-6, None).short_lists,
         1
     );
     // The truth's first point returned twice is one hit of two, not two.
@@ -319,10 +319,14 @@ fn agreement_scores_every_returned_point_against_the_oracle() {
         ids: vec![want[0].0, want[0].0],
         scores: vec![want[0].1, want[0].1],
     };
-    let a = agreement(&index, &truth, &qs, &[twice], 2, 1e-6);
+    let a = agreement(&index, &truth, &qs, &[twice], 2, 1e-6, None);
     assert!((a.recall - 0.5).abs() < 1e-12, "{}", a.recall);
     // No query with a truth to recall is no measurement, not recall 1.
-    assert!(agreement(&index, &truth, &[], &[], 2, 1e-6).recall.is_nan());
+    assert!(
+        agreement(&index, &truth, &[], &[], 2, 1e-6, None)
+            .recall
+            .is_nan()
+    );
 }
 
 #[test]
@@ -342,8 +346,9 @@ fn a_ranking_check_accepts_ties_reordered_and_nothing_else() {
             .map(|&i| idx.score(i as usize, &["a".to_string()], DEFAULT_K1, DEFAULT_B))
             .collect(),
     };
-    let check =
-        |ids: &[u32]| idx.check_ranking("a", &want, &as_ret(ids), DEFAULT_K1, DEFAULT_B, 1e-9);
+    let check = |ids: &[u32]| {
+        idx.check_ranking("a", &want, &as_ret(ids), DEFAULT_K1, DEFAULT_B, 1e-9, None)
+    };
     assert!(!check(&[0, 1, 2]).rank_mismatch);
     assert!(
         !check(&[1, 0, 2]).rank_mismatch,
@@ -355,8 +360,46 @@ fn a_ranking_check_accepts_ties_reordered_and_nothing_else() {
         ids: vec![0, 1, 2],
         scores: as_ret(&[0, 1, 2]).scores.iter().map(|s| s * 1.01).collect(),
     };
-    let c = idx.check_ranking("a", &want, &off, DEFAULT_K1, DEFAULT_B, 1e-9);
+    let c = idx.check_ranking("a", &want, &off, DEFAULT_K1, DEFAULT_B, 1e-9, None);
     assert!(!c.rank_mismatch && (c.max_rel_delta - 0.01).abs() < 1e-9);
+    // Point 0 twice carries the truth's scores and is not its points.
+    assert!(check(&[0, 0, 2]).rank_mismatch, "a point returned twice");
+}
+
+#[test]
+fn a_filtered_out_point_that_ties_is_no_answer() {
+    // Every document ties, and the filter keeps the even rows.
+    let docs = vec![vec!["a".to_string()]; 4];
+    let idx = Bm25Index::build(TextParams::default(), &docs);
+    let even = |p: usize| p.is_multiple_of(2);
+    let settings = Bm25Settings {
+        params: TextParams::default(),
+        k1: DEFAULT_K1,
+        b: DEFAULT_B,
+        limit: 2,
+    };
+    let qs = vec!["a".to_string()];
+    let truth = Bm25Truth::from_index(&idx, settings, 0, &qs, 0, Some(&even));
+    let score = truth.hits[0][0].1;
+    let run = |ids: &[u32]| {
+        let got = crate::score::Returned {
+            ids: ids.to_vec(),
+            scores: vec![score; ids.len()],
+        };
+        let c = idx.check_ranking(
+            "a",
+            &truth.hits[0],
+            &got,
+            DEFAULT_K1,
+            DEFAULT_B,
+            1e-9,
+            Some(&even),
+        );
+        let a = agreement(&idx, &truth, &qs, &[got], 2, 1e-6, Some(&even));
+        (c.rank_mismatch, a.recall)
+    };
+    assert_eq!(run(&[2, 0]), (false, 1.0));
+    assert_eq!(run(&[0, 1]), (true, 0.5));
 }
 
 #[test]

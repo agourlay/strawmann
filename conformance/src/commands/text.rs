@@ -590,7 +590,9 @@ impl RankingCheck {
     }
 }
 
-/// T1 and T2 of one engine's rankings over `queries` against `want`.
+/// T1 and T2 of one engine's rankings over `queries` against `want`, both
+/// under the filter `allowed`.
+#[allow(clippy::too_many_arguments)]
 fn text_tiers(
     index: &text::Bm25Index,
     queries: &[String],
@@ -598,12 +600,13 @@ fn text_tiers(
     got: &[relevance::Returned],
     k1: f64,
     b: f64,
+    allowed: Option<&dyn Fn(usize) -> bool>,
     a: &TextDifferRun,
 ) -> RankingCheck {
     let mut out = RankingCheck::default();
     for (q, query) in queries.iter().enumerate() {
         let w = &want[q][..want[q].len().min(a.limit)];
-        let c = index.check_ranking(query, w, &got[q], k1, b, a.tie_epsilon);
+        let c = index.check_ranking(query, w, &got[q], k1, b, a.tie_epsilon, allowed);
         out.max_rel = out.max_rel.max(c.max_rel_delta);
         out.rank_mismatches += usize::from(c.rank_mismatch);
         out.non_matching += usize::from(c.non_matching);
@@ -667,7 +670,16 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         let got = eng
             .query_text(&a.collection, &a.field, &queries, a.limit as u64, k1, b)
             .await?;
-        let c = text_tiers(&index, &queries, &truth.hits, &got, a.text.k1, a.text.b, &a);
+        let c = text_tiers(
+            &index,
+            &queries,
+            &truth.hits,
+            &got,
+            a.text.k1,
+            a.text.b,
+            None,
+            &a,
+        );
         let side = text::TierEngine::from(eng.kind().await?);
         if side == text::TierEngine::Strawmann {
             strawmann_max_rel = c.max_rel;
@@ -720,7 +732,8 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
                 .collect()
         };
     let unfiltered = oracle(a.text.k1, a.text.b, None);
-    let filtered = oracle(a.text.k1, a.text.b, Some(&even_only));
+    let kept: Option<&dyn Fn(usize) -> bool> = Some(&even_only);
+    let filtered = oracle(a.text.k1, a.text.b, kept);
     let b0 = oracle(2.0, 0.0, None);
     let k0 = oracle(0.0, a.text.b, None);
     for eng in &engines {
@@ -734,6 +747,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
                 &unfiltered,
                 a.text.k1,
                 a.text.b,
+                None,
             ),
             (
                 "M filter narrows, statistics stay",
@@ -742,6 +756,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
                 &filtered,
                 a.text.k1,
                 a.text.b,
+                kept,
             ),
             (
                 "M b = 0 ignores length",
@@ -750,6 +765,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
                 &b0,
                 2.0,
                 0.0,
+                None,
             ),
             (
                 "M k1 = 0 is idf alone",
@@ -758,10 +774,11 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
                 &k0,
                 0.0,
                 a.text.b,
+                None,
             ),
         ];
-        for (name, got, want, kk, bb) in runs {
-            let c = text_tiers(&index, &mq, want, &got, kk, bb, &a);
+        for (name, got, want, kk, bb, allowed) in runs {
+            let c = text_tiers(&index, &mq, want, &got, kk, bb, allowed, &a);
             tiers.push(TextTier {
                 tier: name,
                 engine: side,
@@ -796,7 +813,16 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         let got = eng
             .query_text(&a.collection, &a.field, &mq, a.limit as u64, k1, b)
             .await?;
-        let c = text_tiers(&after, &mq, &after_truth, &got, a.text.k1, a.text.b, &a);
+        let c = text_tiers(
+            &after,
+            &mq,
+            &after_truth,
+            &got,
+            a.text.k1,
+            a.text.b,
+            None,
+            &a,
+        );
         let pass = c.holds(a.value_epsilon);
         let side = text::TierEngine::from(eng.kind().await?);
         let reported = side == text::TierEngine::Qdrant;
@@ -921,8 +947,15 @@ pub async fn run_text_relevance(a: TextRelevanceRun) -> anyhow::Result<()> {
             filter.as_ref(),
         )
         .await?;
-    let mut agreement =
-        text::agreement(&index, &truth, &queries, &returned, a.limit, a.tie_epsilon);
+    let mut agreement = text::agreement(
+        &index,
+        &truth,
+        &queries,
+        &returned,
+        a.limit,
+        a.tie_epsilon,
+        allowed.map(|f| f as &dyn Fn(usize) -> bool),
+    );
     if let Some(path) = &a.qrels {
         let (qrels, _) = text::read_qrels(path)?;
         anyhow::ensure!(
@@ -1031,7 +1064,7 @@ mod tests {
                 .iter()
                 .map(|q| index.search(q, 1.2, 0.75, 10, None))
                 .collect();
-            text_tiers(&index, &queries, &want, got, 1.2, 0.75, &a)
+            text_tiers(&index, &queries, &want, got, 1.2, 0.75, None, &a)
         };
         let none = relevance::Returned {
             ids: vec![],
