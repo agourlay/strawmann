@@ -294,6 +294,17 @@ Ranked by what a wrong or missing number costs.
 
 ### To build
 
+- **A/B the 2026-12-22 review.** The whole-codebase review landed bug fixes
+  and moved code in the hot paths (047eb2b against the last commit of that
+  day), and nothing was measured. `searchOne`, the walk and the kernels compile
+  to the same instructions, but `Collection`, `Graph` and the filter
+  `Condition` changed layout. Rows, by what moved: W3 and W4 (the reader
+  counter has a cache line of its own), W2 (the build and the drainer share
+  one claim loop), W12 with an unindexed filter, W24 and BM25 ingest (the
+  tokenizer picks a splitter through a union), W25 (fusion and MMR split).
+- **Speed-only changes the review left for an A/B.** `flushOut` arming epoll
+  when nothing is pending, the queue's pop paths, `Frontier.push` sifting up,
+  the unused `turbo.Scalars.xm`, and PQ's two table builders.
 - **Validate the bridge limit (item 77).** Repeat the h-and-m W16 ladder
   in reverse build order on a quiet host. Check laion W16 and h-and-m
   W12 with blocks on and off. Reuse identical W12 assignments and query
