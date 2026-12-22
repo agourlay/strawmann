@@ -6,11 +6,11 @@ Moved out of `workloads.py`, which re-exports every name here.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import re
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -37,7 +37,7 @@ from row_args import (
     unimplemented_detail,
 )
 from tables import rows_writing_dead_collections
-from w11 import W11_MIN_OVERLAP, run_search_until, search_completions, w11_stop_at, write_window_qps
+from w11 import BackgroundWriter, WriteOverlap, run_search_until, w11_stop_at, write_overlap
 
 import procstat
 import provenance
@@ -372,6 +372,21 @@ class RowRequest:
     sched_sampler: bool = False
 
 
+def row_status(returncode: int, text: str, finish_err: str,
+               writer: BackgroundWriter | None) -> tuple[Status, str]:
+    """A row's status and why, from bfb's exit and output, the second half of a
+    two-phase upload, and a mixed row's writer."""
+    if finish_err:
+        return Status.failed, finish_err
+    if returncode == 0 and (writer is None or writer.returncode == 0):
+        return Status.ok, ""
+    if _UNIMPL in text:
+        return Status.not_applicable, unimplemented_detail(text)
+    if returncode != 0:
+        return Status.failed, "\n".join(text.strip().splitlines()[-4:])
+    return Status.failed, "concurrent append failed: " + writer.failure
+
+
 def run_one(req: RowRequest) -> Result:
     w, uri, results, common = req.workload, req.uri, req.results, req.common
     storage, n_factor, stamp, build = req.storage, req.n_factor, req.stamp, req.build
@@ -435,63 +450,30 @@ def run_one(req: RowRequest) -> Result:
     # flight when the first query goes out. Its output goes to its own files
     # (`<id>-write.json`, `<id>-write.stdout`) so neither process's JSON
     # overwrites the other's.
-    bg = None
-    bg_t0 = bg_t1 = None
-    bg_e0 = None
-    bg_done: dict = {}
+    writer = None
     if w.background:
-        bg_cmd = [str(CTX.BFB), *common, "--uri", uri,
-                  "--json", str(results / f"{w.id}-write.json"), *w.background]
-        bg_t0, bg_e0 = time.monotonic(), time.time()
-        bg = subprocess.Popen(bg_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True)
-
-        # Reaped on its own thread so its finish time is when it finished, not
-        # when the search did — `communicate()` after the search returned
-        # timestamped every append at the search's end, so `overlap_s` was always
-        # the whole row. An exception here is recorded, not lost: `t1` is always
-        # set, so the row is still built and says what happened to its writer.
-        def _reap() -> None:
+        writer = BackgroundWriter([str(CTX.BFB), *common, "--uri", uri,
+                                   "--json", str(results / f"{w.id}-write.json"), *w.background],
+                                  results / f"{w.id}-write.stdout")
+    with writer or contextlib.nullcontext():
+        t0 = time.monotonic()
+        if writer is not None:
+            proc = run_search_until(cmd, lambda: w11_stop_at(t0, writer.t0, writer.t1))
+        else:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+        # The second half of a two-phase upload, inside the bracket: the build is
+        # the row's work, as strawmANN's is inside bfb's own wait.
+        finish_s, finish_err = None, ""
+        final_kb = final_indexing_threshold_kb(w)
+        if (final_kb is not None and proc.returncode == 0 and io0 is not None
+                and io0.comm.startswith("qdrant")):
             try:
-                bg_done["text"] = bg.communicate()[0]
-            except Exception as e:  # noqa: BLE001  (recorded, and the row reports it)
-                bg_done["error"] = f"{type(e).__name__}: {e}"
-            finally:
-                bg_done["t1"], bg_done["e1"] = time.monotonic(), time.time()
-
-        reaper = threading.Thread(target=_reap, daemon=True)
-        reaper.start()
-
-    t0 = time.monotonic()
-    if w.background:
-        proc = run_search_until(cmd, lambda: w11_stop_at(t0, bg_t0, bg_done.get("t1")))
-    else:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-    # The second half of a two-phase upload, inside the bracket: the build is
-    # the row's work, as strawmANN's is inside bfb's own wait.
-    finish_s, finish_err = None, ""
-    final_kb = final_indexing_threshold_kb(w)
-    if (final_kb is not None and proc.returncode == 0 and io0 is not None
-            and io0.comm.startswith("qdrant")):
-        try:
-            finish_s = finish_qdrant_index(uri, created_collection_of(w) or "", final_kb)
-        except (OSError, ValueError, TimeoutError) as e:
-            finish_err = f"two-phase upload, lowering indexing_threshold: {e}"
-    t1 = time.monotonic()
+                finish_s = finish_qdrant_index(uri, created_collection_of(w) or "", final_kb)
+            except (OSError, ValueError, TimeoutError) as e:
+                finish_err = f"two-phase upload, lowering indexing_threshold: {e}"
+        t1 = time.monotonic()
     wall = t1 - t0
     secs = int(wall)
-
-    bg_text, bg_rc, bg_err = "", 0, ""
-    if bg is not None:
-        reaper.join()
-        bg_text, bg_t1, bg_err = bg_done.get("text") or "", bg_done.get("t1"), bg_done.get("error", "")
-        if bg.poll() is None:  # the reaper died before it reaped
-            bg.kill()
-            bg.wait()
-        if bg.stdout is not None:
-            bg.stdout.close()
-        bg_rc = 1 if bg_err else bg.returncode
-        (results / f"{w.id}-write.stdout").write_text(bg_text or "")
 
     # Stopped before the closing snapshot, so the hardware window ends where
     # the /proc window does rather than also covering the thread walk.
@@ -524,26 +506,15 @@ def run_one(req: RowRequest) -> Result:
                {"engine_settle_s": None, "engine_settle_cores": None})
 
     text = proc.stdout + proc.stderr
-    if finish_err:
-        status, detail = Status.failed, finish_err
-    elif proc.returncode == 0 and bg_rc == 0:
-        status, detail = Status.ok, ""
-    elif _UNIMPL in text:
-        status, detail = Status.not_applicable, unimplemented_detail(text)
-    elif proc.returncode != 0:
-        status, detail = Status.failed, "\n".join(text.strip().splitlines()[-4:])
-    else:
-        status = Status.failed
-        detail = "concurrent append failed: " + (
-            bg_err or "\n".join((bg_text or "").strip().splitlines()[-4:]))
+    status, detail = row_status(proc.returncode, text, finish_err, writer)
 
     qps_med = rps = None
     wallq: dict = {}
     notes = static_notes(w)
     if n_of(w) != n_table:
         notes.append(f"-n {n_of(w)} ({n_factor}x the table's {n_table})")
-    if bg_err:
-        notes.append(f"append reaper failed: {bg_err}")
+    if writer is not None and writer.error:
+        notes.append(f"append reaper failed: {writer.error}")
     if status == Status.ok:
         mq, mr = _QPS.findall(text), _RPS.findall(text)
         qps_med = float(mq[-1]) if mq else None
@@ -563,56 +534,19 @@ def run_one(req: RowRequest) -> Result:
                   f"see {stdout_path.name}")
 
     bgd = background_of(results, w.id) if w.background else {}
-    overlap = None
-    overlap_pct = None
-    covered_pct = None
-    qps_search = window_s = None
-    if bg is not None and bg_t0 is not None and bg_t1 is not None:
-        overlap = round(max(0.0, min(t1, bg_t1) - max(t0, bg_t0)), 3)
-        bg_wall = bg_t1 - bg_t0
-        # Against the reader's search phase (bfb's own `duration_secs`), not
-        # its process wall: the ramp and connect are not searching.
-        search_s = wallq.get("duration_s") or wall
-        overlap_pct = round(min(100.0, 100 * overlap / max(search_s, 1e-9)), 1)
-        window = (write_window_qps(search_completions(search_jsonl), batch_size_of(w),
-                                   bg_e0, bg_done["e1"])
-                  if status == Status.ok and search_jsonl is not None
-                  and bg_e0 is not None and bg_done.get("e1") is not None else None)
-        if window is not None:
-            # The row's qps is the searches that ran while the writer did, and
-            # its overlap is how much of the append that saw; the whole
-            # search's figure stays beside it.
-            qps_search, qps = qps, round(window[0], 1)
-            window_s = round(window[1], 3)
-            overlap_pct = round(min(100.0, 100 * window_s / max(bg_wall, 1e-9)), 1)
-            notes.append(f"qps over the {window_s:.1f} s of the append the search saw"
-                         + (f" ({qps_search:,.0f} over the whole search)" if qps_search else ""))
-        if status == Status.ok and overlap_pct < 100 * W11_MIN_OVERLAP:
-            # The reader's qps spans its whole duration whether or not the
-            # writer was still there; below the floor the row is not measuring
-            # concurrent *writes*. It is still measuring concurrent engine
-            # work, which is why the note below no longer calls it quiet.
-            notes.append(f"write overlap {overlap_pct:.0f}%")
-        if status == Status.ok:
-            if bg_t1 < t1:
-                # Not "a quiet collection": the writer exiting is not the
-                # engine going quiet. W11's fifth of the corpus trips a
-                # from-scratch rebuild that far outlives the append — on
-                # dbpedia-openai-1m a 15 s append left the search running 282 s
-                # at 175 qps against W10-ef128's 3,001 at the same `ef`. Reading
-                # the remainder as quiet inverts the row's meaning.
-                notes.append(f"append finished {t1 - bg_t1:.1f} s before the search did")
-            elif t1 < bg_t1:
-                covered_pct = round(100 * overlap / max(bg_wall, 1e-9), 1)
-                notes.append(f"search finished {bg_t1 - t1:.1f} s before the append did "
-                             f"({covered_pct:.0f}% of the append was covered)")
-            if bgd.get("background_pps") is not None:
-                notes.append(f"append {bgd['background_pps']:,.0f} points/s")
+    seen = WriteOverlap(qps)
+    if writer is not None:
+        seen = write_overlap(writer, t0, t1, ok=status == Status.ok, qps=qps,
+                             search_s=wallq.get("duration_s") or wall,
+                             completions=search_jsonl, batch=batch_size_of(w))
+        notes += seen.notes
+        if status == Status.ok and bgd.get("background_pps") is not None:
+            notes.append(f"append {bgd['background_pps']:,.0f} points/s")
 
     perf_row, io = unmeasured_blanked(status, perf_row, io, perf)
 
     return Result(
-        w.id, status, secs, l0, l1, foreign, qps, rps, detail,
+        w.id, status, secs, l0, l1, foreign, seen.qps, rps, detail,
         when=when, session=CTX.SESSION,
         load_mode=load_mode_of(w),
         # Not from a row that did not measure, whatever JSON it left behind.
@@ -636,12 +570,13 @@ def run_one(req: RowRequest) -> Result:
         collection=collection_of(w), recall_joinable=w.recall_joinable,
         qps_bfb_median=qps_med,
         duration_s=wallq.get("duration_s"), n_queries=wallq.get("n_queries"),
-        overlap_s=overlap, notes="; ".join(notes),
+        overlap_s=seen.overlap_s, notes="; ".join(notes),
         n_requested=n_of(w),
         harness_hash=stamp_hash(stamp) if stamp is not None else None,
-        ratio_policy=w.ratio_policy, write_overlap_pct=overlap_pct,
-        append_covered_pct=covered_pct, qps_search=qps_search, write_window_s=window_s,
-        qps_basis="write-window" if window_s is not None else "",
+        ratio_policy=w.ratio_policy, write_overlap_pct=seen.write_overlap_pct,
+        append_covered_pct=seen.append_covered_pct, qps_search=seen.qps_search,
+        write_window_s=seen.write_window_s,
+        qps_basis="write-window" if seen.write_window_s is not None else "",
         needs_payload_index=w.needs_payload_index,
         payload_index_suppressed=payload_index_suppressed(w),
         warmup_s=warmup_s,

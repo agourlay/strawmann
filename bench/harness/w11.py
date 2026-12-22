@@ -6,6 +6,7 @@ Moved out of `workloads.py`, which re-exports every name here.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import signal
@@ -84,6 +85,124 @@ def run_search_until(cmd: list[str], stop_at, poll_s: float = 0.2) -> subprocess
     done = subprocess.CompletedProcess(cmd, p.returncode, out, err)
     done.clock_stopped = signalled.is_set()
     return done
+
+
+class BackgroundWriter:
+    """A mixed row's second bfb, writing for as long as the `with` body
+    searches. Leaving the body waits for it and writes its output to `log`.
+
+    Reaped on its own thread so its finish time is when it finished, not when
+    the search did: `communicate()` after the search returned timestamped every
+    append at the search's end, so `overlap_s` was always the whole row. An
+    exception there is recorded, not lost: `t1` is always set, so the row is
+    still built and says what happened to its writer.
+    """
+
+    def __init__(self, cmd: list[str], log: Path):
+        self.cmd = cmd
+        self.log = log
+        #: Its start and end, monotonic (`t`) and epoch (`e`) seconds.
+        self.t0 = self.e0 = 0.0
+        self.t1: float | None = None
+        self.e1: float | None = None
+        self.text = ""
+        #: What the reaper raised, "" when it did not.
+        self.error = ""
+        #: 0 unless the writer or its reaper failed.
+        self.returncode = 0
+
+    def __enter__(self) -> BackgroundWriter:
+        self.t0, self.e0 = time.monotonic(), time.time()
+        self._proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True)
+        self._reaper = threading.Thread(target=self._reap, daemon=True)
+        self._reaper.start()
+        return self
+
+    def _reap(self) -> None:
+        try:
+            self.text = self._proc.communicate()[0] or ""
+        except Exception as e:  # noqa: BLE001  (recorded, and the row reports it)
+            self.error = f"{type(e).__name__}: {e}"
+        finally:
+            self.t1, self.e1 = time.monotonic(), time.time()
+
+    def __exit__(self, exc_type, *_) -> None:
+        if exc_type is not None:
+            self._proc.kill()  # the row is lost, so nothing waits for its append
+        self._reaper.join()
+        if self._proc.poll() is None:  # the reaper died before it reaped
+            self._proc.kill()
+            self._proc.wait()
+        if self._proc.stdout is not None:
+            self._proc.stdout.close()
+        self.returncode = 1 if self.error else self._proc.returncode
+        self.log.write_text(self.text)
+
+    @property
+    def failure(self) -> str:
+        """Why the writer failed: the reaper's exception, else its last lines."""
+        return self.error or "\n".join(self.text.strip().splitlines()[-4:])
+
+
+@dataclasses.dataclass
+class WriteOverlap:
+    """What a mixed row's search saw of its writer, as `Result` fields."""
+
+    #: The row's qps: over the write window when there is one.
+    qps: float | None = None
+    overlap_s: float | None = None
+    write_overlap_pct: float | None = None
+    append_covered_pct: float | None = None
+    #: The whole search's qps, when `qps` is the window's.
+    qps_search: float | None = None
+    write_window_s: float | None = None
+    notes: list[str] = dataclasses.field(default_factory=list)
+
+
+def write_overlap(writer: BackgroundWriter, t0: float, t1: float, *, ok: bool,
+                  qps: float | None, search_s: float, completions: Path | None,
+                  batch: int) -> WriteOverlap:
+    """The search from `t0` to `t1` against its writer. `search_s` is the
+    reader's search phase, not its process wall: the ramp and connect are not
+    searching. A row that is not `ok` keeps its overlap and gets no notes."""
+    out = WriteOverlap(qps)
+    if writer.t1 is None or writer.e1 is None:
+        return out
+    out.overlap_s = round(max(0.0, min(t1, writer.t1) - max(t0, writer.t0)), 3)
+    bg_wall = writer.t1 - writer.t0
+    out.write_overlap_pct = round(min(100.0, 100 * out.overlap_s / max(search_s, 1e-9)), 1)
+    if not ok:
+        return out
+    window = write_window_qps(search_completions(completions), batch, writer.e0, writer.e1)
+    if window is not None:
+        # The row's qps is the searches that ran while the writer did, and
+        # its overlap is how much of the append that saw; the whole
+        # search's figure stays beside it.
+        out.qps_search, out.qps = qps, round(window[0], 1)
+        out.write_window_s = round(window[1], 3)
+        out.write_overlap_pct = round(min(100.0, 100 * out.write_window_s / max(bg_wall, 1e-9)), 1)
+        out.notes.append(f"qps over the {out.write_window_s:.1f} s of the append the search saw"
+                         + (f" ({qps:,.0f} over the whole search)" if qps else ""))
+    if out.write_overlap_pct < 100 * W11_MIN_OVERLAP:
+        # The reader's qps spans its whole duration whether or not the
+        # writer was still there; below the floor the row is not measuring
+        # concurrent *writes*. It is still measuring concurrent engine
+        # work, which is why the note below no longer calls it quiet.
+        out.notes.append(f"write overlap {out.write_overlap_pct:.0f}%")
+    if writer.t1 < t1:
+        # Not "a quiet collection": the writer exiting is not the
+        # engine going quiet. W11's fifth of the corpus trips a
+        # from-scratch rebuild that far outlives the append: on
+        # dbpedia-openai-1m a 15 s append left the search running 282 s
+        # at 175 qps against W10-ef128's 3,001 at the same `ef`. Reading
+        # the remainder as quiet inverts the row's meaning.
+        out.notes.append(f"append finished {t1 - writer.t1:.1f} s before the search did")
+    elif t1 < writer.t1:
+        out.append_covered_pct = round(100 * out.overlap_s / max(bg_wall, 1e-9), 1)
+        out.notes.append(f"search finished {writer.t1 - t1:.1f} s before the append did "
+                         f"({out.append_covered_pct:.0f}% of the append was covered)")
+    return out
 
 
 def w11_append_rate(points: int, span_s: float) -> int:

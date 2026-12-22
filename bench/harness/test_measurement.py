@@ -10,6 +10,7 @@ import io
 import itertools
 import json
 import os
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -257,6 +258,30 @@ class MeasurementTests(WorkloadCase):
         self.assertIn("RuntimeError: boom", r.detail)
         self.assertIn("append reaper failed: RuntimeError: boom", r.notes)
         self.assertIsNotNone(r.write_overlap_pct)
+
+    def test_a_search_that_ends_first_says_how_much_of_the_append_it_saw(self):
+        import w11
+        writer = w11.BackgroundWriter([], Path("unused"))
+        writer.t0, writer.t1, writer.e0, writer.e1 = 100.0, 120.0, 1000.0, 1020.0
+        got = w11.write_overlap(writer, 101.0, 111.0, ok=True, qps=50.0, search_s=10.0,
+                                completions=None, batch=1)
+        self.assertEqual((got.overlap_s, got.write_overlap_pct, got.append_covered_pct),
+                         (10.0, 100.0, 50.0))
+        self.assertEqual((got.qps, got.qps_search, got.write_window_s), (50.0, None, None))
+        self.assertEqual(got.notes, [("search finished 9.0 s before the append did "
+                                     "(50% of the append was covered)")])
+
+    def test_a_writer_is_stopped_when_its_search_cannot_run(self):
+        """A search that raised left its writer appending to an engine the
+        run was about to stop."""
+        import w11
+        log = Path(self.tmp.name) / "write.stdout"
+        t0 = time.monotonic()
+        with self.assertRaises(FileNotFoundError), \
+                w11.BackgroundWriter(["sleep", "30"], log) as writer:
+            raise FileNotFoundError("bfb")
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertNotEqual(writer.returncode, 0)
 
     def test_percentiles_are_ceil_nearest_rank(self):
         w = self.w
