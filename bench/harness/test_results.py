@@ -93,6 +93,20 @@ class RecallTests(unittest.TestCase):
         self.assertEqual(rc.load_recall_json("lbl", "sift1m", "bench2"), {})
         self.assertEqual(rc.load_recall("lbl", "sift1m", "bench2"), {})
 
+    def test_malformed_answers_are_not_joined(self):
+        """An answer naming a point twice reached the sweep file uncounted, so
+        a recall T3 would refuse was joined onto the throughput rows."""
+        rc = self.m["recall"]
+        p = rc.recall_path("lbl", "sift1m", "bench2")
+        p.parent.mkdir(parents=True)
+        p.write_text(json.dumps({"collection": "bench2", "points": [
+            {"ef": 128, "recall_at_10": 0.99, "malformed_lists": 2}]}))
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            self.assertFalse(rc.stamp(p, "sift1m", "bench2", "euclid"))
+        self.assertIn("malformed_lists=2", buf.getvalue())
+        self.assertFalse(p.exists())
+
     def test_a_clean_sweep_still_joins(self):
         """Zero counters, and counters a older binary never wrote, are clean."""
         rc = self.m["recall"]

@@ -247,20 +247,22 @@ class NoiseTests(unittest.TestCase):
             agg = importlib.reload(importlib.import_module("aggregate"))
             import recall
             reps = []
-            for i, (imp, unk) in enumerate(((0, 0), (0, 2), (3, 0)), start=1):
+            for i, (imp, unk, mal) in enumerate(((0, 0, 0), (0, 2, 1), (3, 0, 0)), start=1):
                 d = root / f"bench/results/lbl-rep{i}"
                 d.mkdir(parents=True)
                 (d / "recall.sift1m.bench2.json").write_text(json.dumps(
                     {"collection": "bench2", "dataset": "sift1m",
                      "oversampling": None, "rescore": None,
                      "points": [{"ef": 128, "recall_at_10": 0.99,
-                                 "impossible_scores": imp, "unknown_ids": unk}]}))
+                                 "impossible_scores": imp, "unknown_ids": unk,
+                                 "malformed_lists": mal}]}))
                 reps.append(f"lbl-rep{i}")
             dest = root / "bench/results/lbl"
             dest.mkdir(parents=True)
             agg.fold_recall(dest, reps, [])
             pt = json.loads((dest / "recall.sift1m.bench2.json").read_text())["points"][0]
-            self.assertEqual((pt["impossible_scores"], pt["unknown_ids"]), (3, 2))
+            self.assertEqual((pt["impossible_scores"], pt["unknown_ids"],
+                              pt["malformed_lists"]), (3, 2, 1))
             self.assertEqual(recall.load_recall_json("lbl", "sift1m", "bench2"), {})
 
     def test_a_second_fold_keeps_nothing_of_the_first(self):

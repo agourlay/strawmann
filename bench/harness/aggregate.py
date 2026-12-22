@@ -599,11 +599,11 @@ RECALL_NUMERIC = ("recall_at_1", "recall_at_10", "recall_at_100",
                   "mean_relative_distance_error", "smoke_qps",
                   "short_lists")
 
-#: `recall.corpus_disagreement`'s counters: a ground-truth defect, not a
-#: measurement. Folded by max, so one pass of three that saw the defect keeps
+#: `recall.corpus_disagreement`'s counters: a ground-truth or an answer defect,
+#: not a measurement. Folded by max, so one pass of three that saw the defect keeps
 #: the folded sweep from joining; a median folded it to 0, and `unknown_ids`
 #: was pass 1's.
-RECALL_DEFECTS = ("impossible_scores", "unknown_ids")
+RECALL_DEFECTS = ("impossible_scores", "unknown_ids", "malformed_lists")
 
 
 def acorn_applies_to(reps: list[str]) -> bool:

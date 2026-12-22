@@ -169,13 +169,13 @@ def recall_path(label: str, dataset: str, collection: str,
 
 
 def corpus_disagreement(sweep_json: dict) -> str | None:
-    """Why this sweep's ground truth and the collection it scored disagree.
+    """Why this sweep's ground truth and the collection it scored disagree,
+    or why the engine's answers cannot be scored at all.
 
     The join this module exists to make sound pairs recall measured by
     `relevance --skip-upload` with throughput measured by bfb, on the strength
     of both halves describing the same collection and the same queries. `stamp`
-    checks the *names* line up. These two counters check the *contents* do, and
-    the binary has always computed them:
+    checks the *names* line up. These counters check the *contents* do:
 
     - `impossible_scores` — the returned point's score, recomputed in fp64
       from the base vectors by `Rescorer` rather than taken from the engine,
@@ -185,22 +185,28 @@ def corpus_disagreement(sweep_json: dict) -> str | None:
     - `unknown_ids` — the returned id is not a row of the base file at all
       (§4.3 makes ids row indices). The loudest form of the same fault.
 
-    Either one non-zero means the collection was built from a different corpus
+    Either of those non-zero means the collection was built from a different corpus
     than the ground truth describes, or the ground truth is stale. Recall
     joined from such a sweep is a number about two different datasets. Both
     are already counted as misses, so recall is understated rather than
     flattered — but understated by an unknown amount, which is not a result.
+
+    - `malformed_lists`: the answer named a point twice, or its ids and scores
+      do not pair up. An engine defect rather than a corpus one, and the same
+      verdict: T3 refuses such a list, and a recall over it is not one.
 
     Returns None when the sweep is clean, which is every sweep that has not
     gone wrong.
     """
     impossible = 0
     unknown = 0
+    malformed = 0
     for pt in sweep_json.get("points", []):
         if not isinstance(pt, dict):
             continue
         impossible += int(pt.get("impossible_scores") or 0)
         unknown += int(pt.get("unknown_ids") or 0)
+        malformed += int(pt.get("malformed_lists") or 0)
     parts = []
     if impossible:
         parts.append(f"impossible_scores={impossible} (points the fp64 oracle "
@@ -208,6 +214,9 @@ def corpus_disagreement(sweep_json: dict) -> str | None:
     if unknown:
         parts.append(f"unknown_ids={unknown} (returned ids that are not rows "
                      f"of the base file)")
+    if malformed:
+        parts.append(f"malformed_lists={malformed} (answers with a repeated id, "
+                     f"or ids and scores that do not pair up)")
     return "; ".join(parts) if parts else None
 
 
@@ -238,8 +247,8 @@ def stamp(path: Path, dataset: str, collection: str, metric: str,
     if bad is not None:
         aside = path.with_suffix(".mismatch.json")
         path.rename(aside)
-        print(f"  !! sweep of {collection} and its ground truth are not the "
-              f"same corpus: {bad}; moved to {aside.name} so nothing joins it",
+        print(f"  !! sweep of {collection} does not score against its ground "
+              f"truth: {bad}; moved to {aside.name} so nothing joins it",
               file=sys.stderr)
         return False
     d.setdefault("collection", collection)

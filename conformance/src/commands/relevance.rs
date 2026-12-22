@@ -181,6 +181,9 @@ struct RecallPoint {
     /// run non-interactively is read from this file, and a counter that only
     /// reaches stdout is a counter no reader of the join can act on.
     unknown_ids: usize,
+    /// Answers that name a point twice, or whose ids and scores do not pair
+    /// up: `Geometric::invalid` refuses them, so the file says it too.
+    malformed_lists: usize,
     /// A smoke-test rate from a batching client, kept so that a reader who
     /// sees it in the file knows it is not the benchmark's qps (§7.4).
     smoke_qps: f64,
@@ -511,7 +514,7 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
             write_per_query(path, ei == 0, e, &each, &returned)?;
         }
         println!(
-            "{:>6}  {}   {:.1} q/s{}{}{}",
+            "{:>6}  {}   {:.1} q/s{}{}{}{}",
             if r.exact {
                 "exact".to_string()
             } else {
@@ -547,6 +550,14 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
             } else {
                 String::new()
             },
+            if g.malformed_lists > 0 {
+                format!(
+                    "  MALFORMED_LISTS={} (a repeated id, or ids and scores that do not pair up)",
+                    g.malformed_lists
+                )
+            } else {
+                String::new()
+            },
         );
         points.push(RecallPoint {
             ef: if r.exact || e == 0 { None } else { Some(e) },
@@ -564,6 +575,7 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
             short_lists: g.short_lists,
             impossible_scores: g.impossible_scores,
             unknown_ids: g.unknown_ids,
+            malformed_lists: g.malformed_lists,
             smoke_qps: g.queries as f64 / elapsed,
             returned: g.returned,
             asked: g.asked,
@@ -701,6 +713,7 @@ mod tests {
             short_lists: 1,
             impossible_scores: 2,
             unknown_ids: 3,
+            malformed_lists: 4,
             smoke_qps: 1.0,
             returned: 7,
             asked: 10,
@@ -710,6 +723,7 @@ mod tests {
         assert_eq!(v["short_lists"], 1);
         assert_eq!(v["impossible_scores"], 2);
         assert_eq!(v["unknown_ids"], 3);
+        assert_eq!(v["malformed_lists"], 4);
         // W12 point 4, by the same argument the rest of this test makes: the
         // harness reads the file, so a figure that only reaches stdout is a
         // figure no reader of the join can act on.
