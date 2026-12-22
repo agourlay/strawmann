@@ -392,14 +392,15 @@ pub const Server = struct {
             self.alloc.free(t.conns);
         }
         self.alloc.free(self.io);
-        for (self.scratch, self.stream_bufs) |sc, sb| {
+        // Not one loop over both: `init` can fail with only the first made.
+        for (self.scratch) |sc| {
             for (sc) |one| {
                 self.alloc.free(one.request);
                 self.alloc.free(one.response);
             }
             self.alloc.free(sc);
-            self.alloc.free(sb);
         }
+        for (self.stream_bufs) |sb| self.alloc.free(sb);
         self.alloc.free(self.scratch);
         self.alloc.free(self.stream_bufs);
         if (self.io_threads.len > 0) self.alloc.free(self.io_threads);
@@ -1327,6 +1328,24 @@ test "SO_REUSEPORT lets two sockets bind the same port" {
     const b = try listenReusePort(Address.init(Address.loopback, port));
     defer sys.close(b);
     try testing.expectEqual(port, try boundPort(b));
+}
+
+test "a server whose construction runs out of memory at any point frees what it had" {
+    const T = struct {
+        fn build(alloc: std.mem.Allocator) !void {
+            var dummy: u8 = 0;
+            const srv = try Server.init(alloc, .{
+                .addr = Address.init(Address.loopback, 0),
+                .streams_per_conn = 2,
+                .connections_per_io = 2,
+                .request_buffer = 16,
+                .response_buffer = 16,
+                .read_buffer = 16,
+            }, emptyOkDispatch, @ptrCast(&dummy));
+            srv.deinit();
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, T.build, .{});
 }
 
 test "a second server on a taken port is refused, not given a share of its connections" {
