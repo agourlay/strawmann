@@ -10,7 +10,7 @@ from bfb_pin import BFB_COMMIT
 from context import CTX, corpus, corpus_queries, upload_n
 from qdrant_config import config_collection_header, payload_m_config
 
-from workload_types import FeatureOperation, FeatureSpec, Placement, VectorSource, Workload, flags
+from workload_types import Feature, FeatureOperation, FeatureSpec, Placement, VectorSource, Workload, flags
 
 #: The dense vector a feature collection carries when the feature is not
 #: dense: strawmANN keeps a dense row per point, and bfb sends it unnamed
@@ -57,6 +57,54 @@ def feature_scroll_config(spec: FeatureSpec) -> str:
     return f"collection:\n  name: {spec.collection}\n{spec.body}"
 
 
+def upload_row(wid: str, purpose: str, spec: FeatureSpec) -> Workload:
+    """A feature's upload: `feature_n()` points, at one load for every feature."""
+    return Workload(wid, purpose, flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
+                    upload_only=True, spec=spec)
+
+
+#: The client of a feature's latency row. Its saturating rows use
+#: `CTX.SATURATING_CLIENT`.
+SINGLE_CLIENT = ("-p", 1)
+
+
+def query_row(wid: str, purpose: str, spec: FeatureSpec, client: tuple, *,
+              ratio_policy: str = "", payload_index: bool = False, limit: int = 10) -> Workload:
+    """A search or scroll of a feature's collection. `ratio_policy` is why the
+    row carries no ratio; `payload_index` that it filters by an indexed field."""
+    return Workload(wid, purpose, flags("-n", CTX.QUERIES, "--search-limit", limit, *client),
+                    query_collection=spec.collection, ratio_policy=ratio_policy,
+                    needs_payload_index=payload_index, spec=spec)
+
+
+def corpus_request(extra: str = "") -> str:
+    """A search config's one dense request over the corpus's own queries, and
+    `extra`, its lines after them."""
+    return ("  - kind: dense\n"
+            f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
+            + extra)
+
+
+def keyword_field(name: str, cardinality: int, extra: str = "") -> str:
+    """One upload field, a keyword drawn from `cardinality` values."""
+    return (f"    - name: {name}\n"
+            "      type: keyword\n"
+            f"{extra}"
+            f"      source: {{ type: random, cardinality: {cardinality} }}\n")
+
+
+def request_filter(name: str, kind: str, source: str) -> str:
+    """A request's one filter, on a value of `name` drawn from `source`."""
+    return ("    filters:\n"
+            f"      - name: {name}\n"
+            f"        type: {kind}\n"
+            f"        source: {source}\n")
+
+
+def keyword_filter(name: str, cardinality: int) -> str:
+    return request_filter(name, "keyword", f"{{ type: random, cardinality: {cardinality} }}")
+
+
 #: W17's collection and its sparse vector: bfb's zipf generator over a
 #: 30,000-term vocabulary, 100 terms a document and 10 a query, the shape of a
 #: learned sparse encoding (SPLADE's vocabulary, BM25's query length). Exact on
@@ -93,12 +141,9 @@ def sparse_query_source() -> str:
 def sparse_table() -> list[Workload]:
     """W17: sparse vectors (decisions.md, 2026-12-11)."""
     coll = W17_COLLECTION
-    upload = FeatureSpec("sparse", FeatureOperation.upload, coll, (
+    upload = FeatureSpec(Feature.sparse, FeatureOperation.upload, coll, (
         sparse_vectors_config() +
-        "  fields:\n"
-        "    - name: k\n"
-        "      type: keyword\n"
-        "      source: { type: random, cardinality: 10 }\n"))
+        "  fields:\n" + keyword_field("k", 10)))
 
     def search(filtered: bool) -> FeatureSpec:
         body = (
@@ -106,26 +151,19 @@ def sparse_table() -> list[Workload]:
             f"    using: {SPARSE_NAME}\n"
             f"    source: {sparse_query_source()}\n")
         if filtered:
-            body += ("    filters:\n"
-                     "      - name: k\n"
-                     "        type: keyword\n"
-                     "        source: { type: random, cardinality: 10 }\n")
-        return FeatureSpec("sparse", FeatureOperation.search, coll, body)
+            body += keyword_filter("k", 10)
+        return FeatureSpec(Feature.sparse, FeatureOperation.search, coll, body, random_queries=True)
 
     return [
-        Workload("W17-upload", f"sparse: {feature_n():,} zipf sparse vectors beside a "
-                               f"{FEATURE_PLACEHOLDER_DIM}-d placeholder",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
-        Workload("W17", "sparse: exact dot product over the inverted index, single client",
-                 flags("-n", CTX.QUERIES, "--search-limit", 10, "-p", 1),
-                 query_collection=coll, spec=search(False)),
-        Workload("W17-sat", "sparse: exact dot product, saturating (closed loop)",
-                 flags("-n", CTX.QUERIES, "--search-limit", 10, *CTX.SATURATING_CLIENT),
-                 query_collection=coll, spec=search(False)),
-        Workload("W17-filtered", "sparse: filtered to one keyword in ten, saturating",
-                 flags("-n", CTX.QUERIES, "--search-limit", 10, *CTX.SATURATING_CLIENT),
-                 query_collection=coll, spec=search(True), needs_payload_index=True),
+        upload_row("W17-upload", f"sparse: {feature_n():,} zipf sparse vectors beside a "
+                   f"{FEATURE_PLACEHOLDER_DIM}-d placeholder",
+                   upload),
+        query_row("W17", "sparse: exact dot product over the inverted index, single client",
+                  search(False), SINGLE_CLIENT),
+        query_row("W17-sat", "sparse: exact dot product, saturating (closed loop)",
+                  search(False), CTX.SATURATING_CLIENT),
+        query_row("W17-filtered", "sparse: filtered to one keyword in ten, saturating",
+                  search(True), CTX.SATURATING_CLIENT, payload_index=True),
     ]
 
 
@@ -156,42 +194,26 @@ TENANT_RATIO_POLICY = "per-tenant filter over bfb's tenants; no filtered ground 
 
 def tenants_table() -> list[Workload]:
     """W18: one tenant's search, with and without a global graph."""
-    field = (
-        "  fields:\n"
-        f"    - name: {TENANT_FIELD}\n"
-        "      type: keyword\n"
-        "      is_tenant: true\n"
-        f"      source: {{ type: random, cardinality: {TENANTS} }}\n")
-    request = (
-        "  - kind: dense\n"
-        f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
-        "    filters:\n"
-        f"      - name: {TENANT_FIELD}\n"
-        "        type: keyword\n"
-        f"        source: {{ type: random, cardinality: {TENANTS} }}\n")
+    field = "  fields:\n" + keyword_field(TENANT_FIELD, TENANTS, "      is_tenant: true\n")
+    request = corpus_request(keyword_filter(TENANT_FIELD, TENANTS))
     rows = []
     for coll, suffix, hnsw, what in (
             (W18_COLLECTION, "", f"    m: 0\n    payload_m: {TENANT_PAYLOAD_M}\n",
              "per-tenant graphs only (m 0)"),
             (W18_CONTROL_COLLECTION, "-global", f"    m: 16\n    payload_m: {TENANT_PAYLOAD_M}\n",
              "a global graph beside the per-tenant ones (m 16)")):
+        search = FeatureSpec(Feature.tenants, FeatureOperation.search, coll, request)
         rows += [
-            Workload(f"W18{suffix}-upload", f"tenants: {feature_n():,} corpus vectors over "
-                                            f"{TENANTS} tenants, {what}",
-                     flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8), upload_only=True,
-                     spec=FeatureSpec("tenants", FeatureOperation.upload, coll, field, hnsw=hnsw,
-                                         source=VectorSource.corpus,
-                                         full_scan_kb=CTX.W12_FULL_SCAN_THRESHOLD_KB)),
-            Workload(f"W18{suffix}", f"tenants: one tenant's search, {what}, single client",
-                     flags("-n", CTX.QUERIES, "--search-limit", 10, "-p", 1),
-                     query_collection=coll, ratio_policy=TENANT_RATIO_POLICY,
-                     needs_payload_index=True,
-                     spec=FeatureSpec("tenants", FeatureOperation.search, coll, request)),
-            Workload(f"W18{suffix}-sat", f"tenants: one tenant's search, {what}, saturating",
-                     flags("-n", CTX.QUERIES, "--search-limit", 10, *CTX.SATURATING_CLIENT),
-                     query_collection=coll, ratio_policy=TENANT_RATIO_POLICY,
-                     needs_payload_index=True,
-                     spec=FeatureSpec("tenants", FeatureOperation.search, coll, request)),
+            upload_row(f"W18{suffix}-upload", f"tenants: {feature_n():,} corpus vectors over "
+                       f"{TENANTS} tenants, {what}",
+                       FeatureSpec(Feature.tenants, FeatureOperation.upload, coll, field, hnsw=hnsw,
+                                   source=VectorSource.corpus,
+                                   full_scan_kb=CTX.W12_FULL_SCAN_THRESHOLD_KB)),
+            query_row(f"W18{suffix}", f"tenants: one tenant's search, {what}, single client",
+                      search, SINGLE_CLIENT, ratio_policy=TENANT_RATIO_POLICY, payload_index=True),
+            query_row(f"W18{suffix}-sat", f"tenants: one tenant's search, {what}, saturating",
+                      search, CTX.SATURATING_CLIENT, ratio_policy=TENANT_RATIO_POLICY,
+                      payload_index=True),
         ]
     return rows
 
@@ -217,11 +239,11 @@ def hybrid_table() -> list[Workload]:
     """W19: two prefetch stages fused, RRF at one client and saturating, DBSF
     saturating."""
     coll = W19_COLLECTION
-    upload = FeatureSpec("hybrid", FeatureOperation.upload, coll, sparse_vectors_config(),
+    upload = FeatureSpec(Feature.hybrid, FeatureOperation.upload, coll, sparse_vectors_config(),
                          source=VectorSource.corpus, dense_name=HYBRID_DENSE_NAME)
 
     def search(fusion: str) -> FeatureSpec:
-        return FeatureSpec("hybrid", FeatureOperation.search, coll, (
+        return FeatureSpec(Feature.hybrid, FeatureOperation.search, coll, (
             "  - kind: dense\n"
             f"    size: {CTX.DIM}\n"
             "    source: random\n"
@@ -233,21 +255,18 @@ def hybrid_table() -> list[Workload]:
             f"      - using: {SPARSE_NAME}\n"
             "        kind: sparse\n"
             f"        limit: {HYBRID_STAGE_LIMIT}\n"
-            f"        source: {sparse_query_source()}\n"))
+            f"        source: {sparse_query_source()}\n"), random_queries=True)
 
     def row(wid: str, what: str, fusion: str, client: tuple) -> Workload:
-        return Workload(wid, f"hybrid: dense and sparse stages of {HYBRID_STAGE_LIMIT} "
-                             f"fused by {fusion.upper()}, {what}",
-                        flags("-n", CTX.QUERIES, "--search-limit", 10, *client),
-                        query_collection=coll, ratio_policy=HYBRID_RATIO_POLICY,
-                        spec=search(fusion))
+        return query_row(wid, f"hybrid: dense and sparse stages of {HYBRID_STAGE_LIMIT} "
+                              f"fused by {fusion.upper()}, {what}",
+                         search(fusion), client, ratio_policy=HYBRID_RATIO_POLICY)
 
     return [
-        Workload("W19-upload", f"hybrid: {feature_n():,} corpus vectors named "
-                               f"{HYBRID_DENSE_NAME} beside zipf sparse vectors",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
-        row("W19-rrf", "single client", "rrf", ("-p", 1)),
+        upload_row("W19-upload", f"hybrid: {feature_n():,} corpus vectors named "
+                   f"{HYBRID_DENSE_NAME} beside zipf sparse vectors",
+                   upload),
+        row("W19-rrf", "single client", "rrf", SINGLE_CLIENT),
         row("W19-rrf-sat", "saturating", "rrf", CTX.SATURATING_CLIENT),
         row("W19-dbsf-sat", "saturating", "dbsf", CTX.SATURATING_CLIENT),
     ]
@@ -277,24 +296,22 @@ def multivector_table() -> list[Workload]:
     """W20: a multivector collection searched by MaxSim, at one client and
     saturating."""
     coll = W20_COLLECTION
-    upload = FeatureSpec("multivector", FeatureOperation.upload, coll, "", source=VectorSource.multivector)
-    search = FeatureSpec("multivector", FeatureOperation.search, coll, (
+    upload = FeatureSpec(Feature.multivector, FeatureOperation.upload, coll, "",
+                         source=VectorSource.multivector)
+    search = FeatureSpec(Feature.multivector, FeatureOperation.search, coll, (
         "  - kind: dense\n"
         f"    size: {MULTI_DIM}\n"
         "    source: random\n"
-        f"    multivector: {{ count: {MULTI_QUERY} }}\n"))
+        f"    multivector: {{ count: {MULTI_QUERY} }}\n"), random_queries=True)
     what = f"{MULTI_QUERY} query sub-vectors against {MULTI_DOC} a point"
     return [
-        Workload("W20-upload", f"multivector: {feature_n():,} points of {MULTI_DOC} random "
-                               f"{MULTI_DIM}-d sub-vectors, cosine, a graph built by MaxSim",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
-        Workload("W20", f"multivector: MaxSim, {what}, single client",
-                 flags("-n", CTX.QUERIES, "--search-limit", 10, "-p", 1),
-                 query_collection=coll, ratio_policy=MULTI_RATIO_POLICY, spec=search),
-        Workload("W20-sat", f"multivector: MaxSim, {what}, saturating",
-                 flags("-n", CTX.QUERIES, "--search-limit", 10, *CTX.SATURATING_CLIENT),
-                 query_collection=coll, ratio_policy=MULTI_RATIO_POLICY, spec=search),
+        upload_row("W20-upload", f"multivector: {feature_n():,} points of {MULTI_DOC} random "
+                   f"{MULTI_DIM}-d sub-vectors, cosine, a graph built by MaxSim",
+                   upload),
+        query_row("W20", f"multivector: MaxSim, {what}, single client",
+                  search, SINGLE_CLIENT, ratio_policy=MULTI_RATIO_POLICY),
+        query_row("W20-sat", f"multivector: MaxSim, {what}, saturating",
+                  search, CTX.SATURATING_CLIENT, ratio_policy=MULTI_RATIO_POLICY),
     ]
 
 
@@ -325,7 +342,7 @@ def range_table() -> list[Workload]:
     coll = W21_COLLECTION
     int_source = f"{{ type: random, min: 0, max: {RANGE_MAX} }}"
     float_source = "{ type: random, min: -1, max: 1 }"
-    upload = FeatureSpec("range", FeatureOperation.upload, coll, (
+    upload = FeatureSpec(Feature.range, FeatureOperation.upload, coll, (
         "  fields:\n"
         f"    - name: {RANGE_INT_FIELD}\n"
         "      type: integer\n"
@@ -336,28 +353,21 @@ def range_table() -> list[Workload]:
         full_scan_kb=CTX.W12_FULL_SCAN_THRESHOLD_KB)
 
     def search(field: str, kind: str, source: str) -> FeatureSpec:
-        return FeatureSpec("range", FeatureOperation.search, coll, (
-            "  - kind: dense\n"
-            f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
-            "    filters:\n"
-            f"      - name: {field}\n"
-            f"        type: {kind}\n"
-            f"        source: {source}\n"))
+        return FeatureSpec(Feature.range, FeatureOperation.search, coll,
+                           corpus_request(request_filter(field, kind, source)))
 
     int_search = search(RANGE_INT_FIELD, "integer", int_source)
 
     def row(wid: str, what: str, spec: FeatureSpec, client: tuple) -> Workload:
-        return Workload(wid, f"range: {what}", flags("-n", CTX.QUERIES, "--search-limit", 10, *client),
-                        query_collection=coll, ratio_policy=RANGE_RATIO_POLICY,
-                        needs_payload_index=True, spec=spec)
+        return query_row(wid, f"range: {what}", spec, client,
+                         ratio_policy=RANGE_RATIO_POLICY, payload_index=True)
 
     return [
-        Workload("W21-upload", f"range: {feature_n():,} corpus vectors with a random integer "
-                               f"in [0, {RANGE_MAX}) and float in [-1, 1), both indexed",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
+        upload_row("W21-upload", f"range: {feature_n():,} corpus vectors with a random integer "
+                   f"in [0, {RANGE_MAX}) and float in [-1, 1), both indexed",
+                   upload),
         row("W21", "integer gte a random value (uniform selectivity), single client",
-            int_search, ("-p", 1)),
+            int_search, SINGLE_CLIENT),
         row("W21-sat", "integer gte a random value (uniform selectivity), saturating",
             int_search, CTX.SATURATING_CLIENT),
         row("W21-float-sat", "float gte 0 (half the points), saturating",
@@ -382,25 +392,21 @@ def disk_table() -> list[Workload]:
     """W22: a cold collection (vectors, graph and SQ8 codes) searched at one
     client and saturating."""
     coll = W22_COLLECTION
-    upload = FeatureSpec("disk", FeatureOperation.upload, coll, (
+    upload = FeatureSpec(Feature.disk, FeatureOperation.upload, coll, (
         "  quantization:\n"
         "    type: scalar\n"), hnsw="    memory: cold\n" + payload_m_config(),
         source=VectorSource.corpus, memory=Placement.cold.value)
-    search = FeatureSpec("disk", FeatureOperation.search, coll, (
-        "  - kind: dense\n"
-        f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"))
+    search = FeatureSpec(Feature.disk, FeatureOperation.search, coll, corpus_request())
     what = "cold vectors, graph and SQ8 codes"
 
     def row(wid: str, client: tuple, who: str) -> Workload:
-        return Workload(wid, f"disk: {what}, {who}",
-                        flags("-n", CTX.QUERIES, "--search-limit", 10, *client),
-                        query_collection=coll, ratio_policy=DISK_RATIO_POLICY, spec=search)
+        return query_row(wid, f"disk: {what}, {who}", search, client,
+                         ratio_policy=DISK_RATIO_POLICY)
 
     return [
-        Workload("W22-upload", f"disk: {feature_n():,} corpus vectors, {what}",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
-        row("W22", ("-p", 1), "single client"),
+        upload_row("W22-upload", f"disk: {feature_n():,} corpus vectors, {what}",
+                   upload),
+        row("W22", SINGLE_CLIENT, "single client"),
         row("W22-sat", CTX.SATURATING_CLIENT, "saturating"),
     ]
 
@@ -429,29 +435,25 @@ def deletes_table() -> list[Workload]:
     """W23: delete a share of a corpus collection by id, time the return to
     green (the vacuum), then search what survives."""
     coll = W23_COLLECTION
-    upload = FeatureSpec("deletes", FeatureOperation.upload, coll, "", source=VectorSource.corpus,
+    upload = FeatureSpec(Feature.deletes, FeatureOperation.upload, coll, "", source=VectorSource.corpus,
                          optimizers=VACUUM_OPTIMIZERS)
-    delete = FeatureSpec("deletes", FeatureOperation.delete, coll, "")
-    search = FeatureSpec("deletes", FeatureOperation.search, coll, (
-        "  - kind: dense\n"
-        f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"))
+    delete = FeatureSpec(Feature.deletes, FeatureOperation.delete, coll, "")
+    search = FeatureSpec(Feature.deletes, FeatureOperation.search, coll, corpus_request())
 
     def row(wid: str, client: tuple, who: str) -> Workload:
-        return Workload(wid, f"deletes: search after {DELETE_FRACTION:.0%} deleted, {who}",
-                        flags("-n", CTX.QUERIES, "--search-limit", 10, *client),
-                        query_collection=coll, ratio_policy=DELETES_RATIO_POLICY, spec=search)
+        return query_row(wid, f"deletes: search after {DELETE_FRACTION:.0%} deleted, {who}",
+                         search, client, ratio_policy=DELETES_RATIO_POLICY)
 
     return [
-        Workload("W23-upload", f"deletes: {feature_n():,} corpus vectors",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
+        upload_row("W23-upload", f"deletes: {feature_n():,} corpus vectors",
+                   upload),
         # bfb's flag path: ids 0 .. deletes_n(), the first of what the upload
         # wrote, acknowledged once applied, then its wait for green.
         Workload("W23-delete", f"deletes: {deletes_n():,} points by id, then the "
                                f"wait for green (the vacuum)",
                  flags("--delete", deletes_n(), "--wait-on-upsert", "-b", 100, "-t", 8, "-p", 8),
                  upload_only=True, spec=delete),
-        row("W23", ("-p", 1), "single client"),
+        row("W23", SINGLE_CLIENT, "single client"),
         row("W23-sat", CTX.SATURATING_CLIENT, "saturating"),
     ]
 
@@ -459,18 +461,11 @@ def deletes_table() -> list[Workload]:
 #: Features whose rows the pinned bfb cannot send, and what it lacks.
 #: Refused by name rather than run into bfb's usage error.
 BFB_LACKS: dict[str, str] = {
-    "groups": "a search config's group_by (qdrant/bfb#199)",
-    "order": "a scroll config's order_by (qdrant/bfb#201)",
+    Feature.groups: "a search config's group_by (qdrant/bfb#199)",
+    Feature.order: "a scroll config's order_by (qdrant/bfb#201)",
 }
 
 
-#: Each feature's rows, by its `FEATURES` name.
-#: W18, W21 and W24 filter dense searches, so their collections take Qdrant's
-#: shipped full-scan threshold, as W12's and W27's do: strawmANN's plan ignores
-#: the setting, and at the harness's 10 KB Qdrant walked the graph for any
-#: filter over about 20 points. A Qdrant-only A/B on sift1m (12-15) moved W24
-#: from 440 to 2,233 q/s, W24-wide-sat from 1,842 to 9,079 and W18-global from
-#: 2,628 to 4,257; W21 within noise.
 #: W24: full-text match filters (decisions.md, 2026-12-12). Each point holds
 #: two text fields of `TEXT_MATCH_WORDS` words drawn uniformly from a vocab,
 #: each indexed by Qdrant's default text index (`word`, lowercased, no
@@ -502,7 +497,7 @@ def text_match_table() -> list[Workload]:
     def source(vocab: int, words: int) -> str:
         return f"{{ type: random, vocab_size: {vocab}, min_length: {words}, max_length: {words} }}"
 
-    upload = FeatureSpec("text", FeatureOperation.upload, coll, "  fields:\n" + "".join(
+    upload = FeatureSpec(Feature.text, FeatureOperation.upload, coll, "  fields:\n" + "".join(
         f"    - name: {name}\n"
         "      type: text\n"
         f"      source: {source(vocab, TEXT_MATCH_WORDS)}\n"
@@ -511,26 +506,19 @@ def text_match_table() -> list[Workload]:
 
     def search(field: tuple[str, int, int]) -> FeatureSpec:
         name, vocab, words = field
-        return FeatureSpec("text", FeatureOperation.search, coll, (
-            "  - kind: dense\n"
-            f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
-            "    filters:\n"
-            f"      - name: {name}\n"
-            "        type: text\n"
-            f"        source: {source(vocab, words)}\n"))
+        return FeatureSpec(Feature.text, FeatureOperation.search, coll,
+                           corpus_request(request_filter(name, "text", source(vocab, words))))
 
     def row(wid: str, what: str, spec: FeatureSpec, client: tuple) -> Workload:
-        return Workload(wid, f"text match: {what}", flags("-n", CTX.QUERIES, "--search-limit", 10, *client),
-                        query_collection=coll, ratio_policy=TEXT_MATCH_RATIO_POLICY,
-                        needs_payload_index=True, spec=spec)
+        return query_row(wid, f"text match: {what}", spec, client,
+                         ratio_policy=TEXT_MATCH_RATIO_POLICY, payload_index=True)
 
     narrow = search(TEXT_NARROW)
     return [
-        Workload("W24-upload", f"text match: {feature_n():,} corpus vectors with two "
-                               f"{TEXT_MATCH_WORDS}-word text fields, both indexed",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
-        row("W24", "one word of 1,024 (about 1.6% of points), single client", narrow, ("-p", 1)),
+        upload_row("W24-upload", f"text match: {feature_n():,} corpus vectors with two "
+                   f"{TEXT_MATCH_WORDS}-word text fields, both indexed",
+                   upload),
+        row("W24", "one word of 1,024 (about 1.6% of points), single client", narrow, SINGLE_CLIENT),
         row("W24-sat", "one word of 1,024 (about 1.6% of points), saturating", narrow, CTX.SATURATING_CLIENT),
         row("W24-wide-sat", "two words of 16 (about 41% of points), saturating",
             search(TEXT_WIDE), CTX.SATURATING_CLIENT),
@@ -551,6 +539,10 @@ RERANK_CANDIDATES = 100
 RERANK_RATIO_POLICY = "re-ranked results (MMR or a formula); no ground truth, no recall join"
 
 
+#: The keyword of ten that W25 to W28's points carry.
+COLOR_FIELD = "color"
+
+
 RERANK_FORMULA = (
     "      expression:\n"
     "        sum:\n"
@@ -564,38 +556,31 @@ def rerank_table() -> list[Workload]:
     """W25: MMR and a formula over the corpus's nearest, each at one client
     and saturating."""
     coll = W25_COLLECTION
-    upload = FeatureSpec("rerank", FeatureOperation.upload, coll, (
+    upload = FeatureSpec(Feature.rerank, FeatureOperation.upload, coll, (
         "  fields:\n"
         "    - name: price\n"
         "      type: float\n"
         "      source: { type: random, min: 0, max: 1 }\n"
-        "    - name: color\n"
-        "      type: keyword\n"
-        "      source: { type: random, cardinality: 10 }\n"), source=VectorSource.corpus)
+        + keyword_field(COLOR_FIELD, 10)), source=VectorSource.corpus)
 
     def search(rerank: str) -> FeatureSpec:
-        return FeatureSpec("rerank", FeatureOperation.search, coll, (
-            "  - kind: dense\n"
-            f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
-            + rerank))
+        return FeatureSpec(Feature.rerank, FeatureOperation.search, coll, corpus_request(rerank))
 
     mmr = search(f"    mmr: {{ diversity: 0.5, candidates_limit: {RERANK_CANDIDATES} }}\n")
     formula = search(f"    formula:\n      candidates: {RERANK_CANDIDATES}\n" + RERANK_FORMULA)
 
     def row(wid: str, what: str, spec: FeatureSpec, client: tuple) -> Workload:
-        return Workload(wid, f"rerank: {what}", flags("-n", CTX.QUERIES, "--search-limit", 10, *client),
-                        query_collection=coll, ratio_policy=RERANK_RATIO_POLICY, spec=spec)
+        return query_row(wid, f"rerank: {what}", spec, client, ratio_policy=RERANK_RATIO_POLICY)
 
     of = f"10 of the {RERANK_CANDIDATES} nearest"
     return [
-        Workload("W25-upload", f"rerank: {feature_n():,} corpus vectors with a float price "
-                               "and a keyword of ten",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
-        row("W25-mmr", f"MMR at diversity 0.5, {of}, single client", mmr, ("-p", 1)),
+        upload_row("W25-upload", f"rerank: {feature_n():,} corpus vectors with a float price "
+                   "and a keyword of ten",
+                   upload),
+        row("W25-mmr", f"MMR at diversity 0.5, {of}, single client", mmr, SINGLE_CLIENT),
         row("W25-mmr-sat", f"MMR at diversity 0.5, {of}, saturating", mmr, CTX.SATURATING_CLIENT),
         row("W25-formula", f"a score, price, decay and color formula, {of}, single client",
-            formula, ("-p", 1)),
+            formula, SINGLE_CLIENT),
         row("W25-formula-sat", f"a score, price, decay and color formula, {of}, saturating",
             formula, CTX.SATURATING_CLIENT),
     ]
@@ -609,32 +594,30 @@ W26_COLLECTION = "bench26"
 SAMPLE_RATIO_POLICY = "random points (sample: random); no ground truth, no recall join"
 
 
+def _scroll_filters(filtered: bool) -> str:
+    """A scroll config's one request: every point, or one color's."""
+    return ("  - " + keyword_filter(COLOR_FIELD, 10).lstrip()) if filtered else "  - filters: []\n"
+
+
 def sample_table() -> list[Workload]:
     """W26: `sample: random` pages unfiltered and filtered, and bfb's
     sequential walk, which opens each walk at a sampled point, all saturating."""
     coll = W26_COLLECTION
-    upload = FeatureSpec("sample", FeatureOperation.upload, coll, (
+    upload = FeatureSpec(Feature.sample, FeatureOperation.upload, coll, (
         "  fields:\n"
-        "    - name: color\n"
-        "      type: keyword\n"
-        "      source: { type: random, cardinality: 10 }\n"))
+        + keyword_field(COLOR_FIELD, 10)))
     def scroll(mode: str, filtered: bool) -> FeatureSpec:
-        filters = ("  - filters:\n"
-                   "      - name: color\n"
-                   "        type: keyword\n"
-                   "        source: { type: random, cardinality: 10 }\n") if filtered else "  - filters: []\n"
-        return FeatureSpec("sample", FeatureOperation.scroll, coll, f"mode: {mode}\nrequests:\n{filters}")
+        filters = _scroll_filters(filtered)
+        return FeatureSpec(Feature.sample, FeatureOperation.scroll, coll,
+                           f"mode: {mode}\nrequests:\n{filters}")
 
     def row(wid: str, what: str, spec: FeatureSpec) -> Workload:
-        return Workload(wid, f"sample: {what}",
-                        flags("-n", CTX.QUERIES, "--search-limit", 10, *CTX.SATURATING_CLIENT),
-                        query_collection=coll, ratio_policy=SAMPLE_RATIO_POLICY,
-                        needs_payload_index=True, spec=spec)
+        return query_row(wid, f"sample: {what}", spec, CTX.SATURATING_CLIENT,
+                         ratio_policy=SAMPLE_RATIO_POLICY, payload_index=True)
 
     return [
-        Workload("W26-upload", f"sample: {feature_n():,} points with a keyword of ten, indexed",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
+        upload_row("W26-upload", f"sample: {feature_n():,} points with a keyword of ten, indexed",
+                   upload),
         row("W26", "10 random points, saturating", scroll("sample", False)),
         row("W26-filtered", "10 random points of one color (about 10%), saturating", scroll("sample", True)),
         row("W26-walk", "sequential pages of one color from a sampled start, saturating",
@@ -662,34 +645,26 @@ def groups_table() -> list[Workload]:
     of 200 queries came back with a short group and 558 of 1,705 full groups
     with farther hits than their own nearest; at 10,000 KB none did."""
     coll = W27_COLLECTION
-    upload = FeatureSpec("groups", FeatureOperation.upload, coll, (
+    upload = FeatureSpec(Feature.groups, FeatureOperation.upload, coll, (
         "  fields:\n"
-        "    - name: doc\n"
-        "      type: keyword\n"
-        "      source: { type: random, cardinality: 1000 }\n"
-        "    - name: color\n"
-        "      type: keyword\n"
-        "      source: { type: random, cardinality: 10 }\n"), source=VectorSource.corpus,
+        + keyword_field("doc", 1000)
+        + keyword_field(COLOR_FIELD, 10)), source=VectorSource.corpus,
         full_scan_kb=CTX.W12_FULL_SCAN_THRESHOLD_KB)
 
     def search(key: str, size: int) -> FeatureSpec:
-        return FeatureSpec("groups", FeatureOperation.search, coll, (
-            "  - kind: dense\n"
-            f"    source: {{ type: file, path: {corpus_queries()}, strategy: from-start }}\n"
-            f"    group_by: {{ key: {key}, group_size: {size} }}\n"))
+        return FeatureSpec(Feature.groups, FeatureOperation.search, coll,
+                           corpus_request(f"    group_by: {{ key: {key}, group_size: {size} }}\n"))
 
     def row(wid: str, what: str, spec: FeatureSpec, groups: int, client: tuple) -> Workload:
-        return Workload(wid, f"groups: {what}", flags("-n", CTX.QUERIES, "--search-limit", groups, *client),
-                        query_collection=coll, ratio_policy=GROUPS_RATIO_POLICY,
-                        needs_payload_index=True, spec=spec)
+        return query_row(wid, f"groups: {what}", spec, client,
+                         ratio_policy=GROUPS_RATIO_POLICY, payload_index=True, limit=groups)
 
     by_doc = search("doc", 3)
     return [
-        Workload("W27-upload", f"groups: {feature_n():,} corpus vectors with a keyword of a "
-                               "thousand and one of ten, indexed",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
-        row("W27", "10 groups of 3 by a key of 1,000, single client", by_doc, 10, ("-p", 1)),
+        upload_row("W27-upload", f"groups: {feature_n():,} corpus vectors with a keyword of a "
+                   "thousand and one of ten, indexed",
+                   upload),
+        row("W27", "10 groups of 3 by a key of 1,000, single client", by_doc, 10, SINGLE_CLIENT),
         row("W27-sat", "10 groups of 3 by a key of 1,000, saturating", by_doc, 10, CTX.SATURATING_CLIENT),
         row("W27-wide", "5 groups of 10 by a key of 10, saturating", search("color", 10), 5,
             CTX.SATURATING_CLIENT),
@@ -712,55 +687,54 @@ def order_table() -> list[Workload]:
     """W28: Scroll pages of 10 by `price` ascending over every point, and
     descending over one color (about a tenth), both saturating."""
     coll = W28_COLLECTION
-    upload = FeatureSpec("order", FeatureOperation.upload, coll, (
+    upload = FeatureSpec(Feature.order, FeatureOperation.upload, coll, (
         "  fields:\n"
         "    - name: price\n"
         "      type: integer\n"
         f"      source: {{ type: random, min: 0, max: {ORDER_PRICE_MAX} }}\n"
-        "    - name: color\n"
-        "      type: keyword\n"
-        "      source: { type: random, cardinality: 10 }\n"))
+        + keyword_field(COLOR_FIELD, 10)))
 
     def scroll(direction: str, filtered: bool) -> FeatureSpec:
-        filters = ("  - filters:\n"
-                   "      - name: color\n"
-                   "        type: keyword\n"
-                   "        source: { type: random, cardinality: 10 }\n") if filtered else "  - filters: []\n"
-        return FeatureSpec("order", FeatureOperation.scroll, coll, (
+        filters = _scroll_filters(filtered)
+        return FeatureSpec(Feature.order, FeatureOperation.scroll, coll, (
             "mode: scroll\n"
             f"order_by: {{ key: price, direction: {direction} }}\n"
             f"requests:\n{filters}"))
 
     def row(wid: str, what: str, spec: FeatureSpec) -> Workload:
-        return Workload(wid, f"order: {what}",
-                        flags("-n", CTX.QUERIES, "--search-limit", 10, *CTX.SATURATING_CLIENT),
-                        query_collection=coll, ratio_policy=ORDER_RATIO_POLICY,
-                        needs_payload_index=True, spec=spec)
+        return query_row(wid, f"order: {what}", spec, CTX.SATURATING_CLIENT,
+                         ratio_policy=ORDER_RATIO_POLICY, payload_index=True)
 
     return [
-        Workload("W28-upload", f"order: {feature_n():,} points with an integer of a million and "
-                               "a keyword of ten, indexed",
-                 flags("-n", feature_n(), "-b", 100, "-t", 8, "-p", 8),
-                 upload_only=True, spec=upload),
+        upload_row("W28-upload", f"order: {feature_n():,} points with an integer of a million and "
+                   "a keyword of ten, indexed",
+                   upload),
         row("W28", "the 10 lowest prices, saturating", scroll("asc", False)),
         row("W28-filtered", "the 10 highest prices of one color (about 10%), saturating",
             scroll("desc", True)),
     ]
 
 
+#: Each feature's rows, by its `FEATURES` name.
+#: W18, W21 and W24 filter dense searches, so their collections take Qdrant's
+#: shipped full-scan threshold, as W12's and W27's do: strawmANN's plan ignores
+#: the setting, and at the harness's 10 KB Qdrant walked the graph for any
+#: filter over about 20 points. A Qdrant-only A/B on sift1m (12-15) moved W24
+#: from 440 to 2,233 q/s, W24-wide-sat from 1,842 to 9,079 and W18-global from
+#: 2,628 to 4,257; W21 within noise.
 FEATURE_TABLES = {
-    "sparse": sparse_table,
-    "tenants": tenants_table,
-    "hybrid": hybrid_table,
-    "multivector": multivector_table,
-    "range": range_table,
-    "disk": disk_table,
-    "deletes": deletes_table,
-    "text": text_match_table,
-    "rerank": rerank_table,
-    "sample": sample_table,
-    "groups": groups_table,
-    "order": order_table,
+    Feature.sparse: sparse_table,
+    Feature.tenants: tenants_table,
+    Feature.hybrid: hybrid_table,
+    Feature.multivector: multivector_table,
+    Feature.range: range_table,
+    Feature.disk: disk_table,
+    Feature.deletes: deletes_table,
+    Feature.text: text_match_table,
+    Feature.rerank: rerank_table,
+    Feature.sample: sample_table,
+    Feature.groups: groups_table,
+    Feature.order: order_table,
 }
 
 

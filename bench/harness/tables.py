@@ -28,7 +28,14 @@ from w11 import W11_BATCH, w11_n, w11_steady_n, w11_throttle
 
 import paths
 from identity import COLLECTIONS as SEARCH_COLLECTIONS
-from workload_types import DatasetOperation, OversamplingPolicy, TextSpec, Workload, flags
+from workload_types import (
+    DatasetOperation,
+    OversamplingPolicy,
+    QueryStrategy,
+    TextSpec,
+    Workload,
+    flags,
+)
 
 
 def collections_read_after_rows() -> set[str]:
@@ -230,7 +237,7 @@ class TextVariant(NamedTuple):
 def text_variant(w: Workload) -> TextVariant | None:
     """The variant a W15 search row runs, which its recall is measured under:
     W15 and W15-sat share one, each ladder rung and the filter have their own."""
-    if w.text is None or w.text.kind != "search":
+    if w.text is None or w.text.kind != DatasetOperation.search:
         return None
     return TextVariant(BM25_K1 if w.text.k1 is None else w.text.k1,
                        BM25_B if w.text.b is None else w.text.b,
@@ -292,7 +299,7 @@ def tests_table() -> list[Workload]:
             flags("-n", CTX.FILTERED_QUERIES, "--search-limit", w16_limit(),
                   "--search-hnsw-ef", ef, *CTX.SATURATING_CLIENT,
                   *(("--acorn",) if W16_ACORN else ())),
-            query_collection=W16_COLLECTION, query_strategy="tests",
+            query_collection=W16_COLLECTION, query_strategy=QueryStrategy.tests,
             needs_payload_index=True, spec=DatasetOperation.search))
     return rows
 
@@ -417,7 +424,7 @@ def _baseline_rows() -> list[Workload]:
                  flags("--collection-name", f"{C}2", "--skip-setup", "-n", CTX.QUERIES, "--search",
                        "--search-limit", 10, "--search-hnsw-ef", 128, "--search-batch-size", 16,
                        *CTX.SATURATING_CLIENT),
-                 query_collection="bench2", query_strategy="random-sample"),
+                 query_collection="bench2", query_strategy=QueryStrategy.random_sample),
     ]
     return rows
 

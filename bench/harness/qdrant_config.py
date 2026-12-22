@@ -18,7 +18,7 @@ from w11 import w11_n, w11_steady_n
 import paths
 import provenance
 from bfb_output import time_to_green_floored
-from workload_types import OversamplingPolicy, SegmentPolicy, TextSpec, Workload, flags
+from workload_types import OversamplingPolicy, QueryStrategy, SegmentPolicy, TextSpec, Workload, flags
 
 
 def use_dataset(name: str) -> str:
@@ -452,7 +452,7 @@ def collection_settings() -> dict:
     }
 
 
-def search_config(collection: str, strategy: str = "from-start",
+def search_config(collection: str, strategy: str = QueryStrategy.from_start,
                   keyword_filter: tuple[str, int, int | None] | None = None) -> str:
     """`bfb search --file` config sourcing queries from the dataset.
 
@@ -470,7 +470,7 @@ def search_config(collection: str, strategy: str = "from-start",
     draw, so W5 takes distribution-level comparability (still the dataset's
     queries, still the same distribution on both engines) over point-for-point.
     """
-    assert strategy in ("from-start", "random-sample"), strategy
+    assert strategy in (QueryStrategy.from_start, QueryStrategy.random_sample), strategy
     out = (
         "collection:\n"
         f"  name: {collection}\n"

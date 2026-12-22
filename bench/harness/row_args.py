@@ -13,7 +13,7 @@ import re
 from qdrant_config import W15_COLLECTION, W16_COLLECTION
 
 from row_schema import LoadMode
-from workload_types import Workload
+from workload_types import DatasetOperation, FeatureOperation, QueryStrategy, Workload
 
 
 def exact_of(w: Workload) -> bool:
@@ -155,9 +155,10 @@ def load_mode_of(w: Workload) -> LoadMode:
         return LoadMode.open_loop
     # W16 searches on the config path, which spells no `--search`, and so
     # does W15: every BM25 search row was filed as an upload.
-    if ("--search" in w.args or "--scroll" in w.args or w.dataset_tests == "search"
-            or (w.text is not None and w.text.kind == "search")
-            or (w.feature is not None and w.feature.kind in ("search", "scroll"))):
+    if ("--search" in w.args or "--scroll" in w.args or w.dataset_tests == DatasetOperation.search
+            or (w.text is not None and w.text.kind == DatasetOperation.search)
+            or (w.feature is not None
+                and w.feature.kind in (FeatureOperation.search, FeatureOperation.scroll))):
         return LoadMode.closed_loop
     return LoadMode.upload
 
@@ -214,9 +215,9 @@ def static_notes(w: Workload) -> list[str]:
         # bfb times the batch request, so p50/p99 are per 16 queries, not per
         # query; the table would otherwise read them as a 16x slower engine.
         out.append(f"per-batch latency ({batch_size_of(w)} queries/request)")
-    if w.dataset_tests == "search":
+    if w.dataset_tests == DatasetOperation.search:
         out.append("queries and their conditions: the dataset's own tests.jsonl")
-    elif w.query_collection and w.query_strategy != "from-start":
+    elif w.query_collection and w.query_strategy != QueryStrategy.from_start:
         out.append(f"queries: dataset, {w.query_strategy}")
     if w.background:
         out.append("concurrent append of synthetic vectors; recall not measured")

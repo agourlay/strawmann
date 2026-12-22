@@ -123,6 +123,22 @@ class Direction(StrEnum):
 
 
 
+class Feature(StrEnum):
+    """A feature beyond §4's table, by the name `FEATURES` selects it with."""
+
+    sparse = "sparse"
+    tenants = "tenants"
+    hybrid = "hybrid"
+    multivector = "multivector"
+    range = "range"
+    disk = "disk"
+    deletes = "deletes"
+    text = "text"
+    rerank = "rerank"
+    sample = "sample"
+    groups = "groups"
+    order = "order"
+
 
 class FeatureOperation(StrEnum):
     upload = "upload"
@@ -135,6 +151,15 @@ class VectorSource(StrEnum):
     placeholder = "placeholder"
     corpus = "corpus"
     multivector = "multivector"
+
+
+class QueryStrategy(StrEnum):
+    """How bfb's config path takes its queries: the values it spells, and
+    `tests`, a dataset's own filtered tests (W16)."""
+
+    from_start = "from-start"
+    random_sample = "random-sample"
+    tests = "tests"
 
 
 class DatasetOperation(StrEnum):
@@ -180,7 +205,7 @@ class Workload:
     #: copies of one query per request. `random-sample` draws each element
     #: independently, which is the only way the config path yields distinct
     #: dataset queries inside one batch. W5 uses it; see `table()`.
-    query_strategy: str = "from-start"
+    query_strategy: QueryStrategy = QueryStrategy.from_start
     #: A second bfb invocation run *concurrently* with this row's own. W11 is
     #: the only user: it appends while `args` searches, which is what "mixed
     #: read/write" means and what one sequential bfb process (upload, then
@@ -240,7 +265,7 @@ class Workload:
         if self.feature:
             if self.feature.kind == FeatureOperation.scroll:
                 return "scroll"
-            if self.feature.name in {"multivector", "hybrid", "sparse"}:
+            if self.feature.random_queries:
                 return "random"
         return "dataset:" + self.query_strategy if self.query_collection else "random"
 
@@ -254,7 +279,7 @@ class FeatureSpec:
     """What a feature row does on bfb's config path."""
 
     #: The `FEATURES` name the row belongs to.
-    name: str
+    name: Feature
     kind: FeatureOperation
     collection: str
     #: The upload config's lines after the dense vector, indented under
@@ -274,3 +299,6 @@ class FeatureSpec:
     optimizers: tuple[str, ...] = ()
     #: The upload's `full_scan_threshold` in KB, None for the run's.
     full_scan_kb: int | None = None
+    #: Whether bfb draws a search's queries at random rather than from the
+    #: corpus's own, so no ground truth describes them.
+    random_queries: bool = False
