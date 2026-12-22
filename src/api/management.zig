@@ -8,6 +8,7 @@ const columns = @import("../core/columns.zig");
 const dist = @import("../dist/dist.zig");
 const msg = @import("../proto/messages.zig");
 const config = @import("../proto/collection_config.zig");
+const queries = @import("../proto/queries.zig");
 const wire = @import("../wire.zig");
 const server = @import("../net/server.zig");
 const reply = @import("reply.zig");
@@ -109,7 +110,7 @@ const Change = struct {
                 3 => result.name = try r.bytes(),
                 4, 5, 6, 7 => {
                     if (t.field == timeout_field) {
-                        result.opts.timeout = try r.varint();
+                        result.opts.timeout = try queries.readTimeout(&r);
                     } else if (t.field == timeout_field + 1) {
                         var order = try r.nested();
                         while (!order.atEnd()) {
@@ -251,7 +252,7 @@ const Patch = struct {
                         else => return unsupported("unsupported optimizer setting"),
                     };
                 },
-                3 => self.timeout = try r.varint(),
+                3 => self.timeout = try queries.queryTimeout(&r),
                 4 => {
                     var p = try r.nested();
                     while (!p.atEnd()) switch ((try p.tag()).field) {

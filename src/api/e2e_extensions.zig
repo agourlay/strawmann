@@ -413,3 +413,21 @@ test "e2e: a schema change waits for a build without blocking other collections"
     try testing.expectEqual(24, coll.config.hnsw_m);
     try testing.expectEqual(1, coll.users.load(.acquire));
 }
+
+test "e2e: a zero timeout is unset for a write and refused by Update, as in Qdrant" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    // CreateFieldIndex { x, wait, "a", keyword, timeout 0 }: Completed (2),
+    // not WaitTimeout (4).
+    var out: [512]u8 = undefined;
+    const resp = try c.call("/qdrant.Points/CreateFieldIndex", "\x0a\x01x\x10\x01\x1a\x01a\x20\x00\x38\x00", &out);
+    try testing.expectEqual(Status.ok, resp.status);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\x10\x02") != null);
+    // CreateVectorName { x, "s", sparse, timeout 0 }.
+    try call(&c, "/qdrant.Points/CreateVectorName", "\x0a\x01x\x1a\x01s\x2a\x00\x30\x00", .ok);
+    try call(&c, "/qdrant.Collections/Update", "\x0a\x01x\x18\x00", .invalid_argument);
+}

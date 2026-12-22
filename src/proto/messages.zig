@@ -478,7 +478,7 @@ pub const CreateFieldIndexCollection = struct {
                         }
                     }
                 },
-                7 => out.options.timeout = try r.varint(),
+                7 => out.options.timeout = try queries_mod.readTimeout(r),
                 else => try r.skip(t.wire_type),
             }
         }
