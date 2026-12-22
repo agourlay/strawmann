@@ -1,0 +1,11 @@
+{
+  "version": 1, "seed": 0, "metric": "dot", "layout": "dense", "capacity": 256,
+  "ops": [
+    {"op": "write", "mode": "upsert", "rows": [{"id": 1, "vectors": {"main": [1, 0, 0]}, "payload": {"tag": "red", "rank": 1}}, {"id": 2, "vectors": {"main": [0, 1, 0]}, "payload": {"tag": "blue", "rank": 2}}]},
+    {"op": "raw", "broken": {"call": "upsert", "damage": "wire_type", "id": 1}},
+    {"op": "raw", "broken": {"call": "delete", "damage": "wire_type", "id": 1}},
+    {"op": "raw", "broken": {"call": "update_batch", "damage": "wire_type", "id": 1}},
+    {"op": "raw", "broken": {"call": "query", "damage": "wire_type", "id": 1}},
+    {"op": "raw", "broken": {"call": "count", "damage": "wire_type", "id": 1}}
+  ]
+}

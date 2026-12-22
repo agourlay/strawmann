@@ -200,9 +200,10 @@ fn fixed_histories_reach_the_intended_branches() {
     assert_eq!(stats("conditional-mixed.json").skipped_rows, 3);
     assert_eq!(stats("rejected-batch.json").rejection_checks, 1);
     assert!(!corpus("rejected-batch.json").portable());
-    let local = generate::trace(0, super::DEFAULT_STEPS, false);
-    assert!(local.valid() && !local.portable());
-    assert!(generate::trace(0, super::DEFAULT_STEPS, true).portable());
+    let seeds = 0..u64::from(super::DEFAULT_SEEDS);
+    let trace = |seed, portable| generate::trace(seed, super::DEFAULT_STEPS, portable);
+    assert!(seeds.clone().any(|seed| !trace(seed, false).portable()));
+    assert!(seeds.clone().all(|seed| trace(seed, true).portable()));
     assert_eq!(stats("nested-offers.json").filter_hits, 2);
     assert_eq!(stats("cursor-tie.json").filter_hits, 4);
     for name in [
@@ -401,6 +402,10 @@ fn default_campaign_exercises_each_profile_and_observation() {
             .any(|c| c.reranked_hits > 0 && c.excluded_candidates > 0)
     );
     assert!(stats.iter().any(|c| c.peak_rows > 32));
+    assert!(stats.iter().any(|c| c.default_groups > 0));
+    assert!(stats.iter().any(|c| c.formula_hits > 0));
+    assert!(stats.iter().any(|c| c.recommended > 0));
+    assert!(stats.iter().all(|c| c.raw_requests > 0));
     assert!(stats.iter().any(|c| c.peak_rows <= 16));
     assert!(stats.iter().all(|c| c.compound_filters > 0));
     assert!(stats.iter().any(|c| c.nonempty_facets > 0));

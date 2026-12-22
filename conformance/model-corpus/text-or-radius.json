@@ -1,0 +1,10 @@
+{
+  "version": 1, "seed": 0, "metric": "manhattan", "layout": "dense", "capacity": 256,
+  "ops": [
+    {"op": "field_index", "field": "text", "kind": "text"},
+    {"op": "write", "mode": {"if": {"tag": "绿"}}, "rows": [{"id": 6, "vectors": {"main": [-4, -2, -2]}, "payload": {"tag": "red", "rank": 9223372036854775807, "fields": {"num": [1, 2]}}}]},
+    {"op": "modify", "target": {"filter": {"tag": "red"}}, "change": {"merge": {"tag": "绿", "rank": -2, "fields": {"text": {"lat": 0.0, "lon": 0.0}, "uid": [null, "00000000-0000-4000-8000-000000000001"]}}}},
+    {"op": "aux", "enabled": true},
+    {"op": "modify", "target": {"filter": {"min_should": {"minimum": 2, "conditions": [{"tag": "绿"}, {"has": "aux"}, {"not": {"field": {"field": "text", "parts": [{"text": "绿茶"}, {"radius": {"center": {"lon": 2, "lat": 2}, "km": 180}}]}}}]}}}, "change": "clear"}
+  ]
+}

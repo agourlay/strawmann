@@ -11,6 +11,8 @@ mod generate;
 mod generate_fields;
 mod observations;
 mod order;
+mod queries;
+mod raw;
 mod rebuild;
 mod reduce;
 mod reference;

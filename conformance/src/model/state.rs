@@ -296,7 +296,7 @@ pub enum Predicate {
 }
 
 impl Predicate {
-    fn valid(&self, state: &State, depth: u8) -> bool {
+    pub(super) fn valid(&self, state: &State, depth: u8) -> bool {
         if depth > 4 {
             return false;
         }
@@ -438,7 +438,7 @@ pub struct Search {
 }
 
 impl Search {
-    fn valid(&self, state: &State) -> bool {
+    pub(super) fn valid(&self, state: &State) -> bool {
         state.active(self.space)
             && self.limit > 0
             && self.filter.as_ref().is_none_or(|f| f.valid(state, 0))
@@ -466,6 +466,93 @@ pub struct Order {
     pub start: Option<i64>,
     pub filter: Option<Predicate>,
     pub page: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKey {
+    Tag,
+    Rank,
+}
+
+/// The search's own `limit` is the number of groups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Groups {
+    pub search: Search,
+    pub by: GroupKey,
+    /// Leave `limit` out of the request.
+    pub default_limit: bool,
+    pub size: Option<u8>,
+}
+
+/// `$score + 3 * (tag is "tag") + rank`, over what the prefetch returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Formula {
+    pub prefetch: Search,
+    pub tag: String,
+    /// The rank of a row that has none.
+    pub rank: i8,
+    pub limit: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    Average,
+    Best,
+    Sum,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recommend {
+    pub space: Space,
+    pub positive: Vec<Input>,
+    pub negative: Vec<Input>,
+    pub strategy: Strategy,
+    pub filter: Option<Predicate>,
+    pub limit: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Call {
+    Upsert,
+    Delete,
+    UpdateBatch,
+    Query,
+    Count,
+}
+
+/// What follows a request that is valid up to there, and would change or read
+/// rows were it accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Damage {
+    /// A message field as a number.
+    WireType,
+    /// A field longer than the request.
+    Truncated,
+    /// Field number 0.
+    ZeroField,
+    /// A wire type that does not exist.
+    UnknownWireType,
+    /// A number of eleven bytes.
+    Overlong,
+    /// A collection name that is not UTF-8.
+    Utf8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Raw {
+    /// Must be refused.
+    Broken { call: Call, damage: Damage, id: Id },
+    /// A formula that scores the rows of a slice 1 and the others 0. An engine
+    /// may answer it or not support it.
+    SliceFormula { total: u8, index: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,6 +661,10 @@ pub enum Op {
     /// quantized vectors. Its recall is not guaranteed, so the check is that
     /// every hit is eligible, scored and ordered as the model scores it.
     Approximate(Search),
+    Groups(Groups),
+    Formula(Formula),
+    Recommend(Recommend),
+    Raw(Raw),
     QueryBatch {
         searches: Vec<Search>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -658,6 +749,10 @@ impl Op {
             | Self::Select { .. }
             | Self::Search(_)
             | Self::Approximate(_)
+            | Self::Groups(_)
+            | Self::Formula(_)
+            | Self::Recommend(_)
+            | Self::Raw(_)
             | Self::QueryBatch { .. }
             | Self::Facet { .. } => Kind::Read,
             Self::Rebuild { .. } => Kind::Rebuild,
@@ -683,6 +778,12 @@ impl Op {
     pub fn unambiguous(&self, state: &State, metric: Metric) -> bool {
         if let Op::Rerank { prefetch, .. } = self {
             return prefetch.complete_limit(state, metric) == usize::from(prefetch.limit);
+        }
+        if let Op::Formula(Formula { prefetch, .. }) = self {
+            return prefetch.complete_limit(state, metric) == usize::from(prefetch.limit);
+        }
+        if let Op::Recommend(recommend) = self {
+            return recommend.valid(state, metric);
         }
         if let Op::Rebuild { probes } = self {
             return probes.iter().all(|op| op.unambiguous(state, metric));
@@ -790,6 +891,11 @@ impl State {
             }
             Op::Search(search) => search.valid(self),
             Op::Approximate(search) => search.offset == 0 && search.valid(self),
+            Op::Groups(groups) => groups.valid(self),
+            Op::Formula(formula) => formula.valid(self),
+            // `unambiguous` checks the rest, which takes the metric.
+            Op::Recommend(recommend) => self.active(recommend.space),
+            Op::Raw(raw) => raw.valid(),
             Op::QueryBatch { searches, missing } => {
                 let valid_error = missing.is_none_or(|m| {
                     usize::from(m.slot) <= searches.len()
@@ -924,6 +1030,10 @@ impl State {
             | Op::QueryBatch { .. }
             | Op::Search(_)
             | Op::Approximate(_)
+            | Op::Groups(_)
+            | Op::Formula(_)
+            | Op::Recommend(_)
+            | Op::Raw(_)
             | Op::Optimize
             | Op::Restart
             | Op::Reject { .. } => {}

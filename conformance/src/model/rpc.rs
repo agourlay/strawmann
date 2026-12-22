@@ -228,7 +228,7 @@ fn vector(v: Vector) -> q::Vector {
     }
 }
 
-fn query_input(v: Vector) -> q::VectorInput {
+pub(super) fn query_input(v: Vector) -> q::VectorInput {
     match v {
         Vector::Dense(d) => q::VectorInput::new_dense(d.map(f32::from)),
         Vector::Multi(m) => q::VectorInput::new_multi(m.map(|d| d.map(f32::from).to_vec())),
@@ -396,9 +396,14 @@ impl Requests<'_> {
     }
 
     pub fn rerank(&self, prefetch: &Search, rescore: &Search) -> q::QueryPoints {
-        let first = self.query(prefetch);
         let mut req = self.query(rescore);
-        req.prefetch.push(q::PrefetchQuery {
+        req.prefetch.push(self.prefetch(prefetch));
+        req
+    }
+
+    pub(super) fn prefetch(&self, search: &Search) -> q::PrefetchQuery {
+        let first = self.query(search);
+        q::PrefetchQuery {
             query: first.query,
             using: first.using,
             params: first.params,
@@ -406,8 +411,7 @@ impl Requests<'_> {
             score_threshold: first.score_threshold,
             limit: first.limit,
             ..Default::default()
-        });
-        req
+        }
     }
 
     pub fn query_batch(&self, searches: &[Search]) -> q::QueryBatchPoints {
@@ -731,6 +735,10 @@ impl Requests<'_> {
             | Op::Select { .. }
             | Op::Search(_)
             | Op::Approximate(_)
+            | Op::Groups(_)
+            | Op::Formula(_)
+            | Op::Recommend(_)
+            | Op::Raw(_)
             | Op::Rebuild { .. }
             | Op::Facet { .. }
             | Op::Restart

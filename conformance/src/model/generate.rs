@@ -2,8 +2,9 @@
 //! Bias selectors towards live rows without excluding misses.
 use super::generate_fields;
 use super::state::{
-    Change, Direction, Id, Input, Layout, Metric, MissingKind, MissingQuery, Mode, Offer, Op,
-    Order, Payload, Predicate, Row, Search, Space, State, Storage, Target, Vector,
+    Call, Change, Damage, Direction, Formula, GroupKey, Groups, Id, Input, Layout, Metric,
+    MissingKind, MissingQuery, Mode, Offer, Op, Order, Payload, Predicate, Raw, Recommend, Row,
+    Search, Space, State, Storage, Strategy, Target, Vector,
 };
 use super::trace::Trace;
 use rand::{RngExt, SeedableRng};
@@ -219,6 +220,108 @@ impl Generator {
         let mut rescore = query(self, output);
         rescore.with_data = true;
         Some(Op::Rerank { prefetch, rescore })
+    }
+
+    fn groups(&mut self, state: &State, metric: Metric) -> Option<Op> {
+        let mut search = self.search(state, metric);
+        search.offset = 0;
+        search.with_data = false;
+        let groups = Groups {
+            search,
+            by: if self.coin() {
+                GroupKey::Tag
+            } else {
+                GroupKey::Rank
+            },
+            default_limit: self.coin(),
+            size: self.coin().then(|| self.rng.random_range(1..=4)),
+        };
+        Some(Op::Groups(groups)).filter(|op| state.valid(op))
+    }
+
+    fn formula(&mut self, state: &State, metric: Metric) -> Option<Op> {
+        let mut prefetch = self.search(state, metric);
+        prefetch.query = Input::Vector(self.vector(state, prefetch.space));
+        prefetch.offset = 0;
+        prefetch.with_data = false;
+        prefetch.limit = prefetch.complete_limit(state, metric).try_into().ok()?;
+        Some(Op::Formula(Formula {
+            prefetch,
+            tag: self.tag(),
+            rank: self.rng.random_range(-4..=4),
+            limit: self.rng.random_range(1..=8),
+        }))
+    }
+
+    fn recommend(&mut self, state: &State, metric: Metric) -> Option<Op> {
+        let space = if state.aux && self.coin() {
+            Space::Aux
+        } else {
+            Space::Main
+        };
+        let holders = state
+            .rows
+            .values()
+            .filter(|r| r.vectors.contains_key(&space));
+        let ids: Vec<_> = holders.map(|r| r.id).collect();
+        let mut examples = |count: std::ops::RangeInclusive<usize>| -> Vec<Input> {
+            let example = |g: &mut Self| {
+                if !ids.is_empty() && g.coin() {
+                    let id = ids[g.rng.random_range(0..ids.len())];
+                    Input::ById { id }
+                } else {
+                    Input::Vector(Vector::Dense(std::array::from_fn(|_| {
+                        g.rng.random_range(-4..=4)
+                    })))
+                }
+            };
+            (0..self.rng.random_range(count))
+                .map(|_| example(self))
+                .collect()
+        };
+        let recommend = Recommend {
+            space,
+            positive: examples(1..=2),
+            negative: examples(0..=2),
+            strategy: [Strategy::Average, Strategy::Best, Strategy::Sum]
+                [self.rng.random_range(0..3)],
+            filter: self.coin().then(|| self.predicate(state)),
+            limit: self.rng.random_range(1..=8),
+        };
+        recommend
+            .valid(state, metric)
+            .then_some(Op::Recommend(recommend))
+    }
+
+    fn raw(&mut self) -> Op {
+        const CALLS: [Call; 5] = [
+            Call::Upsert,
+            Call::Delete,
+            Call::UpdateBatch,
+            Call::Query,
+            Call::Count,
+        ];
+        const DAMAGE: [Damage; 6] = [
+            Damage::WireType,
+            Damage::Truncated,
+            Damage::ZeroField,
+            Damage::UnknownWireType,
+            Damage::Overlong,
+            Damage::Utf8,
+        ];
+        Op::Raw(if self.rng.random_ratio(1, 6) {
+            let total = self.rng.random_range(1..=4);
+            Raw::SliceFormula {
+                total,
+                index: self.rng.random_range(0..total),
+            }
+        } else {
+            Raw::Broken {
+                call: CALLS[self.rng.random_range(0..CALLS.len())],
+                damage: DAMAGE[self.rng.random_range(0..DAMAGE.len())],
+                id: self.rng.random_range(0..16),
+            }
+        })
     }
 
     fn order(&mut self, state: &State) -> Op {
@@ -503,6 +606,7 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
     let mut g = Generator::with_fields(seed);
     // Independent draws keep extra observations from perturbing later mutations.
     let mut reads = Generator::with_fields(!seed);
+    let mut extra = Generator::with_fields(seed ^ 0xE57A);
     let mut state = State {
         layout,
         storage,
@@ -584,6 +688,18 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
                 page: 3,
             }),
             n if n % 16 == 14 => reads.rerank(&state, metric),
+            n if n % 16 == 15 => Some(extra.raw()),
+            // A search may name a live row, and needs a vector space.
+            n if n % 8 == 7
+                && !state.rows.is_empty()
+                && (state.aux || state.active(Space::Main)) =>
+            {
+                match (seed + u64::from(step / 16)) % 3 {
+                    0 => extra.groups(&state, metric),
+                    1 => extra.formula(&state, metric),
+                    _ => extra.recommend(&state, metric),
+                }
+            }
             _ => None,
         };
         if let Some(op) = scheduled {
@@ -647,6 +763,10 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
             | Op::Select { .. }
             | Op::Search(_)
             | Op::Approximate(_)
+            | Op::Groups(_)
+            | Op::Formula(_)
+            | Op::Recommend(_)
+            | Op::Raw(_)
             | Op::QueryBatch { .. }
             | Op::Rebuild { .. }
             | Op::Optimize

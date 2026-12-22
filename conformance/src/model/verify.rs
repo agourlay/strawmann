@@ -237,6 +237,10 @@ impl Collection<'_> {
                         .context(Phase::Search)
                 }
             }
+            Op::Groups(groups) => self.check_groups(state, groups).await,
+            Op::Formula(formula) => self.check_formula(state, formula).await,
+            Op::Recommend(recommend) => self.check_recommend(state, recommend).await,
+            Op::Raw(raw) => self.check_raw(state, raw).await,
             Op::QueryBatch { searches, missing } => {
                 self.query_batch(state, searches, *missing).await
             }

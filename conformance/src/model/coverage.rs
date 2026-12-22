@@ -32,6 +32,11 @@ pub struct Coverage {
     pub optimizations: usize,
     pub quantizations: usize,
     pub restarts: usize,
+    /// Grouped queries with more than three groups and no limit of their own.
+    pub default_groups: usize,
+    pub formula_hits: usize,
+    pub recommended: usize,
+    pub raw_requests: usize,
     /// Typed fields a condition admitted some rows on and not others, and
     /// whether the field was indexed.
     pub typed: BTreeSet<(Field, bool)>,
@@ -141,6 +146,16 @@ pub fn summarize(trace: &Trace) -> Coverage {
                 stats.nonempty_facets += usize::from(!state.facets(filter.as_ref()).is_empty());
             }
             Op::Search(search) | Op::Approximate(search) => stats.search(&state, search, trace),
+            Op::Groups(groups) => {
+                let many = groups.members(&state, trace.metric).len() > 3;
+                stats.default_groups += usize::from(groups.default_limit && many);
+                stats.search(&state, &groups.search, trace);
+            }
+            Op::Formula(formula) => {
+                stats.formula_hits += formula.scores(&state, trace.metric).len();
+            }
+            Op::Recommend(recommend) => stats.recommended += recommend.scores(&state).len(),
+            Op::Raw(_) => stats.raw_requests += 1,
             Op::QueryBatch { searches, missing } => {
                 stats.batch_errors += usize::from(missing.is_some());
                 stats.batched_queries += searches.len();

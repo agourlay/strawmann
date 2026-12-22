@@ -53,6 +53,10 @@ impl Trace {
                 | Op::Select { .. }
                 | Op::Search(_)
                 | Op::Approximate(_)
+                | Op::Groups(_)
+                | Op::Formula(_)
+                | Op::Recommend(_)
+                | Op::Raw(_)
                 | Op::QueryBatch { .. }
                 | Op::Rebuild { .. }
                 | Op::Optimize

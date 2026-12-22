@@ -7,6 +7,8 @@ use anyhow::{Context, Result, ensure};
 use prost::Message;
 use qdrant_client::{Qdrant, qdrant as q};
 use std::time::Duration;
+use tonic::client::Grpc;
+use tonic::transport::Channel;
 
 #[derive(Clone, PartialEq, Message)]
 struct Request {
@@ -51,6 +53,19 @@ fn insert_missing(name: &str, queries: &mut Vec<q::QueryPoints>, missing: Missin
     );
 }
 
+/// A connection of its own to the client's server, for requests that the
+/// client cannot build.
+pub(super) async fn connect(client: &Qdrant) -> Result<Grpc<Channel>> {
+    let channel = tonic::transport::Endpoint::from_shared(client.config.uri.clone())?
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(5))
+        .connect()
+        .await?;
+    let mut rpc = Grpc::new(channel);
+    rpc.ready().await?;
+    Ok(rpc)
+}
+
 /// Submit identical inputs under both policies. An invalid query must reject
 /// the default request, and only its own slot under FailQuery.
 pub(super) async fn with_missing(
@@ -69,13 +84,7 @@ pub(super) async fn with_missing(
         .await;
     status(result, 5).context(Phase::QueryBatch)?;
     let count = queries.len();
-    let channel = tonic::transport::Endpoint::from_shared(client.config.uri.clone())?
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(5))
-        .connect()
-        .await?;
-    let mut rpc = tonic::client::Grpc::new(channel);
-    rpc.ready().await?;
+    let mut rpc = connect(client).await?;
     let reply = rpc
         .unary(
             tonic::Request::new(Request {
