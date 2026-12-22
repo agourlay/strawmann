@@ -1,4 +1,4 @@
-use super::{Fixture, dense, num, q, query, ranked, records, status, write};
+use super::{Fixture, dense, main_dense, num, q, query, ranked, records, status, write};
 use anyhow::{Context, Result, ensure};
 use qdrant_client::Qdrant;
 
@@ -133,26 +133,12 @@ async fn snapshot(c: &Qdrant, name: &str) -> Result<[i32; 2]> {
             num(row.id.as_ref())? == i as u64 + 1,
             "unexpected concurrent ID"
         );
-        let Some(q::vectors_output::VectorsOptions::Vectors(named)) =
-            row.vectors.and_then(|v| v.vectors_options)
-        else {
-            anyhow::bail!("missing concurrent vector")
-        };
-        let q::vector_output::Vector::Dense(v) = named
-            .vectors
-            .get("main")
-            .context("missing main vector")?
-            .clone()
-            .into_vector()
-        else {
-            anyhow::bail!("wrong shape")
-        };
+        let v = main_dense(row.vectors)?;
         ensure!(
-            v.data.len() == 2 && v.data[0] == -v.data[1] && v.data[0].fract() == 0.,
-            "torn vector {:?}",
-            v.data
+            v.len() == 2 && v[0] == -v[1] && v[0].fract() == 0.,
+            "torn vector {v:?}"
         );
-        result[i] = v.data[0] as i32;
+        result[i] = v[0] as i32;
     }
     Ok(result)
 }

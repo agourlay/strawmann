@@ -2,7 +2,7 @@
 //! drain in a different order or be suppressed entirely by cancellation.
 use super::super::{
     response::{check_row, check_top},
-    rpc::{id, point},
+    rpc::{completed, id, point},
     state::{Change, Input, Metric, Mode, Op, Payload, Row, Search, Space, State, Target, Vector},
 };
 use anyhow::{Result, ensure};
@@ -204,9 +204,7 @@ impl Call {
             Request::Upsert(_) | Request::Delete(_) => {
                 let response = q::PointsOperationResponse::decode(body)?;
                 ensure!(
-                    response
-                        .result
-                        .is_some_and(|r| r.status() == q::UpdateStatus::Completed),
+                    response.result.as_ref().is_some_and(completed),
                     "write incomplete"
                 );
                 response.time

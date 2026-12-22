@@ -7,7 +7,10 @@ mod queries;
 mod vectors;
 
 use super::{Semantics, stable::Shape};
-use crate::model::scenarios::{dense, num, point, query, ranked};
+use crate::model::{
+    rpc,
+    scenarios::{dense, facets, main_dense, num, point, query, ranked},
+};
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use qdrant_client::qdrant as q;
@@ -173,9 +176,7 @@ pub(super) fn covered(stats: &Semantics) -> bool {
 fn completed(bytes: &[u8]) -> Result<()> {
     let response = q::PointsOperationResponse::decode(bytes)?;
     ensure!(
-        response
-            .result
-            .is_some_and(|r| r.status() == q::UpdateStatus::Completed),
+        response.result.as_ref().is_some_and(rpc::completed),
         "incomplete operation"
     );
     Ok(())
@@ -342,12 +343,7 @@ impl Plan {
         self.add("facet", req.encode_to_vec(), move |bytes| {
             let hits = q::FacetResponse::decode(bytes)?.hits;
             ensure!(
-                hits.len() == expected.len()
-                    && expected
-                        .iter()
-                        .all(|(value, count)| hits.iter().any(|h| h.count == *count
-                            && h.value.as_ref().and_then(|v| v.variant.as_ref())
-                                == Some(&q::facet_value::Variant::StringValue((*value).into())))),
+                facets(&hits, &expected),
                 "facets {hits:?} expected {expected:?}"
             );
             Ok(())

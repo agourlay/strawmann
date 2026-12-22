@@ -1,4 +1,4 @@
-use super::{Fixture, dense, num, point, q, query, ranked, records, write};
+use super::{Fixture, dense, main_dense, num, point, q, query, ranked, records, write};
 use crate::model::{
     Trace,
     rpc::Collection,
@@ -200,24 +200,10 @@ pub(super) async fn numeric(env: &mut Fixture<'_>) -> Result<()> {
                 } else {
                     x
                 };
-                let Some(q::vectors_output::VectorsOptions::Vectors(named)) =
-                    record.vectors.and_then(|m| m.vectors_options)
-                else {
-                    anyhow::bail!("missing vectors")
-                };
-                let q::vector_output::Vector::Dense(got) = named
-                    .vectors
-                    .get("main")
-                    .context("missing main vector")?
-                    .clone()
-                    .into_vector()
-                else {
-                    anyhow::bail!("wrong shape")
-                };
+                let got = main_dense(record.vectors)?;
                 ensure!(
-                    got.data.len() == dim
+                    got.len() == dim
                         && got
-                            .data
                             .iter()
                             .all(|v| (f64::from(*v) - normalized).abs() <= 1e-6),
                     "stored {metric:?} d={dim}: {got:?}"

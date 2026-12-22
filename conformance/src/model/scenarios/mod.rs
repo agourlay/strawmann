@@ -9,6 +9,7 @@ pub(super) mod vectors;
 
 use super::Args;
 use super::failure::status;
+use super::rpc::completed;
 use super::runner::{Session, Target};
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
@@ -180,9 +181,7 @@ async fn write(c: &Qdrant, name: &str, points: Vec<q::PointStruct>) -> Result<()
         .upsert_points(q::UpsertPointsBuilder::new(name, points).wait(true))
         .await?;
     ensure!(
-        result
-            .result
-            .is_some_and(|r| r.status() == q::UpdateStatus::Completed),
+        result.result.as_ref().is_some_and(completed),
         "incomplete upsert"
     );
     Ok(())
@@ -200,6 +199,35 @@ pub(super) fn num(id: Option<&q::PointId>) -> Result<u64> {
         Some(q::point_id::PointIdOptions::Num(n)) => Ok(*n),
         other => anyhow::bail!("expected numeric ID, got {other:?}"),
     }
+}
+
+/// The components of the dense `main` vector in a reply.
+pub(super) fn main_dense(vectors: Option<q::VectorsOutput>) -> Result<Vec<f32>> {
+    let Some(q::vectors_output::VectorsOptions::Vectors(mut named)) =
+        vectors.and_then(|v| v.vectors_options)
+    else {
+        anyhow::bail!("missing named vectors")
+    };
+    let main = named
+        .vectors
+        .remove("main")
+        .context("missing main vector")?;
+    let q::vector_output::Vector::Dense(v) = main.into_vector() else {
+        anyhow::bail!("expected a dense vector")
+    };
+    Ok(v.data)
+}
+
+/// Whether the hits are these keywords with these counts, in any order.
+pub(super) fn facets(hits: &[q::FacetHit], expected: &[(&str, u64)]) -> bool {
+    hits.len() == expected.len()
+        && expected.iter().all(|(value, count)| {
+            let value = q::facet_value::Variant::StringValue((*value).into());
+            hits.iter().any(|h| {
+                h.count == *count
+                    && h.value.as_ref().and_then(|v| v.variant.as_ref()) == Some(&value)
+            })
+        })
 }
 
 async fn records(

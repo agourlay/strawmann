@@ -1,4 +1,5 @@
-use super::{Fixture, dense, num, q, records, write};
+use super::{Fixture, dense, facets, num, q, records, write};
+use crate::model::rpc::completed;
 use anyhow::{Result, ensure};
 use q::Condition as C;
 use qdrant_client::Qdrant;
@@ -26,9 +27,7 @@ async fn index(c: &Qdrant, name: &str, key: &str, kind: q::FieldType) -> Result<
         })
         .await?;
     ensure!(
-        result
-            .result
-            .is_some_and(|r| r.status() == q::UpdateStatus::Completed),
+        result.result.as_ref().is_some_and(completed),
         "incomplete index {key}"
     );
     Ok(())
@@ -127,15 +126,7 @@ pub(super) async fn arrays(env: &mut Fixture<'_>) -> Result<()> {
             })
             .await?
             .hits;
-        ensure!(
-            hits.len() == 2
-                && expected
-                    .iter()
-                    .all(|(value, count)| hits.iter().any(|h| h.count == *count
-                        && h.value.as_ref().and_then(|v| v.variant.as_ref())
-                            == Some(&q::facet_value::Variant::StringValue((*value).into())))),
-            "facet multiplicity: {hits:?}"
-        );
+        ensure!(facets(&hits, &expected), "facet multiplicity: {hits:?}");
     }
     Ok(())
 }

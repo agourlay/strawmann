@@ -14,27 +14,11 @@ pub(super) fn stored(p: &mut Plan, rows: Vec<(u64, Vec<f32>)>) {
         );
         for (r, (id, expected)) in got.result.into_iter().zip(&rows) {
             ensure!(num(r.id.as_ref())? == *id, "unexpected stored ID");
-            let Some(q::vectors_output::VectorsOptions::Vectors(mut named)) =
-                r.vectors.and_then(|m| m.vectors_options)
-            else {
-                anyhow::bail!("missing stored vectors")
-            };
-            let q::vector_output::Vector::Dense(v) = named
-                .vectors
-                .remove("main")
-                .context("missing main")?
-                .into_vector()
-            else {
-                anyhow::bail!("expected dense vector")
-            };
+            let v = main_dense(r.vectors)?;
             ensure!(
-                v.data.len() == expected.len()
-                    && v.data
-                        .iter()
-                        .zip(expected)
-                        .all(|(a, b)| (a - b).abs() <= 1e-6),
-                "stored {id}: {:?} expected {expected:?}",
-                v.data
+                v.len() == expected.len()
+                    && v.iter().zip(expected).all(|(a, b)| (a - b).abs() <= 1e-6),
+                "stored {id}: {v:?} expected {expected:?}"
             );
         }
         Ok(())
