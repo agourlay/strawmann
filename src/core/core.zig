@@ -29,6 +29,7 @@ test {
     _ = @import("vector_space_test.zig");
     _ = @import("path_test.zig");
     _ = @import("filter_test.zig");
+    _ = @import("text_match.zig");
     _ = @import("value_test.zig");
     _ = @import("field_index_test.zig");
     _ = @import("store_test.zig");

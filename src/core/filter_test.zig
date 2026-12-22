@@ -3,8 +3,6 @@ const value_mod = @import("value.zig");
 const DatetimeRange = value_mod.DatetimeRange;
 const Range = value_mod.Range;
 const subject = @import("filter.zig");
-const TextKind = subject.TextKind;
-const textMatches = subject.textMatches;
 const ValuesCount = subject.ValuesCount;
 const Condition = subject.Condition;
 const Filter = subject.Filter;
@@ -191,41 +189,6 @@ test "group keys: strings and integers each a key, a list's elements each one, t
     try testing.expect(!allEmptyAt(blob, .{ .key = "g", .match = .all_empty }, &.{}));
     try testing.expect(allEmptyAt(blob, .{ .key = "e", .match = .all_empty }, &.{}));
     try testing.expect(allEmptyAt(blob, .{ .key = "zzz", .match = .all_empty }, &.{}));
-}
-
-test "a full-text match: every token, any token, or the phrase in order, as Qdrant's word tokenizer reads them" {
-    const doc = "The quick, brown Fox jumps over the lazy dog.";
-    const Case = struct { q: []const u8, kind: TextKind, want: bool };
-    for ([_]Case{
-        // Lowercased, punctuation split away, order free.
-        .{ .q = "fox QUICK", .kind = .all, .want = true },
-        .{ .q = "fox cat", .kind = .all, .want = false },
-        .{ .q = "fox cat", .kind = .any, .want = true },
-        .{ .q = "cat bird", .kind = .any, .want = false },
-        // A phrase is consecutive and in order.
-        .{ .q = "brown fox", .kind = .phrase, .want = true },
-        .{ .q = "fox brown", .kind = .phrase, .want = false },
-        .{ .q = "quick fox", .kind = .phrase, .want = false },
-        .{ .q = "lazy dog", .kind = .phrase, .want = true },
-        // A query with no token matches nothing, whatever the kind.
-        .{ .q = " ,. ", .kind = .all, .want = false },
-        .{ .q = "", .kind = .any, .want = false },
-        .{ .q = "", .kind = .phrase, .want = false },
-    }) |c| {
-        try testing.expectEqual(c.want, textMatches(doc, .{ .query = c.q, .kind = c.kind }));
-    }
-    // A repeated token: the phrase restarts inside a run of it.
-    try testing.expect(textMatches("a a a b", .{ .query = "a a b", .kind = .phrase }));
-    try testing.expect(!textMatches("a b a b", .{ .query = "a a b", .kind = .phrase }));
-    // The `code` tokenizer's joined identifiers are next to no other token.
-    for ([_][]const u8{ "http server id", "getusername", "httpserverid" }) |q| {
-        try testing.expect(textMatches("httpServer_id getUserName", .{ .query = q, .kind = .phrase, .opts = .{ .kind = .code } }));
-    }
-    try testing.expect(!textMatches("httpServer_id getUserName", .{ .query = "httpserverid getusername", .kind = .phrase, .opts = .{ .kind = .code } }));
-    try testing.expect(!textMatches("httpServer_id getUserName", .{ .query = "name httpserver", .kind = .phrase, .opts = .{ .kind = .code } }));
-    // Without lowercase the case must agree.
-    try testing.expect(!textMatches(doc, .{ .query = "fox", .kind = .all, .opts = .{ .lowercase = false } }));
-    try testing.expect(textMatches(doc, .{ .query = "Fox", .kind = .all, .opts = .{ .lowercase = false } }));
 }
 
 test "a range matches double and integer payloads, any list element, never a missing field" {
