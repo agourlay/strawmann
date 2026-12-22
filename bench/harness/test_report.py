@@ -52,6 +52,16 @@ class TableWrapTests(unittest.TestCase):
                 self.assertIn("tablewrap", before, f"{mod}: {src[m.start():m.start() + 60]}")
 
 
+class SpanTests(ReportCase):
+    def test_ends_that_print_alike_are_one_figure(self):
+        """A flat sweep read "0.93 to 0.93x": the ends differed below the
+        printed digits."""
+        span = sys.modules["report_throughput"]._span
+        self.assertEqual(span([0.9271, 0.9312], ".2f", "x"), "0.93x")
+        self.assertEqual(span([1.28, 1.95, 1.5], ".2f", "x"), "1.28 to 1.95x")
+        self.assertEqual(span([5565.2, 5576.0], ",.0f"), "5,565 to 5,576")
+
+
 class CodeSpanTests(ReportCase):
     def test_backticks_in_text_become_code_and_nowhere_else(self):
         """18 raw markdown backticks reached the sift1m page."""

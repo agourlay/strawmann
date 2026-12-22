@@ -65,12 +65,17 @@ def _is_open_loop_id(wid: str) -> bool:
     return wid.startswith(("W4-sat", "W4-rps"))
 
 
+def _span(vals: list[float], spec: str, unit: str = "") -> str:
+    """The range of `vals` as printed: one figure when both ends print alike."""
+    lo, hi = format(min(vals), spec), format(max(vals), spec)
+    return f"{lo}{unit}" if lo == hi else f"{lo} to {hi}{unit}"
+
+
 def _qps_range(rows: list) -> str:
     vals = [r["qps"] for r in rows if r is not None and pd.notna(r["qps"])]
     if not vals:
         return '<td class="num muted">-</td>'
-    lo, hi = min(vals), max(vals)
-    return f'<td class="num">{lo:,.0f} to {hi:,.0f}</td>'
+    return f'<td class="num">{_span(vals, ",.0f")}</td>'
 
 
 def _sweep_band(got: list) -> str:
@@ -124,7 +129,7 @@ def _sweep_row(fam: str, members: list[str], a: str, b: str | None, df: pd.DataF
             tips.append(f"ef={ef} {v:.2f}x" + (f" ({verdict})" if verdict else ""))
         if got:
             lo, hi = min(v for v, _ in got), max(v for v, _ in got)
-            text = f"{lo:.2f}x" if lo == hi else f"{lo:.2f} to {hi:.2f}x"
+            text = _span([lo, hi], ".2f", "x")
             clear = all(vd.kind == VerdictKind.clears for _, vd in got)
             klass = ("up" if lo >= 1 else "down" if hi < 1 else "muted") if clear else "muted"
             cells.append(f'<td class="num {klass}" title="{html.escape("; ".join(tips))}">'
