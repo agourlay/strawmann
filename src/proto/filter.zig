@@ -439,6 +439,8 @@ fn decodeCondition(r: *Reader, out: *cfilter.Filter, clause: cfilter.Filter.Clau
 fn decodeFieldCondition(r: *Reader) DecodeError!cfilter.Condition {
     var key: ?[]const u8 = null;
     var match: ?cfilter.Match = null;
+    // Bounding box, radius and polygon, each its own field.
+    var geo: [3]?cfilter.Match = @splat(null);
     var range: ?value_mod.Range = null;
     var datetime_raw: ?[]const u8 = null;
     var values_count: ?cfilter.ValuesCount = null;
@@ -456,7 +458,7 @@ fn decodeFieldCondition(r: *Reader) DecodeError!cfilter.Condition {
                 var rg = try r.nested();
                 range = try decodeRange(&rg);
             },
-            4, 5, 7 => match = .{ .geo = @import("../core/geo.zig").Region.decode(t.field, try r.bytes()) catch return invalidArgument("invalid geographic condition") },
+            4, 5, 7 => geo[@min(t.field - 4, 2)] = .{ .geo = @import("../core/geo.zig").Region.decode(t.field, try r.bytes()) catch return invalidArgument("invalid geographic condition") },
             6 => {
                 var vc = try r.nested();
                 values_count = try decodeValuesCount(&vc);
@@ -493,10 +495,16 @@ fn decodeFieldCondition(r: *Reader) DecodeError!cfilter.Condition {
         null;
     // Qdrant's validation asks for at least one condition and accepts
     // several, ORed (`ValueChecker for FieldCondition`); `or_match` carries
-    // the second.
-    if (match) |m| return .{ .key = k, .match = m, .or_match = ranged };
-    if (ranged) |m| return .{ .key = k, .match = m };
-    return invalidArgument("FieldCondition without a match or any other condition (at least one must be specified)");
+    // the second, a range when there is one.
+    var out: ?cfilter.Condition = null;
+    for ([_]?cfilter.Match{ match, geo[0], geo[1], geo[2], ranged }) |part| {
+        const m = part orelse continue;
+        if (out) |*c| {
+            if (c.or_match != null) return unimplemented("a FieldCondition ORing more than two conditions");
+            c.or_match = m;
+        } else out = .{ .key = k, .match = m };
+    }
+    return out orelse invalidArgument("FieldCondition without a match or any other condition (at least one must be specified)");
 }
 
 /// The key of an `IsEmptyCondition`/`IsNullCondition { string key = 1; }`.

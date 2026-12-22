@@ -1441,3 +1441,30 @@ test "QueryGroups defaults to 10 groups of 3, as Qdrant's code and not its proto
     try testing.expectEqual(10, g.query.limit);
     try testing.expectEqual(3, g.group_size);
 }
+
+test "a FieldCondition ORs its match and geo conditions rather than keeping the last" {
+    var buf: [256]u8 = undefined;
+    // GeoRadius { center { lon 1, lat 1 }, radius 1 } as field 5, then the
+    // same with a second geo field, a bounding box, which is one too many.
+    const point = "\x09\x00\x00\x00\x00\x00\x00\xf0\x3f\x11\x00\x00\x00\x00\x00\x00\xf0\x3f";
+    const radius = "\x0a\x12" ++ point ++ "\x15\x00\x00\x80\x3f";
+    const box = "\x0a\x12" ++ point ++ "\x12\x12" ++ point;
+    for ([_]bool{ false, true }) |three| {
+        var w = Writer.init(&buf);
+        const cond = try w.beginNested(2, 2);
+        const field = try w.beginNested(1, 2);
+        try w.writeStringField(1, "loc");
+        try w.writeStringField(2, "\x0a\x01x");
+        try w.writeStringField(5, radius);
+        if (three) try w.writeStringField(4, box);
+        try w.endNested(field);
+        try w.endNested(cond);
+        if (three) {
+            try testing.expectError(DecodeError.Unimplemented, decodeFilter(w.written()));
+        } else {
+            const f = try decodeFilter(w.written());
+            try testing.expectEqualStrings("x", f.must[0].match.keyword);
+            try testing.expect(f.must[0].or_match.? == .geo);
+        }
+    }
+}

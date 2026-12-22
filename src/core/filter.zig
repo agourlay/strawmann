@@ -239,10 +239,9 @@ pub const Condition = struct {
     /// the common case and the fast one.
     rest: StepSpan = .{},
     match: Match,
-    /// A `FieldCondition` carrying a `match` and a `range` or a
-    /// `datetime_range` too: Qdrant admits a value any of them admits
-    /// (`ValueChecker for FieldCondition`, condition_checker.rs, ORs them).
-    /// Only a `range` or a `datetime_range`. Rare enough that no index
+    /// The second of a `FieldCondition`'s `match`, geo and range conditions:
+    /// Qdrant admits a value any of them admits (`ValueChecker for
+    /// FieldCondition`, condition_checker.rs, ORs them). Rare enough that no index
     /// answers it; `cheapestMust` passes over it and the blobs decide.
     or_match: ?Match = null,
     reads: Reads = .raw,
