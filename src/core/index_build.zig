@@ -37,7 +37,7 @@ pub fn reclaimRetired(coll: *Collection) usize {
     // pointer has returned: a search that starts after this load reads the
     // *current* graph, because publication happened before the caller invoked
     // this. A non-zero count is not a failure, it just defers the work to the
-    // next rebuild.
+    // drainer or the next rebuild.
     // seq_cst: the writer half of the store-buffering pair `SearchGuard.begin`
     // describes, against the publication a few lines above the call site.
     if (coll.active_searches.load(.seq_cst) != 0) return 0;
@@ -399,8 +399,8 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // Then reclaim, now that the replacement is published. Without this the
     // retired list only ever grew: every rebuild added a graph (and, on a
     // quantized collection, a store) that lived until the collection was
-    // dropped. If a search is in flight the reclaim is skipped and the next
-    // rebuild retries, so this is best-effort by design and never blocks the
+    // dropped. If a search is in flight the reclaim is skipped and the drainer
+    // or the next rebuild retries, so this is best-effort by design and never blocks the
     // build on a reader.
     _ = reclaimRetired(coll);
 }
@@ -665,6 +665,9 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     coll.index_writer.lock();
     defer coll.index_writer.unlock();
     if (coll.drop_requested.load(.acquire)) return false;
+    // A rebuild that found a search in flight left its predecessor retired;
+    // under steady appends the drainer runs long before the next rebuild does.
+    if (coll.retired_graphs.items.len + coll.retired_quant.items.len != 0) _ = reclaimRetired(coll);
     if (coll.index_state.load(.acquire) != .ready) return false;
     if (coll.quant.load(.acquire) != null) return false;
     if (needsRebuild(coll)) return false;

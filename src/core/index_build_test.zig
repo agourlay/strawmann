@@ -775,6 +775,26 @@ test "a graph in use by a search is not reclaimed" {
     try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);
 }
 
+test "the drainer reclaims a graph the rebuild had to leave retired" {
+    if (build_options.live_insert) return error.SkipZigTest;
+    var c = try makeCollection(8, .dot, 4096);
+    defer c.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5108);
+    const rnd = prng.random();
+    try tu.upsertRandom(&c, rnd, 8, 0, 200);
+    try buildIndex(&c, .serial, 1);
+    const guard = SearchGuard.begin(&c);
+    try buildIndex(&c, .serial, 1);
+    try tu.upsertRandom(&c, rnd, 8, 200, 4);
+    // The search is still inside it.
+    try testing.expect(drainChunk(&c, 1));
+    try testing.expectEqual(@as(usize, 1), c.retired_graphs.items.len);
+    guard.end();
+    // Nothing left to link, and it goes all the same.
+    try testing.expect(!drainChunk(&c, 1));
+    try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);
+}
+
 test "a quantized store is reclaimed on the same rule as the graph" {
     var c = try makeCollection(8, .dot, 1024);
     defer c.deinit();
