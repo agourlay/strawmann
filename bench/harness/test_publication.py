@@ -507,30 +507,30 @@ class PublicationTests(ComparisonCase):
         self.assertEqual(archive.read_bytes(), b"old")
 
     def test_validate_all_markers_before_editing_any_document(self):
-        md = self.m["compare_markdown"]
+        splice = self.m["compare_splice"]
         paths = [("a", "one"), ("a", "two"), ("b", "three")]
         blocks = {kind: kind for _, kind in paths}
         a, b = self.fx.root / "a", self.fx.root / "b"
 
         def pair(kind):
-            return "\n".join(md.markers(kind))
+            return "\n".join(splice.markers(kind))
 
         original = pair("one") + "\n" + pair("two")
         a.write_text(original)
-        with mock.patch.object(md, "blocks_targets", return_value=paths), \
+        with mock.patch.object(splice, "blocks_targets", return_value=paths), \
                 contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-            for bad in ["missing", pair("three") * 2, "".join(reversed(md.markers("three")))]:
+            for bad in ["missing", pair("three") * 2, "".join(reversed(splice.markers("three")))]:
                 b.write_text(bad)
-                self.assertEqual(md.splice_readme(blocks, "test"), 1)
+                self.assertEqual(splice.splice_readme(blocks, "test"), 1)
                 self.assertEqual(a.read_text(), original)
             b.write_text(pair("three"))
-            begin, end = md.markers("two")
+            begin, end = splice.markers("two")
             nested = begin + pair("one") + end
             a.write_text(nested)
-            self.assertEqual(md.splice_readme(blocks, "test"), 1)
+            self.assertEqual(splice.splice_readme(blocks, "test"), 1)
             self.assertEqual(a.read_text(), nested)
             a.write_text(original)
-            self.assertEqual(md.splice_readme(blocks, "test"), 0)
+            self.assertEqual(splice.splice_readme(blocks, "test"), 0)
             for name, kind in paths:
                 self.assertIn(f"\n{kind}\n", (self.fx.root / name).read_text())
 
