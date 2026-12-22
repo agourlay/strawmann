@@ -103,6 +103,9 @@ test "a lowered thread and the threads it spawns run at the build nice value" {
 
 test "pinToCpu does not fault on a plausible cpu index" {
     // Behavioural check only: affinity may legitimately be denied in a
-    // container, and this must not be fatal there.
-    pinToCpu(0);
+    // container, and this must not be fatal there. On a thread of its own:
+    // pinning the runner left every later test, and the threads they spawn,
+    // on CPU 0.
+    const t = try std.Thread.spawn(.{}, pinToCpu, .{0});
+    t.join();
 }
