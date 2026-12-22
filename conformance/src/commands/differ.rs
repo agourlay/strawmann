@@ -94,6 +94,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
         (base_path.as_path(), query_path.as_path(), gt_path.as_path());
     let dataset = dataset.as_str();
     let json_out = json_out.as_deref();
+    check_limit(limit, max_tier)?;
     let base = read_vectors(base_path, None)?;
     let queries = read_vectors(query_path, None)?;
     let gt = oracle::load(gt_path)?;
@@ -134,21 +135,15 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // one thing "the same build, on the same data" names first. `fullrun.py`
     // sets all three; a run that does not is warned about rather than left to
     // produce a confidently anonymous row.
+    let build = crate::build::BuildIdentity::from_env();
+    if let Some(w) = build.warning() {
+        eprintln!("{w}");
+    }
     let crate::build::BuildIdentity {
         qdrant_version,
         strawmann_commit,
         isa_build,
-    } = crate::build::BuildIdentity::from_env();
-    // The same rule the licence bit uses, so the warning and the bit cannot
-    // disagree. It used to test two of the three variables it asks for.
-    if !crate::build::identity_known(&strawmann_commit, &qdrant_version, &isa_build) {
-        eprintln!(
-            "WARNING: this row identifies its builds as strawmann={strawmann_commit} \
-qdrant={qdrant_version} isa={isa_build}. §8 binds a perf row to 'the same build'; set STRAWMANN_COMMIT, \
-STRAWMANN_ISA_BUILD and QDRANT_VERSION (fullrun.py does). The hash is still printed, but \
-the row licenses no claim (`ConformanceRow::build_identity_known`)."
-        );
-    }
+    } = build;
 
     let row = differ::ConformanceRow {
         // The name, not the path: the hash is an identity that has to survive
@@ -177,6 +172,32 @@ the row licenses no claim (`ConformanceRow::build_identity_known`)."
         println!("{line}");
     }
     Ok(())
+}
+
+/// `--limit` against what the tiers read: T3 and T4 compare recall@10, which a
+/// shorter list cannot give. Said before the upload: it used to surface after
+/// it, as a T3 whose recalls "do not overlap" and a T4 that ended the run.
+fn check_limit(limit: usize, max_tier: MaxTier) -> anyhow::Result<()> {
+    anyhow::ensure!(limit > 0, "--limit 0 compares nothing");
+    anyhow::ensure!(
+        limit >= 10 || max_tier < MaxTier::T3,
+        "--limit {limit} cannot measure recall@10, which T3 and T4 compare; \
+         use --limit 10 or more, or --max-tier T2"
+    );
+    Ok(())
+}
+
+/// §8.6's dominance over a rescored sweep, `(oversampling, evaluation)`. An
+/// answer that cannot be scored (a repeated id, an impossible score) violates
+/// it by name rather than ending the run with every tier before it unwritten.
+fn rescore_dominance(sweep: &[(f64, relevance::Geometric)]) -> metamorphic::PropertyResult {
+    let curve: Vec<(f64, f64)> = sweep.iter().map(|(ov, g)| (*ov, g.recall_at_10)).collect();
+    let mut p = metamorphic::quantization_dominance(&curve);
+    if let Some((ov, g)) = sweep.iter().find(|(_, g)| g.invalid()) {
+        p.held = false;
+        p.detail = format!("invalid rescore at {ov}x: {}", g.describe());
+    }
+    p
 }
 
 struct Inputs<'a> {
@@ -451,7 +472,7 @@ async fn quantization_tier(
         // `run_metamorphic`. README finding 6 records the case it is
         // watching for: oversampling without rescore is inert, and recall@10
         // stayed flat from 1x to 16x.
-        let mut curve: Vec<(f64, f64)> = Vec::new();
+        let mut sweep: Vec<(f64, relevance::Geometric)> = Vec::new();
         for ov in [1.0f64, 2.0, 4.0, 8.0] {
             let r = query_first(
                 e,
@@ -466,23 +487,15 @@ async fn quantization_tier(
                 },
             )
             .await?;
-            let evaluation = relevance::evaluate(gt, &r, eps, limit, Some(rescorer));
-            anyhow::ensure!(
-                !evaluation.invalid()
-                    && evaluation.recall_at_10.is_finite()
-                    && r.len() == queries.n,
-                "{label}: invalid T4 rescore at {ov}x: {}",
-                evaluation.describe()
-            );
-            curve.push((ov, evaluation.recall_at_10));
+            sweep.push((ov, relevance::evaluate(gt, &r, eps, limit, Some(rescorer))));
         }
-        let p = metamorphic::quantization_dominance(&curve);
+        let p = rescore_dominance(&sweep);
         println!(
             "  §8.6 quantization_dominance/{label}: {}, recall@10 {}",
             if p.held { "holds" } else { "VIOLATED" },
-            curve
+            sweep
                 .iter()
-                .map(|(o, r)| format!("{o:.0}x={r:.4}"))
+                .map(|(o, g)| format!("{o:.0}x={:.4}", g.recall_at_10))
                 .collect::<Vec<_>>()
                 .join(" "),
         );
@@ -500,4 +513,47 @@ async fn quantization_tier(
         report(tiers, r);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{abs_eps, gt, ret};
+
+    #[test]
+    fn a_limit_the_tiers_cannot_read_is_refused_before_the_run() {
+        assert!(check_limit(10, MaxTier::T4).is_ok());
+        assert!(check_limit(1, MaxTier::T2).is_ok());
+        assert!(check_limit(0, MaxTier::T0).is_err());
+        for t in [MaxTier::T3, MaxTier::T4] {
+            let e = check_limit(9, t).unwrap_err().to_string();
+            assert!(e.contains("--max-tier T2"), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_unscorable_rescore_violates_dominance_and_keeps_the_run() {
+        let truth = gt(
+            oracle::Metric::Euclid,
+            100,
+            10,
+            (0..10).collect(),
+            (0..10).map(f64::from).collect(),
+        );
+        let ids: Vec<u32> = (0..10).collect();
+        let scores: Vec<f64> = (0..10).map(f64::from).collect();
+        let eval = |ids: &[u32]| {
+            relevance::evaluate(&truth, &[ret(ids, &scores)], &abs_eps(1e-9), 10, None)
+        };
+        let good = eval(&ids);
+        assert!(rescore_dominance(&[(1.0, good.clone()), (2.0, good.clone())]).held);
+        let mut twice = ids.clone();
+        twice[9] = 8;
+        let p = rescore_dominance(&[(1.0, good), (2.0, eval(&twice))]);
+        assert!(
+            !p.held && p.detail.contains("invalid rescore at 2x"),
+            "{}",
+            p.detail
+        );
+    }
 }
