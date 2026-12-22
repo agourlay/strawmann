@@ -248,6 +248,7 @@ class LabelYearTests(FullrunCase):
     def _label(self, name, started=None):
         d = self.f.RESULTS / name
         d.mkdir(parents=True, exist_ok=True)
+        (d / "rows.json").write_text("[]")  # a pair without rows is not a reference
         if started:
             (d / "run.json").write_text(json.dumps({"started": started}))
 
