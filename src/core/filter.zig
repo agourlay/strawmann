@@ -388,7 +388,11 @@ fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
         // SAFETY: its one field is `init`ed on the next line.
         var v: IndexedTextVisitor = undefined;
         v.m.init(c.match.text);
-        return object.visit(c.key, rest, &v);
+        if (object.visit(c.key, rest, &v)) return true;
+        // The text index holds the strings alone: the other condition reads
+        // the values. Neither admits a missing one.
+        var other = ConditionVisitor{ .match = c.or_match orelse return false, .reads = c.reads };
+        return object.visit(c.key, rest, &other);
     }
     var v = ConditionVisitor{ .match = c.match, .or_match = c.or_match, .reads = c.reads };
     if (object.visit(c.key, rest, &v)) return true;

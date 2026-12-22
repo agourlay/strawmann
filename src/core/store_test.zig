@@ -651,3 +651,36 @@ test "a uuid index compares UUIDs, not their spelling, unless a listed string is
         }
     }
 }
+
+test "a text match ORed with another condition keeps both on a text index, and no posting answers it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    var store = try Store.init(testing.allocator, 4);
+    defer store.deinit(testing.allocator);
+    var deleted = try std.bit_set.Dynamic.initEmpty(testing.allocator, 4);
+    defer deleted.deinit(testing.allocator);
+    const values = [_][]const u8{
+        v.str("quiet run"),
+        v.int(7),
+        v.obj(&.{ .{ "lon", v.dbl(1) }, .{ "lat", v.dbl(1) } }),
+        v.list(&.{ v.str("late"), v.int(3) }),
+    };
+    for (values, 0..) |value, i| try store.set(testing.allocator, @intCast(i), v.payload(&.{.{ "k", value }}), 3);
+    const cases = [_]struct { filter_mod.Match, [4]bool }{
+        .{ .{ .range = value_mod.Range.fromBounds(null, 5, null, null) }, .{ true, true, false, false } },
+        .{ .{ .geo = .{ .radius = .{ .center = .{ .lon = 1, .lat = 1 }, .meters = 10 } } }, .{ true, false, true, false } },
+    };
+    for ([_]bool{ false, true }) |indexed| {
+        if (indexed) try store.createTextIndex(testing.allocator, "k", .{}, 4, &deleted);
+        for (cases) |case| {
+            var f = textFilter("k", "run", .all);
+            f.must[0].or_match = case[0];
+            store.bindIndexes(&f);
+            try testing.expectEqual(indexed, f.must[0].match.text.indexed);
+            for (case[1], 0..) |want, off| try testing.expectEqual(want, store.matches(@intCast(off), &f));
+            var bits: [1]u64 = undefined;
+            try testing.expect(store.select(&f, &bits, 4) == null);
+        }
+    }
+}
