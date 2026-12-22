@@ -1198,6 +1198,26 @@ test "needsRebuild never sees a graph ahead of the collection it covers" {
     }
 }
 
+test "a tail point deleted before the drain links it counts toward the vacuum" {
+    if (build_options.live_insert) return error.SkipZigTest;
+    const dim = 4;
+    var c = try makeCollection(dim, .euclid, 256);
+    defer c.deinit();
+    var prng = std.Random.DefaultPrng.init(0xD4A3);
+    const rnd = prng.random();
+    try tu.upsertRandom(&c, rnd, dim, 0, 100);
+    try buildIndex(&c, .serial, 1);
+    try tu.upsertRandom(&c, rnd, dim, 100, 8);
+    for (102..105) |i| try testing.expect(c.delete(.{ .num = i }));
+    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+    try testing.expect(drainChunk(&c, 1));
+    try testing.expectEqual(@as(usize, 3), c.deleted_since_build.load(.acquire));
+    // Linked now, so an upsert revives it in place and takes it back.
+    var v = [_]f32{ 1, 2, 3, 4 };
+    try testing.expectEqual(@as(u32, 103), try c.upsert(.{ .num = 103 }, &v));
+    try testing.expectEqual(@as(usize, 2), c.deleted_since_build.load(.acquire));
+}
+
 test "a drain that fails gives its chunk back to the tail" {
     if (build_options.live_insert) return error.SkipZigTest;
     const dim = 4;

@@ -708,8 +708,13 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     // linked, and one that loaded the old count scans the chunk in its tail.
     @atomicStore(usize, &g.count, to, .release);
     coll.write_lock.lock();
+    defer coll.write_lock.unlock();
     coll.graph_count.store(to, .release);
-    coll.write_lock.unlock();
+    // Deleted while still in the tail, where `delete` does not count it. The
+    // graph links it from here, so the next vacuum has it to drop.
+    var linked_dead: usize = 0;
+    for (from..to) |off| linked_dead += @intFromBool(coll.deleted.isSet(off));
+    _ = coll.deleted_since_build.fetchAdd(linked_dead, .release);
     return true;
 }
 
