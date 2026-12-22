@@ -2798,7 +2798,7 @@ replicated so both engines can be measured on it through bfb. Answers the
   than `n / K * 4` (`K` the average level-0 links) is skipped, since the main
   graph keeps it connected; one left with a quarter of the threshold or less
   after deletes is dropped.
-- **What strawmANN does.** The same blocks (`payload.Store.forEachPayloadBlock`),
+- **What strawmANN does.** The same blocks (`payload.forEachPayloadBlock`),
   each linked by the bulk builder over its own id space
   (`index/payload_links.zig`), level 0 only, merged into a CSR beside the flat
   level-0 array (`hnsw.Graph.payload_offsets`). Only a filtered walk reads them

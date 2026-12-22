@@ -134,7 +134,7 @@ pub fn bruteForceRangeMulti(
     }
 }
 
-/// Score exactly the points whose bit is set in `bits` (`payload.Store.select`
+/// Score exactly the points whose bit is set in `bits` (`payload.select`
 /// wrote them), skipping tombstones. This is the plain path for a selective
 /// filter: when the index says the matching set is small, walking it is both
 /// cheaper than a traversal and exact, which is the dispatch Qdrant makes on

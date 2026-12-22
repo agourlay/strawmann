@@ -29,7 +29,7 @@ pub const Workspace = struct {
     hnsw_capacity: usize = 0,
     quant_dim: usize = 0,
     /// One bit per point: the set a payload filter admits, built per query
-    /// by `payload.Store.select` from the index (§6.3: preallocated, sized
+    /// by `payload.select` from the index (§6.3: preallocated, sized
     /// with the HNSW scratch to the largest collection this worker served).
     /// Two words per 64 points: the second half is `select`'s scratch.
     filter_bits: []u64 = &.{},
