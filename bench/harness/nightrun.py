@@ -18,8 +18,8 @@ What this adds around `fullrun.py`, which does the measuring:
 - `night.log`, with the provenance a reader reaches for first;
 - `--wait-for-gate`, so a busy host is asked again rather than refused;
 - a copy of the report beside the log;
-- a headless `claude -p`, restricted to read-only tools, writing
-  `analysis.md`: every warning, refusal and note, with its cause. The prompt is
+- a headless `claude -p`, given no editor, writing `analysis.md`:
+  every warning, refusal and note, with its cause. The prompt is
   `nightrun-analysis.md` next to this file.
 
 Waiting for the gate and finding the latency reference used to live here too,
@@ -59,7 +59,8 @@ EXIT_NO_NIGHT = 95
 #: How long `fullrun.py` asks a busy host again before giving up: two hours.
 WAIT_FOR_GATE_MIN = float(os.environ.get("WAIT_FOR_GATE_MIN", 120))
 
-#: What the analysis may run. Read-only by construction: no editor, no write.
+#: What the analysis may run: no editor, and commands that read. Not a sandbox:
+#: `python3`, `uv run` and `sed` can write, and only the prompt says not to.
 ANALYSIS_TOOLS = ",".join([
     "Read", "Grep", "Glob", "Bash(cat:*)", "Bash(grep:*)", "Bash(head:*)",
     "Bash(tail:*)", "Bash(ls:*)", "Bash(wc:*)", "Bash(sed -n:*)", "Bash(python3:*)",
@@ -224,8 +225,8 @@ ANALYSIS_TIMEOUT_S = float(os.environ.get("ANALYSIS_TIMEOUT_S", 2 * 3600))
 
 
 def analyse(root: Path, night: Path, dataset: str, sm: str, qd: str, prev: str | None,
-            log: Log, timeout_s: float | None = None) -> None:
-    """Headless `claude -p` with read-only tools writes `analysis.md`.
+            log: Log, timeout_s: float | None = None) -> bool:
+    """Headless `claude -p` writes `analysis.md`; whether it finished one.
 
     Killed after `ANALYSIS_TIMEOUT_S`; what it streamed by then is still
     read, and the log says it timed out."""
@@ -233,7 +234,7 @@ def analyse(root: Path, night: Path, dataset: str, sm: str, qd: str, prev: str |
     claude = shutil.which("claude", path=child_env()["PATH"])
     if claude is None:
         log("no claude on PATH; analysis skipped")
-        return
+        return False
     log("analysis starting")
     prompt = (HERE / "nightrun-analysis.md").read_text()
     for key, value in (("@SM@", sm), ("@QD@", qd), ("@DATASET@", dataset),
@@ -255,12 +256,13 @@ def analyse(root: Path, night: Path, dataset: str, sm: str, qd: str, prev: str |
         # A redo that fails must not cost the analysis that was already there.
         log(f"analysis exited {rc} with no text; {out.name} left as it was "
             f"(every message in {stream.name})")
-        return
+        return False
     tmp = out.with_suffix(".md.tmp")
     tmp.write_text(text)
     tmp.replace(out)
     lines = text.count("\n")
     log(f"analysis exited {rc} ({lines} lines in {out}; every message in {stream.name})")
+    return rc == 0
 
 
 def default_qdrant_binary(root: Path) -> Path:
@@ -408,8 +410,8 @@ def main(argv: list[str], root: Path = ROOT) -> int:
             return EXIT_NO_NIGHT
         log = Log(night / "night.log")
         log("analysis redone (--analysis-only)")
-        analyse(root, night, args.dataset, sm, qd, pair[0] if pair else None, log)
-        return 0
+        return 0 if analyse(root, night, args.dataset, sm, qd,
+                            pair[0] if pair else None, log) else 1
     if (night / "night.log").exists():
         print(f"nightrun: {night / 'night.log'} exists; another {args.dataset} run of "
               f"{args.date} has used this directory.\n  move it aside, or pass a "

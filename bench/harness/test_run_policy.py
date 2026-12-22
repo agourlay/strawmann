@@ -646,6 +646,10 @@ class NightrunTests(unittest.TestCase):
         logged = self._analyse(night, [{"type": "error"}], rc=1)
         self.assertEqual((night / "analysis.md").read_text(), "the first analysis\n")
         self.assertIn("left as it was", logged[-1])
+        (night / "night.log").write_text("")
+        with mock.patch.object(self.n, "analyse", return_value=False):
+            self.assertEqual(self.n.main(["--analysis-only", "2026-11-12", "sift1m"],
+                                         root=self.root), 1)
         self._analyse(night, [{"type": "result", "result": "the redo\n"}])
         self.assertEqual((night / "analysis.md").read_text(), "the redo\n")
         self.assertEqual(sorted(p.name for p in night.glob("*.tmp")), [])
@@ -697,7 +701,7 @@ class NightrunTests(unittest.TestCase):
         (night / "night.log").write_text("2026-11-12 22:00:43 night run starting\n")
         seen = []
         with mock.patch.object(self.n, "analyse",
-                               lambda root, night, *rest: seen.append((night, rest[:3]))), \
+                               lambda root, night, *rest: seen.append((night, rest[:3])) or True), \
                 mock.patch.object(self.n.subprocess, "run",
                                   side_effect=AssertionError("nothing is run")):
             rc = self.n.main(["--analysis-only", "2026-11-12", "sift1m"], root=self.root)
