@@ -59,6 +59,13 @@ def run_out(cmd: list[str], cwd: Path | None = None, timeout: int = 10) -> str |
 _run = run_out
 
 
+def repo_dirty(repo: Path, *paths: str) -> bool | None:
+    """Whether `repo` has uncommitted changes (under `paths`), or None where
+    git could not say: a status that failed used to read as a clean tree."""
+    status = _run(["git", "status", "--porcelain", "--", *paths], cwd=repo)
+    return None if status is None else bool(status)
+
+
 def git_head(repo: Path | None, short: bool | int = False, timeout: int = 10) -> str | None:
     """HEAD's commit in `repo` (None: the current directory), or None.
 
@@ -622,7 +629,7 @@ def qdrant_native_build(pid: int | None) -> dict:
         if (repo / ".git").exists():
             out["commit"] = git_head(repo, short=12)
             out.pop("commit_source", None)  # a checkout outranks a sidecar
-            out["dirty"] = bool(_run(["git", "status", "--porcelain"], cwd=repo))
+            out["dirty"] = repo_dirty(repo)
             out["source"] = str(repo)
             # And whether `commit` can be the binary's source at all. `dirty`
             # says "this may not be what the commit describes"; it cannot say

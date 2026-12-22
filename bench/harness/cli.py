@@ -154,9 +154,9 @@ def harness_stamp() -> dict:
 
     rows = table()
     return {
-        "commit": git("log", "-1", "--format=%H", "--", "bench/harness/workloads.py"),
+        "commit": git("log", "-1", "--format=%H", "--", "bench/harness"),
         "head": provenance.git_head(CTX.ROOT) or None,
-        "dirty": bool(git("status", "--porcelain", "--", "bench/harness")),
+        "dirty": provenance.repo_dirty(CTX.ROOT, "bench/harness"),
         "dataset": CTX.DATASET,
         "metric": CTX.METRIC,
         "query_source": {w.id: w.query_source for w in rows if not w.upload_only},

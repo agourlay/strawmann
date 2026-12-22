@@ -825,6 +825,11 @@ class MeasurementTests(WorkloadCase):
         self.assertEqual(row["saturation_qps"], 1000.0)
         self.assertEqual(row["rps_reference_source"], "pinned")
 
+    def test_a_git_that_failed_is_not_a_clean_harness(self):
+        import provenance
+        with mock.patch.object(provenance, "_run", return_value=None):
+            self.assertIsNone(self.w.harness_stamp()["dirty"])
+
     def _run_table(self, label: str, *argv: str):
         """`workloads.py run` on the stand-in bfb: its exit code and rows."""
         self._fake_bfb()
