@@ -1,4 +1,6 @@
 const std = @import("std");
+const select = @import("payload_select.zig").select;
+const postingLen = @import("payload_select.zig").postingLen;
 const value_mod = @import("value.zig");
 const DatetimeRange = value_mod.DatetimeRange;
 const Instant = value_mod.Instant;
@@ -47,7 +49,7 @@ test "an indexed integer range skips fractions and accepts whole doubles while a
     try store.set(testing.allocator, 2, mapBytes(&m, &.{entryBytes(&e, "n", value_double, 3.0)}), 3);
     var f = rangeFilter("n", Range.fromBounds(null, null, 2, null));
     store.bindIndexes(&f);
-    try testing.expectEqual(2, store.select(&f, &bits, 3).?.count);
+    try testing.expectEqual(2, select(&store, &f, &bits, 3).?.count);
     try testing.expectEqual(@as(u64, 0b110), bits[0]);
     try testing.expect(!store.matches(0, &f));
     try testing.expect(store.matches(2, &f));
@@ -57,16 +59,16 @@ test "an indexed integer range skips fractions and accepts whole doubles while a
     try store.set(testing.allocator, 2, mapBytes(&m, &.{entryBytes(&e, "f", value_double, 2.5)}), 3);
     try store.set(testing.allocator, 3, mapBytes(&m, &.{entryBytes(&e, "f", value_integer, 2)}), 3);
     const g = rangeFilter("f", Range.fromBounds(null, null, 2, null));
-    try testing.expectEqual(@as(usize, 2), store.select(&g, &bits, 4).?.count);
+    try testing.expectEqual(@as(usize, 2), select(&store, &g, &bits, 4).?.count);
     try testing.expectEqual(@as(u64, 0b1100), bits[0]);
     // A match on a float field, or a match-or-range condition, reads no
     // entries either.
     var k = Filter{};
     try k.add(.must, .{ .key = "f", .match = .{ .integer = 2 } });
-    try testing.expect(store.select(&k, &bits, 4) == null);
+    try testing.expect(select(&store, &k, &bits, 4) == null);
     var mr = Filter{};
     try mr.add(.must, .{ .key = "f", .match = .{ .integer = 2 }, .or_match = .{ .range = Range{} } });
-    try testing.expect(store.select(&mr, &bits, 4) == null);
+    try testing.expect(select(&store, &mr, &bits, 4) == null);
     try testing.expectEqual(Kind.float, store.field("f").?.kind());
     try testing.expectEqual(@as(u32, 3), Kind.float.schemaType());
     try testing.expectEqual(Kind.float, Kind.fromFieldType(2).?);
@@ -100,7 +102,7 @@ test "an integer field answers a range from its sorted values, as the blobs do" 
         else
             Range.fromBounds(lo + 20.5, lo, null, null);
         const f = rangeFilter("n", r);
-        const sel = store.select(&f, &bits, n).?;
+        const sel = select(&store, &f, &bits, n).?;
         var want: usize = 0;
         for (0..n) |i| {
             const in = store.matches(@intCast(i), &f);
@@ -223,7 +225,7 @@ const FloatModel = struct {
             for (self.entries.items) |e| {
                 if (r.contains(e.v)) want_entries += 1;
             }
-            try testing.expectEqual(want_entries, Store.postingLen(field, .{ .range = r }).?);
+            try testing.expectEqual(want_entries, postingLen(field, .{ .range = r }).?);
             try checkSelect(self, "x", .{ .range = r }, .{ .range = middle }, r, middle, &bits, bound);
         }
     }
@@ -287,7 +289,7 @@ test "an index on a nested path holds what a condition on that path reads, and a
             try f.addPath(.must, .{ .key = s.path, .match = s.match });
             // The second pass verifies every entry, the first trusts them.
             if (pass == 1) try f.addPath(.must_not, .{ .key = "o", .match = .{ .integer = 2 } });
-            const sel = store.select(&f, &bits, 14);
+            const sel = select(&store, &f, &bits, 14);
             try testing.expectEqual(s.indexed, sel != null);
             if (sel == null) continue;
             var want: u64 = 0;
@@ -440,7 +442,7 @@ const DatetimeModel = struct {
             for (self.entries.items) |e| {
                 if (mr.contains(e.v)) want_entries += 1;
             }
-            try testing.expectEqual(want_entries, Store.postingLen(field, .{ .datetime = r }).?);
+            try testing.expectEqual(want_entries, postingLen(field, .{ .datetime = r }).?);
             try checkSelect(self, "d", .{ .datetime = r }, .{ .datetime = middle }, r, middle, &bits, bound);
         }
     }

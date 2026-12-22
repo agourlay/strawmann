@@ -1,4 +1,5 @@
 const std = @import("std");
+const select = @import("payload_select.zig").select;
 const value_mod = @import("value.zig");
 const DatetimeRange = value_mod.DatetimeRange;
 const Range = value_mod.Range;
@@ -22,7 +23,7 @@ const keywordFilter = pt.keywordFilter;
 const mapBytes = pt.mapBytes;
 const rangeFilter = pt.rangeFilter;
 const rawEntry = pt.rawEntry;
-const testBit = store_mod.testBit;
+const testBit = @import("payload_select.zig").testBit;
 const testing = std.testing;
 const value_bool = value_mod.value_bool;
 const value_double = value_mod.value_double;
@@ -108,10 +109,10 @@ test "match_any over a RepeatedStrings and a list-valued field" {
     // And the index sees both list elements.
     try store.createIndex(testing.allocator, "tags", .keyword, 1);
     var bits: [1]u64 = undefined;
-    const sel = store.select(&keywordFilter("tags", "x"), &bits, 1).?;
+    const sel = select(&store, &keywordFilter("tags", "x"), &bits, 1).?;
     try testing.expectEqual(@as(usize, 1), sel.count);
     try testing.expect(testBit(&bits, 0));
-    try testing.expectEqual(@as(usize, 1), store.select(&f, &bits, 1).?.count);
+    try testing.expectEqual(@as(usize, 1), select(&store, &f, &bits, 1).?.count);
 }
 
 test "group keys: strings and integers each a key, a list's elements each one, the rest not" {
@@ -422,10 +423,10 @@ test "a datetime range matches parsed strings and any list element, never a numb
     var bits: [1]u64 = undefined;
     var sel = Filter{};
     try sel.add(.must, .{ .key = "d", .match = .{ .datetime = .{} } });
-    try testing.expect(store.select(&sel, &bits, 8) == null);
+    try testing.expect(select(&store, &sel, &bits, 8) == null);
     var se = Filter{};
     try se.add(.must, .{ .key = "d", .match = .{ .is_empty = false } });
-    try testing.expect(store.select(&se, &bits, 8) == null);
+    try testing.expect(select(&store, &se, &bits, 8) == null);
 }
 
 test "prefix and except matches distinguish case, missing fields and excluded values" {

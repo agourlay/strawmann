@@ -16,6 +16,7 @@ const vector_space = collection.Scoring;
 
 const Collection = collection.Collection;
 const Error = collection.Error;
+const payload_mod = @import("payload.zig");
 const QuantizedIndex = @import("published_index.zig").QuantizedIndex;
 const monotonicNs = collection.monotonicNs;
 const publishedGraph = collection.publishedGraph;
@@ -384,7 +385,7 @@ fn maxPayloadBlock(g: *const hnsw.Graph, n: usize) usize {
 
 /// Qdrant's payload blocks over `g`'s first `n` points
 /// (`index/payload_links.zig`), from the indexed payload fields as they stand
-/// (`payload.Store.forEachPayloadBlock`), with `payload_m` (default `m`;
+/// (`payload.forEachPayloadBlock`), with `payload_m` (default `m`;
 /// 0 builds none). Tombstoned points are left out of every block.
 fn buildPayloadLinks(coll: *Collection, g: *hnsw.Graph, scorer: build_hnsw.Scorer, n: usize, threads: usize) !void {
     const pm = coll.config.hnsw_payload_m orelse coll.config.hnsw_m;
@@ -414,7 +415,7 @@ fn buildPayloadLinks(coll: *Collection, g: *hnsw.Graph, scorer: build_hnsw.Score
     {
         coll.payload.lockFields();
         defer coll.payload.unlockFields();
-        try coll.payload.forEachPayloadBlock(coll.alloc, fullScanThresholdPoints(coll), maxPayloadBlock(g, n), &sink);
+        try payload_mod.forEachPayloadBlock(&coll.payload, coll.alloc, fullScanThresholdPoints(coll), maxPayloadBlock(g, n), &sink);
     }
     var collector: payload_links.Collector = .{};
     defer collector.deinit(coll.alloc);

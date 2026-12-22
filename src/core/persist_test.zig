@@ -214,7 +214,7 @@ test "§6.4: payloads and the field indexes survive the round-trip" {
     var f = payload_mod.Filter{};
     try f.add(.must, .{ .key = "a", .match = .{ .keyword = "k1" } });
     var bits: [1]u64 = undefined;
-    const sel = reloaded.payload.select(&f, &bits, 30).?;
+    const sel = payload_mod.select(&reloaded.payload, &f, &bits, 30).?;
     try testing.expectEqual(@as(usize, 10), sel.count);
     for (0..30) |i| try testing.expectEqual(i % 3 == 1, payload_mod.testBit(&bits, @intCast(i)));
 }
@@ -256,8 +256,8 @@ test "§6.4: a float index survives the round-trip as its kind, rebuilt from the
     try f.add(.must, .{ .key = "s", .match = .{ .range = payload_mod.Range.fromBounds(null, 2, null, 9) } });
     var a_bits: [1]u64 = undefined;
     var b_bits: [1]u64 = undefined;
-    const a = c.payload.select(&f, &a_bits, 40).?;
-    const b = reloaded.payload.select(&f, &b_bits, 40).?;
+    const a = payload_mod.select(&c.payload, &f, &a_bits, 40).?;
+    const b = payload_mod.select(&reloaded.payload, &f, &b_bits, 40).?;
     try testing.expectEqual(a.count, b.count);
     try testing.expectEqual(a_bits[0], b_bits[0]);
     for (0..40) |i| {
@@ -327,8 +327,8 @@ test "§6.4: a datetime index and a nested-path index survive the round-trip, re
     for ([_]*const payload_mod.Filter{ &dt, &nk }, 0..) |filter, which| {
         var a_bits: [1]u64 = undefined;
         var b_bits: [1]u64 = undefined;
-        const a = c.payload.select(filter, &a_bits, 40).?;
-        const b = reloaded.payload.select(filter, &b_bits, 40).?;
+        const a = payload_mod.select(&c.payload, filter, &a_bits, 40).?;
+        const b = payload_mod.select(&reloaded.payload, filter, &b_bits, 40).?;
         try testing.expectEqual(a.count, b.count);
         try testing.expectEqual(a_bits[0], b_bits[0]);
         for (0..40) |i| {

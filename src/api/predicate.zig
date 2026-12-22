@@ -100,7 +100,7 @@ pub fn preparePredicate(ctx: *Context, coll: *core.Collection, request_filter: *
         state.bits = .{ .bits = bits, .bound = bound };
         return .{ .filter = .{ .pred = core.payload.BitsCtx.pred, .ctx = &state.bits }, .selected = selected, .bound = bound };
     }
-    if (coll.payload.select(f, ctx.workspace.filter_bits, bound)) |sel| {
+    if (core.payload.select(&coll.payload, f, ctx.workspace.filter_bits, bound)) |sel| {
         state.bits = .{ .bits = ctx.workspace.filter_bits, .bound = bound };
         return .{
             .filter = .{ .pred = core.payload.BitsCtx.pred, .ctx = &state.bits },

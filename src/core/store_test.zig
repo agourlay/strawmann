@@ -1,4 +1,6 @@
 const std = @import("std");
+const select = @import("payload_select.zig").select;
+const forEachPayloadBlock = @import("payload_blocks.zig").forEachPayloadBlock;
 const field_index_mod = @import("field_index.zig");
 const filter_mod = @import("filter.zig");
 const value_mod = @import("value.zig");
@@ -11,7 +13,7 @@ const writeVarint = value_mod.writeVarint;
 const subject = @import("store.zig");
 const chunk_size = subject.chunk_size;
 const Store = subject.Store;
-const testBit = subject.testBit;
+const testBit = @import("payload_select.zig").testBit;
 const pt = @import("payload_testing.zig");
 const boundText = pt.boundText;
 const entryBytes = pt.entryBytes;
@@ -87,7 +89,7 @@ test "payload blocks: values reaching the threshold, verified, and overlapping f
         sink.got.deinit(testing.allocator);
     }
     // Threshold 8, at most 30 postings a block.
-    try store.forEachPayloadBlock(testing.allocator, 8, 30, &sink);
+    try forEachPayloadBlock(&store, testing.allocator, 8, 30, &sink);
     const got = sink.got.items;
     // `k` first, by name: "big" (30 postings, 29 verified) and "mid" (9).
     // "tiny" is under the threshold.
@@ -122,16 +124,16 @@ test "the index selects exactly the matching points, whether built before or aft
         try store.set(testing.allocator, @intCast(i), mapBytes(&m, &.{entryBytes(&e, "a", value_string, s)}), 3);
     }
     var bits: [2]u64 = undefined;
-    const sel = store.select(&keywordFilter("a", "k1"), &bits, 64).?;
+    const sel = select(&store, &keywordFilter("a", "k1"), &bits, 64).?;
     try testing.expectEqual(@as(usize, 16), sel.count);
     for (0..64) |i| try testing.expectEqual(i % 4 == 1, testBit(&bits, @intCast(i)));
 
     // A value nobody has: an empty selection, not null.
-    try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "k9"), &bits, 64).?.count);
+    try testing.expectEqual(@as(usize, 0), select(&store, &keywordFilter("a", "k9"), &bits, 64).?.count);
     // An unindexed key: null, so the caller evaluates blobs.
-    try testing.expect(store.select(&keywordFilter("zzz", "k1"), &bits, 64) == null);
+    try testing.expect(select(&store, &keywordFilter("zzz", "k1"), &bits, 64) == null);
     // A bound below the postings: offsets past it are not admitted.
-    try testing.expectEqual(@as(usize, 4), store.select(&keywordFilter("a", "k1"), &bits, 16).?.count);
+    try testing.expectEqual(@as(usize, 4), select(&store, &keywordFilter("a", "k1"), &bits, 16).?.count);
 
     // Rebuilding the same path replaces its old index.
     try store.createIndex(testing.allocator, "a", .keyword, 64);
@@ -162,7 +164,7 @@ test "a text field and keyword field can replace each other" {
     try testing.expectEqual(Kind.keyword, store.field("a").?.kind());
     // A keyword match on the text field has no posting list to read.
     var bits: [1]u64 = undefined;
-    try testing.expect(store.select(&keywordFilter("t", "k1"), &bits, 1) == null);
+    try testing.expect(select(&store, &keywordFilter("t", "k1"), &bits, 1) == null);
 }
 
 test "a full-text match reads an indexed field with the index's tokenizer, and the index selects its candidates" {
@@ -180,7 +182,7 @@ test "a full-text match reads an indexed field with the index's tokenizer, and t
     // Unindexed: the default tokenizer, no stemming, read from the blobs.
     var unindexed = textFilter("t", "running", .all);
     store.bindIndexes(&unindexed);
-    try testing.expect(store.select(&unindexed, &bits, 8) == null);
+    try testing.expect(select(&store, &unindexed, &bits, 8) == null);
     try testing.expect(store.matches(0, &unindexed));
     try testing.expect(!store.matches(1, &unindexed));
     try testing.expect(store.matches(3, &unindexed));
@@ -190,7 +192,7 @@ test "a full-text match reads an indexed field with the index's tokenizer, and t
     var stemmed = textFilter("t", "running", .all);
     store.bindIndexes(&stemmed);
     try testing.expect(stemmed.must[0].match.text.opts.english_stemmer);
-    const sel = store.select(&stemmed, &bits, 8).?;
+    const sel = select(&store, &stemmed, &bits, 8).?;
     try testing.expectEqual(@as(usize, 3), sel.count);
     for (0..8) |i| try testing.expectEqual(i == 0 or i == 1 or i == 3, testBit(&bits, @intCast(i)));
     // The field `u` is not indexed: the condition binds nothing there.
@@ -200,15 +202,15 @@ test "a full-text match reads an indexed field with the index's tokenizer, and t
 
     // `any` reads every token's postings, a phrase the rarest token's, and
     // each candidate is decided on its text.
-    try testing.expectEqual(@as(usize, 2), store.select(&boundText(&store, "t", "late quiet", .any), &bits, 8).?.count);
-    try testing.expectEqual(@as(usize, 1), store.select(&boundText(&store, "t", "running late", .phrase), &bits, 8).?.count);
-    try testing.expectEqual(@as(usize, 0), store.select(&boundText(&store, "t", "late running", .phrase), &bits, 8).?.count);
+    try testing.expectEqual(@as(usize, 2), select(&store, &boundText(&store, "t", "late quiet", .any), &bits, 8).?.count);
+    try testing.expectEqual(@as(usize, 1), select(&store, &boundText(&store, "t", "running late", .phrase), &bits, 8).?.count);
+    try testing.expectEqual(@as(usize, 0), select(&store, &boundText(&store, "t", "late running", .phrase), &bits, 8).?.count);
     // A token the index has never seen: an empty selection.
-    try testing.expectEqual(@as(usize, 0), store.select(&boundText(&store, "t", "running zebra", .all), &bits, 8).?.count);
+    try testing.expectEqual(@as(usize, 0), select(&store, &boundText(&store, "t", "running zebra", .all), &bits, 8).?.count);
 
     // A rewrite: the old document's tokens no longer match it.
     try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "t", value_string, "walking")}), 3);
-    try testing.expectEqual(@as(usize, 2), store.select(&stemmed, &bits, 8).?.count);
+    try testing.expectEqual(@as(usize, 2), select(&store, &stemmed, &bits, 8).?.count);
     try testing.expect(!testBit(&bits, 0));
 }
 
@@ -252,14 +254,14 @@ test "an array of strings: one string at a time unindexed, one document indexed,
     try testing.expect(!store.matches(0, &boundText(&store, "t", "apple green", .phrase)));
     // The index decides it alike (nothing rewritten, so trusted) ...
     try testing.expect(store.exact_postings.load(.acquire));
-    try testing.expectEqual(@as(usize, 1), store.select(&all, &bits, 2).?.count);
+    try testing.expectEqual(@as(usize, 1), select(&store, &all, &bits, 2).?.count);
     try testing.expect(testBit(&bits, 0));
-    try testing.expectEqual(@as(usize, 2), store.select(&boundText(&store, "t", "apple pear", .any), &bits, 2).?.count);
-    try testing.expectEqual(@as(usize, 0), store.select(&boundText(&store, "t", "apple green", .phrase), &bits, 2).?.count);
+    try testing.expectEqual(@as(usize, 2), select(&store, &boundText(&store, "t", "apple pear", .any), &bits, 2).?.count);
+    try testing.expectEqual(@as(usize, 0), select(&store, &boundText(&store, "t", "apple green", .phrase), &bits, 2).?.count);
     // ... and once a rewrite makes it untrusted, from the stored text.
     try store.set(testing.allocator, 1, mapBytes(&m, &.{stringsEntry(&e, "t", &.{ "pear", "apple" })}), 3);
     try testing.expect(!store.exact_postings.load(.acquire));
-    try testing.expectEqual(@as(usize, 2), store.select(&all, &bits, 2).?.count);
+    try testing.expectEqual(@as(usize, 2), select(&store, &all, &bits, 2).?.count);
 }
 
 test "a phrase on a text index without positions matches nothing, as in Qdrant" {
@@ -276,9 +278,9 @@ test "a phrase on a text index without positions matches nothing, as in Qdrant" 
     try store.createTextIndex(testing.allocator, "t", .{}, 1, &deleted);
     const phrase = boundText(&store, "t", "green pear", .phrase);
     try testing.expect(!store.matches(0, &phrase));
-    try testing.expectEqual(@as(usize, 0), store.select(&phrase, &bits, 1).?.count);
+    try testing.expectEqual(@as(usize, 0), select(&store, &phrase, &bits, 1).?.count);
     // `all` and `any` need no positions.
-    try testing.expectEqual(@as(usize, 1), store.select(&boundText(&store, "t", "pear green", .all), &bits, 1).?.count);
+    try testing.expectEqual(@as(usize, 1), select(&store, &boundText(&store, "t", "pear green", .all), &bits, 1).?.count);
 }
 
 test "an overwrite leaves a stale posting that verification drops" {
@@ -291,11 +293,11 @@ test "an overwrite leaves a stale posting that verification drops" {
     try store.set(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "a", value_string, "new")}), 3);
     var bits: [1]u64 = undefined;
     // The "old" posting still names offset 0; the blob says otherwise.
-    try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "old"), &bits, 1).?.count);
-    try testing.expectEqual(@as(usize, 1), store.select(&keywordFilter("a", "new"), &bits, 1).?.count);
+    try testing.expectEqual(@as(usize, 0), select(&store, &keywordFilter("a", "old"), &bits, 1).?.count);
+    try testing.expectEqual(@as(usize, 1), select(&store, &keywordFilter("a", "new"), &bits, 1).?.count);
     // A point whose payload was cleared drops out of every selection.
     try store.set(testing.allocator, 0, &.{}, 3);
-    try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "new"), &bits, 1).?.count);
+    try testing.expectEqual(@as(usize, 0), select(&store, &keywordFilter("a", "new"), &bits, 1).?.count);
 }
 
 test "postings stay exact until a payload is rewritten, and select trusts them only then" {
@@ -316,24 +318,24 @@ test "postings stay exact until a payload is rewritten, and select trusts them o
     try store.set(testing.allocator, 2, &.{}, 3);
     try testing.expect(store.exact_postings.load(.acquire));
     var bits: [1]u64 = undefined;
-    try testing.expectEqual(@as(usize, 2), store.select(&keywordFilter("a", "x"), &bits, 3).?.count);
+    try testing.expectEqual(@as(usize, 2), select(&store, &keywordFilter("a", "x"), &bits, 3).?.count);
     try testing.expectEqual(@as(u64, 0b11), bits[0]);
     // Two conditions: the postings answer one of them, so the blobs still
     // decide, and only point 0 satisfies both.
     var both = keywordFilter("a", "x");
     try both.add(.must, .{ .key = "b", .match = .{ .keyword = "y" } });
-    try testing.expectEqual(@as(usize, 1), store.select(&both, &bits, 3).?.count);
+    try testing.expectEqual(@as(usize, 1), select(&store, &both, &bits, 3).?.count);
     try testing.expectEqual(@as(u64, 0b01), bits[0]);
     // A must_not is not answered by a posting either.
     var not_y = keywordFilter("a", "x");
     try not_y.add(.must_not, .{ .key = "b", .match = .{ .keyword = "y" } });
-    try testing.expectEqual(@as(usize, 1), store.select(&not_y, &bits, 3).?.count);
+    try testing.expectEqual(@as(usize, 1), select(&store, &not_y, &bits, 3).?.count);
     try testing.expectEqual(@as(u64, 0b10), bits[0]);
 
     // Rewriting 1 leaves its "x" posting stale: from here the blobs decide.
     try store.set(testing.allocator, 1, mapBytes(&m, &.{entryBytes(&e1, "a", value_string, "w")}), 3);
     try testing.expect(!store.exact_postings.load(.acquire));
-    try testing.expectEqual(@as(usize, 1), store.select(&keywordFilter("a", "x"), &bits, 3).?.count);
+    try testing.expectEqual(@as(usize, 1), select(&store, &keywordFilter("a", "x"), &bits, 3).?.count);
     try testing.expectEqual(@as(u64, 0b01), bits[0]);
 }
 
@@ -353,10 +355,10 @@ test "a dense posting answers as its list does, and only for published points" {
     try testing.expect(field.index.keyword.get("dense").?.dense.len != 0);
     try testing.expectEqual(@as(usize, 0), field.index.keyword.get("sparse").?.dense.len);
     var bits: [64]u64 = undefined;
-    try testing.expectEqual(@as(usize, 200), store.select(&keywordFilter("a", "dense"), &bits, 204).?.count);
+    try testing.expectEqual(@as(usize, 200), select(&store, &keywordFilter("a", "dense"), &bits, 204).?.count);
     try testing.expectEqual(~@as(u64, 0), bits[0]);
     try testing.expectEqual(@as(u64, 0xff), bits[3]);
-    try testing.expectEqual(@as(usize, 4), store.select(&keywordFilter("a", "sparse"), &bits, 204).?.count);
+    try testing.expectEqual(@as(usize, 4), select(&store, &keywordFilter("a", "sparse"), &bits, 204).?.count);
     // Indexed but not yet published: the dense answer leaves it out, as
     // `has` leaves a list's out.
     const blob = mapBytes(&m, &.{entryBytes(&e, "a", value_string, "dense")});
@@ -364,9 +366,9 @@ test "a dense posting answers as its list does, and only for published points" {
     const n = writeVarint(&framed, blob.len);
     @memcpy(framed[n..][0..blob.len], blob);
     try store.prepareIndexes(testing.allocator, 300, framed[0 .. n + blob.len]);
-    try testing.expectEqual(@as(usize, 200), store.select(&keywordFilter("a", "dense"), &bits, 301).?.count);
+    try testing.expectEqual(@as(usize, 200), select(&store, &keywordFilter("a", "dense"), &bits, 301).?.count);
     // A bound below the points cuts the answer at the bound.
-    try testing.expectEqual(@as(usize, 70), store.select(&keywordFilter("a", "dense"), &bits, 70).?.count);
+    try testing.expectEqual(@as(usize, 70), select(&store, &keywordFilter("a", "dense"), &bits, 70).?.count);
     try testing.expectEqual(@as(u64, 0x3f), bits[1]);
 }
 
@@ -383,7 +385,7 @@ test "a first payload keeps the postings exact; a clear or a merge does not" {
         try store.set(testing.allocator, 0, &.{}, 3);
         try testing.expect(!store.exact_postings.load(.acquire));
         var bits: [1]u64 = undefined;
-        try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "x"), &bits, 1).?.count);
+        try testing.expectEqual(@as(usize, 0), select(&store, &keywordFilter("a", "x"), &bits, 1).?.count);
     }
     // Merging over a published payload.
     {
@@ -394,8 +396,8 @@ test "a first payload keeps the postings exact; a clear or a merge does not" {
         try store.merge(testing.allocator, 0, mapBytes(&m, &.{entryBytes(&e, "a", value_string, "y")}), 3);
         try testing.expect(!store.exact_postings.load(.acquire));
         var bits: [1]u64 = undefined;
-        try testing.expectEqual(@as(usize, 0), store.select(&keywordFilter("a", "x"), &bits, 1).?.count);
-        try testing.expectEqual(@as(usize, 1), store.select(&keywordFilter("a", "y"), &bits, 1).?.count);
+        try testing.expectEqual(@as(usize, 0), select(&store, &keywordFilter("a", "x"), &bits, 1).?.count);
+        try testing.expectEqual(@as(usize, 1), select(&store, &keywordFilter("a", "y"), &bits, 1).?.count);
     }
 }
 
@@ -447,8 +449,8 @@ test "SetPayload merges by key and indexes the merged values" {
     try testing.expect(!store.matches(3, &f1));
     try testing.expect(store.matches(3, &f2));
     var bits: [1]u64 = undefined;
-    try testing.expectEqual(@as(usize, 1), store.select(&f2, &bits, 4).?.count);
-    try testing.expectEqual(@as(usize, 0), store.select(&f1, &bits, 4).?.count);
+    try testing.expectEqual(@as(usize, 1), select(&store, &f2, &bits, 4).?.count);
+    try testing.expectEqual(@as(usize, 0), select(&store, &f1, &bits, 4).?.count);
     // Exactly three entries, `a` first as it was stored.
     var it = BlobIterator.init(store.get(3));
     var n: usize = 0;
@@ -518,8 +520,8 @@ test "a trusted all match ANDs its terms' holders when given scratch, and select
     for (0..2) |round| {
         for (queries) |q| {
             const f = boundText(&store, "t", q, .all);
-            const a = store.select(&f, &one, 130).?;
-            const b = store.select(&f, &two, 130).?;
+            const a = select(&store, &f, &one, 130).?;
+            const b = select(&store, &f, &two, 130).?;
             try testing.expectEqual(a.count, b.count);
             try testing.expectEqualSlices(u64, one[0..3], two[0..3]);
             if (round == 0 and std.mem.eql(u8, q, "w_2")) try testing.expect(a.count > 0);

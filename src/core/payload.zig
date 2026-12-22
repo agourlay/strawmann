@@ -50,6 +50,7 @@ const path_mod = @import("path.zig");
 const filter_mod = @import("filter.zig");
 const field_index_mod = @import("field_index.zig");
 const store_mod = @import("store.zig");
+const select_mod = @import("payload_select.zig");
 
 pub const value_double = value_mod.value_double;
 pub const value_integer = value_mod.value_integer;
@@ -97,9 +98,12 @@ pub const ScalarKind = field_index_mod.ScalarKind;
 pub const FloatEntry = field_index_mod.FloatEntry;
 pub const max_blob = value_mod.max_blob;
 pub const Store = store_mod.Store;
-pub const BitsCtx = store_mod.BitsCtx;
-pub const testBit = store_mod.testBit;
-pub const EvalCtx = store_mod.EvalCtx;
+pub const select = select_mod.select;
+pub const postingLen = select_mod.postingLen;
+pub const forEachPayloadBlock = @import("payload_blocks.zig").forEachPayloadBlock;
+pub const BitsCtx = select_mod.BitsCtx;
+pub const testBit = select_mod.testBit;
+pub const EvalCtx = select_mod.EvalCtx;
 /// For the tests of the step bound outside core (`proto/messages_test.zig`).
 pub const wildcardPath = @import("payload_testing.zig").wildcardPath;
 
@@ -109,4 +113,5 @@ test {
     _ = filter_mod;
     _ = field_index_mod;
     _ = store_mod;
+    _ = select_mod;
 }

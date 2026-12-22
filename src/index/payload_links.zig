@@ -13,7 +13,7 @@
 //! than in it (`hnsw.Graph.payload_offsets`), so only a filtered walk reads
 //! them, and only level 0's are kept, since strawmANN descends the upper
 //! levels unfiltered. Which blocks are built is `core/payload.zig`
-//! `Store.forEachPayloadBlock`'s rule.
+//! `payload.forEachPayloadBlock`'s rule.
 
 const std = @import("std");
 const hnsw = @import("hnsw.zig");

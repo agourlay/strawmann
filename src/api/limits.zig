@@ -165,7 +165,7 @@ pub fn writeCost(c: *Collection, sel: ?msg.PointsSelector) usize {
                 defer c.payload.unlockFields();
                 const cond = f.must[0];
                 if (c.payload.fieldAt(cond.key, f.restOf(cond))) |field| {
-                    if (core.payload.Store.postingLen(field, cond.match)) |n| return @max(1, n);
+                    if (core.payload.postingLen(field, cond.match)) |n| return @max(1, n);
                 }
             }
             return @max(1, if (raw.len == 0) c.count() else (c.count() + 1) / 2);

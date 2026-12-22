@@ -4,6 +4,7 @@
 //! into tests.
 
 const std = @import("std");
+const select = @import("payload_select.zig").select;
 
 const filter_mod = @import("filter.zig");
 const Filter = filter_mod.Filter;
@@ -16,7 +17,7 @@ const Store = store_mod.Store;
 const TextKind = filter_mod.TextKind;
 const entry_key = value_mod.entry_key;
 const entry_value = value_mod.entry_value;
-const testBit = store_mod.testBit;
+const testBit = @import("payload_select.zig").testBit;
 const testing = std.testing;
 const value_bool = value_mod.value_bool;
 const value_double = value_mod.value_double;
@@ -126,7 +127,7 @@ pub fn checkSelect(
     try f.add(.must, .{ .key = key, .match = match });
     for (0..2) |pass| {
         if (pass == 1) try f.add(.must_not, .{ .key = key, .match = not_match });
-        const sel = model.store.select(&f, bits, bound).?;
+        const sel = select(&model.store, &f, bits, bound).?;
         var want: usize = 0;
         for (0..bound) |off| {
             const scan = model.store.matches(@intCast(off), &f);
