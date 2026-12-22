@@ -189,7 +189,7 @@ pub async fn run_dump_scores(d: DumpRun) -> anyhow::Result<()> {
         eng.load(&d.collection, &base, spec, None, 3600).await?;
     }
 
-    // `exact: true` — see the doc on `DumpScores`.
+    // `exact: true`. See the doc on `DumpScores`.
     let res = eng
         .query(
             &d.collection,

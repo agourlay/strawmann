@@ -7,7 +7,7 @@
 /// Three fields, two spellings of `None`, because they were written as bare
 /// literals at the point of use and the words differ per field. They are
 /// constants so the rule below can be one expression rather than a list of
-/// comparisons that has to be extended by hand — which is how `isa_build` came
+/// comparisons that has to be extended by hand, which is how `isa_build` came
 /// to be hashed into the row's identity, named in `main`'s warning, and left
 /// out of the check.
 pub const COMMIT_UNSET: &str = "unknown";
@@ -19,8 +19,8 @@ pub const ISA_UNSET: &str = "unknown";
 /// Free-standing so `main` can ask before it has a row to ask about, and so
 /// the warning it prints and the licence bit it sets cannot disagree.
 ///
-/// `isa_build` counts. §8 binds a perf row to "the same build", and T1 — the
-/// tier `licenses_performance_claim` gates — is exactly the single-engine
+/// `isa_build` counts. §8 binds a perf row to "the same build", and T1 (the
+/// tier `licenses_performance_claim` gates) is exactly the single-engine
 /// case: a kernel microbenchmark, a cost-model row, an ISA-matrix cell. A cell
 /// of the ISA matrix that cannot say which ISA it was built for is the one
 /// number where the omission matters most.

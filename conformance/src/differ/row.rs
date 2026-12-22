@@ -129,7 +129,7 @@ impl ConformanceRow {
 
     /// §8: no performance number publishes without this being true.
     ///
-    /// T1 is the right bar for a **single-engine** number — a kernel
+    /// T1 is the right bar for a **single-engine** number: a kernel
     /// microbenchmark, a cost-model row, an ISA-matrix cell. It establishes
     /// that our arithmetic matches Qdrant's, which is what makes our cycles
     /// comparable to theirs *per unit of work*.
@@ -143,13 +143,13 @@ impl ConformanceRow {
     /// §7.4: "Publish QPS-vs-recall curves; a single QPS number without its
     /// recall is meaningless and this project should never emit one." Two
     /// engines at different recall are doing different amounts of work, so
-    /// their QPS is not comparable in either direction — the faster one may
+    /// their QPS is not comparable in either direction: the faster one may
     /// simply be searching less.
     ///
     /// T3 is the tier that establishes equal recall with overlapping
     /// confidence intervals, so T3 is the bar here. This split exists because
     /// the differ once printed "this run LICENSES a performance claim" on the
-    /// line after "recall@10 CIs DO NOT overlap — a QPS comparison here would
+    /// line after "recall@10 CIs DO NOT overlap: a QPS comparison here would
     /// be at unequal recall", which is precisely the wrong number waiting to be
     /// published.
     pub fn licenses_comparative_claim(&self) -> bool {
@@ -186,7 +186,7 @@ impl ConformanceRow {
         // Which tiers ran, how many, and how each came out. Mixing only the
         // pass bits made a row that ran T0+T1 (two passes) collide with one
         // that ran T0+T2 with T1 absent, and a row that never ran T1 hash the
-        // same as one that ran it — the gate then accepted evidence that was
+        // same as one that ran it. The gate then accepted evidence that was
         // never gathered.
         h.write(&(self.tiers.len() as u64).to_le_bytes());
         for t in &self.tiers {

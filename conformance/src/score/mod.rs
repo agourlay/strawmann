@@ -22,13 +22,13 @@ pub struct Returned {
 /// excused ... that is a compatibility defect, and no amount of numerical
 /// accuracy repairs it." T1 compared `scores[i]` positionally and never looked
 /// at `ids[i]`, so an engine returning the right scores against the wrong
-/// points — an id-mapping bug — passed the tier that licenses the performance
+/// points (an id-mapping bug) passed the tier that licenses the performance
 /// numbers.
 ///
 /// The rule is deliberately not positional equality, because §8.5 T2 is right
 /// that the order *within* an ε-tie is arbitrary in both engines. Two checks:
 ///
-/// 1. the id multisets are equal — same points, whatever the order;
+/// 1. the id multisets are equal: same points, whatever the order;
 /// 2. an id at position `i` in one list and `j` in the other moved only
 ///    within a tie: positions `i` and `j` are ε-tied in at least one of the
 ///    two lists. An id that crossed a real score gap fails this even though
@@ -61,8 +61,8 @@ pub fn ids_agree_up_to_ties(a: &Returned, b: &Returned, eps: &Epsilon) -> Result
     // An id one list holds and the other does not is a divergence unless it
     // sits on the cut (`excused_at_cut`): the k-th and (k+1)-th scores tie,
     // and which of the tied points makes the list is arbitrary in both
-    // engines. Everything else — a missing interior id, an id at the cut whose
-    // score the other list's cut does not tie — remains a violation.
+    // engines. Everything else (a missing interior id, an id at the cut whose
+    // score the other list's cut does not tie) remains a violation.
     let unexcused = |x: &Returned, y: &Returned| -> Vec<u32> {
         (0..x.ids.len())
             .filter(|&i| !y.ids.contains(&x.ids[i]) && !excused_at_cut(x, i, y, eps))
@@ -106,8 +106,8 @@ across a gap wider than ε in both lists",
 /// other list could legitimately have cut?
 ///
 /// Both lists are cut at k. When the k-th and (k+1)-th scores tie, which of
-/// the tied points makes the list is decided by tie-breaking — internal
-/// offset in strawmann, heap and segment-merge order in Qdrant — and the
+/// the tied points makes the list is decided by tie-breaking (internal
+/// offset in strawmann, heap and segment-merge order in Qdrant), and the
 /// shipped SIFT ground truth has 137 of 10 000 queries with an exact tie
 /// across the limit=10 cut. Excused iff the id's score is within ε of its own
 /// list's last score (it is in that list's boundary tie class) **and** within

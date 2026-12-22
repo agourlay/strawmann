@@ -13,8 +13,8 @@ fn collection_names(list: &str) -> impl Iterator<Item = &str> {
 /// §8.9's argument, applied to the collection: a pin nobody reads back is not
 /// a pin.
 ///
-/// The harness stamps what it *sent* — `--segments 1`, `indexing_threshold`,
-/// the quantization it asked for — and nothing has ever checked what the engine
+/// The harness stamps what it *sent* (`--segments 1`, `indexing_threshold`,
+/// the quantization it asked for), and nothing has ever checked what the engine
 /// built. For Qdrant `--segments` sets `default_segment_number`, which its
 /// optimizer treats as a target; `docs/comparison.md` §2 records a run where it
 /// produced eight, and eight segments searched at the requested `ef` is roughly
@@ -22,7 +22,7 @@ fn collection_names(list: &str) -> impl Iterator<Item = &str> {
 /// comparable knob and an incomparable one, and it was invisible.
 // `multi_thread`, as every other subcommand here: the client keeps background
 // tasks alive and a current-thread runtime simply never returns from the first
-// call. Measured, not guessed — the smoke test timed out at 120 s.
+// call. Measured, not guessed: the smoke test timed out at 120 s.
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_collection_info(
     url: &str,

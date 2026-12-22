@@ -234,7 +234,7 @@ impl Engine {
         // §2: the client's compatibility check calls HealthCheck on
         // construction and compares the returned version against its own. A
         // mismatch is a warning; a failure to answer is fatal. Leaving the
-        // check enabled is deliberate — it is part of what T0 verifies.
+        // check enabled is deliberate: it is part of what T0 verifies.
         Self::with_config(label, url, client_config(url, true))
     }
 
@@ -274,7 +274,7 @@ fn client_config(url: &str, check: bool) -> QdrantConfig {
     //
     // Qdrant indexes *while* it ingests, so a `wait(true)` upsert of a
     // 256 KB batch can block for many seconds once the collection is large
-    // and the optimizer is busy — long enough that the client cancels the
+    // and the optimizer is busy, long enough that the client cancels the
     // request. The failure surfaces as `The operation was cancelled Timeout
     // expired`, which reads like a server fault and is not one: the server
     // was healthy and mid-optimization throughout.
@@ -305,7 +305,7 @@ pub struct CollectionSpec {
     /// §6.5's `m` and `ef_construct`, sent explicitly when set.
     ///
     /// Both engines default to `m=16, ef_construct=100`, so the defaults were
-    /// already matched — but "matched by coincidence of defaults" is not the
+    /// already matched, but "matched by coincidence of defaults" is not the
     /// same as "controlled", and a sweep needs to set them.
     pub hnsw_m: Option<u64>,
     pub hnsw_ef_construct: Option<u64>,
@@ -514,8 +514,8 @@ impl Engine {
     ///
     /// Ids stay equal to the row index (§4.3) whatever the order; only the
     /// sequence the engine sees them in changes. This is what §8.6's
-    /// permutation invariance needs — "insertion order must not change
-    /// exact-search results" — and it was not being tested: the check that
+    /// permutation invariance needs: "insertion order must not change
+    /// exact-search results", and it was not being tested: the check that
     /// carried the name permuted the *query batch*, which no engine has ever
     /// been observed to care about.
     pub async fn upsert_in_order(
@@ -528,7 +528,7 @@ impl Engine {
         let n = order.len();
         //
         // Chunked by **bytes**, not by point count. A fixed 512 points is 262 KB
-        // at SIFT's d=128 and 3.1 MB at the headline tier's d=1536 — over any
+        // at SIFT's d=128 and 3.1 MB at the headline tier's d=1536, over any
         // reasonable per-stream request limit, and the failure arrives as a
         // transport error partway through an upload rather than as anything
         // legible. Sizing by payload keeps the request shape constant across

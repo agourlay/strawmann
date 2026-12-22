@@ -65,7 +65,7 @@ impl Engine {
                         has_payload: false,
                         status_code: code,
                     }),
-                    // Not a server verdict — a transport or client fault —
+                    // Not a server verdict (a transport or client fault),
                     // so there is no shape to record.
                     None => Err(e.into()),
                 };
@@ -109,7 +109,7 @@ impl Engine {
 ///
 /// §8.5 T0: "Structural comparison of response messages: field presence, ID
 /// variant (`num` vs `uuid`), payload round-trip fidelity, `version`/
-/// `operation_id` semantics, presence of `time`, and — importantly — **error
+/// `operation_id` semantics, presence of `time`, and, importantly, **error
 /// behaviour**: unsupported operations must produce the same gRPC status code
 /// as Qdrant, not a hang or a wrong-shaped success."
 ///
@@ -146,8 +146,8 @@ pub const GRPC_OK: i32 = 0;
 /// is the value T0 compares.
 pub fn grpc_status_code(e: &qdrant_client::QdrantError) -> Option<i32> {
     // `QdrantError` is theirs, not ours, and the two arms below are the only
-    // ones that carry a gRPC status at all. Enumerating the rest — as
-    // `wildcard_enum_match_arm` asks — would pin this file to their variant
+    // ones that carry a gRPC status at all. Enumerating the rest (as
+    // `wildcard_enum_match_arm` asks) would pin this file to their variant
     // list, so a new error in one of their patch releases would stop the
     // conformance binary compiling for a status code it does not have. The
     // lint is right about our own enums and wrong about this one.

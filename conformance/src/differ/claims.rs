@@ -129,7 +129,7 @@ pub fn claims_banner() -> String {
 /// A tier's outcome.
 ///
 /// §8.4's reporting rule: "conformance reports the **distribution** of
-/// `|Δscore|` — max, p99.9, p99, mean — not a pass/fail bit." So `passed` never
+/// `|Δscore|`, max, p99.9, p99, mean, not a pass/fail bit." So `passed` never
 /// travels alone.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct TierResult {
@@ -139,7 +139,7 @@ pub struct TierResult {
     pub distribution: Option<Distribution>,
     /// A finding about the *other* engine rather than a tier of the row under
     /// test: Qdrant's T4 fidelity, pushed beside strawmann's. Recorded in the
-    /// row and printed, but `tier_reached` does not stop on it — the rule
+    /// row and printed, but `tier_reached` does not stop on it: the rule
     /// `Tier::Metamorphic` already states for its properties, applied to the
     /// one other place a Qdrant verdict enters the row.
     pub advisory: bool,

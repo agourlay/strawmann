@@ -7,7 +7,7 @@ use crate::{dataset_tests, datasets, oracle, relevance};
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 
-/// §8.6 / W10's harness side — recall on one engine over an `ef` sweep.
+/// §8.6 / W10's harness side: recall on one engine over an `ef` sweep.
 #[derive(clap::Args)]
 pub struct RelevanceRun {
     #[arg(long, default_value = "http://localhost:6334")]
@@ -59,7 +59,7 @@ pub struct RelevanceRun {
     /// ε for §8.6's tie-aware recall.
     ///
     /// Defaults to the calibrated value for this `(metric, dim)` from
-    /// `docs/tolerance.md` when one exists, else the §8.4 floor — the same
+    /// `docs/tolerance.md` when one exists, else the §8.4 floor, the same
     /// rule `differ` uses. It defaulted to `1e-5`, ~24× the calibrated
     /// cosine/1536 ε, so the tie clause accepted returned points far
     /// outside any measured kernel noise as "correct".
@@ -214,7 +214,7 @@ struct RecallSweep {
     limit: u64,
     epsilon: f64,
     epsilon_relative: bool,
-    /// "flag", "calibrated" or "floor" — where ε came from.
+    /// "flag", "calibrated" or "floor": where ε came from.
     epsilon_source: String,
     /// The filter condition every query carried, `null` for an unfiltered
     /// sweep. Part of the join key: a filtered recall describes a different

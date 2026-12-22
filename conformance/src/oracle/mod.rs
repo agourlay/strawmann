@@ -1,4 +1,4 @@
-//! §8.2 — the oracle hierarchy.
+//! §8.2: the oracle hierarchy.
 //!
 //! > "Neither engine is ground truth. When they disagree we need to know *who
 //! > is wrong*, which requires a third, independent reference:
@@ -8,7 +8,7 @@
 //! >    matters far more than speed). Computes exact top-k and exact scores for
 //! >    the static datasets of §4.2, cached to disk per §4.3 so it is paid for
 //! >    once. This is the arbiter, and it is also what produces the ground truth
-//! >    files — the same code serves conformance and relevance.
+//! >    files, the same code serves conformance and relevance.
 //! > 2. **strawmann's own strict-order fp32 reference.**
 //! > 3. **Qdrant.** A peer under test, not an authority."
 //!

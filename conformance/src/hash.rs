@@ -62,7 +62,7 @@ pub fn checksum_ids(ids: &[u32]) -> u64 {
 /// A stable 64-bit digest of a condition expression, for `cache_key_for`.
 ///
 /// Written out rather than using `DefaultHasher`, whose output std explicitly
-/// does not promise across versions — a cache key that changes when the
+/// does not promise across versions: a cache key that changes when the
 /// toolchain does silently recomputes every ground truth.
 pub fn condition_hash(condition: &str) -> u64 {
     let mut h = Fnv1a::new();

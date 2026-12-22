@@ -36,7 +36,7 @@ pub struct GroundTruth {
     /// the field and must keep loading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
-    /// How many points satisfied `condition` — "how many could have" from
+    /// How many points satisfied `condition`: "how many could have" from
     /// docs/workloads.md W12 point 4, and the denominator a filtered recall is
     /// scored against as `min(k, n_matching)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,13 +84,13 @@ impl GroundTruth {
     /// leaving a footgun in the API because it has no callers today is how it
     /// acquires one tomorrow.
     ///
-    /// Ground truth is cached at one k — 100 here — and reused for every recall
+    /// Ground truth is cached at one k (100 here) and reused for every recall
     /// depth. Testing membership against the full list therefore makes
     /// `recall@10` accept anything in the true top *100*, and ties against the
     /// *100th* score rather than the 10th. Both are far too lenient: a
     /// competent index returns its 11th-nearest inside the top 100 essentially
     /// always, so `recall@10` reads 1.0000 regardless of `ef` and the whole
-    /// recall-vs-`ef` curve — the deliverable of W10 and T3 — flattens to a
+    /// recall-vs-`ef` curve (the deliverable of W10 and T3) flattens to a
     /// constant.
     ///
     /// Measured on SIFT1M at 50k: `recall@10` reported 1.0000 at `ef` 16, 64
@@ -109,8 +109,8 @@ impl GroundTruth {
     ///   the returned point recomputed from the base vectors (`Rescorer`);
     ///   the tie test uses that and the reported score is ignored.
     /// - without it, a reported score *better* than the k-th truth by more
-    ///   than ε for a point that is not in the truth is impossible — the
-    ///   oracle would have listed it — and is judged `ImpossibleScore`: a miss,
+    ///   than ε for a point that is not in the truth is impossible (the
+    ///   oracle would have listed it) and is judged `ImpossibleScore`: a miss,
     ///   and a violation the caller reports rather than folds into recall.
     ///   With the oracle score the same test applies to it, and then names a
     ///   ground-truth defect rather than an engine one.
@@ -145,7 +145,7 @@ impl GroundTruth {
         // Strictly better than the k-th truth, by more than the tie width, for
         // a point the truth does not hold: the exhaustive scan would have
         // ranked it inside the top k. Either the score is not this point's,
-        // or the id is not this point's — both are engine defects, never a
+        // or the id is not this point's: both are engine defects, never a
         // near miss.
         let better = if self.metric.lower_is_better() {
             score < kth - epsilon
@@ -177,14 +177,14 @@ pub enum Judgement {
     ImpossibleScore,
 }
 
-/// Recomputes, in fp64 from the base vectors, the score of any returned point —
+/// Recomputes, in fp64 from the base vectors, the score of any returned point,
 /// so the tie clause in `judge_at` can be judged on the oracle's arithmetic
 /// instead of the engine's word.
 ///
 /// Both sides go through `preprocess`, as `compute` does; a cosine collection
 /// stores the normalised vector and the score must be of that. The base is
 /// borrowed and a row is normalised when it is scored: a rescore touches `k`
-/// rows per query, and normalising the whole corpus up front copied it —
+/// rows per query, and normalising the whole corpus up front copied it:
 /// 5.7 GiB at the headline tier, held beside the raw data for the whole
 /// sweep, on the host decisions.md item 7 records being OOM-killed.
 pub struct Rescorer<'a> {
@@ -304,7 +304,7 @@ pub fn cache_key(dataset: &str, subset: usize, metric: Metric, k: usize) -> Stri
 /// `cache_key`, keyed by the condition as well.
 ///
 /// docs/workloads.md, W12 point 3 asks for a cache keyed by "(dataset, metric,
-/// k, condition) rather than by (dataset, metric, k)" — without the condition
+/// k, condition) rather than by (dataset, metric, k)": without the condition
 /// two different filters share a file and the second silently reads the first's
 /// answer. The condition is hashed rather than spelled out because it is a
 /// filter expression and file names are not: `a=keyword_7` is fine and

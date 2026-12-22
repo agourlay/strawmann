@@ -32,7 +32,7 @@ impl Corpus<'_> {
 ///
 /// The tie-break is **lowest id wins**, matching §8.7's total order. Without a
 /// deterministic tie-break the ground truth itself would vary between runs on
-/// any dataset containing duplicate vectors — which §4.3 notes is "most real
+/// any dataset containing duplicate vectors, which §4.3 notes is "most real
 /// ones".
 /// The allocating form, for the tests; `compute` goes through `top_k_into`
 /// so the buffer is reused.
@@ -56,8 +56,8 @@ pub fn top_k(
 
 /// `top_k`, reusing the caller's scratch buffer.
 ///
-/// The buffer holds one `Neighbour` per base vector — 16 MB at SIFT1M, 190 MB
-/// at the headline tier — and `top_k` allocated, filled, and freed one per
+/// The buffer holds one `Neighbour` per base vector (16 MB at SIFT1M, 190 MB
+/// at the headline tier), and `top_k` allocated, filled, and freed one per
 /// query on every thread. At 10,000 queries that is 10,000 allocations of 16 MB
 /// each and the matching page faults, for a function whose actual work is
 /// supposed to be the distance computation. Reusing it across the queries a
@@ -87,7 +87,7 @@ pub fn top_k_into(
 ///
 /// §4.3's cached ground truth is *unfiltered*, and the neighbours of `q` among
 /// all points are not its neighbours among the points matching a condition
-/// (docs/workloads.md, W12 point 3) — so a filtered query scored against the
+/// (docs/workloads.md, W12 point 3), so a filtered query scored against the
 /// unfiltered list is scored against both the wrong ids and the wrong k-th
 /// distance. This is the restricted scan that makes the right one computable.
 ///
@@ -125,7 +125,7 @@ pub(super) fn take_k(metric: Metric, k: usize, all: &mut Vec<Neighbour>) -> Vec<
     let lower_better = metric.lower_is_better();
     // §8.7's total order: score first, then id. Comparing ids rather than
     // relying on sort stability is what makes the result independent of the
-    // sort algorithm — which is exactly what lets the partial sort below be
+    // sort algorithm, which is exactly what lets the partial sort below be
     // substituted for a full one without changing a single output byte.
     //
     // `total_cmp`, so a NaN score still yields a total order (it was
@@ -145,7 +145,7 @@ pub(super) fn take_k(metric: Metric, k: usize, all: &mut Vec<Neighbour>) -> Vec<
     // Partition at k rather than sorting all of `n`.
     //
     // The full sort is O(n log n) *per query*, and at SIFT1M's scale that is
-    // ~2×10¹¹ comparisons across the query set — hours, and it dominates the
+    // ~2×10¹¹ comparisons across the query set. That is hours, and it dominates the
     // distance computation it was supposed to be a footnote to. Partitioning is
     // O(n), leaving only k elements to order.
     //
@@ -247,13 +247,13 @@ fn compute_over(
     // query reads the shared `base_pre` and writes only its own row, so there
     // is no reduction to order and no accumulation to reassociate. The fp64
     // sums inside `score` stay strictly sequential, which is what §8.2's tier-1
-    // oracle requires — parallelising *within* a distance would change the
+    // oracle requires: parallelising *within* a distance would change the
     // summation order and therefore the answer.
     //
     // `map_init` + `collect` over an indexed parallel iterator preserves order,
     // so the output is identical to the serial loop regardless of thread count.
     // `map_init`'s per-thread state is only the scratch buffer, which is
-    // cleared at the top of every call and never read across queries — it
+    // cleared at the top of every call and never read across queries. It
     // cannot carry information from one query into another.
     // `parallel_ground_truth_matches_a_serial_computation` holds this down.
     let rows: Vec<(Vec<u32>, Vec<f64>)> = (0..n_queries)

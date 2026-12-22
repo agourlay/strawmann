@@ -2,7 +2,7 @@
 
 /// §8.3's metrics, in the oracle's own terms.
 ///
-/// The oracle computes the **returned score** — what a client sees — not the
+/// The oracle computes the **returned score** (what a client sees), not the
 /// internal similarity. That is deliberate: the differ compares what came off
 /// the wire, and translating Qdrant's returned score back into an internal
 /// similarity to compare it would introduce a transformation that could itself
@@ -210,7 +210,7 @@ pub fn score(metric: Metric, q: &[f32], v: &[f32]) -> f64 {
             acc
         }
         // §8.3: Euclid ranks on −Σ(a−b)² and returns √(Σ(a−b)²). Computed
-        // directly, never via |a|²+|b|²−2ab — see §8.3 trap 2.
+        // directly, never via |a|²+|b|²−2ab. See §8.3 trap 2.
         Metric::Euclid => {
             let mut acc = 0.0f64;
             for i in 0..q.len() {

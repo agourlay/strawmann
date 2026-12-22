@@ -11,7 +11,7 @@ edition = "2024"
 # The client version is PINNED, not floated. §8.9: "The Qdrant version is pinned
 # and recorded per row: comparing against a moving target across months of work
 # produces numbers that cannot be reasoned about." The same argument applies to
-# the client — a client upgrade can change defaults, wire encodings, and which
+# the client: a client upgrade can change defaults, wire encodings, and which
 # RPC a high-level call maps to.
 #
 # Pinned to a commit since 2026-10-07, first 71143d8 on the `dev` branch (the
@@ -31,7 +31,7 @@ anyhow = "1"
 # The fp64 oracle is exhaustive by definition (§8.2 tier 1), so it is the one
 # part of the harness where wall-clock actually bites: SIFT1M is 10^10 distance
 # evaluations and the headline tier is 12x that. Parallelism is applied across
-# *queries* only — never inside a distance — so the fp64 summation order, and
+# *queries* only, never inside a distance, so the fp64 summation order, and
 # therefore the ground truth, is unchanged by thread count.
 rayon = "1"
 # The BM25 oracle's stemmer: the fork Qdrant links (`lib/segment/Cargo.toml` at

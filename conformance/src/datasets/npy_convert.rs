@@ -1,8 +1,8 @@
-//! §4.2 — the vector-db-benchmark bundles: `vectors.npy` + `tests.jsonl`.
+//! §4.2: the vector-db-benchmark bundles, `vectors.npy` + `tests.jsonl`.
 //!
 //! Three of §4.2's entries ship this way (`laion-small-clip`,
 //! `h-and-m-2048-angular-filters`, `dbpedia-openai-100K-1536-angular`). bfb
-//! reads the layout natively — its `tar` source opens the directory — but the
+//! reads the layout natively (its `tar` source opens the directory), but the
 //! oracle, the differ and `relevance` all read `fbin` (§4.3 makes it
 //! canonical), so a dataset that only exists as `.npy` can be loaded and
 //! searched and can never be *scored*. §7.4 forbids a qps number without its
@@ -61,7 +61,7 @@ impl Converted {
 /// error at all.
 ///
 /// Written as arithmetic rather than bit-shuffling because the correctness
-/// argument is then one line: every half — subnormals included — has an exact
+/// argument is then one line: every half (subnormals included) has an exact
 /// `f32` representation, since f32 carries both the range and 13 more mantissa
 /// bits. So this is a widening with no rounding step to get wrong.
 fn f16_to_f32(bits: u16) -> f32 {
@@ -96,7 +96,7 @@ struct NpyHeader {
 
 /// Parse the `.npy` preamble: magic, version, header length, header dict.
 ///
-/// The header is a Python dict *literal*, not JSON — `False` rather than
+/// The header is a Python dict *literal*, not JSON: `False` rather than
 /// `false`, single quotes, a trailing comma, and a tuple for `shape`. It is
 /// small and rigidly generated, so the fields are pulled out by hand rather
 /// than by parsing Python.
@@ -142,7 +142,7 @@ fn parse_header(bytes: &[u8], path: &Path) -> anyhow::Result<NpyHeader> {
         field("descr").with_context(|| format!("{}: header has no 'descr'", path.display()))?;
 
     // Fortran order transposes the element layout, so reading it as C order
-    // yields a matrix of the right size holding entirely wrong rows — the
+    // yields a matrix of the right size holding entirely wrong rows: the
     // failure that produces a plausible corpus and nonsense neighbours.
     anyhow::ensure!(
         header.contains("'fortran_order': False"),
@@ -185,7 +185,7 @@ fn parse_header(bytes: &[u8], path: &Path) -> anyhow::Result<NpyHeader> {
 pub fn read_npy(path: &Path) -> anyhow::Result<(Vectors, String)> {
     // Read whole. The largest of §4.2's bundles is 861 MB
     // (`h-and-m-2048-angular-filters`), against a host the §7.1 gate already
-    // requires enough memory to hold a 1M x 1536 collection — so streaming
+    // requires enough memory to hold a 1M x 1536 collection, so streaming
     // would buy nothing that the oracle reading the same corpus does not
     // already need.
     let mut bytes = Vec::new();

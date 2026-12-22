@@ -13,7 +13,7 @@ use super::*;
 /// within ε can still cut a class one position apart, and then every class
 /// after the cut compares unequal. Cutting only where both lists cut, and
 /// comparing the ids accumulated since the previous common cut, is the same
-/// test without the artefact — and the end of the list is always a common cut,
+/// test without the artefact, and the end of the list is always a common cut,
 /// so a differing id multiset overall is always caught.
 ///
 /// `passed` is that comparison, not a constant. It was hard-wired `true` on
@@ -205,7 +205,7 @@ pub fn kendall_tau(a: &[u32], b: &[u32]) -> Option<f64> {
 /// Rank-biased overlap, top-weighted list similarity, normalised to [0, 1].
 ///
 /// The raw (un-extrapolated) RBO of two *identical* lists of length `k` is
-/// `1 - p^k`, not 1 — at `p = 0.9` and `k = 10` that is 0.651. Reporting the
+/// `1 - p^k`, not 1: at `p = 0.9` and `k = 10` that is 0.651. Reporting the
 /// raw value alongside a Kendall τ of 1.0 reads as disagreement where there is
 /// none, so it is divided by `1 - p^k`: identical prefixes score exactly 1.0
 /// and disjoint ones exactly 0.0, whatever the depth.

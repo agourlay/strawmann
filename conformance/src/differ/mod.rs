@@ -1,4 +1,4 @@
-//! §8.5 — the differ, T0 through T4.
+//! §8.5: the differ, T0 through T4.
 //!
 //! > "`conformance/` is a Rust binary using the same `qdrant-client` crate that
 //! > bfb uses. This is deliberate: one client, one encoder, one decoder, both
@@ -7,15 +7,15 @@
 //!
 //! The five tiers, and what each one licenses:
 //!
-//! - **T0 Wire conformance** — structural comparison. "This catches 'right
+//! - **T0 Wire conformance**: structural comparison. "This catches 'right
 //!   numbers, wrong shape,' which no amount of score comparison will find."
-//! - **T1 Exact-search value equality** — "**This is the tier that licenses the
+//! - **T1 Exact-search value equality**: "**This is the tier that licenses the
 //!   performance claim.**"
-//! - **T2 Rank agreement under ties** — multisets grouped into
+//! - **T2 Rank agreement under ties**: multisets grouped into
 //!   score-equivalence classes at width ε, never ordered lists.
-//! - **T3 ANN statistical equivalence** — against §4.3's shared ground truth,
+//! - **T3 ANN statistical equivalence**: against §4.3's shared ground truth,
 //!   *not* against either engine's own exact search.
-//! - **T4 Quantization fidelity** — "the tier that catches the most seductive
+//! - **T4 Quantization fidelity**: "the tier that catches the most seductive
 //!   way to fake a win: a cheaper quantizer that is faster because it is less
 //!   accurate."
 //!
@@ -23,7 +23,7 @@
 //!
 //! > "**no performance number is publishable unless the same build, on the same
 //! > data, has a green conformance row.** This is enforced by the harness, not
-//! > by convention — the results sink rejects a perf row whose conformance hash
+//! > by convention, the results sink rejects a perf row whose conformance hash
 //! > doesn't match a passing run."
 
 pub use crate::score::{excused_at_cut, ids_agree_up_to_ties};

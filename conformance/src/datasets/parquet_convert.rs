@@ -1,5 +1,5 @@
-//! §9: `conformance/datasets/  fetch, convert, checksum, subset, GT invalidation`
-//! — this is `convert`, for the headline tier.
+//! §9: `conformance/datasets/  fetch, convert, checksum, subset, GT invalidation`:
+//! this is `convert`, for the headline tier.
 //!
 //! `dbpedia-openai-1m` ships as 26 Snappy-compressed parquet shards whose
 //! `openai` column is a `list<double>` of 1536 components. Nothing downstream
@@ -19,13 +19,13 @@
 //!
 //! So the tail of the row order becomes the query set and the head becomes the
 //! base set, and they do not overlap. The consequence is that the base set is
-//! **990,012 vectors, not 1,000,000** — §4.2's "1M" describes the raw dataset,
+//! **990,012 vectors, not 1,000,000**: §4.2's "1M" describes the raw dataset,
 //! and holding queries out necessarily costs the base set those rows.
 //!
 //! ## Why f64 → f32 here rather than later
 //!
 //! The embeddings are stored as `double`; §3 stores fp32. Casting at conversion
-//! time — rather than letting each consumer cast — is what makes the ground
+//! time, rather than letting each consumer cast, is what makes the ground
 //! truth and the engine agree: the oracle reads the same `fbin` the engine
 //! ingests, so both see bit-identical inputs and any difference between them is
 //! attributable to the engine rather than to the parquet decode. Computing GT
@@ -33,7 +33,7 @@
 //! difference at the very bottom of the stack that no differ tier could
 //! localise.
 //!
-//! The cast is lossy — f64's 53-bit mantissa to f32's 24 — but it is the same
+//! The cast is lossy (f64's 53-bit mantissa to f32's 24), but it is the same
 //! loss the engine takes at ingest, which is the point.
 
 use super::FbinWriter;
@@ -70,7 +70,7 @@ impl Converted {
 ///
 /// Row order defines point ids, and point ids are what ground truth indexes
 /// into (§4.3). Directory iteration order is filesystem-dependent, so relying
-/// on it would make the ids — and therefore every cached GT — depend on how the
+/// on it would make the ids, and therefore every cached GT, depend on how the
 /// files happened to land on disk. The `train-000NN-of-00026` prefix sorts
 /// correctly as a string, so a plain sort is enough.
 pub fn shard_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -140,11 +140,11 @@ fn leaf_index(path: &Path, column: &str) -> anyhow::Result<usize> {
     )
 }
 
-/// Row count per shard, read from the footer only — no column data is decoded.
+/// Row count per shard, read from the footer only: no column data is decoded.
 ///
 /// This is also where a half-downloaded shard is caught. `datasets.py` writes to
 /// the final path and resumes in place, so an in-progress transfer is a
-/// well-named `.parquet` file with a truncated footer — indistinguishable from
+/// well-named `.parquet` file with a truncated footer, indistinguishable from
 /// a complete one by directory listing, and parquet's own error for it is a
 /// bare "Corrupt footer" that names nothing. Since a shard is only skipped or
 /// misread *silently* if this passes, the error is worth spelling out.

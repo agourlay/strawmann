@@ -1,4 +1,4 @@
-//! §8.6 — metamorphic properties.
+//! §8.6: metamorphic properties.
 //!
 //! > "Invariants that need no oracle at all, cheap enough to run on every
 //! > commit, and historically very good at finding real bugs:
@@ -19,7 +19,7 @@
 //! >   recall is monotonically non-decreasing in `n`.
 //! >
 //! > Each is asserted against strawmann alone, and the interesting ones against
-//! > Qdrant too — a property that holds for one engine and not the other is a
+//! > Qdrant too, a property that holds for one engine and not the other is a
 //! > finding."
 //!
 //! The checks here take *results*, not a client, so the same code runs against
@@ -54,8 +54,8 @@ fn fail(name: &'static str, detail: String) -> PropertyResult {
 }
 
 /// A property with nothing to check has not held. Every check here used to
-/// return `ok` on empty input, so an engine that answered no queries — or a
-/// harness that forgot to ask any — reported six invariants "holding".
+/// return `ok` on empty input, so an engine that answered no queries (or a
+/// harness that forgot to ask any) reported six invariants "holding".
 fn nothing_to_check(name: &'static str) -> PropertyResult {
     fail(name, "nothing to check: no results were compared".into())
 }
@@ -103,7 +103,7 @@ fn each_query_agrees(
 ///
 /// `same_vector(a, b)` says whether points `a` and `b` hold identical vectors.
 /// A duplicate of the query is at the same distance as the query itself, and
-/// §8.7's tie-break then returns the lower id — legitimately, and possibly not
+/// §8.7's tie-break then returns the lower id, legitimately, and possibly not
 /// the expected one. Such a top-1 is a hit; anything else at the top is not.
 pub fn self_retrieval(
     results: &[Returned],
@@ -171,8 +171,8 @@ pub fn same_stored_vector(m: Metric, a: &[f32], b: &[f32]) -> bool {
 ///
 /// `a` and `b` are the same exact queries against two collections holding the
 /// same points inserted in different orders. This is the property that would
-/// catch a search whose output depends on arena order rather than on the data
-/// — and it is why §8.7 requires a total order on results in the first place.
+/// catch a search whose output depends on arena order rather than on the data,
+/// and it is why §8.7 requires a total order on results in the first place.
 ///
 /// Compared up to ε-ties, not positionally: §8.7's total order breaks ties on
 /// *internal* id, which is insertion order, so two equidistant points may
@@ -205,8 +205,8 @@ pub fn permutation_invariance(a: &[Returned], b: &[Returned], eps: &Epsilon) -> 
 ///
 /// This is not §8.6's permutation invariance, which is about insertion order
 /// and is `permutation_invariance` above; it was labelled as such for a while,
-/// which overstated what had been checked. It is still worth asserting — a
-/// batch handler that leaked state between queries would fail it — and it is
+/// which overstated what had been checked. It is still worth asserting (a
+/// batch handler that leaked state between queries would fail it), and it is
 /// free, so it stays under its own name.
 ///
 /// `a` and `b` are the same queries answered in two different batch orders,
@@ -263,14 +263,14 @@ pub fn prefix_property(small: &[Returned], large: &[Returned], eps: &Epsilon) ->
 /// `with_offset` is the answer to `(limit=L, offset=O)`; `without` to
 /// `(limit=L+O, offset=0)`. The slice must be equal in *length* as well as
 /// content: comparing only the common prefix let an engine that ignored
-/// `offset` and returned nothing — or returned the first `L` again, when `L`
-/// happened to be a prefix of the tail — pass. It was also called with `O=0`
+/// `offset` and returned nothing (or returned the first `L` again, when `L`
+/// happened to be a prefix of the tail) pass. It was also called with `O=0`
 /// on two lists that were both offset-free, which checked nothing at all.
 ///
 /// The tail and the offset list are compared up to ε-ties (T1's rule), so a
 /// tie reordered between the two requests is not a violation. A tie that
-/// straddles the *offset* itself — rank `O-1` and rank `O` equidistant, cut
-/// differently by the two requests — is not excused: the helper excuses the
+/// straddles the *offset* itself (rank `O-1` and rank `O` equidistant, cut
+/// differently by the two requests) is not excused: the helper excuses the
 /// far cut only. It has not been observed; it would show as an id present in
 /// one list only, at position 0.
 pub fn offset_consistency(
@@ -553,8 +553,8 @@ mod tests {
     }
 
     /// The four positional properties are judged up to ε-ties, like T1: a
-    /// tied pair reordered between two requests — Qdrant does this on SIFT's
-    /// duplicate vectors — is not a violation, while a real change still is.
+    /// tied pair reordered between two requests (Qdrant does this on SIFT's
+    /// duplicate vectors) is not a violation, while a real change still is.
     #[test]
     fn positional_properties_excuse_a_reordered_tie_but_not_a_real_change() {
         let e = eps();
@@ -605,7 +605,7 @@ mod tests {
         assert!(!offset_consistency(&wrong, &full, 2, &e).held);
 
         // An engine that ignores the offset and returns nothing, or a prefix
-        // of the tail, is not consistent — the tail is 3 long.
+        // of the tail, is not consistent: the tail is 3 long.
         let nothing = vec![r(&[])];
         assert!(!offset_consistency(&nothing, &full, 2, &e).held);
         let truncated = vec![r(&[3, 4])];
@@ -628,8 +628,8 @@ mod tests {
         assert!(res.detail.contains("points_count"));
     }
 
-    /// `NaN + 0.01 < NaN` is false, so a curve of unmeasurable recalls —
-    /// which `relevance::evaluate` yields for recall@10 below limit 10 —
+    /// `NaN + 0.01 < NaN` is false, so a curve of unmeasurable recalls
+    /// (which `relevance::evaluate` yields for recall@10 below limit 10)
     /// used to "hold".
     #[test]
     fn quantization_dominance_is_not_measurable_on_nan_recall() {

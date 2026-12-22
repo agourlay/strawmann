@@ -15,7 +15,7 @@ pub struct GtDiff {
     /// Queries whose neighbour **set** first diverges at or after the boundary
     /// band, i.e. only at the k-th cut.
     pub boundary_only: usize,
-    /// Queries whose neighbour **set** diverges before the boundary — the
+    /// Queries whose neighbour **set** diverges before the boundary: the
     /// alarming case, and the only one that indicates a real disagreement about
     /// which vectors are nearest.
     pub interior: usize,
@@ -23,8 +23,8 @@ pub struct GtDiff {
     /// Queries whose two lists hold the **same k ids in a different order**.
     ///
     /// Positional equality conflates two very different things. A ground truth
-    /// computed with a different tie-breaking convention — or simply in fp32,
-    /// where two genuinely-equal distances can land either way round — permutes
+    /// computed with a different tie-breaking convention (or simply in fp32,
+    /// where two genuinely-equal distances can land either way round) permutes
     /// tied runs without disagreeing about which vectors are the nearest k.
     /// SIFT descriptors are quantized integers and SIFT1M is known to contain
     /// duplicates, so exact score ties are expected rather than exotic, and a
@@ -113,7 +113,7 @@ pub fn diff_against_published(ours: &GroundTruth, published_ids: &[u32]) -> GtDi
         //
         // Those are not the same thing, and using the positional one is
         // actively misleading. A query can have its tied runs permuted at rank
-        // 3 — no disagreement at all, just the other tie-breaking convention —
+        // 3 (no disagreement at all, just the other tie-breaking convention)
         // while the only genuine set difference is the single id at rank 99 cut
         // off by the k-th boundary. Keyed on first positional mismatch that
         // query reports as an "interior" disagreement, which is the alarming
@@ -124,7 +124,7 @@ pub fn diff_against_published(ours: &GroundTruth, published_ids: &[u32]) -> GtDi
         // the whole set turned out to sit at rank 99 with a score exactly equal
         // to the k-th. The alarm was entirely an artefact of this key.
         // "Boundary" is the k-th rank and nothing wider. This was a band of
-        // `k/10 + 1` ranks — 11 of 100 — while `docs/ground-truth.md` reports
+        // `k/10 + 1` ranks (11 of 100) while `docs/ground-truth.md` reports
         // the SIFT1M result as "differ only at the k-th boundary" and shows
         // every differing id sitting at rank 99. A band that wide would have
         // filed a genuine disagreement at rank 90 under the same reassuring

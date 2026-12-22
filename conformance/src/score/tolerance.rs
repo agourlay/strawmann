@@ -1,11 +1,11 @@
-//! §8.4 — calibrating ε instead of guessing it.
+//! §8.4: calibrating ε instead of guessing it.
 //!
 //! > "Picking `1e-6` because it looks reasonable is unprincipled. Instead,
 //! > derive the tolerance from measured variance:
 //! >
 //! > 1. **Measure Qdrant's own internal spread.** Qdrant dispatches to
 //! >    AVX/SSE/NEON/scalar kernels by runtime feature detection, and these have
-//! >    different accumulator counts and FMA usage — so *Qdrant does not agree
+//! >    different accumulator counts and FMA usage, so *Qdrant does not agree
 //! >    with itself across ISAs*. Run the same query set against Qdrant
 //! >    builds/hosts forcing each path, and record the score-delta distribution.
 //! > 2. **Measure strawmann's spread** across its own ISA matrix (§7.5) the same
@@ -16,8 +16,8 @@
 //!
 //! And the reporting rule that follows:
 //!
-//! > "conformance reports the **distribution** of `|Δscore|` — max, p99.9, p99,
-//! > mean — not a pass/fail bit. A run that passes with a max delta 10× worse
+//! > "conformance reports the **distribution** of `|Δscore|`, max, p99.9, p99,
+//! > mean, not a pass/fail bit. A run that passes with a max delta 10× worse
 //! > than yesterday's is a regression, and a pass/fail gate would hide it."
 //!
 //! So nothing in this file returns a bool. `Distribution` is the unit of
@@ -160,12 +160,12 @@ impl Epsilon {
     /// The **absolute** tolerance this ε permits at a given score magnitude.
     ///
     /// The one place the relative/absolute distinction is resolved. `value` on
-    /// its own is not a tolerance for three of the four metrics — it is a
-    /// *ratio* — and every caller that treated it as one was comparing a delta
+    /// its own is not a tolerance for three of the four metrics (it is a
+    /// *ratio*), and every caller that treated it as one was comparing a delta
     /// in the units of the data against a dimensionless number.
     ///
     /// That was not theoretical. At SIFT1M euclid, distances are ~300 and the
-    /// derived ε is 4.172e-7 relative, so the true tolerance is 1.25e-4 — about
+    /// derived ε is 4.172e-7 relative, so the true tolerance is 1.25e-4, about
     /// 4 fp32 ulp. Read as absolute it becomes 4.172e-7, which is **0.014 of a
     /// single ulp** and unsatisfiable by any fp32 engine. Two call sites did
     /// exactly that; see the tests below.
@@ -216,7 +216,7 @@ impl Epsilon {
     /// Names the branch of `calibrate` that produced the value. It used to
     /// print "= 4x max(qdrant …, strawmann …)" unconditionally, which for a
     /// value clamped to the summation-error floor was an equation that did not
-    /// hold — and the floor is what a run with no measured spread gets.
+    /// hold, and the floor is what a run with no measured spread gets.
     pub fn describe(&self) -> String {
         let (q, s) = self.spreads();
         let derived = self.multiple * q.max(s);
@@ -308,7 +308,7 @@ pub fn calibrate(
     multiple: f64,
 ) -> Epsilon {
     // §8.4 says a multiple of the larger of the two. The floor exists for the
-    // degenerate case where both spreads measured exactly zero — which happens
+    // degenerate case where both spreads measured exactly zero, which happens
     // when every ISA arm produced bit-identical results, and an ε of exactly 0
     // would then fail on the first legitimate rounding difference.
     let mut eps = Epsilon {
@@ -366,7 +366,7 @@ pub const CALIBRATED: &[CalibratedCell] = &[
     // docs/tolerance.md: euclid d=128, measured 2026-09-08 over 8 forced-ISA
     // arms and two Qdrant arms, n=30,000 scores. Both spreads came back
     // *exactly* zero, so `calibrate`'s floor clause applies and the value is
-    // §8.4's `expected_summation_error(128)` — but as a measurement rather than
+    // §8.4's `expected_summation_error(128)`, but as a measurement rather than
     // an absence, which is the difference between this cell existing and not.
     //
     // Zero is not luck and not a broken dump: SIFT descriptors are uint8, so a
@@ -375,7 +375,7 @@ pub const CALIBRATED: &[CalibratedCell] = &[
     // fp32 below 2²⁴ = 16,777,216, and a sum of exact integers is the same in
     // any order. §8.1's "different summation order gives different last bits"
     // is true of the general case and false of this corpus, so no arrangement
-    // of accumulators — 4 or 8, SSE2 through AVX-512 — can disagree here.
+    // of accumulators (4 or 8, SSE2 through AVX-512) can disagree here.
     CalibratedCell {
         metric: Metric::Euclid,
         dim: 128,
@@ -518,8 +518,8 @@ impl Table {
     ///
     /// `calibrate` measures one cell at a time and used to write the document
     /// from that one entry, so every calibration overwrote every other row.
-    /// The existing rows are carried as text — the distributions they quote
-    /// are not parsed back — and a row for a cell this table holds is
+    /// The existing rows are carried as text (the distributions they quote
+    /// are not parsed back), and a row for a cell this table holds is
     /// replaced in place; new cells are appended.
     pub fn merge_markdown(&self, existing: &str) -> String {
         let cell_of = |row: &str| -> Option<(String, String)> {
@@ -627,7 +627,7 @@ mod tests {
     #[test]
     fn expected_summation_error_matches_the_spec_magnitude() {
         // §8.4: "for normalised fp32 dot at d=768 ... an absolute delta around
-        // 1e-6". log2(768) ≈ 9.58, times 2^-24 ≈ 5.96e-8, so ~5.7e-7 — the
+        // 1e-6". log2(768) ≈ 9.58, times 2^-24 ≈ 5.96e-8, so ~5.7e-7: the
         // same order of magnitude the spec quotes.
         let e = expected_summation_error(768);
         assert!(e > 1e-7 && e < 1e-5, "got {e}");

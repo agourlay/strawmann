@@ -706,7 +706,7 @@ mod gt_diff_tests {
     #[test]
     fn reordered_ties_are_not_counted_as_interior_disagreements() {
         let ours = gt(4, &[&[10, 11, 12, 13]]);
-        // Same four ids, first two swapped — a tie broken the other way.
+        // Same four ids, first two swapped: a tie broken the other way.
         let published = [11u32, 10, 12, 13];
         let d = diff_against_published(&ours, &published);
         assert_eq!(d.identical, 0);
@@ -784,8 +784,8 @@ mod gt_diff_classification_tests {
     /// genuine set difference at the very last rank because the k-th distance
     /// was tied and one of the two had to be cut.
     ///
-    /// Keyed on first *positional* mismatch this reports `interior` — the
-    /// alarming bucket — when nothing interior disagrees at all. On the real
+    /// Keyed on first *positional* mismatch this reports `interior` (the
+    /// alarming bucket) when nothing interior disagrees at all. On the real
     /// dataset that mislabelled 63 of 10000 queries.
     #[test]
     fn early_tie_permutation_plus_boundary_cut_is_a_boundary_disagreement() {
@@ -817,7 +817,7 @@ mod gt_diff_classification_tests {
     #[test]
     fn parallel_ground_truth_matches_a_serial_computation() {
         // The oracle is the arbiter, so its answer must not depend on how many
-        // threads happened to be available — and it now carries a reused
+        // threads happened to be available, and it now carries a reused
         // per-thread buffer, which is exactly the kind of state that could make
         // it. Compared against a straightforward serial loop rather than
         // against itself.

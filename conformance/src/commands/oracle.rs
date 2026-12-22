@@ -88,7 +88,7 @@ pub struct FilteredTruthRun {
 // There is deliberately no `--limit-queries` here. `relevance` compares a
 // ground truth's `query_checksum` against the *whole* query file and applies
 // its own cap afterwards, so a truth computed over a truncated query set is
-// refused by §4.3 no matter how right it is otherwise — measured, as
+// refused by §4.3 no matter how right it is otherwise. Measured, as
 // `checksum e25ac9eaf10f1b80 vs 1eb61b7e8c2a5b46`. `run_oracle` caps nothing
 // either; a truth is over the query file, and how many of it a sweep reads is
 // the sweep's business.

@@ -179,7 +179,7 @@ class Dataset:
         self.name: str = raw["name"]
         #: §4.2's two states. Validated rather than taken as written: the same
         #: word is compared against a literal here and in the Rust descriptor,
-        #: and a typo used not to fail — it made the dataset invisible to every
+        #: and a typo used not to fail: it made the dataset invisible to every
         #: `status == "available"` filter on both sides while this script still
         #: listed the descriptor and the gate still passed. The Rust side
         #: rejects an unknown value at parse; so does this.
@@ -344,7 +344,7 @@ def on_disk(d: Dataset, root: Path) -> int:
 
     Measured, because the two numbers are different and both are true: the
     descriptor knows what was downloaded, the disk also holds what we unpacked
-    and what we converted. SIFT1M is a 160 MB archive and 1.2 GB of directory —
+    and what we converted. SIFT1M is a 160 MB archive and 1.2 GB of directory:
     fvecs, the fbin the oracle read, and the cached ground truth.
 
     Two directories, because they can differ: the archive stays under the
@@ -360,7 +360,7 @@ def inventory(ds: list[Dataset], root: Path, check_digest: bool = True) -> list[
     """One row per dataset, for the table and for `--json` alike.
 
     Both renderings come from here so they cannot disagree about what `state`
-    means — `scripts/doctor.py` reads the JSON and used to scrape the table.
+    means: `scripts/doctor.py` reads the JSON and used to scrape the table.
     """
     rows = []
     for d in ds:

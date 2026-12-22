@@ -1,6 +1,6 @@
 //! §8.5 T3: ANN statistical equivalence over the `ef` ladder.
 //!
-//! §8.5 T3: "Held-out query set against the static ground truth of §4.3 — *not*
+//! §8.5 T3: "Held-out query set against the static ground truth of §4.3, *not*
 //! against either engine's own exact search, which is what bfb's
 //! `--search-quality` does and why it can't be used here." Each engine's
 //! results are scored with `relevance::evaluate` into a `T3Step`, and the

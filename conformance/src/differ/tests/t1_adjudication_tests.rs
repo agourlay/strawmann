@@ -46,7 +46,7 @@ fn we_fail_when_we_are_the_one_that_drifted() {
 }
 
 /// Both drifting badly is a failure even if we happen to be marginally
-/// closer — accuracy is graded against ε, not against a race to the bottom.
+/// closer: accuracy is graded against ε, not against a race to the bottom.
 #[test]
 fn both_inaccurate_still_fails() {
     let truth = gt_one(&[0.9059384]);

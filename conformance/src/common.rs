@@ -61,8 +61,8 @@ pub fn metric_for_dataset(
 ///
 /// The stem alone was the rule until a dataset arrived whose fbin is not named
 /// after it. §4.3 binds a conformance row to a corpus, and `base.fbin` names
-/// two different ones — `dbpedia-openai-1m` and `dbpedia-openai-100K-1536-angular`
-/// both convert to it — so a row identified by stem could not tell them apart.
+/// two different ones (`dbpedia-openai-1m` and `dbpedia-openai-100K-1536-angular`
+/// both convert to it), so a row identified by stem could not tell them apart.
 /// The checksums still could, which is why this was wrong without being unsafe.
 ///
 /// The fallback stays, because `differ` and `oracle` are runnable by hand and a name inferred

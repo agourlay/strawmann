@@ -12,7 +12,7 @@ use std::path::PathBuf;
 /// A `clap::Args` struct rather than eleven fields on the variant feeding
 /// eleven positional parameters. The arm destructured the variant and rebuilt
 /// the same values in the same order as `&strawmann, &qdrant, &base,
-/// &queries, &ground_truth, ...` — five `&Path`s and three `&str`s among them,
+/// &queries, &ground_truth, ...`: five `&Path`s and three `&str`s among them,
 /// any adjacent pair of which could be swapped without the compiler noticing.
 #[derive(clap::Args)]
 pub struct DifferRun {
@@ -22,7 +22,7 @@ pub struct DifferRun {
     pub strawmann: String,
     /// Qdrant's **gRPC** port, not its REST one.
     ///
-    /// Defaulted to 6333 — the REST port — which cannot answer a
+    /// Defaulted to 6333 (the REST port), which cannot answer a
     /// `qdrant-client` call: the run reaches "[qdrant] recreating
     /// collection" and dies with `h2 protocol error`, which reads like a
     /// transport fault rather than a port number. Qdrant serves REST on
@@ -41,7 +41,7 @@ pub struct DifferRun {
     /// §4.3: the corpus this row is about, by name.
     ///
     /// Defaulted empty and inferred from the base file's stem, which is
-    /// what this always did — and which is right only when the fbin
+    /// what this always did, and which is right only when the fbin
     /// happens to be named after its dataset. `sift1m.fbin` is; `base.fbin`
     /// is not, and `dbpedia-openai-1m` and `dbpedia-openai-100K-1536-angular`
     /// both convert to that name, so both rows called themselves "base".
@@ -70,7 +70,7 @@ pub struct DifferRun {
     pub json: Option<PathBuf>,
 }
 
-/// §8.5 — drive both engines through identical operation sequences.
+/// §8.5: drive both engines through identical operation sequences.
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // Destructured with the names the body already uses, so the body is
@@ -130,7 +130,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     let tiers = result?;
 
     // The build identity §8 binds the row to. These default to "unknown", and
-    // for a long time nothing set them — so the gate bound the dataset, the
+    // for a long time nothing set them, so the gate bound the dataset, the
     // checksums and the outcomes, but not the build under test, which is the
     // one thing "the same build, on the same data" names first. `fullrun.py`
     // sets all three; a run that does not is warned about rather than left to
@@ -389,7 +389,7 @@ async fn run_tiers(
         report(&mut tiers, differ::t3_verdict(&steps));
     }
 
-    // §8.9: "metamorphic + T0 + T1 on a 100k slice per commit" — so the
+    // §8.9: "metamorphic + T0 + T1 on a 100k slice per commit", so the
     // properties run whenever T1 does, and their verdict enters the row.
     // After T3 rather than before it: the idempotent-upsert check re-sends
     // points, and re-optimising the collection under T3's ANN queries would

@@ -13,7 +13,7 @@ fn identity_needs_all_three_builds() {
     // warning, and was left out of the check: a run without
     // STRAWMANN_ISA_BUILD licensed performance claims while the same run
     // without STRAWMANN_COMMIT was refused. T1, the tier this gates, is
-    // the single-engine case — an ISA-matrix cell that cannot say which
+    // the single-engine case: an ISA-matrix cell that cannot say which
     // ISA it was built for is where the omission matters most.
     assert!(identity_known("abc", "1.19.0", "avx512"));
     assert!(!identity_known(
@@ -500,7 +500,7 @@ fn t1_judges_an_unlisted_id_at_the_cut_on_its_own_score() {
 
 #[test]
 fn t1_accepts_ids_permuted_within_an_exact_tie() {
-    // §8.5 T2: "their ordering is arbitrary in both engines" — a tie
+    // §8.5 T2: "their ordering is arbitrary in both engines", so a tie
     // broken the other way is not an id divergence.
     let gt = gt(Metric::Euclid, 100, 3, vec![1, 2, 3], vec![1.0, 1.0, 3.0]);
     let ours = vec![ret(&[1, 2, 3], &[1.0, 1.0, 3.0])];

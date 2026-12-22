@@ -163,7 +163,7 @@ impl Engine {
             // §5.5's residency, and the field both engines already speak:
             // strawmANN writes `coll.config.placement` here and Qdrant its
             // `Memory`. Capturing it is what stops an I/O or RSS comparison
-            // being read as architecture when it is a placement nobody chose —
+            // being read as architecture when it is a placement nobody chose:
             // strawmANN defaults to `pinned` (anonymous memory) and Qdrant to
             // `cached` (mmap), and `pinned` is not available to Qdrant for
             // dense vectors at all.

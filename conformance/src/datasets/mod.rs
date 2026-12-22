@@ -1,4 +1,4 @@
-//! §4.2 / §4.3 — datasets, formats, and the invariants the harness enforces.
+//! §4.2 / §4.3: datasets, formats, and the invariants the harness enforces.
 //!
 //! §4.3 fixes the format:
 //!
@@ -18,7 +18,7 @@
 //!   dimension is repeated per row.
 //!
 //! Reading an fvecs file as fbin yields `n = dim` and `dim = bitcast(first
-//! float)`, which is usually an absurd number — but for some dimensions and
+//! float)`, which is usually an absurd number, but for some dimensions and
 //! some data it is merely wrong rather than absurd, and the run proceeds.
 
 pub mod npy_convert;
@@ -328,7 +328,7 @@ pub struct DatasetSpec {
 ///
 /// An enum rather than a `String` because the value was compared against a
 /// literal in seven places across two languages, and nothing validated it. A
-/// typo in `datasets.json` did not fail to parse — it made the dataset
+/// typo in `datasets.json` did not fail to parse: it made the dataset
 /// invisible to every `status == "available"` filter, in Rust and in
 /// `datasets.py` alike, while `datasets-descriptor` still passed because
 /// listing a descriptor does not check what its statuses say. Unknown values

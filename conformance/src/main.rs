@@ -1,20 +1,20 @@
-//! §8.5 — the conformance driver.
+//! §8.5: the conformance driver.
 //!
 //! One client, both engines. Every subcommand corresponds to something the spec
 //! asks for by name:
 //!
-//! - `oracle`     — §8.2 tier 1: compute and cache fp64 ground truth (M-1)
-//! - `gt-diff`    — §4.3: diff our recomputed GT against a published one
-//! - `differ`     — §8.5: run T0–T4 against both engines
-//! - `calibrate`  — §8.4: derive ε from measured cross-ISA spread
-//! - `relevance`  — §4.4: recall@k, MRDE, nDCG@10 from held-out queries
+//! - `oracle`: §8.2 tier 1, compute and cache fp64 ground truth (M-1)
+//! - `gt-diff`: §4.3, diff our recomputed GT against a published one
+//! - `differ`: §8.5, run T0 to T4 against both engines
+//! - `calibrate`: §8.4, derive ε from measured cross-ISA spread
+//! - `relevance`: §4.4, recall@k, MRDE, nDCG@10 from held-out queries
 //! - `dump-scores`, `scroll-check`, `collection-info`, `drop-collections`,
-//!   `convert-*`, `datasets` — the tooling around them
+//!   `convert-*`, `datasets`: the tooling around them
 //!
 //! §8.6's metamorphic properties are not a subcommand: `differ` runs them.
 //!
 //! §8.9's CI split: "metamorphic + T0 + T1 on a 100k slice per commit; full
-//! T0–T4 against the pinned Qdrant container nightly on the full dataset; the
+//! T0-T4 against the pinned Qdrant container nightly on the full dataset; the
 //! fuzz corpus continuously."
 
 mod build;
@@ -86,7 +86,7 @@ enum Command {
     ///
     /// `calibrate` derives ε from how much an engine already disagrees with
     /// *itself* across ISA arms. That needs one score file per arm, and nothing
-    /// produced them — which is why every differ run so far fell back to the ε
+    /// produced them, which is why every differ run so far fell back to the ε
     /// floor and printed a note saying so.
     ///
     /// Exact search only: the point is to isolate fp32 summation-order
@@ -163,7 +163,7 @@ enum Command {
     /// §9: convert `fvecs`/`ivecs`-era files to `fbin`.
     ///
     /// §4.3 makes `fbin` canonical and bfb's dataset path only reads `fbin`
-    /// (§4.1) — but SIFT1M ships as `fvecs`, so W1 cannot load the same corpus
+    /// (§4.1), but SIFT1M ships as `fvecs`, so W1 cannot load the same corpus
     /// the fp64 oracle read without this step. Using a different corpus path
     /// for load than for ground truth is exactly the discrepancy §4.1 warns
     /// about.
@@ -173,7 +173,7 @@ enum Command {
     /// `tests.jsonl`) to `fbin`.
     ///
     /// bfb reads that layout natively, so this is not needed to *load* one of
-    /// §4.2's `tar` entries — but the oracle, the differ and `relevance` all
+    /// §4.2's `tar` entries, but the oracle, the differ and `relevance` all
     /// read `fbin`, so without it such a dataset can be searched and never
     /// scored, and §7.4 forbids a qps number without its recall.
     ///
@@ -233,7 +233,7 @@ enum Command {
     /// five 1536-dimension collections at 7.08 GiB each is 35.4 GiB before a
     /// quantized store or a graph, and the arm was OOM-killed at 45.6 GiB.
     ///
-    /// `bench1` is the clearest case — W1 measures ingest into it and nothing
+    /// `bench1` is the clearest case: W1 measures ingest into it and nothing
     /// reads it again, so it holds 7.08 GiB from the first row to the last for
     /// a measurement that has already finished.
     DropCollections {

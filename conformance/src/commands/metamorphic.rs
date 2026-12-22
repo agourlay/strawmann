@@ -18,7 +18,7 @@ use crate::{datasets, metamorphic, oracle};
 /// `prefix_property` and `offset_consistency` ever ran, while §8.9 described CI
 /// as running "metamorphic + T0 + T1 on a 100k slice per commit". That includes
 /// `quantization_dominance`, which is the guard against the exact failure T4
-/// exists for — a cheaper quantizer that is faster because it is less accurate.
+/// exists for: a cheaper quantizer that is faster because it is less accurate.
 /// This is the third time in this repository that a check was written and never
 /// called; the other two are recorded in `differ::quantization_fidelity` and in
 /// `results.py`'s sink.

@@ -10,7 +10,7 @@ use super::*;
 /// `limit` is what every query asked for. Each list must hold exactly
 /// `min(limit, n_base)` entries: a run that compared zero queries, or lists
 /// the engines had silently truncated, used to pass with an empty
-/// distribution — nothing was over tolerance because nothing was measured.
+/// distribution: nothing was over tolerance because nothing was measured.
 pub fn compare_exact(
     ours: &[Returned],
     theirs: &[Returned],
@@ -22,7 +22,7 @@ pub fn compare_exact(
     let mut deltas: Vec<f64> = Vec::new();
     let mut magnitudes: Vec<f64> = Vec::new();
     let mut problems: Vec<String> = Vec::new();
-    // Structural divergence — differing result counts, differing ids — is
+    // Structural divergence (differing result counts, differing ids) is
     // tracked separately from value divergence, because only the latter can be
     // excused by being closer to the oracle. Returning a different *number* of
     // results, or different *points*, than Qdrant is a compatibility defect no
@@ -37,8 +37,8 @@ pub fn compare_exact(
 
     let n = ours.len().min(theirs.len());
     // Nothing compared is not a pass. An empty query set, or an engine that
-    // answered nothing, produced an empty distribution and `problems.is_empty()`
-    // — a green T1 licensing a performance claim on zero evidence.
+    // answered nothing, produced an empty distribution and `problems.is_empty()`:
+    // a green T1 licensing a performance claim on zero evidence.
     if n == 0 {
         structural = true;
         problems.push("no queries compared".into());
@@ -196,7 +196,7 @@ pub fn compare_exact(
     // which silently makes Qdrant the definition of correct. At d=1536 cosine
     // that inverted the verdict: the engines differ by 1.967e-6 against a
     // calibrated ε of 9.537e-7, and the fp64 oracle shows strawmann is 1.501e-7
-    // from the true value while Qdrant is 1.358e-6 — nine times further. Under
+    // from the true value while Qdrant is 1.358e-6, nine times further. Under
     // the old rule strawmann *failed a conformance tier for being more
     // accurate*, and the only way to pass would have been to reproduce Qdrant's
     // rounding error deliberately.
@@ -216,8 +216,8 @@ pub fn compare_exact(
     // Judged with `OracleDelta::accurate`, which scales by each score's own
     // magnitude. This was `eps.holds(ours_vs_oracle, 1.0)`, which fed a
     // magnitude of 1.0 to a *relative* ε and so demanded an absolute deviation
-    // below a dimensionless ratio. For Euclid, Dot and Manhattan — three of the
-    // four metrics, including SIFT1M's — that is a bound below one fp32 ulp,
+    // below a dimensionless ratio. For Euclid, Dot and Manhattan (three of the
+    // four metrics, including SIFT1M's) that is a bound below one fp32 ulp,
     // so the branch below could never be taken and this whole adjudication was
     // dead code on the metrics that matter. The comment above described a fix
     // that only ever applied to cosine.
@@ -322,7 +322,7 @@ fn delta_vs_oracle(
         // truth's boundary (§4.3's boundary rule: which of two equidistant
         // points makes the list is arbitrary). The last returned id trivially
         // ties its own cut, so the one-sided form excused any id at rank k
-        // whatever its score — and both engines returning the same wrong last
+        // whatever its score, and both engines returning the same wrong last
         // point then passed T1, because the score deviation is only consulted
         // when the engines disagree.
         let boundary = truth[depth - 1];

@@ -1,4 +1,4 @@
-//! §4.4 — relevance metrics, and §8.5 T3's statistical machinery.
+//! §4.4: relevance metrics, and §8.5 T3's statistical machinery.
 //!
 //! §4.4 draws a distinction the rest of this file exists to keep:
 //!
@@ -7,7 +7,7 @@
 //! | question | did the index find the true nearest neighbours? | did the system retrieve the documents a human considers relevant? |
 //! | ground truth | exact k-NN under the metric (fp64 oracle) | qrels / human judgements |
 //! | metrics | **recall@k** (k ∈ {1, 10, 100}), mean relative distance error | **nDCG@10**, MRR |
-//! | what it measures | index quality — the engine's own responsibility | the whole pipeline, of which the engine is one part |
+//! | what it measures | index quality, the engine's own responsibility | the whole pipeline, of which the engine is one part |
 //!
 //! > "Report both; never substitute one for the other."
 //!
@@ -15,8 +15,8 @@
 //!
 //! > "Recall@10 is the primary comparison axis and the thing QPS is normalised
 //! > against. But it's brittle near ties, so it is always reported alongside
-//! > **mean relative distance error** — the average ratio between returned and
-//! > ideal distances — which degrades smoothly and distinguishes 'missed the
+//! > **mean relative distance error**, the average ratio between returned and
+//! > ideal distances, which degrades smoothly and distinguishes 'missed the
 //! > true neighbour by a hair' from 'returned something unrelated.'"
 
 use crate::oracle::{GroundTruth, Judgement, Rescorer};
@@ -30,7 +30,7 @@ pub use crate::score::Returned;
 /// place it is read decides whether *any* throughput comparison is licensed:
 /// `recall_is_matched` destructured two anonymous pairs and tested
 /// `a_lo <= b_hi && b_lo <= a_hi`. Transposing either destructuring, or
-/// building a pair backwards anywhere, inverts that test silently — it would
+/// building a pair backwards anywhere, inverts that test silently: it would
 /// license the comparisons it exists to refuse, and look normal doing it.
 ///
 /// Not the wire format: the recall JSON carries `recall_at_10_ci95_low` and
@@ -74,7 +74,7 @@ pub struct Geometric {
     /// Queries for which the engine returned fewer results than were asked
     /// for (and than the collection could supply). Their missing slots are
     /// misses in every recall@k, and they are excluded from MRDE when they
-    /// hold nothing to compare — so the count is printed rather than hidden.
+    /// hold nothing to compare, so the count is printed rather than hidden.
     pub short_lists: usize,
     pub malformed_lists: usize,
     /// Returned points whose reported score beats the k-th truth while the id
@@ -88,8 +88,8 @@ pub struct Geometric {
     /// back, and how many could have."
     ///
     /// `returned` is summed over the queries; `asked` is what was requested of
-    /// them, already capped by what the corpus — or, under a condition, the
-    /// matching set — could supply. A filtered page shorter than `k` is
+    /// them, already capped by what the corpus (or, under a condition, the
+    /// matching set) could supply. A filtered page shorter than `k` is
     /// ambiguous between an index that searched too narrowly and a filter that
     /// simply matches fewer than `k` points, and recall alone cannot separate
     /// them; this pair is what does.
@@ -162,7 +162,7 @@ struct RecallRule<'a> {
 
 /// Recall@k for one query, using §4.3's boundary-tie rule.
 ///
-/// Returns `NaN` when the request could not have produced a meaningful value —
+/// Returns `NaN` when the request could not have produced a meaningful value,
 /// specifically when fewer than `k` results were **asked for** (`limit < k`),
 /// or when ground truth holds fewer than `k` neighbours. A run with
 /// `limit = 10` mechanically caps recall@100 at 0.1, and printing "0.1000"
@@ -200,7 +200,7 @@ fn recall_one(
     // at SIFT1M euclid that is 4.172e-7 against distances of ~300, so no tie
     // was ever within tolerance and the clause never fired. §4.3 exists because
     // "strict ID matching understates recall on any dataset containing
-    // duplicate or near-duplicate vectors, which is most real ones" — and SIFT
+    // duplicate or near-duplicate vectors, which is most real ones", and SIFT
     // descriptors are quantized integers with known duplicates, so this
     // understated recall on precisely the data it was written for.
     // docs/workloads.md W12 point 4: "recall is scored against
@@ -273,7 +273,7 @@ fn recall_one(
 /// that a perfect result is 0 and a result whose distances are twice the ideal
 /// is 1.0, for either ordering convention.
 ///
-/// `None` when nothing is comparable — an empty list, or one whose scores are
+/// `None` when nothing is comparable: an empty list, or one whose scores are
 /// all non-finite. This returned `0.0`, the *best possible* value, for an
 /// engine that returned nothing at all; the caller now excludes such queries
 /// from the mean and reports how many there were (`Geometric::short_lists`).
@@ -384,7 +384,7 @@ pub fn evaluate(
     if n == 0 {
         // Nothing measured is not recall 0 with a CI of (0, 0): that value
         // *overlaps itself*, and `recall_is_matched` then licensed a QPS
-        // comparison on zero queries. Every figure is NaN — "not measured" —
+        // comparison on zero queries. Every figure is NaN ("not measured"),
         // which the match test refuses.
         return Geometric {
             recall_at_1: f64::NAN,
@@ -502,7 +502,7 @@ pub fn evaluate(
 }
 
 /// §7.4 / §8.5 T3: "The publishable statement is *'equal recall at lower
-/// latency'*, backed by overlapping CIs at matched recall — never a raw QPS
+/// latency'*, backed by overlapping CIs at matched recall, never a raw QPS
 /// ratio."
 ///
 /// Require valid results and overlapping measured recall intervals.
@@ -516,7 +516,7 @@ pub fn recall_is_matched(a: &Geometric, b: &Geometric) -> bool {
 }
 
 // =========================================================================
-// §4.4 — semantic relevance
+// §4.4: semantic relevance
 // =========================================================================
 
 /// A graded relevance judgement, from a qrels file.
@@ -1097,7 +1097,7 @@ mod recall_depth_tests {
 
     /// The bug that made every recall-vs-`ef` curve flat.
     ///
-    /// Returning the true 91st–100th neighbours as your top 10 is a recall@10
+    /// Returning the true 91st to 100th neighbours as your top 10 is a recall@10
     /// of 0, not 1. Testing membership against the whole cached truth list
     /// scores it 1.0 because all ten are somewhere in the top 100.
     #[test]
@@ -1138,7 +1138,7 @@ mod recall_depth_tests {
     }
 
     /// §8.6's tie clause must key off the k-th score of the *prefix*, so a
-    /// vector exactly as far as the 10th true neighbour counts at k=10 — but a
+    /// vector exactly as far as the 10th true neighbour counts at k=10, but a
     /// vector as far as the 100th does not.
     #[test]
     fn the_tie_clause_uses_the_kth_score_of_the_prefix() {
@@ -1159,7 +1159,7 @@ mod recall_depth_tests {
     #[test]
     fn an_engine_returning_fewer_than_k_is_scored_not_excused() {
         let gt = gt100();
-        // Asked for 10, returned 5 — all correct.
+        // Asked for 10, returned 5, all correct.
         let returned = Returned {
             ids: (0..5u32).collect(),
             scores: (0..5).map(f64::from).collect(),

@@ -10,7 +10,7 @@ use super::*;
 /// mechanism visible instead of merely controlling for it."
 ///
 /// `dominance` is §8.6's quantization-dominance property measured on the same
-/// collection — recall non-decreasing in oversampling with `rescore = true` —
+/// collection (recall non-decreasing in oversampling with `rescore = true`),
 /// which is the "recall at matched oversampling" clause of the tier. `passed`
 /// is that property together with the rank-correlation floor below; it was
 /// hard-wired `true` on the grounds that T4 "characterises rather than gates",
@@ -143,8 +143,8 @@ pub fn quantization_fidelity(
 ///
 /// A quantizer's job is to preserve *ordering* while spending fewer bits on
 /// the score; τ against the fp64 oracle measures exactly that. The floor is
-/// deliberately loose — SQ8 at bfb's 0.99 quantile lands far above it, and the
-/// number to *read* is the τ in the detail, per §8.4's reporting rule — but an
+/// deliberately loose (SQ8 at bfb's 0.99 quantile lands far above it, and the
+/// number to *read* is the τ in the detail, per §8.4's reporting rule), but an
 /// encoding whose returned order agrees with the truth no better than this is
 /// not lossy, it is wrong.
 pub const T4_MIN_KENDALL_TAU: f64 = 0.5;
