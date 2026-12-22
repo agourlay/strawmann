@@ -3339,6 +3339,10 @@ reports `1.20.5-dev` and that full commit at startup. The copy at
 The adjacent JSON records the release profile, build time and provenance.
 The previous binary and its sidecar remain available. bfb stays at `1498125`.
 
+Update 2026-12-22: the bfb line above was already out of date. The harness has
+pinned bfb at `4a5ae54`, the head of draft qdrant/bfb#198, since 2026-12-12
+(`bench/harness/bfb_pin.py`).
+
 The default PiPNN graph building flag is now on (#11820). With automatic
 selection, an eligible main graph with at least 30,000 points and a matrix
 scorer can use PiPNN. The pin also adds a rescoring strategy option
@@ -3362,6 +3366,9 @@ has SHA-256
 `d4c9ff5c8d9518110fbd16f2522b81371a4eaac6b06ba22b21631c7cdb036bb4`, and the
 adjacent JSON records the release profile, build time and provenance. The
 previous binary and its sidecar remain available. bfb stays at `1498125`.
+
+Update 2026-12-22: here too the bfb pin is `4a5ae54` (since 2026-12-12), not
+`1498125`.
 
 The range carries the exact facet fix (#12267), sparse postings removed with
 a deleted vector (#12266) and an HNSW healer fix (#12237). Distance code is

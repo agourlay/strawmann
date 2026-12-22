@@ -415,7 +415,8 @@ Ranked by what a wrong or missing number costs.
 
 Nothing scheduled. The next pairs run on Qdrant `dev` 534611115
 (`QDRANT_BINARY=~/.cache/strawmann/qdrant-ab/bin/qdrant-dev-534611115`,
-bfb 1498125 unchanged), and each corpus's §8 phase licenses the pin for it.
+bfb 4a5ae54, the pin since 2026-12-12; corrected 2026-12-22), and each
+corpus's §8 phase licenses the pin for it.
 
 ### Before any night
 
