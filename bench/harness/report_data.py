@@ -68,23 +68,29 @@ _BASE_UPLOAD_ROWS = ("W0-upload", "W1", "W2", "W6-upload", "W7-upload", "W7-2bit
 
 def _upload_rows() -> tuple[str, ...]:
     """Every row `Workload.upload_only` marks, in table order.
+def _all_workloads() -> list:
+    """The rows of every table, `FEATURES` or not, the run's own table first.
 
-    A hand list stopped at W16-upload, so W17 to W28's upload rows (and
-    W23-delete) printed as throughput rows reading "ok" and missed the ingest
-    table and the noise coverage. Read from the tables instead: the corpus
-    table, the BM25 table, and every feature table whatever `FEATURES` says.
     A table that cannot be built here (a feature table under a text corpus,
     which has no vector file to name) is skipped: its rows cannot be on a
     page this process renders.
     """
     import workloads
-    ids = list(_BASE_UPLOAD_ROWS)
+    out = []
     for t in (workloads.table, workloads.text_table, *workloads.FEATURE_TABLES.values()):
-        try:
-            rows = t()
-        except (SystemExit, OSError, ValueError):
-            continue
-        ids += [w.id for w in rows if w.upload_only and w.id not in ids]
+        with contextlib.suppress(SystemExit, OSError, ValueError):
+            out += t()
+    return out
+
+
+
+    A hand list stopped at W16-upload, so W17 to W28's upload rows (and
+    W23-delete) printed as throughput rows reading "ok" and missed the ingest
+    table and the noise coverage. Read from the tables instead: the corpus
+    table, the BM25 table, and every feature table whatever `FEATURES` says.
+    """
+    ids = list(_BASE_UPLOAD_ROWS)
+    ids += [w.id for w in _all_workloads() if w.upload_only and w.id not in ids]
     return tuple(ids)
 
 
@@ -983,18 +989,20 @@ DESCRIPTIONS = {
 }
 
 def purposes() -> dict[str, str]:
-    """§4's own name for each row, from the one definition of the table."""
-    try:
-        import workloads
-    except ImportError:  # pragma: no cover - only outside bench/harness
-        return {}
-    return {w.id: compare_row.reader_purpose(w.purpose) for w in workloads.table()}
+    """§4's own name for each row, from the tables that define them. The first
+    table to name a row wins: `workloads.table` alone left W17 onwards bare
+    unless the rendering shell had set `FEATURES`."""
+    out: dict[str, str] = {}
+    for w in _all_workloads():
+        out.setdefault(w.id, compare_row.reader_purpose(w.purpose))
+    return out
 
 def describe(wid: str) -> str:
     global _PURPOSES
     if _PURPOSES is None:
         _PURPOSES = purposes()
-    return _PURPOSES.get(wid) or VARIANTS.get(wid) or DESCRIPTIONS.get(wid.split("-", maxsplit=1)[0], "")
+    return (_PURPOSES.get(wid) or VARIANTS.get(wid) or DESCRIPTIONS.get(wid)
+            or DESCRIPTIONS.get(wid.split("-", maxsplit=1)[0], ""))
 
 def ratio_value(rs: str | None) -> float | None:
     """`compare.Row.ratio` as a number, or None when it is a refusal or a word

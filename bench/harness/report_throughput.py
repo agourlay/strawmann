@@ -14,7 +14,7 @@ import compare_markdown
 import compare_row
 from compare_notes import RESCORE_DIFFER, Note, NoteKind, note
 from report_counters import _engine_grouped
-from report_data import DESCRIPTIONS, UPLOAD_ROWS, Run, describe, pair_rows, ratio_value
+from report_data import UPLOAD_ROWS, Run, describe, pair_rows, ratio_value
 from report_noise import VerdictKind, load_noise, ratio_verdict, reps_of
 from workloads import Status
 
@@ -809,7 +809,7 @@ def ingest_table(runs: list[Run], df: pd.DataFrame) -> str:
         if sub.empty:
             continue
         cells = [f'<td class="wid">{wid}</td>',
-                 f'<td class="desc">{DESCRIPTIONS.get(wid.split("-")[0], "upload")}</td>']
+                 f'<td class="desc">{describe(wid)}</td>']
         for run in runs:
             r = sub[sub["engine"] == run.label]
             if len(r):

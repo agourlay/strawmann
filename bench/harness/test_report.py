@@ -996,3 +996,13 @@ class ReportHostTests(ReportCase):
             workloads.use_dataset(was)
         self.assertIn("W15-upload", ids)
         self.assertIn("W1", ids)
+        import report_data
+                # And is described, `FEATURES` or not: the page printed bare ids.
+                self.assertTrue(report_data.describe(w.id), w.id)
+
+    def test_an_upload_row_is_described_as_an_upload(self):
+        """The ingest table called W6-upload "search, SQ8 scalar quantization"."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [_row("W6-upload", None, index_wait_s=9.0)]
+            report, runs, df = self._pair(Path(tmp), rows, rows)
+            self.assertIn("scalar quantization: load", report.ingest_table(runs, df))
