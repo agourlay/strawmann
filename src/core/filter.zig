@@ -492,6 +492,17 @@ fn conditionOn(object: Object, c: Condition, rest: []const PathStep) bool {
         var v = ConditionVisitor{ .match = .{ .is_empty = false } };
         return !object.visit(c.key, rest, &v);
     }
+    // Qdrant's null index has one answer for all the values a path reaches,
+    // where the payload check admits a point on any one of them.
+    if (c.indexed) switch (c.match) {
+        .is_empty, .is_null => {
+            const want = if (c.match == .is_empty) c.match.is_empty else c.match.is_null;
+            // One value that is not empty, or one that is null, settles it.
+            var v = ConditionVisitor{ .match = if (c.match == .is_empty) .{ .is_empty = false } else .{ .is_null = true } };
+            return object.visit(c.key, rest, &v) == ((c.match == .is_null) == want);
+        },
+        else => {},
+    };
     if (c.reads == .text) {
         // SAFETY: its one field is `init`ed on the next line.
         var v: IndexedTextVisitor = undefined;

@@ -1,0 +1,11 @@
+{
+  "version": 1, "seed": 0, "metric": "dot", "layout": "dense", "capacity": 314,
+  "ops": [
+    {"op": "write", "mode": "upsert", "rows": [{"id": 110, "vectors": {"main": [1, -4, 3]}, "payload": {"tag": "rose", "rank": null, "fields": {"num": 2, "items": [{"n": null}, {"n": "1"}]}}}]},
+    {"op": "field_index", "field": "items", "kind": "integer"},
+    {"op": "select", "filter": {"field": {"field": "items", "parts": [{"empty": true}]}}, "page": 2},
+    {"op": "select", "filter": {"field": {"field": "items", "parts": [{"empty": false}]}}, "page": 2},
+    {"op": "select", "filter": {"field": {"field": "items", "parts": [{"null": true}]}}, "page": 2},
+    {"op": "select", "filter": {"field": {"field": "items", "parts": [{"null": false}]}}, "page": 2}
+  ]
+}

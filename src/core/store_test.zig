@@ -612,6 +612,33 @@ test "an except an index answers reads only the values it holds" {
     }
 }
 
+test "beside an index, is_empty and is_null read all the values a path reaches at once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    const one = v.obj(&.{.{ "b", v.int(1) }});
+    const none = v.obj(&.{.{ "b", pt.Vb.nul }});
+    // One value of each, values only, a null only, nothing reached.
+    const lists = [_][]const u8{ v.list(&.{ none, one }), v.list(&.{ one, one }), v.list(&.{none}), v.list(&.{}) };
+    for ([_]struct { filter_mod.Match, [4]bool, [4]bool }{
+        .{ .{ .is_empty = true }, .{ true, false, true, true }, .{ false, false, true, true } },
+        .{ .{ .is_empty = false }, .{ true, true, false, false }, .{ true, true, false, false } },
+        .{ .{ .is_null = true }, .{ true, false, true, false }, .{ true, false, true, false } },
+        .{ .{ .is_null = false }, .{ true, true, false, true }, .{ false, true, false, true } },
+    }) |case| {
+        var store = try Store.init(testing.allocator, lists.len);
+        defer store.deinit(testing.allocator);
+        for (lists, 0..) |list, i| try store.set(testing.allocator, @intCast(i), v.payload(&.{.{ "a", list }}), 3);
+        for ([_][4]bool{ case[1], case[2] }, 0..) |want, indexed| {
+            if (indexed == 1) try store.createIndex(testing.allocator, "a[].b", .integer, lists.len);
+            var f = FlatFilter{};
+            try f.addPath(.must, .{ .key = "a[].b", .match = case[0] });
+            store.bindFlat(&f);
+            for (want, 0..) |expected, off| try testing.expectEqual(expected, store.matches(@intCast(off), &f));
+        }
+    }
+}
+
 test "a flat condition on a nested index is answered per element, but for a count, whatever is beside it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

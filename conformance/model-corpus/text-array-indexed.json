@@ -1,0 +1,4 @@
+{"version":1,"capacity":256,"seed":0,"metric":"dot","layout":"vectorless","ops":[
+{"op":"write","mode":"upsert","rows":[{"id":2,"payload":{"tag":null,"rank":null,"fields":{"text":["ROSE, blue","Red rose"]}},"vectors":{}}]},
+{"op":"field_index","field":"text","kind":"text"},
+{"op":"select","filter":{"field":{"field":"text","parts":[{"text":"red-blue"}]}},"page":2}]}

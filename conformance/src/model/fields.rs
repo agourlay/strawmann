@@ -377,6 +377,15 @@ pub fn matches(field: Field, kind: Option<Kind>, parts: &[Part], value: Option<&
         if let (Part::Null(want), Some(_)) = (p, kind) {
             return each(&Part::Null(true)) == *want;
         }
+        // A text index holds the strings of an array as one document.
+        if let (Part::Text(_), Some(Kind::Text)) = (p, kind) {
+            let scalars = found.iter().flat_map(|v| match v.as_array() {
+                Some(list) => list.iter().collect(),
+                None => vec![*v],
+            });
+            let text: Vec<_> = scalars.filter_map(Value::as_str).collect();
+            return p.holds(&text.join(" ").into());
+        }
         each(p)
     })
 }
@@ -474,6 +483,15 @@ mod tests {
         let next = json!((1_i64 << 53) + 1);
         assert!(!on(Field::Num, None, &past, &next));
         assert!(on(Field::Num, Some(Kind::Integer), &past, &next));
+    }
+
+    #[test]
+    fn a_text_index_reads_an_array_as_one_document() {
+        let both = json!(["ROSE, blue", "Red rose"]);
+        let query = Part::Text("red-blue".into());
+        assert!(!on(Field::Text, None, &query, &both));
+        assert!(on(Field::Text, Some(Kind::Text), &query, &both));
+        assert!(!on(Field::Text, Some(Kind::Text), &query, &json!(["red"])));
     }
 
     #[test]
