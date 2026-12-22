@@ -49,8 +49,6 @@ pub const Error = error{
     MisplacedSizeUpdate,
     /// Header block larger than the fixed decode arena.
     HeaderTooLarge,
-    /// More headers in one block than the fixed array holds.
-    TooManyHeaders,
 };
 
 // =========================================================================
@@ -497,6 +495,11 @@ pub const Header = struct {
     value: []const u8,
 };
 
+/// How many of a block's headers are reported. The rest are decoded, since
+/// they can change the dynamic table, and dropped: a peer is told a limit in
+/// bytes (`h2.Settings.max_header_list_size`), not a count, and refusing the
+/// 65th closed the connection on it. `:path`, the one the server reads, comes
+/// before every regular header (RFC 9113 §8.3).
 pub const max_headers = 64;
 
 /// Upper bound on one dynamic-table entry's strings.
@@ -546,8 +549,8 @@ pub const Decoder = struct {
         return s;
     }
 
-    fn addHeader(self: *Decoder, name: []const u8, value: []const u8) Error!void {
-        if (self.header_count >= max_headers) return Error.TooManyHeaders;
+    fn addHeader(self: *Decoder, name: []const u8, value: []const u8) void {
+        if (self.header_count >= max_headers) return;
         self.headers[self.header_count] = .{ .name = name, .value = value };
         self.header_count += 1;
     }
@@ -635,7 +638,7 @@ pub const Decoder = struct {
                 // into the table's storage, which a later insert in this same
                 // block can relocate (see `copyEntry`).
                 const e = try self.copyEntry(int.value, true);
-                try self.addHeader(e.name, e.value);
+                self.addHeader(e.name, e.value);
             } else if (b & 0xc0 == 0x40) {
                 // §6.2.1: Literal Header Field with Incremental Indexing.
                 const int = try decodeInteger(6, b, src[pos + 1 ..]);
@@ -658,7 +661,7 @@ pub const Decoder = struct {
                 //
                 // The arena slices are stable for the life of the block, which
                 // is precisely the lifetime `decode` promises its caller.
-                try self.addHeader(name, value);
+                self.addHeader(name, value);
             } else if (b & 0xe0 == 0x20) {
                 // §6.3: Dynamic Table Size Update. §4.2: it "MUST occur at
                 // the beginning of the first header block following the
@@ -682,7 +685,7 @@ pub const Decoder = struct {
                 else
                     try self.copyName(int.value);
                 const value = try self.readString(src, &pos);
-                try self.addHeader(name, value);
+                self.addHeader(name, value);
             }
         }
         return self.headers[0..self.header_count];
@@ -1064,14 +1067,24 @@ test "dynamic table size update is honoured and bounded" {
     try testing.expectEqual(@as(usize, 2048), dec.table.max_size);
 }
 
-test "decoder bounds the header count" {
+test "headers past the reported count are dropped, and still update the dynamic table" {
     var dec = Decoder.init();
     var buf: [1024]u8 = undefined;
     var n: usize = 0;
     for (0..max_headers + 5) |_| {
         n += encodeInteger(buf[n..], 7, 0x80, 2); // :method GET
     }
-    try testing.expectError(Error.TooManyHeaders, dec.decode(buf[0..n]));
+    // Literal with incremental indexing, new name: `x: y`.
+    const indexed = [_]u8{ 0x40, 1, 'x', 1, 'y' };
+    @memcpy(buf[n..][0..indexed.len], &indexed);
+    n += indexed.len;
+    try testing.expectEqual(max_headers, (try dec.decode(buf[0..n])).len);
+
+    // The next block names that entry by its index, 62.
+    const next = try dec.decode(&.{0x80 | 62});
+    try testing.expectEqual(@as(usize, 1), next.len);
+    try testing.expectEqualStrings("x", next[0].name);
+    try testing.expectEqualStrings("y", next[0].value);
 }
 
 test "a Huffman value is held to its decoded size, not the 8/5 bound" {
