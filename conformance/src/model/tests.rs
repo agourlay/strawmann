@@ -1,4 +1,4 @@
-use super::state::{Change, Mode, Op, Payload, Predicate, Row, Space, State, Target};
+use super::state::{Change, Mode, Op, Payload, Predicate, Row, Search, Space, State, Target};
 use super::{Trace, generate, reduce};
 use std::path::Path;
 
@@ -112,6 +112,39 @@ async fn reduction_preserves_trigger_and_dependencies() {
             Op::Search(_)
         ]
     ));
+}
+
+#[tokio::test]
+async fn reduction_drops_every_kind_of_read_at_once() {
+    // Three estimates of the failure, then the first candidate, which must already
+    // hold no observation.
+    let mut trace = corpus("vector-reuse.json");
+    let trigger = trace.ops.pop().unwrap();
+    let Op::Search(search) = &trigger else {
+        panic!()
+    };
+    trace.ops.push(Op::Approximate(Search {
+        offset: 0,
+        ..search.clone()
+    }));
+    trace.ops.push(trigger);
+    assert!(trace.valid());
+    let mut first = None;
+    let mut calls = 0;
+    reduce::shrink(&trace, 64, async |trial: &Trace| {
+        calls += 1;
+        if calls == 4 {
+            first = Some(trial.clone());
+        }
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    let first = first.unwrap();
+    assert!(
+        !first.ops.iter().any(|op| matches!(op, Op::Approximate(_))),
+        "{first:?}"
+    );
 }
 
 #[tokio::test]

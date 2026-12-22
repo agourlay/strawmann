@@ -141,6 +141,7 @@ pub async fn shrink(
                 | Op::Rebuild { .. }
                 | Op::Facet { .. }
                 | Op::Search(_)
+                | Op::Approximate(_)
                 | Op::QueryBatch { .. }
         )
     });
