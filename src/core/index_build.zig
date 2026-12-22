@@ -73,12 +73,14 @@ pub fn mapGraph(alloc: std.mem.Allocator, params: hnsw.Params, capacity: usize, 
     const d = dir orelse return Error.PlacementNeedsDirectory;
     const len = hnsw.Graph.linksLen(params, capacity);
     const words = len.level0 + len.upper;
-    const fd = try storage.openUnnamed(d, words * @sizeOf(u32));
+    // `m: 0` has no links, and neither a file nor a mapping of no bytes.
+    const bytes = @max(1, words * @sizeOf(u32));
+    const fd = try storage.openUnnamed(d, bytes);
     // The mapping keeps the file; the descriptor is not needed past it.
     defer storage.closeFd(fd);
     const region = try alloc.create(storage.Region);
     errdefer alloc.destroy(region);
-    region.* = try storage.mapRegion(fd, 0, words * @sizeOf(u32), placement);
+    region.* = try storage.mapRegion(fd, 0, bytes, placement);
     errdefer region.deinit();
     const links: [*]u32 = @ptrCast(region.bytes.ptr);
     const owner = try alloc.create(MappedLinks);

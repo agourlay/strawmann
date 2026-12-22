@@ -1195,6 +1195,16 @@ test "an overwrite of a row being drained counts against the graph" {
     try testing.expectEqual(@as(usize, 1), c.overwritten_since_build.load(.acquire));
 }
 
+test "a collection with no main graph (m: 0) builds under a mapped graph placement" {
+    var c = try Collection.init(testing.allocator, "test", .{ .dim = 4, .metric = .dot, .capacity = 64, .hnsw_m = 0, .hnsw_payload_m = 16, .graph_placement = .cached, .dir = "/tmp" });
+    defer c.deinit();
+    var prng = std.Random.DefaultPrng.init(0x3a0);
+    try tu.upsertRandom(&c, prng.random(), 4, 0, 20);
+    try buildIndex(&c, .parallel, 1);
+    try testing.expectEqual(@as(usize, 20), publishedGraph(&c).?.count);
+    try testing.expectEqual(.green, c.status());
+}
+
 test "a graph built under each placement is the same graph, and a mapped one lives in its file" {
     const dim = 8;
     const n = 800;
