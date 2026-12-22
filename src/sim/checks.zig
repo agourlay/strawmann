@@ -81,6 +81,59 @@ pub fn fingerprint(workers: *Workers, engine: *Engine) u64 {
     return h.final();
 }
 
+/// The published graph and codes against the rows they stand for. A search
+/// mostly hides what is wrong here: a tombstone still linked costs time, and
+/// a stale code only changes which candidates are rescored. `writing`: an
+/// index job is suspended between its own steps.
+pub fn published(coll: *straw.core.Collection, writing: bool) !void {
+    const index = &coll.index;
+    const count = index.graph_count.load(.acquire);
+    if (count > coll.id_space.count()) return error.GraphBeyondRows;
+    const graph = straw.core.collection.publishedGraph(coll) orelse {
+        return if (count != 0) error.MissingGraph else {};
+    };
+    if (graph.count != count) return error.GraphCountMismatch;
+    // A build records what it leaves out before it publishes the graph
+    // without it, and a failed one leaves that record behind.
+    if (writing or index.state.load(.acquire) == .building or index.failure.load(.acquire) != 0) return;
+
+    var dead: usize = 0;
+    var revived: usize = 0;
+    for (0..coll.id_space.count()) |i| {
+        const deleted = coll.deleted.isSet(@intCast(i));
+        if (index.unlinked.isSet(i)) {
+            revived += @intFromBool(!deleted);
+        } else if (i < count) dead += @intFromBool(deleted);
+    }
+    if (index.deleted_since_build.load(.acquire) != dead) return error.MiscountedTombstones;
+    if (index.revived_unlinked.load(.acquire) != revived) return error.MiscountedRevivals;
+
+    if (graph.params.m0 != 0) for (0..count) |i| {
+        for (0..@as(usize, graph.node_levels[i]) + 1) |level| {
+            for (graph.neighbours(@intCast(i), @intCast(level))) |to| {
+                if (to == straw.index.hnsw.empty_neighbour) break;
+                if (to >= count) return error.LinkBeyondGraph;
+                if (index.unlinked.isSet(to)) return error.VacuumedPointLinked;
+            }
+        }
+    };
+
+    const quant = index.quant.load(.acquire) orelse return;
+    if (quant.store != .scalar) return;
+    const scalar = &quant.store.scalar;
+    // SAFETY: only the first `dim` entries are used, each written before it is read.
+    var row: [8]f32 = undefined;
+    var codes: [8]u8 = undefined;
+    const dim = scalar.dim;
+    if (dim > row.len) return error.WideSimulatedVector;
+    for (0..count) |i| {
+        const off: u32 = @intCast(i);
+        if (!coll.hasDense(off)) continue;
+        straw.quant.scalar.encode(scalar.params, codes[0..dim], coll.space.readInto(off, row[0..dim]));
+        if (!std.mem.eql(u8, codes[0..dim], scalar.row(off))) return error.StaleCodes;
+    }
+}
+
 pub fn quiescent(workers: *Workers, engine: *Engine, keep: bool) !void {
     const io = &workers.server.io[0];
     if (workers.server.submit.count != 0 or io.completions.count != 0) return error.StrandedQueue;

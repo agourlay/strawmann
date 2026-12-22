@@ -325,13 +325,7 @@ const Machine = struct {
         }
         if (self.failure) |err| return err;
         try self.workers.verify();
-        for (self.engine.collections.items) |coll| {
-            const count = coll.index.graph_count.load(.acquire);
-            if (count > coll.id_space.count()) return error.GraphBeyondRows;
-            if (straw.core.collection.publishedGraph(coll)) |graph| {
-                if (graph.count != count) return error.GraphCountMismatch;
-            } else if (count != 0) return error.MissingGraph;
-        }
+        for (self.engine.collections.items) |coll| try checks.published(coll, self.paused != null);
     }
 };
 

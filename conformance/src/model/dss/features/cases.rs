@@ -1,6 +1,7 @@
 //! Each workload includes a bounded, versioned script on isolated collections.
 //! Only a prefix is valid after reduction. Fixed expected replies must never
 //! survive a removed prerequisite (e.g. deleting a rejected write's setup).
+mod graph;
 mod lifecycle;
 mod payload;
 mod queries;
@@ -50,8 +51,10 @@ enum Suite {
     Sparse,
     Advanced,
     Management,
+    Vacuum,
+    Codes,
 }
-const ALL: [Suite; 16] = [
+const ALL: [Suite; 18] = [
     Suite::Rebuild,
     Suite::Cosine,
     Suite::Euclid,
@@ -68,6 +71,8 @@ const ALL: [Suite; 16] = [
     Suite::Sparse,
     Suite::Advanced,
     Suite::Management,
+    Suite::Vacuum,
+    Suite::Codes,
 ];
 impl Suite {
     fn label(self) -> &'static str {
@@ -88,6 +93,8 @@ impl Suite {
             Self::Sparse => "sparse_extended",
             Self::Advanced => "advanced",
             Self::Management => "management",
+            Self::Vacuum => "vacuum",
+            Self::Codes => "codes",
         }
     }
     fn plan(self, alternate: bool) -> Plan {
@@ -109,6 +116,8 @@ impl Suite {
             Self::Sparse => queries::sparse(&mut p, alternate),
             Self::Advanced => queries::advanced(&mut p),
             Self::Management => lifecycle::management(&mut p),
+            Self::Vacuum => graph::vacuum(&mut p),
+            Self::Codes => graph::codes(&mut p),
         }
         p
     }
@@ -260,12 +269,16 @@ impl Plan {
         );
     }
     fn delete(&mut self, id: u64) {
+        self.delete_all([id]);
+    }
+    fn delete_all(&mut self, ids: impl IntoIterator<Item = u64>) {
+        let ids: Vec<_> = ids.into_iter().map(q::PointId::from).collect();
         self.add(
             "delete",
             q::DeletePoints {
                 collection_name: NAME.into(),
                 wait: Some(true),
-                points: Some(vec![q::PointId::from(id)].into()),
+                points: Some(ids.into()),
                 ..Default::default()
             }
             .encode_to_vec(),
