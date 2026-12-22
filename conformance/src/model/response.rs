@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 // Integer dot products and sparse values are exact. Allow rounding only
 // where the metric requires normalization or a square root.
-fn close(metric: Metric, a: f32, b: f32) -> bool {
+pub(super) fn close(metric: Metric, a: f32, b: f32) -> bool {
     let tolerance = match metric {
         Metric::Dot | Metric::Manhattan => 0.0,
         Metric::Euclid => f32::EPSILON,

@@ -6,17 +6,18 @@
 use super::failure::{Phase, Violation, invariant};
 use super::generate::{self, Generator};
 use super::generate_fields;
-use super::response::{check_payload, check_row};
+use super::response::{check_payload, check_row, close};
 use super::rpc::{Collection, id};
 use super::state::{
-    Change, Direction, Id, Metric, Mode, Op, Order, Payload, Predicate, Race, Row, Space, State,
-    Storage, Target,
+    Change, Direction, Id, Input, Metric, Mode, Op, Order, Payload, Predicate, Race, Row, Search,
+    Space, State, Storage, Target,
 };
 use super::trace::Trace;
 use anyhow::{Context, Error, Result, ensure};
 use qdrant_client::{Qdrant, QdrantError, qdrant as q};
 use rand::RngExt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -77,7 +78,30 @@ enum Seen {
     Ranked(&'static str, Option<q::RetrievedPoint>),
     /// Whether a count filtered on this tag included the point.
     Counted(&'static str, bool),
+    /// The score this search gave the point, if it was a hit.
+    Found(Arc<Search>, Option<f32>),
 }
+
+/// What the reader asks for, in turn. A race is over after a few reads, so
+/// each starts elsewhere in the cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Rows,
+    Search,
+    Payloads,
+    Scroll,
+    SearchWithRows,
+    Count,
+}
+
+const CYCLE: [Ask; 6] = [
+    Ask::Rows,
+    Ask::Search,
+    Ask::Payloads,
+    Ask::Scroll,
+    Ask::SearchWithRows,
+    Ask::Count,
+];
 
 /// One point of one read. Neither engine promises that a read of several
 /// points sees all of them at one moment, so each point stands alone.
@@ -116,6 +140,14 @@ impl Read {
                             .map(q::order_value::Variant::Int)
             }
             Seen::Counted(tag, counted) => tagged(tag).is_some() == *counted,
+            Seen::Found(search, got) => {
+                let scores = search.scores(state, self.metric);
+                let want = scores.into_iter().find(|(id, _)| *id == self.point);
+                match (want, got) {
+                    (Some((_, want)), Some(got)) => close(self.metric, want, *got),
+                    (want, got) => want.is_none() && got.is_none(),
+                }
+            }
         }
     }
 }
@@ -248,27 +280,75 @@ impl Collection<'_> {
         Ok(calls)
     }
 
+    /// Search the raced points. The rows of the hits may be newer than their
+    /// scores: both engines fetch them after the search, without a lock.
+    async fn watch_search(
+        &self,
+        connection: &Qdrant,
+        ids: &[Id],
+        search: Search,
+        start: Instant,
+    ) -> Result<Vec<Read>> {
+        let began = start.elapsed();
+        let hits = connection.query(self.requests().query(&search)).await?;
+        let ended = start.elapsed();
+        let search = Arc::new(search);
+        let mut reads = Vec::new();
+        for point in ids {
+            let mut found = hits.result.iter().filter(|h| h.id == Some(id(*point)));
+            let hit = found.next();
+            invariant!(
+                "race hits",
+                found.next().is_none(),
+                "slot {point} is a hit twice: {:?}",
+                hits.result
+            );
+            let row = hit.filter(|_| search.with_data).map(|h| {
+                Seen::Row(Some(q::RetrievedPoint {
+                    id: h.id.clone(),
+                    payload: h.payload.clone(),
+                    vectors: h.vectors.clone(),
+                    ..Default::default()
+                }))
+            });
+            let score = Seen::Found(search.clone(), hit.map(|h| h.score));
+            for seen in [Some(score), row].into_iter().flatten() {
+                reads.push(Read {
+                    point: *point,
+                    seen,
+                    metric: self.metric,
+                    storage: self.storage,
+                    began,
+                    ended,
+                });
+            }
+        }
+        Ok(reads)
+    }
+
     /// Read the raced points over and over until the writers are `done`. Also
     /// answers the first refusal of an ordered scroll, which Qdrant may give
     /// while it optimizes: the race goes on, and the ledger judges it.
     async fn watch(
         &self,
         connection: &Qdrant,
-        ids: &[Id],
-        ranked: bool,
+        race: &Race,
+        before: &State,
         start: Instant,
         done: &AtomicBool,
     ) -> Result<(Vec<Read>, Option<Error>)> {
         let mut reads: Vec<Read> = Vec::new();
         let mut refused = None;
+        let ids: Vec<Id> = race.after.iter().map(|r| r.id).collect();
         let points: Vec<_> = ids.iter().map(|i| id(*i)).collect();
-        // A race is over after a few reads, so each starts elsewhere in the
-        // cycle of eight.
         for turn in RAN.load(Relaxed) as usize * 5.. {
-            if done.load(Relaxed) || reads.len() + ids.len() > Done::BITS as usize {
+            // A search with rows gives two reads of each point.
+            if done.load(Relaxed) || reads.len() + 2 * ids.len() > Done::BITS as usize {
                 break;
             }
-            let tag = ["red", "blue"][turn / 4 % 2];
+            let ask = CYCLE[turn % CYCLE.len()];
+            let round = turn / CYCLE.len();
+            let tag = ["red", "blue"][round % 2];
             let filter = |ids: &[Id]| Predicate::Tag(tag.into()).within(ids.to_vec());
             let began = start.elapsed();
             let read = |point, seen| Read {
@@ -279,49 +359,77 @@ impl Collection<'_> {
                 began,
                 ended: start.elapsed(),
             };
-            if turn % 4 == 3 {
-                let point = ids[turn / 4 % ids.len()];
-                let request = self.requests().count(Some(&filter(&[point])));
-                let count = connection.count(request).await?.result.map(|r| r.count);
-                invariant!(
-                    "race count",
-                    matches!(count, Some(0 | 1)),
-                    "a count of one point answered {count:?}"
-                );
-                reads.push(read(point, Seen::Counted(tag, count == Some(1))));
-                continue;
-            }
-            let records = if turn % 4 == 2 && ranked {
-                let order = Order {
-                    direction: Direction::Asc,
-                    start: None,
-                    filter: Some(filter(ids)),
-                    page: 10,
-                };
-                let request = self.requests().order_scroll(&order, None, &BTreeSet::new());
-                match connection.scroll(request).await {
-                    Ok(page) => page.result,
-                    Err(e) => {
-                        refused = refused.or(Some(e.into()));
+            let get = |vectors: bool| {
+                q::GetPointsBuilder::new(self.name, points.clone())
+                    .with_payload(true)
+                    .with_vectors(vectors)
+            };
+            let records = match ask {
+                Ask::Rows => connection.get_points(get(true)).await?.result,
+                Ask::Payloads => connection.get_points(get(false)).await?.result,
+                Ask::Search | Ask::SearchWithRows => {
+                    // Any vector will do: take one the race writes at its end.
+                    let vectors = race.after.iter().flat_map(|r| &r.vectors);
+                    let count = vectors.clone().count().max(1);
+                    let Some((space, vector)) = vectors.cycle().nth(round % count) else {
                         continue;
+                    };
+                    let search = Search {
+                        space: *space,
+                        query: Input::Vector(*vector),
+                        filter: Some(filter(&ids)),
+                        limit: 10,
+                        offset: 0,
+                        threshold: None,
+                        with_data: ask == Ask::SearchWithRows,
+                    };
+                    if search.valid(before) {
+                        reads.extend(self.watch_search(connection, &ids, search, start).await?);
+                    }
+                    continue;
+                }
+                Ask::Count => {
+                    let point = ids[round % ids.len()];
+                    let request = self.requests().count(Some(&filter(&[point])));
+                    let count = connection.count(request).await?.result.map(|r| r.count);
+                    invariant!(
+                        "race count",
+                        matches!(count, Some(0 | 1)),
+                        "a count of one point answered {count:?}"
+                    );
+                    reads.push(read(point, Seen::Counted(tag, count == Some(1))));
+                    continue;
+                }
+                Ask::Scroll if before.rank_index => {
+                    let order = Order {
+                        direction: Direction::Asc,
+                        start: None,
+                        filter: Some(filter(&ids)),
+                        page: 10,
+                    };
+                    let request = self.requests().order_scroll(&order, None, &BTreeSet::new());
+                    match connection.scroll(request).await {
+                        Ok(page) => page.result,
+                        Err(e) => {
+                            refused = refused.or(Some(e.into()));
+                            continue;
+                        }
                     }
                 }
-            } else if turn % 4 == 2 {
-                let request = self.requests().scroll(Some(&filter(ids)), 10);
-                connection.scroll(request).await?.result
-            } else {
-                let request = q::GetPointsBuilder::new(self.name, points.clone())
-                    .with_payload(true)
-                    .with_vectors(turn % 4 == 0);
-                connection.get_points(request).await?.result
+                Ask::Scroll => {
+                    let request = self.requests().scroll(Some(&filter(&ids)), 10);
+                    connection.scroll(request).await?.result
+                }
             };
-            for point in ids {
+            for point in &ids {
                 let got = records.iter().find(|r| r.id == Some(id(*point))).cloned();
-                let seen = match turn % 4 {
-                    0 => Seen::Row(got),
-                    1 => Seen::Payload(got),
-                    _ if ranked => Seen::Ranked(tag, got),
-                    _ => Seen::Tagged(tag, got),
+                let seen = match ask {
+                    Ask::Rows => Seen::Row(got),
+                    Ask::Payloads => Seen::Payload(got),
+                    _ if before.rank_index => Seen::Ranked(tag, got),
+                    Ask::Scroll | Ask::Search | Ask::SearchWithRows | Ask::Count => {
+                        Seen::Tagged(tag, got)
+                    }
                 };
                 reads.push(read(*point, seen));
             }
@@ -330,7 +438,8 @@ impl Collection<'_> {
     }
 
     /// `before` is the state the race starts from. The caller applies the
-    /// operation, which leaves the rows of `after`. Answers a refused read.
+    /// operation, which leaves the rows of `after`. Answers a refused read, or
+    /// what a check after the race found.
     pub(super) async fn check_race(
         &self,
         connections: &[Qdrant],
@@ -347,12 +456,10 @@ impl Collection<'_> {
             ended
         };
         let reader = connections.last().context("a race needs connections")?;
-        let ((a, b, c), reads) = tokio::join!(
-            writers,
-            self.watch(reader, &ids, before.rank_index, start, &done)
-        );
+        let ((a, b, c), reads) =
+            tokio::join!(writers, self.watch(reader, race, before, start, &done));
         let calls = [a?, b?, c?].concat();
-        let (reads, refused) = reads?;
+        let (reads, mut refused) = reads?;
         // No request reaches the other points, so leave them out of the search.
         let mut raced = before.clone();
         raced.rows.retain(|id, _| ids.contains(id));
@@ -421,7 +528,8 @@ impl Collection<'_> {
         // The rows are right, so indexes and vectors must now agree with them.
         if let Op::Rebuild { probes } = generate::checkpoint(&state) {
             for probe in &probes {
-                self.observe(&state, probe).await?;
+                let probed = self.observe(&state, probe).await;
+                refused = refused.or(probed.err());
             }
         }
         self.mutate(&Op::Write {
@@ -775,6 +883,43 @@ mod tests {
         assert!(run(&[read(Seen::Row(None), 6, 7)]).is_empty());
         assert!(run(&[is("blue", 6)]).is_empty());
         assert_eq!(run(&[read(Seen::Row(None), 0, 1), is("red", 6)]).len(), 1);
+    }
+
+    #[test]
+    fn a_hit_has_the_score_of_a_moment_its_filter_admitted_it() {
+        let with = |tag: &str, vector| {
+            let mut row = row(1, tag);
+            row.vectors.insert(Space::Main, Vector::Dense(vector));
+            let mode = Mode::Upsert;
+            Op::Write {
+                mode,
+                rows: vec![row],
+            }
+        };
+        let (red, blue) = (with("red", [1, 0, 0]), with("blue", [3, 0, 0]));
+        let search = Arc::new(Search {
+            space: Space::Main,
+            query: Input::Vector(Vector::Dense([1, 0, 0])),
+            filter: Some(Predicate::Tag("red".into()).within(vec![1])),
+            limit: 10,
+            offset: 0,
+            threshold: None,
+            with_data: false,
+        });
+        let mut start = State::default();
+        start.apply(&red);
+        let calls = [call(0, &blue, 0, 9, None)];
+        let run = |score| {
+            outcomes(
+                &start,
+                &calls,
+                &[read(Seen::Found(search.clone(), score), 1, 2)],
+            )
+        };
+        assert_eq!(run(Some(1.0)).len(), 1);
+        assert_eq!(run(None).len(), 1);
+        // The filter saw the old row and the score the new one.
+        assert!(run(Some(3.0)).is_empty());
     }
 
     #[test]

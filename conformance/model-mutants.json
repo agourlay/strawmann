@@ -125,5 +125,12 @@
     "old": "    const locked = vectors.requested or choice != null;",
     "new": "    const locked = false;",
     "bug": "never landed: only a read during a race can catch it"
+  },
+  {
+    "name": "search-mixes-two-versions-of-a-point",
+    "file": "src/api/search.zig",
+    "old": "const max_repeats = 16;",
+    "new": "const max_repeats = 0;",
+    "bug": "found by the searches during a race"
   }
 ]
