@@ -85,6 +85,37 @@ pub fn shard_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(v)
 }
 
+/// `(index, count)` of a shard named `*-00007-of-00026*`, `None` for any other
+/// name.
+fn shard_number(path: &Path) -> Option<(usize, usize)> {
+    let name = path.file_name()?.to_str()?;
+    let (before, after) = name.split_once("-of-")?;
+    let digits = after.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((
+        before.rsplit('-').next()?.parse().ok()?,
+        digits.parse().ok()?,
+    ))
+}
+
+/// Refuse a sharded set with a shard missing: every row after the gap would
+/// take another row's id (§4.3), and a missing tail would move the held-out
+/// split. Under `limit` the tail may be absent, since only a prefix is read.
+fn check_shards(paths: &[PathBuf], limit: Option<usize>) -> anyhow::Result<()> {
+    let numbered: Vec<(usize, usize)> = paths.iter().filter_map(|p| shard_number(p)).collect();
+    let Some(&(_, count)) = numbered.first() else {
+        return Ok(());
+    };
+    let missing = (0..count).find(|i| numbered.get(*i).map(|n| n.0) != Some(*i));
+    if let Some(i) = missing {
+        anyhow::ensure!(
+            limit.is_some() && i == numbered.len(),
+            "shard {i} of {count} is missing beside {}; run `conformance/datasets/datasets.py fetch`",
+            paths[0].display()
+        );
+    }
+    Ok(())
+}
+
 /// The leaf column index for `<column>.list.item`.
 fn leaf_index(path: &Path, column: &str) -> anyhow::Result<usize> {
     let r = SerializedFileReader::new(
@@ -149,6 +180,7 @@ pub fn convert(
     limit: Option<usize>,
 ) -> anyhow::Result<Converted> {
     let paths = shard_paths(dir)?;
+    check_shards(&paths, limit)?;
     let counts = row_counts(&paths)?;
     let rows_available: usize = counts.iter().sum();
     let rows_total = limit
@@ -223,6 +255,12 @@ pub fn convert(
                     f.len()
                 );
 
+                // A null reads as 0.0, a vector the dataset does not hold.
+                anyhow::ensure!(
+                    f.null_count() == 0,
+                    "{}: row {row_idx} has a null component",
+                    path.display()
+                );
                 for (j, slot) in row.iter_mut().enumerate() {
                     *slot = f.value(j) as f32;
                 }
@@ -364,6 +402,26 @@ mod tests {
                 "train-00002-of-00003.parquet"
             ]
         );
+    }
+
+    #[test]
+    fn a_missing_shard_is_refused_unless_only_a_prefix_is_read() {
+        let shard = |i: usize| PathBuf::from(format!("train-{i:05}-of-00003-1cd8b3ca61f2.parquet"));
+        let check = |have: &[usize], limit| {
+            let paths: Vec<PathBuf> = have.iter().map(|&i| shard(i)).collect();
+            check_shards(&paths, limit).map_err(|e| e.to_string())
+        };
+        assert!(check(&[0, 1, 2], None).is_ok());
+        assert!(check(&[0, 1], None).unwrap_err().contains("shard 2 of 3"));
+        assert!(check(&[0, 1], Some(10)).is_ok(), "the tail is never read");
+        assert!(
+            check(&[0, 2], Some(10))
+                .unwrap_err()
+                .contains("shard 1 of 3")
+        );
+        assert!(check(&[1, 2], None).unwrap_err().contains("shard 0 of 3"));
+        // A name with no numbering says nothing about a gap.
+        assert!(check_shards(&[PathBuf::from("data.parquet")], None).is_ok());
     }
 
     #[test]
