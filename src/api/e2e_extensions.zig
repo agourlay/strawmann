@@ -423,3 +423,25 @@ test "e2e: Update refuses a zero timeout, as Qdrant validates it" {
     try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
     try call(&c, "/qdrant.Collections/Update", "\x0a\x01x\x18\x00", .invalid_argument);
 }
+
+test "e2e: vector names follow Qdrant's rules, and a missing example names the vector looked up" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    const create = "/qdrant.Collections/Create";
+    // CreateCollection { x, vectors_config { params_map { <name>: size 2, Dot } } }
+    try call(&c, create, "\x0a\x01z\x52\x0d\x12\x0b\x0a\x09\x0a\x01/\x12\x04\x08\x02\x10\x03", .invalid_argument);
+    try call(&c, create, "\x0a\x01z\x52\x0d\x12\x0b\x0a\x09\x0a\x01v\x12\x04\x08\x02\x10\x03", .ok);
+    try call(&c, create, try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    // CreateVectorName { x, <name>, sparse }.
+    try call(&c, "/qdrant.Points/CreateVectorName", "\x0a\x01x\x1a\x01/\x2a\x00", .invalid_argument);
+
+    // z:7 has no vector. Query x by z:7, looked up under "v".
+    try call(&c, "/qdrant.Points/Upsert", "\x0a\x01z\x1a\x08\x0a\x02\x08\x07\x22\x02\x12\x00", .ok);
+    var out: [512]u8 = undefined;
+    const resp = try c.call("/qdrant.Points/Query", "\x0a\x01x\x1a\x06\x0a\x04\x0a\x02\x08\x07\x72\x06\x0a\x01z\x12\x01v", &out);
+    try testing.expectEqual(Status.not_found, resp.status);
+    try testing.expectEqualStrings("Vector with name \"v\" for point not found", resp.message);
+}

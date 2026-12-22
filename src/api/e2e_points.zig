@@ -432,19 +432,21 @@ test "e2e: a nested filter must match the same array element" {
     }
 }
 
-test "e2e: collection info retains named spaces beyond a two-byte length" {
+test "e2e: collection info retains many named spaces of the longest legal name" {
     var h = try client.Harness.start(testing.allocator);
     defer h.stop();
     var c = try client.Client.connect(h.port);
     defer c.close();
     var buf: [24000]u8 = undefined;
     var out: [24000]u8 = undefined;
+    const n = 20;
     var w = try start(&buf);
     const config = try w.beginNested(10, 3);
     const params = try w.beginNested(2, 3);
-    for ([_][]const u8{ "base", &@as([16384]u8, @splat('a')) }) |name| {
+    for (0..n) |i| {
+        const name: [200]u8 = @splat('a' + @as(u8, @intCast(i)));
         const entry = try w.beginNested(1, 3);
-        try w.writeStringField(1, name);
+        try w.writeStringField(1, &name);
         try message(&w, 2, "\x08\x02\x10\x03");
         try w.endNested(entry);
     }
@@ -453,8 +455,8 @@ test "e2e: collection info retains named spaces beyond a two-byte length" {
     _ = try call(&c, "/qdrant.Collections/Create", w, &out);
     const info = try call(&c, "/qdrant.Collections/Get", try start(&buf), &out);
     var entries = proto.messages.RepeatedField.init(try fieldAt(info, &.{ 1, 7, 1, 5, 2 }), 1);
-    _ = try entries.nextNested();
-    try testing.expectEqual(16384, (try fieldAt((try entries.nextNested()).?.buf, &.{1})).len);
+    for (0..n) |_| try testing.expectEqual(200, (try fieldAt((try entries.nextNested()).?.buf, &.{1})).len);
+    try testing.expect(try entries.nextNested() == null);
 }
 
 fn namedCollection(w: *wire.Writer, reverse: bool) !void {

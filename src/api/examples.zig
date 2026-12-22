@@ -310,7 +310,7 @@ pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, filter: ?c
     }
     plan.prepare(q.query.?) catch |e| return switch (e) {
         error.Missing => .{ .refused = .{ .status = .not_found, .message = "referenced point not found", .per_query = .{ .point_not_found = plan.missing.? } } },
-        error.VectorMissing => .{ .refused = .{ .status = .not_found, .message = std.fmt.bufPrint(&missing_vector, "Vector with name \"{s}\" for point not found", .{name}) catch "vector not found", .per_query = .not_found } },
+        error.VectorMissing => .{ .refused = .{ .status = .not_found, .message = std.fmt.bufPrint(&missing_vector, "Vector with name \"{s}\" for point not found", .{source_name}) catch "vector not found", .per_query = .not_found } },
         error.OutOfMemory => reply.refuse(.resource_exhausted, "example allocation failed"),
         else => reply.refuse(.invalid_argument, "invalid example or vector dimension"),
     };

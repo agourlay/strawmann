@@ -31,16 +31,33 @@ pub fn collectionNameError(name: []const u8) ?[]const u8 {
     // An empty name would create a collection no request can address.
     if (name.len == 0) return "collection_name must not be empty";
     if (name.len > 255) return "collection_name must be at most 255 bytes long";
+    return componentError("collection name", name);
+}
+
+/// Qdrant's `validate_vector_name`: a collection name's rules at 200 bytes,
+/// and the empty name is the unnamed vector.
+pub fn vectorNameError(name: []const u8) ?[]const u8 {
+    if (name.len > 200) return "vector name must be at most 200 bytes long";
+    return componentError("vector name", name);
+}
+
+fn componentError(comptime kind: []const u8, name: []const u8) ?[]const u8 {
     const invalid = "<>:\"/\\|?*\x00\x1f";
     inline for (invalid) |c| {
         if (std.mem.indexOfScalar(u8, name, c) != null) {
-            return "collection name cannot contain \"" ++ (if (c == 0) "\\0" else if (c == 0x1f) "\\u{1f}" else &[_]u8{c}) ++ "\" char";
+            return kind ++ " cannot contain \"" ++ (if (c == 0) "\\0" else if (c == 0x1f) "\\u{1f}" else &[_]u8{c}) ++ "\" char";
         }
     }
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
-        return "collection name cannot be a dot segment, it is used as a directory name on disk";
+        return kind ++ " cannot be a dot segment, it is used as a directory name on disk";
     }
     return null;
+}
+
+test "vector names are refused as Qdrant refuses them" {
+    for ([_][]const u8{ "", "image", "v1.2", "..dots", &@as([200]u8, @splat('v')) }) |ok_name| try std.testing.expect(vectorNameError(ok_name) == null);
+    for ([_][]const u8{ "..", "a/b", "a\x00b", &@as([201]u8, @splat('v')) }) |bad| try std.testing.expect(vectorNameError(bad) != null);
+    try std.testing.expectEqualStrings("vector name cannot contain \"/\" char", vectorNameError("a/b").?);
 }
 
 /// A mapped arena is the file `<name>.vectors.bin` (`Collection.arenaPath`),
@@ -73,6 +90,11 @@ pub fn createCollection(ctx: *Context, req: *const server.Request, body: []const
     if (collectionNameError(name)) |m| return err(req, .invalid_argument, m);
     // A vectorless collection needs only the internal offset and payload
     // stores. Its placeholder row is never exposed or searched.
+    for ([_][]const u8{ cc.dense_name, cc.sparse_name orelse "" }) |n| {
+        if (vectorNameError(n)) |m| return err(req, .invalid_argument, m);
+    }
+    if (cc.sparse_name) |n| if (n.len == 0) return err(req, .invalid_argument, "sparse vector name cannot be empty");
+    for (cc.extra[0..cc.extra_len]) |spec| if (vectorNameError(spec.name)) |m| return err(req, .invalid_argument, m);
     const p = cc.vectorParams() orelse msg.VectorParams{ .size = 1, .distance = 3, .hnsw_m = 0 };
     if (p.size == 0) return err(req, .invalid_argument, "vector size must be non-zero");
     if (p.size > ctx.engine.max_dim) {
@@ -533,9 +555,9 @@ pub fn getCollectionInfo(ctx: *Context, req: *const server.Request, body: []cons
     // loop reads them.
     w.writeVarintFieldAlways(9, coll.count()) catch return err(req, .internal, "response buffer overflow");
     if (coll.created_at > 0) {
-        const timestamp = w.beginNested(13, 1) catch return err(req, .resource_exhausted, "response overflow");
-        w.writeVarintField(1, coll.created_at) catch return err(req, .resource_exhausted, "response overflow");
-        w.endNested(timestamp) catch return err(req, .resource_exhausted, "response overflow");
+        const timestamp = w.beginNested(13, 1) catch return err(req, .internal, "response buffer overflow");
+        w.writeVarintField(1, coll.created_at) catch return err(req, .internal, "response buffer overflow");
+        w.endNested(timestamp) catch return err(req, .internal, "response buffer overflow");
     }
     w.writeVarintFieldAlways(10, coll.graph_count.load(.acquire)) catch return err(req, .internal, "response buffer overflow");
 

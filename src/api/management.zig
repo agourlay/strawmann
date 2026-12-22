@@ -121,7 +121,8 @@ const Change = struct {
                 else => return unsupported("unknown vector name option"),
             }
         }
-        if (result.name.len == 0 or collections.collectionNameError(result.name) != null) return invalid("invalid vector name");
+        if (result.name.len == 0) return invalid("vector name must not be empty");
+        if (collections.vectorNameError(result.name)) |m| return invalid(m);
         if (create and result.kind == null) return invalid("missing vector configuration");
         if (result.kind) |k| if (k == .dense and (k.dense.dim == 0 or k.dense.dim > max_dim)) return invalid("invalid vector size");
         return result;
