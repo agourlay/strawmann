@@ -411,9 +411,12 @@ def paging_followup(rows: list[dict], ids: list[str]) -> str:
     that was not resident", and nothing checked: dbpedia 1110 printed it three
     times while every later strawmANN search row took under 1,000 major faults.
     """
-    took = [(r["id"], int(r.get("major_faults") or 0)) for r in rows if r.get("id") in ids]
+    after = [r for r in rows if r.get("id") in ids]
+    took = [(r["id"], int(r["major_faults"])) for r in after
+            if r.get("major_faults") is not None]
     if not took:
-        return ""
+        return ("  note: the rows after the paging sweep have no major-fault count, so "
+                "whether they were resident is unknown") if after else ""
     worst_id, worst = max(took, key=lambda x: x[1])
     if worst < PAGING_WARN_FAULTS:
         return (f"  note: the rows after the paging sweep took at most {worst:,} major "

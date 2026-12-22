@@ -196,6 +196,9 @@ class ArmStorageTests(unittest.TestCase):
             ["W0", "W11"])
         self.assertEqual(warn, "  !! W11 took 40,000 major faults after the paging sweep")
         self.assertEqual(fullrun.paging_followup(rows, ["W9"]), "")
+        # A count nobody could read is not zero faults.
+        unread = fullrun.paging_followup([{"id": "W3", "major_faults": None}], ["W3"])
+        self.assertIn("resident is unknown", unread)
         # Only after a sweep that paged, and only once.
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "lbl").mkdir()
