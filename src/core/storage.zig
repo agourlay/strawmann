@@ -190,6 +190,8 @@ pub const format_version: u32 = 3;
 
 pub const Error = error{
     OpenFailed,
+    /// Apart from `OpenFailed`, for a caller that may do without the file.
+    FileNotFound,
     ReadFailed,
     WriteFailed,
     MapFailed,
@@ -502,6 +504,7 @@ pub fn openSized(path: []const u8, size: usize, create: bool) Error!linux.fd_t {
         .{ .ACCMODE = .RDWR };
 
     const rc = linux.open(path_z, flags, 0o644);
+    if (linux.errno(rc) == .NOENT) return Error.FileNotFound;
     const fd: linux.fd_t = @intCast(try checked(rc, Error.OpenFailed));
     errdefer _ = linux.close(fd);
 

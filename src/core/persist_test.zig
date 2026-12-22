@@ -551,7 +551,35 @@ test "a missing or inconsistent deletion bitmap cannot revive a deleted point" {
     }
     try testing.expectError(error.Mismatch, load(testing.allocator, "test", dir, .pinned));
     storage.removeFile(path);
-    try testing.expectError(error.OpenFailed, load(testing.allocator, "test", dir, .pinned));
+    try testing.expectError(error.FileNotFound, load(testing.allocator, "test", dir, .pinned));
+}
+
+test "an optional file that is there but cannot be opened fails the load" {
+    // It read as absent, and the collection came back without its payloads,
+    // its schema or its graph.
+    const linux = std.os.linux;
+    var c = try makeCollection(4, .dot, 8);
+    defer c.deinit();
+    var v = [_]f32{ 1, 0, 0, 0 };
+    _ = try c.upsert(.{ .num = 1 }, &v);
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "unreadable");
+    var pbuf: [512]u8 = undefined;
+    for ([_][]const u8{ "payload.bin", "payload.schema", "graph.bin" }) |name| {
+        try save(&c, dir);
+        const path = try snapshotFile(&pbuf, dir, name);
+        storage.removeFile(path);
+        {
+            var ok = try load(testing.allocator, "test", dir, .pinned);
+            ok.deinit();
+        }
+        // A link to itself, which not even root can open.
+        var zbuf: storage.PathBuf = undefined;
+        const z = storage.pathZ(&zbuf, path).?;
+        try testing.expectEqual(.SUCCESS, linux.errno(linux.symlink(z, z)));
+        defer storage.removeFile(path);
+        try testing.expectError(error.OpenFailed, load(testing.allocator, "test", dir, .pinned));
+    }
 }
 
 test "§6.4: a tombstone past the point count is refused, not counted" {

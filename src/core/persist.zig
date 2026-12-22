@@ -386,8 +386,15 @@ fn readBody(alloc: std.mem.Allocator, fd: std.os.linux.fd_t) ![]u8 {
     return buf;
 }
 
-/// Reopen a collection from `dir`.
-///
+/// A file the format allows to be missing: null when it is, and an error when
+/// it is there and cannot be opened, which is a loss and not an empty section.
+fn openOptional(path: []const u8) !?std.os.linux.fd_t {
+    return storage.openSized(path, 0, false) catch |e| switch (e) {
+        error.FileNotFound => null,
+        else => e,
+    };
+}
+
 /// Structural validation of a graph read from `graph.bin`, before anything
 /// indexes with it.
 ///
@@ -438,6 +445,8 @@ fn validateGraph(g: *const hnsw.Graph) !void {
     if (g.upper_offsets[g.count] != cursor) return error.GraphCorrupt;
 }
 
+/// Reopen a collection from `root`.
+///
 /// §6.4: "no index rebuild", the graph is read back rather than reconstructed,
 /// and its checksum is verified against the one recorded at save time so a
 /// truncated or mismatched graph fails loudly instead of degrading recall.
@@ -540,7 +549,7 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
     // --- deleted ---
     {
         const dp = try Persistence.path(&pbuf, dir, "deleted.bits");
-        if (storage.openSized(dp, 0, false)) |dfd| {
+        if (try openOptional(dp)) |dfd| {
             defer storage.closeFd(dfd);
             const dh = try storage.readHeader(dfd, .deleted);
             if (dh.capacity != vh.capacity or dh.count > n) return error.Mismatch;
@@ -565,9 +574,9 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
                 }
             }
             if (coll.deleted.count() != dh.count) return error.Mismatch;
-        } else |err| {
+        } else if (!legacy) {
             // Every generation written by save includes the deletion bitmap.
-            if (!legacy) return err;
+            return error.FileNotFound;
         }
     }
 
@@ -575,7 +584,7 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
     // --- payload ---
     {
         const pp = try Persistence.path(&pbuf, dir, "payload.bin");
-        if (storage.openSized(pp, 0, false)) |pfd| {
+        if (try openOptional(pp)) |pfd| {
             defer storage.closeFd(pfd);
             const ph = try storage.readHeader(pfd, .payload);
             if (ph.count != vh.count) return error.Mismatch;
@@ -591,13 +600,13 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
                 if (len > 0) try coll.payload.setFramed(alloc, @intCast(i), buf[r..][0..len]);
                 r += len;
             }
-        } else |_| {}
+        }
     }
 
     // --- payload schema ---
     {
         const sp = try Persistence.path(&pbuf, dir, "payload.schema");
-        if (storage.openSized(sp, 0, false)) |sfd| {
+        if (try openOptional(sp)) |sfd| {
             defer storage.closeFd(sfd);
             const sh = try storage.readHeader(sfd, .payload_schema);
             const buf = try readBody(alloc, sfd);
@@ -653,13 +662,13 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
                     try coll.payload.createScopedIndex(alloc, field_name, kind.scalar().?, n, mode, &coll.deleted.bits, nested, tenant);
                 }
             }
-        } else |_| {}
+        }
     }
 
     // --- graph ---
     {
         const gp = try Persistence.path(&pbuf, dir, "graph.bin");
-        if (storage.openSized(gp, 0, false)) |gfd| {
+        if (try openOptional(gp)) |gfd| {
             defer storage.closeFd(gfd);
             const gh = try storage.readHeader(gfd, .graph);
             // The graph's `m` (its header's `dim`) is the collection's: a
@@ -726,7 +735,7 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
             coll.graph = g;
             coll.graph_count.store(@intCast(gh.count), .release);
             coll.index_state.store(.ready, .release);
-        } else |_| {}
+        }
     }
 
     // --- which tombstones the graph links ---

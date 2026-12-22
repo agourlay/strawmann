@@ -285,5 +285,5 @@ test "an arena its filesystem cannot hold is refused and leaves no file" {
     // A host without a writable tmpfs there cannot show the difference.
     storage.closeFd(storage.openSized(path, 4096, true) catch return error.SkipZigTest);
     try testing.expectError(error.WriteFailed, VectorSpace.initMapped(4, .float32, 1 << 44, .dot, path, .cold));
-    try testing.expectError(error.OpenFailed, storage.openSized(path, 0, false));
+    try testing.expectError(error.FileNotFound, storage.openSized(path, 0, false));
 }
