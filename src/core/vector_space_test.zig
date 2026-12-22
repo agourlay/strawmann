@@ -1,6 +1,8 @@
 const collection = @import("collection.zig");
 const arena = @import("vector_space.zig");
 const strideFor = arena.strideFor;
+const VectorSpace = arena.VectorSpace;
+const storage = @import("storage.zig");
 const Probe = collection.Scoring.Probe;
 const CodeScorer = collection.Scoring.CodeScorer;
 const std = @import("std");
@@ -273,4 +275,15 @@ test "float16 search finds the same neighbours as fp32 on data f16 can hold" {
         }
     }
     try testing.expect(agree >= 4);
+}
+
+test "an arena its filesystem cannot hold is refused and leaves no file" {
+    // The file kept the blocks a partial `fallocate` got it, on a full disk.
+    var pbuf: [128]u8 = undefined;
+    const path = try std.mem.print(&pbuf, "/dev/shm/strawmann-{d}-arena.bin", .{std.os.linux.getpid()});
+    defer storage.removeFile(path);
+    // A host without a writable tmpfs there cannot show the difference.
+    storage.closeFd(storage.openSized(path, 4096, true) catch return error.SkipZigTest);
+    try testing.expectError(error.WriteFailed, VectorSpace.initMapped(4, .float32, 1 << 44, .dot, path, .cold));
+    try testing.expectError(error.OpenFailed, storage.openSized(path, 0, false));
 }

@@ -102,6 +102,8 @@ pub const VectorSpace = struct {
         // their vector width. Wrong distances, from a file, on the second run
         // only. `VectorSpace.init` zeroes for the same reason.
         storage.removeFile(path);
+        // A refused preallocation may have kept the blocks it did get.
+        errdefer storage.removeFile(path);
 
         const fd = try storage.openSized(path, storage.header_size + size, true);
         errdefer storage.closeFd(fd);

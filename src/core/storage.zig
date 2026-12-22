@@ -479,6 +479,14 @@ fn checked(rc: usize, e: Error) Error!usize {
     };
 }
 
+pub const PathBuf = [512]u8;
+
+/// `path` with the terminator a syscall needs, or null past `PathBuf`.
+pub fn pathZ(buf: *PathBuf, path: []const u8) ?[*:0]const u8 {
+    if (path.len >= buf.len) return null;
+    return (std.mem.printSentinel(buf, "{s}", .{path}, 0) catch return null).ptr;
+}
+
 /// Open (or create) a file and size it.
 ///
 /// §6.4: "The arena is preallocated with `fallocate` at collection creation."
@@ -486,30 +494,37 @@ fn checked(rc: usize, e: Error) Error!usize {
 /// upsert never triggers block allocation mid-benchmark, which would appear as
 /// an unexplained latency spike in W1.
 pub fn openSized(path: []const u8, size: usize, create: bool) Error!linux.fd_t {
-    var path_z: [512]u8 = undefined;
-    if (path.len + 1 > path_z.len) return Error.OpenFailed;
-    @memcpy(path_z[0..path.len], path);
-    path_z[path.len] = 0;
-
+    var buf: PathBuf = undefined;
+    const path_z = pathZ(&buf, path) orelse return Error.OpenFailed;
     const flags: linux.O = if (create)
         .{ .ACCMODE = .RDWR, .CREAT = true }
     else
         .{ .ACCMODE = .RDWR };
 
-    const rc = linux.open(@ptrCast(&path_z), flags, 0o644);
+    const rc = linux.open(path_z, flags, 0o644);
     const fd: linux.fd_t = @intCast(try checked(rc, Error.OpenFailed));
     errdefer _ = linux.close(fd);
 
-    if (create) {
-        // fallocate mode 0 = allocate and zero, keeping the file size.
-        const fa = linux.fallocate(fd, 0, 0, @intCast(size));
-        if (linux.errno(fa) != .SUCCESS) {
-            // Not every filesystem supports fallocate; ftruncate at least gets
-            // the size right, at the cost of sparse extents.
-            _ = try checked(linux.ftruncate(fd, @intCast(size)), Error.WriteFailed);
+    if (create) try preallocate(fd, size);
+    return fd;
+}
+
+/// Size `fd` to `size` bytes with its blocks reserved. A filesystem without
+/// `fallocate` gets the size alone. Any other failure is returned: a full
+/// disk sized by `ftruncate` instead maps as a sparse file, and the first
+/// write past the free space is a SIGBUS.
+fn preallocate(fd: linux.fd_t, size: usize) Error!void {
+    while (true) {
+        switch (linux.errno(linux.fallocate(fd, 0, 0, @intCast(size)))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .OPNOTSUPP, .NOSYS => {
+                _ = try checked(linux.ftruncate(fd, @intCast(size)), Error.WriteFailed);
+                return;
+            },
+            else => return Error.WriteFailed,
         }
     }
-    return fd;
 }
 
 /// An unnamed file of `size` bytes in the directory `dir` (`O_TMPFILE`),
@@ -518,19 +533,14 @@ pub fn openSized(path: []const u8, size: usize, create: bool) Error!linux.fd_t {
 /// For data that lives only as long as the process holds it, a graph mapped
 /// under a placement (`collection.mapGraph`).
 pub fn openUnnamed(dir: []const u8, size: usize) Error!linux.fd_t {
-    var dir_z: [512]u8 = undefined;
-    if (dir.len + 1 > dir_z.len) return Error.OpenFailed;
-    @memcpy(dir_z[0..dir.len], dir);
-    dir_z[dir.len] = 0;
+    var buf: PathBuf = undefined;
+    const dir_z = pathZ(&buf, dir) orelse return Error.OpenFailed;
     // Linux's `O_TMPFILE` is `__O_TMPFILE | O_DIRECTORY`; std's `TMPFILE` is
     // the first bit alone, which the kernel refuses.
-    const rc = linux.open(@ptrCast(&dir_z), .{ .ACCMODE = .RDWR, .TMPFILE = true, .DIRECTORY = true }, 0o600);
+    const rc = linux.open(dir_z, .{ .ACCMODE = .RDWR, .TMPFILE = true, .DIRECTORY = true }, 0o600);
     const fd: linux.fd_t = @intCast(try checked(rc, Error.OpenFailed));
     errdefer _ = linux.close(fd);
-    const fa = linux.fallocate(fd, 0, 0, @intCast(size));
-    if (linux.errno(fa) != .SUCCESS) {
-        _ = try checked(linux.ftruncate(fd, @intCast(size)), Error.WriteFailed);
-    }
+    try preallocate(fd, size);
     return fd;
 }
 
@@ -688,11 +698,8 @@ pub fn arenaFileSize(capacity: usize, stride: usize) usize {
 /// `openSized` does not truncate, and `fallocate` does not zero what is already
 /// allocated. Also the tests' cleanup.
 pub fn removeFile(path: []const u8) void {
-    var z: [512]u8 = undefined;
-    if (path.len + 1 > z.len) return;
-    @memcpy(z[0..path.len], path);
-    z[path.len] = 0;
-    _ = linux.unlink(@ptrCast(&z));
+    var buf: PathBuf = undefined;
+    _ = linux.unlink(pathZ(&buf, path) orelse return);
 }
 
 // -------------------------------------------------------------------------
@@ -912,6 +919,20 @@ test "smaps lines are parsed and clamped to the queried range" {
     // Field lines that are not AnonHugePages are ignored.
     parseSmapsLine("Rss:               8192 kB", lo, hi, &overlap, &total);
     try testing.expectEqual(@as(usize, 4 * 1024 * 1024), total);
+}
+
+test "a file larger than its filesystem is refused, not sized sparse" {
+    // tmpfs answers ENOSPC to a `fallocate` past its size, and would still
+    // take the `ftruncate`. The mapped arena then died on a SIGBUS.
+    const dir = "/dev/shm";
+    var pbuf: [128]u8 = undefined;
+    const path = try std.mem.print(&pbuf, "{s}/strawmann-{d}-full.bin", .{ dir, linux.getpid() });
+    defer removeFile(path);
+    // A host without a writable tmpfs there cannot show the difference.
+    closeFd(openSized(path, 4096, true) catch return error.SkipZigTest);
+    const huge = 1 << 50;
+    try testing.expectError(Error.WriteFailed, openSized(path, huge, true));
+    try testing.expectError(Error.WriteFailed, openUnnamed(dir, huge));
 }
 
 test "a truncated file is refused rather than read as garbage" {
