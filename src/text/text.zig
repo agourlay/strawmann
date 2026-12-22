@@ -27,7 +27,7 @@ test "the English stemmer stems as Porter2 does" {
 }
 
 /// Snowball's English test vocabulary (`snowball-data/english/voc.txt`, 42,649
-/// words) with each word's stem from `qdrant-rust-stemmers` 1.2.2, written by
+/// words) with each word's stem from `qdrant-rust-stemmers` 1.3.0, written by
 /// `conformance stem-vocabulary --words voc.txt`. The port must agree on all.
 const stem_vocabulary = @embedFile("testdata/stem_english.tsv");
 

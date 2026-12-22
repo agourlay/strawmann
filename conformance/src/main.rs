@@ -127,7 +127,7 @@ enum Command {
     TextDiffer(TextDifferRun),
 
     /// Every distinct word of the given corpora and word lists, with its
-    /// English stem from `qdrant-rust-stemmers` 1.2.2, one `word\tstem` per
+    /// English stem from `qdrant-rust-stemmers` 1.3.0, one `word\tstem` per
     /// line: what strawmANN's port of the stemmer is checked against.
     StemVocabulary(StemVocabularyRun),
 

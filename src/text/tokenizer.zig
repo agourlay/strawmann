@@ -437,7 +437,7 @@ fn startsSubword(word: []const u8, i: usize) bool {
 }
 
 /// `word` stemmed with the English Snowball stemmer, as Qdrant's
-/// `qdrant-rust-stemmers` 1.2.2 stems it, in `buf`, which must hold
+/// `qdrant-rust-stemmers` 1.3.0 stems it, in `buf`, which must hold
 /// `word.len + snowball.capacity_slack` bytes. The input is expected
 /// lowercase, as Qdrant's text index lowercases before it stems.
 pub fn stemEnglish(buf: []u8, word: []const u8) []const u8 {
