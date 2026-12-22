@@ -1424,3 +1424,13 @@ test "a token length past u32 is no bound, not its low bits" {
     try testing.expectEqual(2, params.min_len);
     try testing.expectEqual(std.math.maxInt(u32), params.max_len);
 }
+
+test "a formula condition of a slice or of no variant is refused, not trapped on" {
+    var f: @import("../core/formula.zig").Formula = .{};
+    // Formula { expression { condition { slice { total: 2 } } } }, then the
+    // same slice inside a nested filter's must, then an empty condition.
+    try testing.expectError(DecodeError.Unimplemented, messages.decodeFormula("\x0a\x06\x1a\x04\x42\x02\x08\x02", &f));
+    try testing.expectEqualStrings("slice conditions in a formula", @import("decode_error.zig").unimplemented_detail);
+    try testing.expectError(DecodeError.Unimplemented, messages.decodeFormula("\x0a\x0a\x1a\x08\x22\x06\x12\x04\x42\x02\x08\x02", &f));
+    try testing.expectError(DecodeError.InvalidArgument, messages.decodeFormula("\x0a\x02\x1a\x00", &f));
+}

@@ -107,7 +107,7 @@ fn decodeExpression(bytes: []const u8, f: *formula.Formula, depth: usize) Decode
                 if (f.n_conds == cfilter.max_conditions) return unimplemented("more than 16 conditions in a formula");
                 const start = f.conds.must_len;
                 var cond = try r.nested();
-                try decodeCondition(&cond, &f.conds, .must);
+                if (!try decodeCondition(&cond, &f.conds, .must)) return invalidArgument("a formula condition with no variant");
                 f.cond_start[f.n_conds] = @intCast(start);
                 f.cond_len[f.n_conds] = @intCast(f.conds.must_len - start);
                 f.n_conds += 1;
@@ -391,11 +391,14 @@ fn decodeFilterInto(r: *Reader, out: *cfilter.Filter, forced: ?cfilter.Filter.Cl
             if (clause != .must) return unimplemented("a nested Filter with should/must_not conditions");
             break :blk f;
         } else clause;
-        try decodeCondition(&cond, out, target);
+        _ = try decodeCondition(&cond, out, target);
     }
 }
 
-fn decodeCondition(r: *Reader, out: *cfilter.Filter, clause: cfilter.Filter.Clause) DecodeError!void {
+/// False when the condition holds no variant this build knows. A filter
+/// drops such a condition, as Qdrant does; a formula refuses it.
+fn decodeCondition(r: *Reader, out: *cfilter.Filter, clause: cfilter.Filter.Clause) DecodeError!bool {
+    var seen = false;
     while (!r.atEnd()) {
         const t = try r.tag();
         switch (t.field) {
@@ -408,10 +411,16 @@ fn decodeCondition(r: *Reader, out: *cfilter.Filter, clause: cfilter.Filter.Clau
             },
             6 => return unimplemented("nested (array element) conditions"),
             7 => return unimplemented("has_vector conditions"),
-            8 => unreachable, // handled by group
-            else => try r.skip(t.wire_type),
+            // Reached from a formula only: `compound` sends a filter's to `group`.
+            8 => return unimplemented("slice conditions in a formula"),
+            else => {
+                try r.skip(t.wire_type);
+                continue;
+            },
         }
+        seen = true;
     }
+    return seen;
 }
 
 /// `FieldCondition { string key = 1; Match match = 2; Range range = 3;
