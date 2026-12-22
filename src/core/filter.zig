@@ -224,10 +224,12 @@ pub const Condition = struct {
 
     indexed: bool = false,
     tenant: bool = false,
+    /// Answered on each element of the array its nested index covers.
     per_element: bool = false,
+
     pub fn needsBinding(self: Condition) bool {
         return switch (self.match) {
-            .text, .integer, .integers, .range, .is_empty, .all_empty => true,
+            .text, .integer, .integers, .range, .is_empty, .all_empty, .is_null => true,
             else => self.or_match != null and self.or_match.? == .range,
         };
     }

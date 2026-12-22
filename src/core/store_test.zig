@@ -586,3 +586,35 @@ test "indexed membership counts live points once through repeated writes and rep
     store.forgetPoint(0);
     try testing.expectEqual(0, store.field("k").?.points);
 }
+
+test "a flat condition on a nested index is answered per element, but for a count, whatever is beside it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    var store = try Store.init(testing.allocator, 4);
+    defer store.deinit(testing.allocator);
+    const one = v.obj(&.{.{ "b", v.int(1) }});
+    const elements = [_][]const u8{
+        v.list(&.{ one, v.obj(&.{}) }),
+        v.list(&.{ one, v.obj(&.{.{ "b", pt.Vb.nul }}) }),
+        v.list(&.{v.obj(&.{.{ "b", pt.Vb.nul }})}),
+        v.list(&.{}),
+    };
+    for (elements, 0..) |list, i| try store.set(testing.allocator, @intCast(i), v.payload(&.{.{ "a", list }}), 3);
+    try store.createScopedIndex(testing.allocator, "a[].b", .integer, 4, .both, null, true, false);
+    for ([_]struct { filter_mod.Match, [4]bool }{
+        .{ .{ .is_null = false }, .{ true, true, false, false } },
+        .{ .{ .is_null = true }, .{ false, true, true, false } },
+        .{ .{ .is_empty = true }, .{ true, true, true, false } },
+        .{ .{ .values_count = filter_mod.ValuesCount.fromBounds(1, null, null, null) }, .{ false, true, true, true } },
+    }) |case| {
+        // Alone, then beside a condition that binds and holds everywhere.
+        for ([_]bool{ false, true }) |beside| {
+            var f = Filter{};
+            try f.addPath(.must, .{ .key = "a[].b", .match = case[0] });
+            if (beside) try f.addPath(.must_not, .{ .key = "c", .match = .{ .integer = 7 } });
+            if (f.needsBinding()) store.bindIndexes(&f);
+            for (case[1], 0..) |want, off| try testing.expectEqual(want, store.matches(@intCast(off), &f));
+        }
+    }
+}

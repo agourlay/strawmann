@@ -209,7 +209,9 @@ pub const Store = struct {
 
     fn bindField(self: *const Store, c: *Condition, first: []const u8, rest: []const PathStep) void {
         const f = self.fieldAt(first, rest) orelse return;
-        c.per_element = f.nested;
+        // Qdrant's nested index answers a condition on each element, but no
+        // index counts values: those are read from the payload as unindexed.
+        c.per_element = f.nested and c.match != .values_count;
         c.tenant = f.tenant;
         c.indexed = switch (c.match) {
             .keyword, .keywords, .prefix, .except_keywords => f.index == .keyword or f.index == .uuid,
