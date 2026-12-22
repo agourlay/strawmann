@@ -24,8 +24,6 @@ const Header = struct {
                 1 => h.name = try r.bytes(),
                 2 => h.options.wait = try r.boolean(),
                 3 => {
-                    // `run` iterates only length-delimited operations.
-                    if (t.wire_type != .length_delimited) return error.InvalidWireType;
                     h.field = try r.bytes();
                     h.count += 1;
                 },

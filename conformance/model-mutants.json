@@ -77,10 +77,10 @@
     "bug": "7fac2ee"
   },
   {
-    "name": "update-batch-counts-any-wire-type",
-    "file": "src/api/write_batch.zig",
-    "old": "                    if (t.wire_type != .length_delimited) return error.InvalidWireType;",
-    "new": "",
+    "name": "reader-ignores-the-wire-type",
+    "file": "src/wire.zig",
+    "old": "        if (announced != wt) return Error.InvalidWireType;",
+    "new": "        _ = announced != wt;",
     "bug": "6d295e1"
   },
   {

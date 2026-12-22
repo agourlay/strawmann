@@ -155,7 +155,7 @@ test "e2e: a quantization set on the vector reads back on the vector, and moves 
         const vp = if (step.level == .vector) try w.beginNested(1, 2) else null;
         const qc = try w.beginNested(if (step.level == .vector) 2 else 7, 2);
         if (step.diff == 3) {
-            try w.writeVarintFieldAlways(3, 0); // Disabled
+            try w.endNested(try w.beginNested(3, 2)); // Disabled
         } else {
             const v = try w.beginNested(step.diff, 2);
             if (step.diff == 1) try w.writeVarintField(1, 1); // Int8

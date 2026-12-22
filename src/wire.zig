@@ -70,6 +70,8 @@ pub const Reader = struct {
     buf: []const u8,
     pos: usize = 0,
     depth: u8 = 0,
+    /// The wire type of a tag whose value is still to be read.
+    tagged: ?WireType = null,
 
     pub fn init(buf: []const u8) Reader {
         return .{ .buf = buf };
@@ -83,8 +85,22 @@ pub const Reader = struct {
         return self.buf.len - self.pos;
     }
 
+    /// Every read of a value starts here. One of another type than its tag
+    /// announced must fail: a number read as a length is an empty message, and
+    /// a Delete whose filter was one would lose the filter.
+    fn expect(self: *Reader, wt: WireType) Error!void {
+        const announced = self.tagged orelse return;
+        self.tagged = null;
+        if (announced != wt) return Error.InvalidWireType;
+    }
+
     /// Read a base-128 varint, up to 10 bytes.
     pub fn varint(self: *Reader) Error!u64 {
+        try self.expect(.varint);
+        return self.rawVarint();
+    }
+
+    fn rawVarint(self: *Reader) Error!u64 {
         var result: u64 = 0;
         var shift: u6 = 0;
         var i: usize = 0;
@@ -121,6 +137,7 @@ pub const Reader = struct {
     }
 
     pub fn fixed32(self: *Reader) Error!u32 {
+        try self.expect(.fixed32);
         if (self.remaining() < 4) return Error.Truncated;
         const v = std.mem.readInt(u32, self.buf[self.pos..][0..4], .little);
         self.pos += 4;
@@ -128,6 +145,7 @@ pub const Reader = struct {
     }
 
     pub fn fixed64(self: *Reader) Error!u64 {
+        try self.expect(.fixed64);
         if (self.remaining() < 8) return Error.Truncated;
         const v = std.mem.readInt(u64, self.buf[self.pos..][0..8], .little);
         self.pos += 8;
@@ -144,7 +162,8 @@ pub const Reader = struct {
 
     /// A length-delimited field, returned as a **borrowed** subslice.
     pub fn bytes(self: *Reader) Error![]const u8 {
-        const len = try self.varint();
+        try self.expect(.length_delimited);
+        const len = try self.rawVarint();
         if (len > self.remaining()) return Error.InvalidLength;
         const start = self.pos;
         self.pos += @intCast(len);
@@ -161,7 +180,7 @@ pub const Reader = struct {
     pub fn tag(self: *Reader) Error!Tag {
         // A tag is a uint32; truncating a wider varint would alias some huge
         // field number onto a small, valid one.
-        const v = try self.varint();
+        const v = try self.rawVarint();
         if (v > std.math.maxInt(u32)) return Error.InvalidFieldNumber;
         const t: u32 = @intCast(v);
         const field = t >> 3;
@@ -171,6 +190,7 @@ pub const Reader = struct {
             .varint, .fixed64, .length_delimited, .fixed32 => {},
             else => return Error.InvalidWireType,
         }
+        self.tagged = wt;
         return .{ .field = field, .wire_type = wt };
     }
 
@@ -557,4 +577,41 @@ test "nesting depth is bounded" {
     };
     try std.testing.expectEqual(Error.TooDeep, result);
     try std.testing.expect(depth < max_depth + 1);
+}
+
+test "a value is only read as the type its tag announced" {
+    const reads = [_]*const fn (*Reader) Error!void{
+        struct {
+            fn read(r: *Reader) Error!void {
+                _ = try r.varint();
+            }
+        }.read,
+        struct {
+            fn read(r: *Reader) Error!void {
+                _ = try r.fixed64();
+            }
+        }.read,
+        struct {
+            fn read(r: *Reader) Error!void {
+                _ = try r.nested();
+            }
+        }.read,
+        struct {
+            fn read(r: *Reader) Error!void {
+                _ = try r.fixed32();
+            }
+        }.read,
+    };
+    // Zeros are a valid value of every type.
+    for ([_]u8{ 0, 1, 2, 5 }, 0..) |announced, i| for (reads, 0..) |read, j| {
+        var buf: [9]u8 = @splat(0);
+        buf[0] = 1 << 3 | announced;
+        var r = Reader.init(&buf);
+        _ = try r.tag();
+        if (i == j) try read(&r) else try std.testing.expectError(Error.InvalidWireType, read(&r));
+    };
+    // Untagged, as in a packed list, any read goes.
+    var r = Reader.init(&.{ 1, 2 });
+    _ = try r.varint();
+    _ = try r.varint();
 }
