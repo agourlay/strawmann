@@ -116,7 +116,7 @@ fn printBanner(w: *Io.Writer, gpa: std.mem.Allocator, opts: Options, engine: *co
     // the kind of context §7.1 wants stated correctly beside every result.
     // The thread count only where it is used: `buildIndex`'s `.serial` arm
     // calls `buildSerial(n)` and never reads `threads`, so "serial build on 3
-    // threads" declares a number that did not act on anything — the same fault
+    // threads" declares a number that did not act on anything, the same fault
     // `--build-threads 0` is refused for.
     switch (engine.build_mode) {
         .parallel => try w.print("  index                  : HNSW, bulk parallel build on {d} threads (brute force until built and for exact)\n", .{engine.build_threads}),

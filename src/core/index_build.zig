@@ -125,7 +125,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // with the queries of the row that provoked it is 105 s. Build time scales
     // with the vector width and collapses under contention, so one number
     // cannot describe it. W11 measured 489
-    // qps over a 102 s row without ever recovering — which is only explicable
+    // qps over a 102 s row without ever recovering, which is only explicable
     // if the build ran far longer than that under contention with the queries,
     // or did not finish. Neither could be told from the outside: `server.log`
     // recorded the startup banner and nothing else, so the question stayed a
@@ -245,7 +245,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
 ///
 /// A rebuild costs the whole collection every time: W11 appends 200,000
 /// points to 1,000,000 and re-inserts all 1,200,000, and every query scans
-/// the pending tail until it lands (findings 25, 31 — the row reads 0.41x).
+/// the pending tail until it lands (findings 25, 31: the row reads 0.41x).
 /// A bulk build *is* insertion one node at a time into a graph that already
 /// holds its predecessors, so inserting only what arrived is the same
 /// operation for six times less work.
@@ -262,7 +262,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
 ///
 /// The copy is what keeps this safe with no new concurrency: readers keep
 /// traversing the old graph, untouched, and see the new points when this one
-/// is published. Nothing here mutates a graph a reader can reach — which is
+/// is published. Nothing here mutates a graph a reader can reach, which is
 /// what separates it from the live insertion findings 31 asks for, and is
 /// why it can be done now.
 fn extendPublished(coll: *Collection, g: *hnsw.Graph, mode: BuildMode, n: usize) usize {
@@ -489,7 +489,7 @@ fn buildQuantStore(coll: *Collection, mode: quant_mod.Mode, threads: usize) !qua
 /// unstable checksum was known and accepted. What was never recorded is what
 /// the instability is *worth*: findings 34 measured three builds of SIFT1M at
 /// the same parameters on the same host reaching recall@10 of 0.99957, 0.99678
-/// and 0.99337 at `ef` 512 — a spread wider than the distance between this
+/// and 0.99337 at `ef` 512, a spread wider than the distance between this
 /// engine and Qdrant, against Qdrant's own 0.00009 over three builds.
 ///
 /// A node nothing points at is invisible to search at any `ef`, so the orphan
@@ -498,8 +498,8 @@ fn buildQuantStore(coll: *Collection, mode: quant_mod.Mode, threads: usize) !qua
 /// reads it out of `server.log` so a run can put each pass's graph beside that
 /// pass's recall instead of inferring one from the other.
 ///
-/// Costs one pass over the edges — about 16M visits on a 1M-point graph at
-/// m=16, tens of milliseconds against a build measured in tens of seconds —
+/// Costs one pass over the edges (about 16M visits on a 1M-point graph at
+/// m=16, tens of milliseconds against a build measured in tens of seconds)
 /// and is skipped entirely under `zig build test` with the rest of the
 /// narration. A failure to allocate is not a failure to build: it prints
 /// nothing and returns.

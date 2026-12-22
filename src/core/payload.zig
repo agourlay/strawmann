@@ -6,8 +6,8 @@
 //!
 //! The map entries of `PointStruct.payload` (`map<string, Value>`, field 3),
 //! **as they arrived on the wire**, framed one after another as
-//! `[varint len][entry bytes]`. An entry is a protobuf map entry — a nested
-//! message with `key = 1` (string) and `value = 2` (`qdrant.Value`) — and the
+//! `[varint len][entry bytes]`. An entry is a protobuf map entry, a nested
+//! message with `key = 1` (string) and `value = 2` (`qdrant.Value`), and the
 //! response messages carry the same map under a different field number
 //! (`ScoredPoint.payload = 2`, `RetrievedPoint.payload = 2`), so `with_payload`
 //! is a re-tag and a copy, never a decode and re-encode. Opaque, as §3 says:
@@ -18,8 +18,8 @@
 //!
 //! An append-only chunk arena. Chunks are allocated as they fill and never
 //! moved, so a reader holding a slice into one is safe for as long as the
-//! store exists; a point's slot is a single `u64` — chunk-relative offset and
-//! length packed — published with release ordering *after* the bytes are
+//! store exists; a point's slot is a single `u64` (chunk-relative offset and
+//! length packed), published with release ordering *after* the bytes are
 //! written, so a reader that can see the slot can see the blob. Overwriting a
 //! point's payload appends a new blob and repoints the slot; the old bytes are
 //! garbage until the store is freed, which is §3's "no compaction" applied to
@@ -41,8 +41,8 @@
 //! Qdrant's contract too, and decisions.md records what the unindexed cost is:
 //! a scan of every point per query.
 //!
-//! Only the postings take a lock — a `RwLock`, read for the length of one
-//! `select` and written for one insert — because the maps behind them are
+//! Only the postings take a lock (a `RwLock`, read for the length of one
+//! `select` and written for one insert), because the maps behind them are
 //! rehashed as they grow, and a reader on a map mid-rehash is a use-after-free.
 
 const value_mod = @import("value.zig");

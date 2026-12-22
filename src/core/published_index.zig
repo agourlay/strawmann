@@ -65,8 +65,8 @@ pub const OverwriteLog = struct {
 /// all its cores rebuilding.
 ///
 /// This ratio is therefore a guess that has never been swept. It is the one
-/// knob that decides whether W11 measures a rebuild or a graph, and 0.20 —
-/// the ratio `w11_n` holds to the corpus — sits deliberately above it.
+/// knob that decides whether W11 measures a rebuild or a graph, and 0.20,
+/// the ratio `w11_n` holds to the corpus, sits deliberately above it.
 pub const rebuild_ratio: f64 = 0.10;
 
 pub const Index = struct {

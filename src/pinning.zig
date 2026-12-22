@@ -129,7 +129,7 @@ test "cpuLayout gives I/O threads the spare CPUs, else the workers', never past 
     try std.testing.expect(short.io_shares);
 }
 
-/// Parse a Linux-style CPU list — `4-11`, `0,2,4-6` — into `out`.
+/// Parse a Linux-style CPU list (`4-11`, `0,2,4-6`) into `out`.
 ///
 /// Returns how many CPUs were written; a list `out` cannot hold is an error,
 /// since dropping its tail would leave CPUs the operator named unused. The same spelling `isolcpus` and

@@ -170,13 +170,13 @@ pub const Frontier = struct {
     /// have entered the result set". That is not true of a heap that is merely
     /// *full*: arrival order says nothing about rank, and `searchLayer` only
     /// pushes candidates it has already checked are better than the current
-    /// worst result — so every dropped push was a promising candidate thrown
+    /// worst result, so every dropped push was a promising candidate thrown
     /// away.
     ///
     /// It was not rare. Building the 50k SIFT graph at `ef_construct = 100`
     /// dropped 178,027 of 11,021,631 pushes, 1.6%. Because the frontier and
     /// the result heap both scale with `ef_construct`, the drop *rate* stayed
-    /// put as it was raised — which is why recall was identical at
+    /// put as it was raised, which is why recall was identical at
     /// `ef_construct` 100, 200 and 400. The graph could not improve, because
     /// the same fraction of good candidates was discarded at every setting.
     ///

@@ -255,8 +255,8 @@ pub fn searchFiltered(
             // from the same instant or a node can fall between them: linked
             // into the graph after this query traversed, counted before this
             // query scanned the tail, and therefore in neither. Today the
-            // count cannot move under a reader — `publishedGraph` is loaded
-            // once and a rebuild publishes a whole new graph — so this is a
+            // count cannot move under a reader (`publishedGraph` is loaded
+            // once and a rebuild publishes a whole new graph), so this is a
             // no-op that stops being one the moment anything inserts into a
             // live graph.
             const covered: u32 = @intCast(@atomicLoad(usize, &g.count, .acquire));

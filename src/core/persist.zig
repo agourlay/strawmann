@@ -90,7 +90,7 @@ pub const Persistence = struct {
     /// asserting made that illegal behaviour in ReleaseFast, which is the mode
     /// §9 quotes numbers from. `ensureDir` five lines down already returns this
     /// error for the same buffer, and `Collection.init` returns one for the
-    /// same `mem.print` — this was the only one of the three that asserted.
+    /// same `mem.print`: this was the only one of the three that asserted.
     fn path(buf: []u8, dir: []const u8, name: []const u8) ![]const u8 {
         return std.mem.printSentinel(buf, "{s}/{s}", .{ dir, name }, 0) catch
             error.PathTooLong;
@@ -730,14 +730,14 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
     const dt = std.enums.fromInt(dist.Datatype, vh.datatype) orelse return error.BadDatatype;
 
     // A mapped placement would have `Collection.init` create and map
-    // `<dir>/<name>.vectors.bin` — a *different* file from the `vectors.bin`
+    // `<dir>/<name>.vectors.bin`, a *different* file from the `vectors.bin`
     // being loaded here, and an empty one. The load would then skip the pread
     // (the bytes are supposedly already mapped) and return a collection
     // reporting `count` rows of zeros: a successful load of nothing.
     //
-    // The two layouts differ for a reason — a snapshot is one directory per
+    // The two layouts differ for a reason (a snapshot is one directory per
     // collection, a live server is one file per collection in a shared
-    // directory — so this refuses rather than guessing which one the caller
+    // directory), so this refuses rather than guessing which one the caller
     // meant. Nothing calls `load` with a placement yet; the server does not
     // persist (see README, "What it does not protect you from").
     if (placement.isMapped()) return error.PlacementNotSupportedOnLoad;

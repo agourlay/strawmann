@@ -305,7 +305,7 @@ pub const Options = struct {
     /// Both were fields on `api.Engine` that nothing outside a unit test ever
     /// assigned, so every real run built on 8 threads in `parallel` and there
     /// was no way to ask for anything else. §8.7 picks (b) "as the default
-    /// with (c) available", and (c) — `buildSerial`, tested bit-reproducible —
+    /// with (c) available", and (c), `buildSerial`, tested bit-reproducible,
     /// was not available: `spec.md` says so plainly ("not selectable at
     /// runtime, so conformance runs against the parallel build") while two
     /// comments in the tree said the opposite. These are what make it
@@ -457,7 +457,7 @@ fn validateCounts(o: Options) error{ NoIoThreads, NoWorkers, TooManyStreams, NoB
     if (o.streams_per_conn == 0 or o.streams_per_conn > max_streams_limit) return error.TooManyStreams;
     // No slot to accept into: every client is closed before its preface.
     if (o.connections_per_io == 0) return error.NoConnections;
-    // Not because zero hangs — `extendParallel` clamps with `@max(1, threads)`
+    // Not because zero hangs: `extendParallel` clamps with `@max(1, threads)`
     // and builds on one. That clamp is the reason to refuse it here: §7.1
     // wants the banner to be what a result row records, and `build_threads=0`
     // printed beside a build that ran on one thread is a declared value that

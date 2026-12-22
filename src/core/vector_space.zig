@@ -75,7 +75,7 @@ pub const VectorSpace = struct {
     ///
     /// Deliberately *not* zeroed. `fallocate` mode 0 already gives zeroed
     /// extents, and touching every page here would prefault the whole arena,
-    /// which is precisely what `cold` exists not to do — a `@memset` would turn
+    /// which is precisely what `cold` exists not to do: a `@memset` would turn
     /// the cold arm into the cached arm and nothing would fail.
     pub fn initMapped(
         dim: usize,
@@ -93,8 +93,8 @@ pub const VectorSpace = struct {
         //
         // `openSized` opens with O_CREAT and no O_TRUNC, and `fallocate` mode 0
         // allocates without zeroing what is already there. Re-creating a
-        // collection of the same name in the same `--data-dir` — which is
-        // exactly what bfb's Delete-then-Create setup does on every run — would
+        // collection of the same name in the same `--data-dir` (which is
+        // exactly what bfb's Delete-then-Create setup does on every run) would
         // otherwise map the previous run's bytes. The rows themselves are
         // written before they are read, so that would not show up as obvious
         // garbage; the *padding* between `dim * elemSize` and `stride` would be

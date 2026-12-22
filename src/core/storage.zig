@@ -56,7 +56,7 @@
 //! both engines can be put in the same one: see `Placement`, whose names are
 //! Qdrant's rather than §5.5's for exactly that reason. A collection created
 //! with no placement field runs `pinned` here and `Cached` there, which is a
-//! semantic gap in §2's sense — now a measurable one rather than a footnote,
+//! semantic gap in §2's sense, now a measurable one rather than a footnote,
 //! because both engines can be asked for either.
 
 const std = @import("std");
@@ -103,7 +103,7 @@ pub const Placement = enum {
     pinned,
     /// File-backed `MAP_SHARED`, 4 KiB pages, prefaulted at open so the first
     /// query does not pay the fault. The kernel may evict it under pressure.
-    /// §5.5's "mmap", and Qdrant's `Memory::Cached` — its default.
+    /// §5.5's "mmap", and Qdrant's `Memory::Cached`, its default.
     cached,
     /// File-backed `MAP_SHARED`, 4 KiB pages, *not* prefaulted, with
     /// `MADV_RANDOM` so the kernel does not read ahead. Every page arrives on
@@ -161,7 +161,7 @@ pub const Placement = enum {
     ///     .unwrap_or(Memory::Cached)
     /// ```
     ///
-    /// `memory` wins over `on_disk` when both are present — `Memory::resolve`
+    /// `memory` wins over `on_disk` when both are present: `Memory::resolve`
     /// is `memory.or(legacy)`, and its doc comment says "the explicit parameter
     /// always wins".
     ///
@@ -983,12 +983,12 @@ const POSIX_FADV_DONTNEED: usize = 4;
 ///
 /// For a file-backed mapping this is page-*cache* residency: whether reading
 /// the page would touch the disk. It is not whether this process has a PTE for
-/// it. That is the right question for a placement — the cost being measured is
-/// the I/O — but it means a mapping is only as cold as the page cache is, which
+/// it. That is the right question for a placement (the cost being measured is
+/// the I/O), but it means a mapping is only as cold as the page cache is, which
 /// `test "cached prefaults its pages and cold does not"` spells out.
 ///
 /// The only direct way to check what a placement actually did. Everything else
-/// — the enum, the flags passed to `mmap` — is a statement of intent; this is
+/// (the enum, the flags passed to `mmap`) is a statement of intent; this is
 /// the kernel's answer. `null` if `mincore` is unavailable, so a caller can
 /// tell "not resident" from "could not ask".
 fn residentPages(bytes: []const u8, buf: []u8) ?usize {
@@ -1058,7 +1058,7 @@ test "cached prefaults its pages and cold does not" {
     // whether this process has the page mapped. So a cold mapping of a file
     // that is already in the page cache reports resident, correctly: it *is*
     // warm, and reading it costs no I/O. Which is the finding this test exists
-    // to pin down — **a `cold` collection is not cold after you have just
+    // to pin down: **a `cold` collection is not cold after you have just
     // written it.** Ingest goes through the page cache, so a benchmark that
     // uploads and then searches a cold collection measures a warm one. The
     // cache has to be dropped in between, which is what `fadvise(DONTNEED)`

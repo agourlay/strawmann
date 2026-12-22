@@ -582,7 +582,7 @@ test "an empty build leaves a state the first upsert can build from" {
 test "a rebuild after an append extends the graph, and an overwrite forces a full one" {
     // The guard that matters is the overwrite one. An extension keeps every
     // edge the published graph had, and a row overwritten in place sits in
-    // that graph at the position its *old* vector occupied — so extending
+    // that graph at the position its *old* vector occupied, so extending
     // over it would carry a wrong neighbour set forward silently, which is
     // the failure mode this whole project is built to refuse.
     var c = try makeCollection(16, .euclid, 4096);

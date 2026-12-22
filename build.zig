@@ -148,7 +148,7 @@ fn buildOptions(b: *std.Build, o: BuildOptions) *std.Build.Module {
     // §9: "results are only ever quoted from ReleaseFast." The banner said which
     // ISA a binary carried but never which optimize mode built it, so a Debug
     // binary left at `zig-out/bin/strawmann` served a whole run while every row
-    // recorded `isa build: native` and nothing contradicted it — the two were
+    // recorded `isa build: native` and nothing contradicted it: the two were
     // told apart afterwards only by file size. The mode is the single build fact
     // that invalidates a number outright, so it travels with the run.
     // Printed under the pre-0.17 names: Zig 0.17 renamed the modes to
