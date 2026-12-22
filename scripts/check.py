@@ -172,7 +172,7 @@ def steps() -> list[Step]:
         # against synthetic input, and against the host's real io.stat when
         # there is one.
         Step("procstat", "the storage and I/O counters must parse and difference correctly",
-             [str(ROOT / "bench/harness/procstat.py"), "--self-test"]),
+             [sys.executable, "-m", "unittest", "-q", "test_procstat"], cwd=ROOT / "bench/harness"),
 
         # perfstat turns `perf stat` output into result rows, and its failure
         # modes are quieter than procstat's: an event the part does not
@@ -181,13 +181,13 @@ def steps() -> list[Step]:
         # Each of them, handled wrongly, is a plausible number rather than an
         # error, and two of them are indistinguishable from a measured zero.
         Step("perfstat", "the hardware counters must parse, and refuse what they could not measure",
-             [str(ROOT / "bench/harness/perfstat.py"), "--self-test"]),
+             [sys.executable, "-m", "unittest", "-q", "test_perfstat"], cwd=ROOT / "bench/harness"),
 
         # §8's gate: no performance number without a green conformance row. It
         # has to refuse the five ways it claims to *and* accept a licensed row,
         # or the pipeline it guards is blocked rather than gated.
         Step("results-sink", "the §8 gate must accept a licensed row and refuse the rest",
-             [str(ROOT / "bench/harness/results.py"), "--self-test"]),
+             [sys.executable, "-m", "unittest", "-q", "test_results_gate"], cwd=ROOT / "bench/harness"),
 
         # datasets.json is now read by three consumers: datasets.py, the Rust
         # conformance binary via include_str!, and anything driving bfb through
