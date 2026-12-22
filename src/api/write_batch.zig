@@ -3,7 +3,6 @@
 
 const limits = @import("limits.zig");
 const msg = @import("../proto/messages.zig");
-const errors = @import("../proto/decode_error.zig");
 const Reader = @import("../wire.zig").Reader;
 const Context = @import("engine.zig").Context;
 const server = @import("../net/net.zig").server;
