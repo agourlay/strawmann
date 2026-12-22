@@ -4,6 +4,8 @@
   var DARK  = {ink:'#e9e7e2', muted:'#9a978f', grid:'#2c2b28', line:'#3a3835',
                paper:'#1b1b1a', series:__SERIES_DARK__};
 
+  var EDGES = ['#fbfbfa', LIGHT.paper, DARK.paper];
+
   function isDark() {
     var t = document.documentElement.getAttribute('data-theme');
     if (t === 'dark') return true;
@@ -45,7 +47,12 @@
         // contaminated rather than which engine.
         var name = (data[i].meta || {}).series;
         if (!name || !c.series[name]) continue;
-        Plotly.restyle(d, {'marker.color': c.series[name], 'line.color': c.series[name]}, [i]);
+        var change = {'marker.color': c.series[name], 'line.color': c.series[name]};
+        // The edge that separates two marks is the card's colour, white on a
+        // dark card otherwise. A red edge means a contaminated row: keep it.
+        var edge = ((data[i].marker || {}).line || {}).color;
+        if (!edge || EDGES.indexOf(edge) >= 0) change['marker.line.color'] = c.paper;
+        Plotly.restyle(d, change, [i]);
       }
     });
   }

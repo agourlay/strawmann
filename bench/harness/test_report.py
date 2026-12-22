@@ -146,6 +146,18 @@ class PageStructureTests(ReportCase):
         self.assertRegex(report_charts.row_label("W3"), r"^W\d\S*  ")
         self.assertIn(r"/^W\d\S*  /.test(y)", self.report.THEME_JS)
 
+    def test_the_edge_between_marks_follows_the_theme(self):
+        """It stayed white on the dark card. The script knows the chart's own
+        edge colour, and leaves the red one of a contaminated row alone."""
+        import report_charts
+        source = Path(report_charts.__file__).read_text()
+        edges = re.search(r"var EDGES = \[(.*)\]", self.report.THEME_JS)[1]
+        self.assertIn('color="#fbfbfa"', source)
+        self.assertIn("'#fbfbfa'", edges)
+        self.assertIn('color="#DC244B"', source)
+        self.assertNotIn("DC244B", edges)
+        self.assertIn("change['marker.line.color'] = c.paper", self.report.THEME_JS)
+
     def test_a_passing_gate_is_not_drawn_as_a_refusal(self):
         self.assertIn(".banner b.pass{color:var(--ok)}", self.report.CSS)
         tpl = (Path(__file__).resolve().parent / "templates/report.html.j2").read_text()
