@@ -263,6 +263,29 @@ class NoiseTests(unittest.TestCase):
             self.assertEqual((pt["impossible_scores"], pt["unknown_ids"]), (3, 2))
             self.assertEqual(recall.load_recall_json("lbl", "sift1m", "bench2"), {})
 
+    def test_a_second_fold_keeps_nothing_of_the_first(self):
+        """A curve, a text recall or a floor this fold does not rewrite
+        described other passes, and the report joined it to the new rows."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _reload(root)
+            agg = importlib.reload(importlib.import_module("aggregate"))
+            for rep in ("lbl-rep1", "lbl-rep2"):  # two passes measure no floor
+                d = root / "bench/results" / rep
+                d.mkdir(parents=True)
+                (d / "rows.json").write_text(json.dumps([_row("W3", 100.0)]))
+                (d / "run.json").write_text("{}")
+                # `recall.stamp` set this one aside so that nothing joins it.
+                (d / "recall.sift1m.bench2.mismatch.json").write_text('{"points": []}')
+            dest = root / "bench/results/lbl"
+            dest.mkdir()
+            stale = ("recall.sift1m.bench2.json", "noise.json", agg.recall_mod.TEXT_RECALL_FILE)
+            for name in stale:
+                (dest / name).write_text("{}")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(agg.main(["aggregate.py", "lbl", "lbl-rep1", "lbl-rep2"]), 0)
+            self.assertEqual(sorted(f.name for f in dest.iterdir()), ["rows.json", "run.json"])
+
     def test_a_folded_label_carries_w15s_recall(self):
         """`--reps 3` publishes the fold, and the sink refuses a row with a qps
         and no recall: W15's recall has to reach the folded label."""

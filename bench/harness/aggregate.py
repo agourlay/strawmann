@@ -620,6 +620,7 @@ def fold_text_recall(dest: Path, reps: list[str], notes: list[str]) -> None:
     rather than hidden by the median. A variant some pass did not measure is
     left out, so its rows carry no recall rather than one pass's, and passes
     that disagree on the corpus fold to nothing."""
+    (dest / recall_mod.TEXT_RECALL_FILE).unlink(missing_ok=True)
     docs = []
     for r in reps:
         try:
@@ -692,8 +693,12 @@ def fold_recall(dest: Path, reps: list[str], notes: list[str]) -> None:
     passes that have it, and said so in `notes`: a missing sweep is a sweep
     that did not run, not a zero.
     """
+    # An earlier fold's: one this fold does not rewrite describes other passes.
+    for old in dest.glob("recall.*.json"):
+        old.unlink()
     names = sorted({f.name for r in reps
-                    for f in (ROOT / "bench/results" / r).glob("recall.*.json")})
+                    for f in (ROOT / "bench/results" / r).glob("recall.*.json")
+                    if not f.name.endswith(".mismatch.json")})
     for name in names:
         docs, from_reps = [], []
         for r in reps:
@@ -719,8 +724,6 @@ def fold_recall(dest: Path, reps: list[str], notes: list[str]) -> None:
                               for r, d in zip(from_reps, docs, strict=True))
             notes.append(f"{name}: the passes swept with and without ACORN "
                          f"({which}), so no folded sweep is written")
-            # Nor left from an earlier fold, where it would still join.
-            (dest / name).unlink(missing_ok=True)
             continue
         merged = dict(docs[0])
         # Not pass 1's: the points below are the passes' medians, and the copy
@@ -849,6 +852,7 @@ def main(argv: list[str]) -> int:
     # The spread measured here, in the shape `regression.py` and `report.py`
     # already read, so a run that repeats itself stops borrowing a floor from
     # another binary in another session.
+    (dest / "noise.json").unlink(missing_ok=True)
     if rsd:
         # Stamped, like `regression.py --measure-noise` writes it. Without
         # `harness_hash` a floor cannot say which configuration's spread it is,

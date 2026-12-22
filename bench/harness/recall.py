@@ -789,6 +789,7 @@ def sweep(engine: str, label: str, collection: str, queries: int,
         what += f", {grade}: {FILTER_FIELD} in {{{','.join(values)}}}"
     print(f"\n=== {collection} ({what})"
           f" oversampling={oversampling} rescore={rescore} ===", flush=True)
+    out.unlink(missing_ok=True)  # a failed sweep must not leave an earlier curve to join
     r = subprocess.run(cmd, cwd=CONF)
     if r.returncode != 0:
         print(f"  !! sweep failed for {collection}; its rows will carry no recall",
@@ -878,6 +879,7 @@ def sweep_tests(engine: str, label: str, queries: int, ef: list[int] | None = No
                                workloads.W16_ACORN)
     print(f"\n=== {TESTS_COLLECTION} ({COLLECTIONS[TESTS_COLLECTION]}): {tests} ===",
           flush=True)
+    out.unlink(missing_ok=True)  # a failed sweep must not leave an earlier curve to join
     r = subprocess.run(cmd, cwd=CONF)
     if r.returncode != 0:
         print(f"  !! sweep failed for {TESTS_COLLECTION}; W16's rows will carry no recall",

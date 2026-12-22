@@ -511,6 +511,28 @@ class PoolSweepTests(unittest.TestCase):
                          [(3.2, (32,)), (6.4, (64,)), (12.8, (128,)), (25.6, (256,)),
                           (51.2, (512,))])
 
+    def test_a_failed_sweep_leaves_no_earlier_curve(self):
+        """The rows of a re-measured label joined the previous run's curve
+        when its own sweep failed, under a message saying they carry none."""
+        rc = self.m["recall"]
+        tdir = Path(self.tmp.name) / "bundle"
+        tdir.mkdir()
+        (tdir / "tests.jsonl").write_text("{}\n")
+        plain = rc.recall_path("lbl", rc.DATASET, "bench2")
+        tests = rc.recall_path("lbl", rc.DATASET, rc.TESTS_COLLECTION, grade=rc.TESTS_GRADE)
+        plain.parent.mkdir(parents=True)
+        for f in (plain, tests):
+            f.write_text("{}")
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=101)), \
+                mock.patch.object(rc.paths, "filtered_tests", return_value=mock.Mock(k=10)), \
+                mock.patch.object(rc.paths, "tests_dir", return_value=tdir), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rc.sweep("http://e", "lbl", "bench2", 10), 1)
+            self.assertEqual(rc.sweep_tests("http://e", "lbl", 10), 1)
+        self.assertFalse(plain.exists())
+        self.assertFalse(tests.exists())
+
     def test_the_other_policies_sweep_as_before(self):
         rc = self.m["recall"]
         for policy, ov in (("matched", 2.0), ("defaults", None)):
