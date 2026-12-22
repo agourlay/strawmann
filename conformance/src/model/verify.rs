@@ -608,23 +608,6 @@ impl Collection<'_> {
 }
 
 pub(super) fn check_schema(metric: Metric, state: &State, info: q::CollectionInfo) -> Result<()> {
-    for (field, enabled, kind) in [
-        ("tag", state.indexed, q::PayloadSchemaType::Keyword),
-        ("rank", state.rank_index, q::PayloadSchemaType::Integer),
-    ] {
-        invariant!(
-            "index schema",
-            info.payload_schema.get(field).map(|p| p.data_type) == enabled.then_some(kind as i32),
-            "expected {field} {kind:?}, enabled={enabled}, got {:?}",
-            info.payload_schema
-        );
-    }
-    invariant!(
-        "extra indexes",
-        info.payload_schema.len() == usize::from(state.indexed) + usize::from(state.rank_index),
-        "got {:?}",
-        info.payload_schema
-    );
     let params = info
         .config
         .and_then(|c| c.params)
@@ -678,6 +661,25 @@ pub(super) fn check_schema(metric: Metric, state: &State, info: q::CollectionInf
             );
         }
     }
+    // Last: the ledger can excuse a stale index, and must not hide a wrong
+    // vector config behind it.
+    for (field, enabled, kind) in [
+        ("tag", state.indexed, q::PayloadSchemaType::Keyword),
+        ("rank", state.rank_index, q::PayloadSchemaType::Integer),
+    ] {
+        invariant!(
+            "index schema",
+            info.payload_schema.get(field).map(|p| p.data_type) == enabled.then_some(kind as i32),
+            "expected {field} {kind:?}, enabled={enabled}, got {:?}",
+            info.payload_schema
+        );
+    }
+    invariant!(
+        "extra indexes",
+        info.payload_schema.len() == usize::from(state.indexed) + usize::from(state.rank_index),
+        "got {:?}",
+        info.payload_schema
+    );
     Ok(())
 }
 

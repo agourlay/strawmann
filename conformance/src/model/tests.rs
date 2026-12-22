@@ -969,6 +969,51 @@ fn reported_storage_must_match_the_model() {
 }
 
 #[test]
+fn a_stale_index_does_not_hide_wrong_vector_storage() {
+    use super::state::{Layout, Metric, Storage};
+    use super::verify::check_schema;
+    use super::{rpc::Requests, runner::Violation};
+    use qdrant_client::qdrant as q;
+    let state = State::default();
+    let info = |storage| {
+        let create = Requests {
+            name: "x",
+            metric: Metric::Dot,
+            layout: Layout::Dense,
+            storage,
+        }
+        .create();
+        q::CollectionInfo {
+            config: Some(q::CollectionConfig {
+                params: Some(q::CollectionParams {
+                    vectors_config: create.vectors_config,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            // Dropped in the model, still listed by the engine.
+            payload_schema: [(
+                "rank".to_owned(),
+                q::PayloadSchemaInfo {
+                    data_type: q::PayloadSchemaType::Integer as i32,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+    };
+    let violation = |storage| {
+        *check_schema(Metric::Dot, &state, info(storage))
+            .unwrap_err()
+            .downcast_ref::<Violation>()
+            .unwrap()
+    };
+    assert_eq!(violation(Storage::Float32), Violation("index schema"));
+    assert_eq!(violation(Storage::Scalar), Violation("vector storage"));
+}
+
+#[test]
 fn a_restart_follows_each_quantization_change_on_indexed_segments() {
     // Quantize returns before the segments are rebuilt, so a restart at the
     // next step crashes Qdrant mid-optimization.
