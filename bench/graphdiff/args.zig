@@ -69,77 +69,105 @@ pub const usage =
     \\
 ;
 
+const Flag = enum {
+    @"--help",
+    @"-h",
+    @"--queries",
+    @"--builds",
+    @"--threads",
+    @"--limit",
+    @"--nq",
+    @"--ef",
+    @"--k",
+    @"--m",
+    @"--ef-construct",
+    @"--seed",
+    @"--metric",
+    @"--histogram",
+    @"--seeds",
+    @"--per-query",
+    @"--oracle-entry",
+    @"--shuffle",
+    @"--stable-levels",
+    @"--stable-order",
+};
+
+/// The arguments not yet read.
+const Tokens = struct {
+    rest: []const []const u8,
+
+    fn next(self: *Tokens) ?[]const u8 {
+        if (self.rest.len == 0) return null;
+        defer self.rest = self.rest[1..];
+        return self.rest[0];
+    }
+
+    fn value(self: *Tokens) ![]const u8 {
+        return self.next() orelse error.MissingValue;
+    }
+
+    fn count(self: *Tokens) !usize {
+        return std.fmt.parseInt(usize, try self.value(), 10);
+    }
+};
+
 pub fn parseArgs(argv: []const []const u8) !Args {
     var a: Args = .{};
-    var i: usize = 1;
-    while (i < argv.len) : (i += 1) {
-        const arg = argv[i];
-        const val = struct {
-            fn next(args: []const []const u8, idx: *usize) ![]const u8 {
-                idx.* += 1;
-                if (idx.* >= args.len) return error.MissingValue;
-                return args[idx.*];
-            }
-        }.next;
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            return error.HelpRequested;
-        } else if (std.mem.eql(u8, arg, "--histogram")) {
-            a.histogram = true;
-        } else if (std.mem.eql(u8, arg, "--stable-levels")) {
-            a.stable_levels = true;
-        } else if (std.mem.eql(u8, arg, "--stable-order")) {
-            a.stable_order = true;
-        } else if (std.mem.eql(u8, arg, "--per-query")) {
-            a.per_query = true;
-        } else if (std.mem.eql(u8, arg, "--oracle-entry")) {
-            a.oracle_entry = true;
-            a.per_query = true;
-        } else if (std.mem.eql(u8, arg, "--seeds")) {
-            var it = std.mem.splitScalar(u8, try val(argv, &i), ',');
-            a.n_seeds = 0;
-            while (it.next()) |tok| {
-                if (a.n_seeds == a.seeds.len) return error.TooManySeeds;
-                a.seeds[a.n_seeds] = try std.fmt.parseInt(u64, tok, 0);
-                a.n_seeds += 1;
-            }
-        } else if (std.mem.eql(u8, arg, "--shuffle")) {
-            a.shuffle = try std.fmt.parseInt(usize, try val(argv, &i), 10);
-            if (a.shuffle == 0) return error.ShuffleBatchZero;
-        } else if (std.mem.eql(u8, arg, "--queries")) {
-            a.queries = try val(argv, &i);
-        } else if (std.mem.eql(u8, arg, "--metric")) {
-            const s = try val(argv, &i);
-            a.kernel = if (std.mem.eql(u8, s, "dot")) .dot else if (std.mem.eql(u8, s, "euclid")) .euclid else return error.UnknownMetric;
-        } else if (std.mem.eql(u8, arg, "--builds")) {
-            a.builds = try std.fmt.parseInt(usize, try val(argv, &i), 10);
-        } else if (std.mem.eql(u8, arg, "--threads")) {
-            a.threads = try std.fmt.parseInt(usize, try val(argv, &i), 10);
-        } else if (std.mem.eql(u8, arg, "--limit")) {
-            a.limit = try std.fmt.parseInt(usize, try val(argv, &i), 10);
-        } else if (std.mem.eql(u8, arg, "--nq")) {
-            a.nq = try std.fmt.parseInt(usize, try val(argv, &i), 10);
-        } else if (std.mem.eql(u8, arg, "--ef")) {
-            var it = std.mem.splitScalar(u8, try val(argv, &i), ',');
-            a.n_ef = 0;
-            while (it.next()) |tok| {
-                if (a.n_ef == a.ef.len) return error.TooManyEf;
-                a.ef[a.n_ef] = try std.fmt.parseInt(usize, tok, 10);
-                a.n_ef += 1;
-            }
-            if (a.n_ef == 0) return error.MissingValue;
-        } else if (std.mem.eql(u8, arg, "--k")) {
-            a.k = try std.fmt.parseInt(usize, try val(argv, &i), 10);
-        } else if (std.mem.eql(u8, arg, "--m")) {
-            a.m = try std.fmt.parseInt(usize, try val(argv, &i), 10);
-        } else if (std.mem.eql(u8, arg, "--ef-construct")) {
-            a.ef_construct = try std.fmt.parseInt(usize, try val(argv, &i), 10);
-        } else if (std.mem.eql(u8, arg, "--seed")) {
-            a.seed = try std.fmt.parseInt(u64, try val(argv, &i), 0);
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            return error.UnknownFlag;
-        } else {
+    var toks: Tokens = .{ .rest = argv[@min(1, argv.len)..] };
+    while (toks.next()) |arg| {
+        const flag = std.meta.stringToEnum(Flag, arg) orelse {
+            if (std.mem.startsWith(u8, arg, "-")) return error.UnknownFlag;
             if (a.vectors.len != 0) return error.TooManyPaths;
             a.vectors = arg;
+            continue;
+        };
+        switch (flag) {
+            .@"--help", .@"-h" => return error.HelpRequested,
+            .@"--queries" => a.queries = try toks.value(),
+            .@"--builds" => a.builds = try toks.count(),
+            .@"--threads" => a.threads = try toks.count(),
+            .@"--limit" => a.limit = try toks.count(),
+            .@"--nq" => a.nq = try toks.count(),
+            .@"--ef" => {
+                var it = std.mem.splitScalar(u8, try toks.value(), ',');
+                a.n_ef = 0;
+                while (it.next()) |tok| {
+                    if (a.n_ef == a.ef.len) return error.TooManyEf;
+                    a.ef[a.n_ef] = try std.fmt.parseInt(usize, tok, 10);
+                    a.n_ef += 1;
+                }
+                if (a.n_ef == 0) return error.MissingValue;
+            },
+            .@"--k" => a.k = try toks.count(),
+            .@"--m" => a.m = try toks.count(),
+            .@"--ef-construct" => a.ef_construct = try toks.count(),
+            .@"--seed" => a.seed = try std.fmt.parseInt(u64, try toks.value(), 0),
+            .@"--metric" => a.kernel = switch (std.meta.stringToEnum(enum { dot, euclid }, try toks.value()) orelse
+                return error.UnknownMetric) {
+                .dot => .dot,
+                .euclid => .euclid,
+            },
+            .@"--histogram" => a.histogram = true,
+            .@"--seeds" => {
+                var it = std.mem.splitScalar(u8, try toks.value(), ',');
+                a.n_seeds = 0;
+                while (it.next()) |tok| {
+                    if (a.n_seeds == a.seeds.len) return error.TooManySeeds;
+                    a.seeds[a.n_seeds] = try std.fmt.parseInt(u64, tok, 0);
+                    a.n_seeds += 1;
+                }
+            },
+            .@"--per-query" => a.per_query = true,
+            .@"--oracle-entry" => {
+                a.oracle_entry = true;
+                a.per_query = true;
+            },
+            .@"--shuffle" => {
+                a.shuffle = try toks.count();
+                if (a.shuffle == 0) return error.ShuffleBatchZero;
+            },
+            .@"--stable-levels" => a.stable_levels = true,
+            .@"--stable-order" => a.stable_order = true,
         }
     }
     if (a.vectors.len == 0) return error.NeedVectorFile;
@@ -190,6 +218,17 @@ test "the argument parser refuses what it cannot measure" {
     const ok = try parseArgs(&.{ "g", "v.fbin", "--builds", "4", "--metric", "dot" });
     try testing.expectEqual(@as(usize, 4), ok.builds);
     try testing.expectEqual(dist.Kernel.dot, ok.kernel);
+}
+
+test "every flag is in the usage text, and an unknown one is refused" {
+    inline for (comptime std.enums.values(Flag)) |f| {
+        if (f == .@"--help" or f == .@"-h") continue;
+        try testing.expect(std.mem.indexOf(u8, usage, @tagName(f)) != null);
+    }
+    try testing.expectError(error.HelpRequested, parseArgs(&.{ "g", "-h" }));
+    try testing.expectError(error.UnknownFlag, parseArgs(&.{ "g", "v.fbin", "--build", "3" }));
+    try testing.expectError(error.TooManyPaths, parseArgs(&.{ "g", "v.fbin", "w.fbin" }));
+    try testing.expectError(error.UnknownMetric, parseArgs(&.{ "g", "v.fbin", "--metric", "cosine" }));
 }
 
 test "--seeds sets one build per seed, and --oracle-entry implies --per-query" {
