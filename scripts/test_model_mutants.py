@@ -24,6 +24,13 @@ class MutantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mm.mutate(source, mutant)
 
+    def test_a_result_is_judged_against_its_entry(self):
+        known, plain = {"missed": "no such index"}, {}
+        for mutant, caught, expected in ((plain, {"live": "x"}, True), (plain, {}, False),
+                                         (known, {}, True), (known, {"live": "x"}, False)):
+            with self.subTest(mutant=mutant, caught=caught):
+                self.assertIs(mm.verdict(mutant, caught)[1], expected)
+
     def test_the_reason_is_the_saved_cause_or_the_last_line(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(mm.reason("seed 1 ok\nError: no port\n", Path(d)), "Error: no port")

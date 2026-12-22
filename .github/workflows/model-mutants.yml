@@ -1,0 +1,35 @@
+name: Model tester mutants
+
+on:
+  schedule:
+    - cron: '45 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read Rust pin
+        id: pins
+        run: |
+          channel=$(sed -n 's/^ *channel *= *"\(.*\)" *$/\1/p' conformance/rust-toolchain.toml)
+          test -n "$channel"
+          echo "rust=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: conformance
+      - name: Put fixed bugs back and expect the campaigns to catch them
+        run: python3 scripts/model_mutants.py --jobs 2 --work "$RUNNER_TEMP/mutants"

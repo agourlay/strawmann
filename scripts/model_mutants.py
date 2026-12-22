@@ -7,6 +7,9 @@ source that brings a fixed bug back. It is applied to a copy of the working
 tree, never to the tree itself, and the copy's server and simulator run the
 campaigns `model-test` runs. The unchanged source runs first: a tester that
 fails on it says nothing about a mutant.
+
+An entry with `missed` says why the campaigns cannot catch it yet. The run
+fails when a mutant's result is not the one its entry expects, either way.
 """
 
 import argparse
@@ -61,6 +64,14 @@ def reason(log, artifacts):
     return (lines or ["no output"])[-1][:200]
 
 
+def verdict(mutant, caught):
+    """(what to print, whether it is what the entry expects)."""
+    known = mutant.get("missed")
+    if caught:
+        return ("CAUGHT, remove its `missed`" if known else "caught"), not known
+    return (f"missed, as expected: {known}" if known else "MISSED"), bool(known)
+
+
 def prepare(tree, mutant):
     files = subprocess.run(["git", "ls-files", "-z", "--", *SOURCES], cwd=ROOT, check=True,
                            stdout=subprocess.PIPE, text=True).stdout.split("\0")
@@ -76,7 +87,7 @@ def prepare(tree, mutant):
 
 
 def trial(mutant, runner, args):
-    """(name, {stage: reason it failed}, seconds), or an exception when the
+    """({stage: reason it failed}, seconds), or None for the first when the
     mutant did not build: that is a broken entry, not a caught bug."""
     name = mutant["name"] if mutant else "unchanged"
     tree, start = args.work / name, time.monotonic()
@@ -85,7 +96,8 @@ def trial(mutant, runner, args):
     built = subprocess.run(["zig", "build", "server", "simulator", "-j4", "--prefix", "out"], cwd=tree,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if built.returncode:
-        raise RuntimeError(f"{name} does not build:\n{built.stdout[-2000:]}")
+        print(f"{name} does not build:\n{built.stdout[-2000:]}", file=sys.stderr)
+        return None, time.monotonic() - start
     running = {}
     for stage, command in stages(runner, tree / "out", tree / "failures", args.seeds, args.steps).items():
         log = (tree / f"{stage}.log").open("w+")
@@ -103,7 +115,7 @@ def trial(mutant, runner, args):
             caught[stage] = "timed out" if code == "timeout" else reason(
                 log.read(), tree / "failures" / stage)
         log.close()
-    return name, caught, time.monotonic() - start
+    return caught, time.monotonic() - start
 
 
 def main():
@@ -120,19 +132,24 @@ def main():
     if subprocess.run(["cargo", "build", "--locked", "--bin", "conformance"], cwd=CONF).returncode:
         return 2
     runner = CONF / "target/debug/conformance"
-    _, broken, _ = trial(None, runner, args)
+    broken, _ = trial(None, runner, args)
+    if broken is None:
+        return 2
     if broken:
         print(f"the unchanged source fails, so no mutant can be judged: {broken}", file=sys.stderr)
         return 2
-    missed = 0
+    missed = wrong = 0
     with ThreadPoolExecutor(args.jobs) as pool:
-        for name, caught, seconds in pool.map(lambda m: trial(m, runner, args), mutants):
+        results = pool.map(lambda m: trial(m, runner, args), mutants)
+        for mutant, (caught, seconds) in zip(mutants, results, strict=True):
+            text, expected = verdict(mutant, caught) if caught is not None else ("BROKEN", False)
             missed += not caught
-            print(f"{'caught' if caught else 'MISSED'}  {name}  ({seconds:.0f} s)", flush=True)
-            for stage, why in caught.items():
+            wrong += not expected
+            print(f"{mutant['name']}  ({seconds:.0f} s)  {text}", flush=True)
+            for stage, why in (caught or {}).items():
                 print(f"          {stage}: {why}", flush=True)
-    print(f"\n{len(mutants) - missed} of {len(mutants)} caught")
-    return 1 if missed else 0
+    print(f"\n{len(mutants) - missed} of {len(mutants)} caught, {wrong} not as expected")
+    return 1 if wrong else 0
 
 
 if __name__ == "__main__":

@@ -39,7 +39,8 @@
     "file": "src/core/store.zig",
     "old": "        c.per_element = f.nested and c.match != .values_count;",
     "new": "        c.per_element = f.nested;",
-    "bug": "e4dcf08"
+    "bug": "e4dcf08",
+    "missed": "histories create no nested index"
   },
   {
     "name": "uuid-index-compares-spelling",
