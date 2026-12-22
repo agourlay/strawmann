@@ -404,6 +404,176 @@ def _identity_split(got: list[dict]) -> str | None:
     return None
 
 
+def _not_foldable(got: list[dict], n: int) -> str | None:
+    """Why one row's measurements over `n` passes are not one row."""
+    if len(got) != n:
+        return f"measured in {len(got)} of {n} passes, not aggregated"
+    # Agreement, which is what the docstring has always claimed and what
+    # `oks and len(oks) != n` did not check: that form fires only when at
+    # least one pass is `ok`, so three passes reading `n/a`, `FAILED`,
+    # `FAILED` folded into one row wearing pass 1's `n/a` with `reps: 3`
+    # and no note. `compare.py` and `report.py` key on the status value
+    # alone, so that row published as a clean "declined, not implemented"
+    # and `report_data` counted it into the headline declined tally.
+    statuses = {r.get("status") for r in got}
+    if len(statuses) != 1:
+        seen = ", ".join(sorted(str(x) for x in statuses))
+        return f"statuses disagree across the {n} passes ({seen}), not aggregated"
+    # The same refusal for what the qps column counts. W11's is the whole
+    # search on one pass ("") and the append window on another
+    # ("write-window"), and a median of the two is neither; `compare.py`
+    # and `regression.py` refuse a pair that differs on it, which a fold
+    # carrying pass 1's basis over the others' numbers bypassed.
+    bases = {r.get("qps_basis") or "" for r in got}
+    if len(bases) != 1:
+        seen = ", ".join(repr(x) for x in sorted(bases))
+        return f"qps_basis disagrees across the {n} passes ({seen}), not aggregated"
+    # And for which binary and which harness served each pass. Both are
+    # copied from pass 1 by `fold`, so a pass re-run on a rebuilt binary was
+    # medianed with the others under pass 1's identity. A commit label
+    # alone may move under one binary (`compare.commit_label_only`).
+    if (who := _identity_split(got)) is not None:
+        return f"{who} differs across the {n} passes, not aggregated"
+    return None
+
+
+def _fold_numbers(wid: str, got: list[dict], merged: dict, notes: list[str]) -> None:
+    """The median of every numeric column, and pass 1's of every setting, said
+    in `notes` where the passes did not share it."""
+    n = len(got)
+    # Every numeric column these passes carry, from the passes rather than
+    # from a list. `bool` is an `int` subclass and a median of three flags
+    # is not a flag, so they stay with the rest of pass 1's description.
+    numeric = {k for r in got for k, v in r.items()
+               if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    config = config_numeric(got)
+    for key in sorted(numeric - config):
+        vals = [r.get(key) for r in got]
+        have = [v for v in vals if isinstance(v, (int, float))
+                and not isinstance(v, bool)]
+        # The column-level form of `_not_foldable`. `_median`
+        # drops non-numbers, so a counter the sampler produced in one pass
+        # of three was medianed over that single value and published on a
+        # row stamped `reps: 3` with nothing to distinguish it from a
+        # three-pass median — `qd-dbp100k-perf`'s W8-upload
+        # `ctx_switches_voluntary` is a shipped example.
+        if len(have) != n:
+            merged[key] = None
+            notes.append(f"{wid}: {key} measured in {len(have)} of {n} "
+                         f"passes, so no median is published for it")
+            continue
+        merged[key] = _median(vals)
+    for key in sorted(numeric & config):
+        seen = {v for v in (r.get(key) for r in got) if v is not None}
+        if len(seen) > 1:
+            notes.append(f"{wid}: {key} differs between passes "
+                         f"({sorted(seen)}); pass 1's kept, but a "
+                         f"configuration the passes did not share is not one")
+    # The same for the settings that are not numbers. `acorn` is the W12
+    # rows' recall join key, so a fold of passes with and without ACORN
+    # would join one setting's sweep to the median of both searches.
+    for key in CONFIG_FLAGS:
+        seen_flags = {repr(r.get(key, "absent")) for r in got}
+        if len(seen_flags) > 1:
+            notes.append(f"{wid}: {key} differs between passes "
+                         f"({', '.join(sorted(seen_flags))}); pass 1's kept, but a "
+                         f"configuration the passes did not share is not one")
+
+
+def _fold_latency(wid: str, got: list[dict], merged: dict, notes: list[str]) -> None:
+    n = len(got)
+    lat = [r.get("latency") or {} for r in got]
+    keys = {k for d in lat for k in d}
+    if keys:
+        # Same rule as the numeric columns above, and for the same reason:
+        # `_median` drops non-numbers, so a percentile one pass of three
+        # carried was medianed over that single value and published on a
+        # row stamped `reps: 3` with nothing to say so. The percentiles
+        # feed the comparison tables, so an unmarked pass-1 value there is
+        # the same silently-wrong number `_fold_numbers` refuses.
+        folded = {}
+        for k in sorted(keys):
+            have = [d.get(k) for d in lat
+                    if isinstance(d.get(k), (int, float))
+                    and not isinstance(d.get(k), bool)]
+            if len(have) != n:
+                folded[k] = None
+                notes.append(f"{wid}: latency {k} measured in {len(have)} "
+                             f"of {n} passes, so no median is published "
+                             f"for it")
+                continue
+            folded[k] = _median(have)
+        merged["latency"] = folded
+
+
+def _follow_the_median(got: list[dict], merged: dict) -> None:
+    """The columns that are about a folded number, so not pass 1's."""
+    # A flag *about* a folded number is re-derived from it, by the rule
+    # that set it: h-and-m 0929's Qdrant W0-upload kept pass 1's `floored`
+    # (3.01 s) beside a folded 4.01 s, and the report daggered a time that
+    # was not at bfb's polling floor.
+    if "time_to_green_floored" in merged:
+        wait = merged.get("index_wait_s")
+        merged["time_to_green_floored"] = bfb_output.time_to_green_floored(wait)
+    # `notes` describe one pass's numbers, so they come from the pass
+    # whose qps is the median: dbpedia 1110's strawmANN W11 kept pass 1's
+    # "(112 over the whole search)" beside pass 3's folded 108.
+    # The nearest one: with an even number of passes the median is a
+    # midpoint no pass read, and an exact match left pass 1's notes.
+    med = merged.get("qps")
+    src = min((r for r in got if isinstance(r.get("qps"), (int, float))),
+              key=lambda r: abs(r["qps"] - med), default=None) if med is not None else None
+    if src is not None and "notes" in src:
+        merged["notes"] = src["notes"]
+
+
+def _fold_gate(got: list[dict], merged: dict) -> None:
+    # The gate is the *worst* of the passes, not the first one's.
+    #
+    # Everything else `fold` keeps comes from `got[0]` because it describes the
+    # configuration, which the passes share. The gate does not: it is a
+    # verdict on the machine at the moment each pass ran. Taking pass 1's
+    # propagated its failure to a folded row two thirds of which was
+    # measured on a quiet box — and, in the other direction, would have
+    # hidden a failure in passes 2 and 3 behind a clean pass 1, which is
+    # the dangerous half. `gate_failures` says how many, so a reader is not
+    # left reading one bad pass as three.
+    gated = any(r.get("session") or r.get("gate") is not None for r in got)
+    failed = [i + 1 for i, r in enumerate(got) if gated and r.get("gate") != Gate.passed]
+    if failed:
+        merged["gate"] = Gate.failed
+        merged["gate_failures"] = failed
+    elif gated:
+        merged["gate"] = Gate.passed
+
+
+def _fold_spread(wid: str, got: list[dict], merged: dict, notes: list[str]) -> float | None:
+    """The passes' spread on the row, returned, and what it is when it is not
+    noise."""
+    n = len(got)
+    s = _rsd([r.get("qps") for r in got])
+    if s is not None:
+        merged["rep_rsd"] = s
+    if (odd := _rep_outlier([r.get("qps") for r in got])) is not None:
+        merged["rep_outlier"] = odd
+        notes.append(f"{wid}: pass {odd['pass']} read {odd['move']:+.0%} against "
+                     f"two passes that agree; one pass set this row's spread, "
+                     f"and a band built from it would call a real difference parity"
+                     + _paging_note(got) + _counter_note(got, odd["pass"] - 1)
+                     + _pass_state_note(got))
+    elif (drift := _rep_drift([r.get("qps") for r in got])) is not None:
+        merged["rep_drift"] = drift
+        notes.append(f"{wid}: qps moved {drift:+.0%} monotonically across the "
+                     f"{n} passes; that spread is a trend, not noise, and a "
+                     f"band built from it would call a real change parity"
+                     + _paging_note(got))
+    if (huge := _huge_page_note(wid, got)) is not None:
+        notes.append(huge)
+    if (mem := _memory_note(wid, got)) is not None:
+        notes.append(mem)
+    return s
+
+
 def fold(passes: list[list[dict]]) -> tuple[list[dict], dict, list[str]]:
     """`(rows, rsd_by_row, notes)` from one list of rows per pass."""
     by_id: dict[str, list[dict]] = {}
@@ -427,168 +597,29 @@ def fold(passes: list[list[dict]]) -> tuple[list[dict], dict, list[str]]:
         if wid in duplicates:
             notes.append(f"{wid}: duplicate measurements in one pass, not aggregated")
             continue
-        if len(got) != n:
-            notes.append(f"{wid}: measured in {len(got)} of {n} passes, not aggregated")
+        if (why := _not_foldable(got, n)) is not None:
+            notes.append(f"{wid}: {why}")
             continue
-        # Agreement, which is what the docstring has always claimed and what
-        # `oks and len(oks) != n` did not check: that form fires only when at
-        # least one pass is `ok`, so three passes reading `n/a`, `FAILED`,
-        # `FAILED` folded into one row wearing pass 1's `n/a` with `reps: 3`
-        # and no note. `compare.py` and `report.py` key on the status value
-        # alone, so that row published as a clean "declined, not implemented"
-        # and `report_data` counted it into the headline declined tally.
-        statuses = {r.get("status") for r in got}
-        if len(statuses) != 1:
-            seen = ", ".join(sorted(str(x) for x in statuses))
-            notes.append(f"{wid}: statuses disagree across the {n} passes "
-                         f"({seen}), not aggregated")
-            continue
-        # The same refusal for what the qps column counts. W11's is the whole
-        # search on one pass ("") and the append window on another
-        # ("write-window"), and a median of the two is neither; `compare.py`
-        # and `regression.py` refuse a pair that differs on it, which a fold
-        # carrying pass 1's basis over the others' numbers bypassed.
-        bases = {r.get("qps_basis") or "" for r in got}
-        if len(bases) != 1:
-            seen = ", ".join(repr(x) for x in sorted(bases))
-            notes.append(f"{wid}: qps_basis disagrees across the {n} passes "
-                         f"({seen}), not aggregated")
-            continue
-        # And for which binary and which harness served each pass. Both are
-        # copied from pass 1 below, so a pass re-run on a rebuilt binary was
-        # medianed with the others under pass 1's identity. A commit label
-        # alone may move under one binary (`compare.commit_label_only`).
-        if (who := _identity_split(got)) is not None:
-            notes.append(f"{wid}: {who} differs across the {n} passes, not aggregated")
-            continue
-        dirty = [r for r in got if r.get("foreign")]
         merged = dict(got[0])
-        # Every numeric column these passes carry, from the passes rather than
-        # from a list. `bool` is an `int` subclass and a median of three flags
-        # is not a flag, so they stay with the rest of pass 1's description.
-        numeric = {k for r in got for k, v in r.items()
-                   if isinstance(v, (int, float)) and not isinstance(v, bool)}
-        config = config_numeric(got)
-        for key in sorted(numeric - config):
-            vals = [r.get(key) for r in got]
-            have = [v for v in vals if isinstance(v, (int, float))
-                    and not isinstance(v, bool)]
-            # The column-level form of the row-level refusal above. `_median`
-            # drops non-numbers, so a counter the sampler produced in one pass
-            # of three was medianed over that single value and published on a
-            # row stamped `reps: 3` with nothing to distinguish it from a
-            # three-pass median — `qd-dbp100k-perf`'s W8-upload
-            # `ctx_switches_voluntary` is a shipped example.
-            if len(have) != n:
-                merged[key] = None
-                notes.append(f"{wid}: {key} measured in {len(have)} of {n} "
-                             f"passes, so no median is published for it")
-                continue
-            merged[key] = _median(vals)
-        # A flag *about* a folded number is re-derived from it, by the rule
-        # that set it: h-and-m 0929's Qdrant W0-upload kept pass 1's `floored`
-        # (3.01 s) beside a folded 4.01 s, and the report daggered a time that
-        # was not at bfb's polling floor.
-        if "time_to_green_floored" in merged:
-            wait = merged.get("index_wait_s")
-            merged["time_to_green_floored"] = bfb_output.time_to_green_floored(wait)
-        # `notes` describe one pass's numbers, so they come from the pass
-        # whose qps is the median: dbpedia 1110's strawmANN W11 kept pass 1's
-        # "(112 over the whole search)" beside pass 3's folded 108.
-        # The nearest one: with an even number of passes the median is a
-        # midpoint no pass read, and an exact match left pass 1's notes.
-        med = merged.get("qps")
-        src = min((r for r in got if isinstance(r.get("qps"), (int, float))),
-                  key=lambda r: abs(r["qps"] - med), default=None) if med is not None else None
-        if src is not None and "notes" in src:
-            merged["notes"] = src["notes"]
-        for key in sorted(numeric & config):
-            seen = {v for v in (r.get(key) for r in got) if v is not None}
-            if len(seen) > 1:
-                notes.append(f"{wid}: {key} differs between passes "
-                             f"({sorted(seen)}); pass 1's kept, but a "
-                             f"configuration the passes did not share is not one")
-        # The same for the settings that are not numbers. `acorn` is the W12
-        # rows' recall join key, so a fold of passes with and without ACORN
-        # would join one setting's sweep to the median of both searches.
-        for key in CONFIG_FLAGS:
-            seen_flags = {repr(r.get(key, "absent")) for r in got}
-            if len(seen_flags) > 1:
-                notes.append(f"{wid}: {key} differs between passes "
-                             f"({', '.join(sorted(seen_flags))}); pass 1's kept, but a "
-                             f"configuration the passes did not share is not one")
-        lat = [r.get("latency") or {} for r in got]
-        keys = {k for d in lat for k in d}
-        if keys:
-            # Same rule as the numeric columns above, and for the same reason:
-            # `_median` drops non-numbers, so a percentile one pass of three
-            # carried was medianed over that single value and published on a
-            # row stamped `reps: 3` with nothing to say so. The percentiles
-            # feed the comparison tables, so an unmarked pass-1 value there is
-            # the same silently-wrong number the loop above refuses.
-            folded = {}
-            for k in sorted(keys):
-                have = [d.get(k) for d in lat
-                        if isinstance(d.get(k), (int, float))
-                        and not isinstance(d.get(k), bool)]
-                if len(have) != n:
-                    folded[k] = None
-                    notes.append(f"{wid}: latency {k} measured in {len(have)} "
-                                 f"of {n} passes, so no median is published "
-                                 f"for it")
-                    continue
-                folded[k] = _median(have)
-            merged["latency"] = folded
+        _fold_numbers(wid, got, merged, notes)
+        _follow_the_median(got, merged)
+        _fold_latency(wid, got, merged, notes)
         merged["reps"] = n
         # Said on the row, because a reader looking at one row should not have
         # to find the run-level record to learn it is a median of three.
+        dirty = [r for r in got if r.get("foreign")]
         if dirty:
             merged["foreign"] = "; ".join(
                 f"pass {i + 1}: {r['foreign']}" for i, r in enumerate(got) if r.get("foreign"))
-        # The gate is the *worst* of the passes, not the first one's.
-        #
-        # Everything else here comes from `got[0]` because it describes the
-        # configuration, which the passes share. The gate does not: it is a
-        # verdict on the machine at the moment each pass ran. Taking pass 1's
-        # propagated its failure to a folded row two thirds of which was
-        # measured on a quiet box — and, in the other direction, would have
-        # hidden a failure in passes 2 and 3 behind a clean pass 1, which is
-        # the dangerous half. `gate_failures` says how many, so a reader is not
-        # left reading one bad pass as three.
-        gated = any(r.get("session") or r.get("gate") is not None for r in got)
-        failed = [i + 1 for i, r in enumerate(got) if gated and r.get("gate") != Gate.passed]
-        if failed:
-            merged["gate"] = Gate.failed
-            merged["gate_failures"] = failed
-        elif gated:
-            merged["gate"] = Gate.passed
-        s = _rsd([r.get("qps") for r in got])
-        if s is not None:
-            # Not into the floor when a pass was contaminated: that spread is
-            # interference (`regression.measure_noise` drops such reps), and
-            # `widest_per_configuration` hands it to every row of the same
-            # invocation, so one dirty W6 widened clean W6-ef128's band to
-            # about +-64%. The row still says what its passes read.
-            if not dirty:
-                rsd[wid] = s
-            merged["rep_rsd"] = s
-        if (odd := _rep_outlier([r.get("qps") for r in got])) is not None:
-            merged["rep_outlier"] = odd
-            notes.append(f"{wid}: pass {odd['pass']} read {odd['move']:+.0%} against "
-                         f"two passes that agree; one pass set this row's spread, "
-                         f"and a band built from it would call a real difference parity"
-                         + _paging_note(got) + _counter_note(got, odd["pass"] - 1)
-                         + _pass_state_note(got))
-        elif (drift := _rep_drift([r.get("qps") for r in got])) is not None:
-            merged["rep_drift"] = drift
-            notes.append(f"{wid}: qps moved {drift:+.0%} monotonically across the "
-                         f"{n} passes; that spread is a trend, not noise, and a "
-                         f"band built from it would call a real change parity"
-                         + _paging_note(got))
-        if (huge := _huge_page_note(wid, got)) is not None:
-            notes.append(huge)
-        if (mem := _memory_note(wid, got)) is not None:
-            notes.append(mem)
+        _fold_gate(got, merged)
+        s = _fold_spread(wid, got, merged, notes)
+        # Not into the floor when a pass was contaminated: that spread is
+        # interference (`regression.measure_noise` drops such reps), and
+        # `widest_per_configuration` hands it to every row of the same
+        # invocation, so one dirty W6 widened clean W6-ef128's band to
+        # about +-64%. The row still says what its passes read.
+        if not dirty and s is not None:
+            rsd[wid] = s
         out.append(merged)
     return out, rsd, notes
 
