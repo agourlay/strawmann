@@ -222,6 +222,23 @@ fn check_reusable(label: &str, held: u64, docs: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The qrels at `path`, refused when they judge a query the set does not hold:
+/// the qrels of another split score every query as irrelevant.
+fn read_judgements(
+    path: &Path,
+    queries: usize,
+    queries_path: &Path,
+) -> anyhow::Result<Vec<relevance::Qrel>> {
+    let (qrels, _) = text::read_qrels(path)?;
+    anyhow::ensure!(
+        qrels.iter().all(|q| q.query < queries),
+        "{}: judges a query past the {queries} in {}",
+        path.display(),
+        queries_path.display()
+    );
+    Ok(qrels)
+}
+
 /// The parity filter of a text collection: `parity == value`
 /// (`engine::TEXT_PARITY_KEY`).
 fn parity_filter(value: &str) -> qdrant_client::qdrant::Filter {
@@ -630,6 +647,11 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         truth,
     } = load_text_inputs(&a.text, a.truth.as_deref(), a.limit, None)?;
     let params = a.text.params();
+    // Before the upload, which a bad file would otherwise waste.
+    let qrels = match &a.qrels {
+        Some(p) => Some(read_judgements(p, queries.len(), &a.text.queries)?),
+        None => None,
+    };
     let engines = connect_both(&a.strawmann, &a.qdrant).await?;
     for eng in &engines {
         if a.skip_upload {
@@ -854,10 +876,9 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
     // Semantic relevance, reported, not gated: two tied points may differ in
     // judgement, so a legitimate tie swap can move nDCG.
     let mut semantic = Vec::new();
-    if let Some(path) = &a.qrels {
-        let (qrels, _) = text::read_qrels(path)?;
+    if let Some(qrels) = &qrels {
         for (eng, got) in engines.iter().zip(&results) {
-            let s = relevance::evaluate_semantic(&qrels, got, queries.len());
+            let s = relevance::evaluate_semantic(qrels, got, queries.len());
             semantic.push(serde_json::json!({ "engine": eng.label, "ndcg_at_10": s.ndcg_at_10, "mrr_at_10": s.mrr_at_10 }));
         }
     }
@@ -932,7 +953,10 @@ pub async fn run_text_relevance(a: TextRelevanceRun) -> anyhow::Result<()> {
     } = load_text_inputs(&a.text, a.truth.as_deref(), a.limit, allowed)?;
     let filter = a.parity.as_deref().map(parity_filter);
     let eng = engine::Engine::connect_quiet(&a.label, &a.engine)?;
-    if !a.skip_upload {
+    if a.skip_upload {
+        let held = eng.count(&a.collection).await?;
+        check_reusable(&eng.label, held, docs.len())?;
+    } else {
         load_text_collection(&eng, &a.collection, &a.field, a.text.params(), &docs, 600).await?;
     }
     #[allow(clippy::cast_possible_truncation)]
@@ -957,14 +981,7 @@ pub async fn run_text_relevance(a: TextRelevanceRun) -> anyhow::Result<()> {
         allowed.map(|f| f as &dyn Fn(usize) -> bool),
     );
     if let Some(path) = &a.qrels {
-        let (qrels, _) = text::read_qrels(path)?;
-        anyhow::ensure!(
-            qrels.iter().all(|q| q.query < queries.len()),
-            "{}: judges a query past the {} in {}",
-            path.display(),
-            queries.len(),
-            a.text.queries.display()
-        );
+        let qrels = read_judgements(path, queries.len(), &a.text.queries)?;
         let oracle: Vec<relevance::Returned> = truth
             .hits
             .iter()
@@ -1107,6 +1124,17 @@ mod tests {
         let e = run_text_differ(differ_run(&["--metamorphic-queries", "0"])).unwrap_err();
         assert!(e.to_string().contains("--metamorphic-queries 0"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn qrels_of_another_split_are_refused() {
+        let path = std::env::temp_dir().join(format!("qrels-split-{}.tsv", std::process::id()));
+        std::fs::write(&path, "0\t7\t1\n2\t3\t1\n").unwrap();
+        let read = |n| read_judgements(&path, n, Path::new("queries.txt"));
+        assert_eq!(read(3).unwrap().len(), 2);
+        let e = read(2).unwrap_err().to_string();
+        assert!(e.contains("past the 2 in queries.txt"), "{e}");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

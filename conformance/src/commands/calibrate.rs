@@ -132,6 +132,16 @@ fn spread(
     ))
 }
 
+/// `--skip-upload` scores the collection as it is, so it must hold the corpus.
+fn check_arm_corpus(collection: &str, held: u64, base: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        held == base as u64,
+        "--skip-upload: {collection} holds {held} points and --base has {base}; an arm \
+         scored over another corpus measures the corpora's difference, not the kernels'"
+    );
+    Ok(())
+}
+
 #[derive(clap::Args)]
 pub struct DumpRun {
     #[arg(long, default_value = "http://localhost:6334")]
@@ -162,7 +172,9 @@ pub async fn run_dump_scores(d: DumpRun) -> anyhow::Result<()> {
     let (base, q) = read_pair(&d.base, None, &d.queries, d.limit_queries)?;
 
     let eng = engine::Engine::connect_quiet("dump", &d.engine)?;
-    if !d.skip_upload {
+    if d.skip_upload {
+        check_arm_corpus(&d.collection, eng.count(&d.collection).await?, base.n)?;
+    } else {
         let spec = engine::CollectionSpec::new(base.dim as u64, m, base.n as u64);
         eng.load(&d.collection, &base, spec, None, 3600).await?;
     }
@@ -193,6 +205,13 @@ pub async fn run_dump_scores(d: DumpRun) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arm_over_another_corpus_is_refused() {
+        assert!(check_arm_corpus("calib", 100, 100).is_ok());
+        let e = check_arm_corpus("calib", 90, 100).unwrap_err().to_string();
+        assert!(e.contains("90") && e.contains("100"), "{e}");
+    }
 
     #[test]
     fn calibration_requires_at_least_two_arms() {
