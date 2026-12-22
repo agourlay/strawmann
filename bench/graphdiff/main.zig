@@ -20,7 +20,7 @@
 //!   --limit N         use only the first N points
 //!   --nq N            queries to score recall over (default 1000)
 //!   --ef N[,N...]     search widths for the recall scoring (default 512)
-//!   --k N             recall@k (default 10)
+//!   --k N             recall@k (default 10, at most 255)
 //!   --m N, --ef-construct N, --seed N
 //!   --metric euclid|dot
 //!   --histogram       per-node edge-difference histogram
@@ -467,25 +467,33 @@ pub fn groundTruth(
     const gt = try alloc.alloc(u32, nq * k);
     errdefer alloc.free(gt);
 
+    // One buffer a worker, before any starts: a worker that could not allocate
+    // its own used to leave its queries' truth unwritten.
+    const workers = @max(1, threads);
+    const scratch = try alloc.alloc(Candidate, workers * k);
+    defer alloc.free(scratch);
+
     const Job = struct {
         c: *const Corpus,
         queries: *const Corpus,
         gt: []u32,
         nq: usize,
         k: usize,
+        scratch: []Candidate,
+        worker: std.atomic.Value(usize) = .init(0),
         next: std.atomic.Value(usize) = .init(0),
 
         fn work(self: *@This()) void {
-            const scratch = std.heap.page_allocator.alloc(Candidate, self.k) catch return;
-            defer std.heap.page_allocator.free(scratch);
+            const w = self.worker.fetchAdd(1, .monotonic);
+            const top = self.scratch[w * self.k ..][0..self.k];
             while (true) {
                 const i = self.next.fetchAdd(1, .monotonic);
                 if (i >= self.nq) return;
-                bruteTop(self.c, self.queries.row(@intCast(i)), self.k, scratch, self.gt[i * self.k ..][0..self.k]);
+                bruteTop(self.c, self.queries.row(@intCast(i)), self.k, top, self.gt[i * self.k ..][0..self.k]);
             }
         }
     };
-    var job: Job = .{ .c = c, .queries = queries, .gt = gt, .nq = nq, .k = k };
+    var job: Job = .{ .c = c, .queries = queries, .gt = gt, .nq = nq, .k = k, .scratch = scratch };
 
     // No thread at all: the work is done here instead.
     if (try strawmann.parallel.spawnWorkers(alloc, threads, Job.work, .{&job}) == 0) job.work();
@@ -884,6 +892,9 @@ fn parseArgs(argv: []const []const u8) !Args {
     if (a.n_seeds != 0) a.builds = a.n_seeds;
     if (a.builds < 2) return error.NeedTwoBuilds;
     for (a.ef[0..a.n_ef]) |e| if (a.k > e) return error.KAboveEf;
+    // A query's hits are counted in a u8, and this is always ReleaseFast.
+    if (a.k == 0 or a.k > std.math.maxInt(u8)) return error.KOutOfRange;
+    if (a.per_query and a.queries.len == 0) return error.PerQueryNeedsQueries;
     return a;
 }
 
@@ -1009,7 +1020,6 @@ pub fn main(init: std.process.Init) !void {
 
     const builds = try alloc.alloc(Build, args.builds);
     defer alloc.free(builds);
-    if (args.per_query and args.queries.len == 0) return error.PerQueryNeedsQueries;
     try w.print("\n{s:<7} {s:>12} {s:>9} {s:>9} {s:>20}", .{ "build", "seed", "seconds", "repaired", "checksum" });
     for (args.ef[0..args.n_ef]) |e| try w.print("  {s:>5}{d:<5}", .{ "ef ", e });
     try w.print("\n", .{});
@@ -1265,6 +1275,10 @@ test "the argument parser refuses what it cannot measure" {
     // more results than it keeps candidates.
     try testing.expectError(error.NeedTwoBuilds, parseArgs(&.{ "g", "v.fbin", "--builds", "1" }));
     try testing.expectError(error.KAboveEf, parseArgs(&.{ "g", "v.fbin", "--k", "10", "--ef", "4" }));
+    try testing.expectError(error.KOutOfRange, parseArgs(&.{ "g", "v.fbin", "--k", "256", "--ef", "512" }));
+    try testing.expectError(error.KOutOfRange, parseArgs(&.{ "g", "v.fbin", "--k", "0" }));
+    try testing.expectEqual(@as(usize, 255), (try parseArgs(&.{ "g", "v.fbin", "--k", "255" })).k);
+    try testing.expectError(error.PerQueryNeedsQueries, parseArgs(&.{ "g", "v.fbin", "--per-query" }));
     // A ladder is scored over one set of builds, and the last rung ranks them.
     try testing.expectError(error.KAboveEf, parseArgs(&.{ "g", "v.fbin", "--ef", "512,4" }));
     const ladder = try parseArgs(&.{ "g", "v.fbin", "--ef", "128,256,512" });
@@ -1323,7 +1337,7 @@ test "batches survive the reordering intact" {
 }
 
 test "--seeds sets one build per seed, and --oracle-entry implies --per-query" {
-    const a = try parseArgs(&.{ "g", "v.fbin", "--seeds", "0x57ea3111,1,2,3", "--oracle-entry" });
+    const a = try parseArgs(&.{ "g", "v.fbin", "--seeds", "0x57ea3111,1,2,3", "--queries", "q.fbin", "--oracle-entry" });
     try testing.expectEqual(@as(usize, 4), a.builds);
     try testing.expectEqual(@as(u64, 0x57ea3111), a.seedOf(0));
     try testing.expectEqual(@as(u64, 3), a.seedOf(3));
@@ -1366,4 +1380,9 @@ test "ground truth lists each query's neighbours nearest first, so --oracle-entr
     const gt = try groundTruth(testing.allocator, &c, &q, 1, 3, 0);
     defer testing.allocator.free(gt);
     try testing.expectEqualSlices(u32, &.{ 6, 7, 5 }, gt);
+
+    // Out of memory for a worker's buffer is an error, not a truth left
+    // unwritten.
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, groundTruth(failing.allocator(), &c, &q, 1, 3, 0));
 }
