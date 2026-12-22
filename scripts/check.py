@@ -152,17 +152,6 @@ def steps() -> list[Step]:
         Step("harness-unit", "the harness's refusals and joins behave as documented",
              [sys.executable, str(Path(__file__).resolve()), "--check-harness-unit"]),
 
-        # The report path has real dependencies (jinja2, plotly, pandas) pinned
-        # by bench/uv.lock. Checking it imports is what catches a lock that no
-        # longer resolves, which otherwise surfaces only at the end of a
-        # 50-minute sweep when the report is generated.
-        # datasets.json is now read by three consumers: datasets.py, the Rust
-        # conformance binary via include_str!, and anything driving bfb through
-        # `bfb-config`. A malformed or self-inconsistent descriptor should fail
-        # here, not at the start of a 9 GB download.
-        # The doctor is the entry point someone runs first on a new machine. If
-        # it crashes, the failure lands on whoever is least equipped to debug
-        # it, so it has to at least run end to end.
         # regression.py is the redline function: it decides whether a
         # difference between two runs is real. Its null test must keep passing,
         # since a detector that reports regressions on an unchanged binary is
@@ -170,6 +159,9 @@ def steps() -> list[Step]:
         Step("regression-null", "the detector must find nothing between two identical runs",
              [sys.executable, str(Path(__file__).resolve()), "--check-regression"]),
 
+        # The doctor is the entry point someone runs first on a new machine. If
+        # it crashes, the failure lands on whoever is least equipped to debug
+        # it, so it has to at least run end to end.
         Step("doctor", "the environment report must run without crashing",
              [str(ROOT / "scripts/doctor.py"), "--quick", "--json", "--exit-zero"]),
 
@@ -197,6 +189,10 @@ def steps() -> list[Step]:
         Step("results-sink", "the §8 gate must accept a licensed row and refuse the rest",
              [str(ROOT / "bench/harness/results.py"), "--self-test"]),
 
+        # datasets.json is now read by three consumers: datasets.py, the Rust
+        # conformance binary via include_str!, and anything driving bfb through
+        # `bfb-config`. A malformed or self-inconsistent descriptor should fail
+        # here, not at the start of a 9 GB download.
         Step("datasets-descriptor", "the §4.2 dataset descriptor parses and is consistent",
              [str(ROOT / "conformance/datasets/datasets.py"), "list", "--fast"]),
 
@@ -207,6 +203,10 @@ def steps() -> list[Step]:
              [sys.executable, "-m", "unittest", "discover", "-q", "-s", str(ROOT / "scripts"),
               "-p", "test_*.py"]),
 
+        # The report path has real dependencies (jinja2, plotly, pandas) pinned
+        # by bench/uv.lock. Checking it imports is what catches a lock that no
+        # longer resolves, which otherwise surfaces only at the end of a
+        # 50-minute sweep when the report is generated.
         Step("report-tooling", "the uv-managed report path must import and render",
              [sys.executable, str(Path(__file__).resolve()), "--check-report"]),
 
@@ -438,7 +438,7 @@ def check_report() -> int:
     every measurement work without it, and only the HTML report does not.
     """
     if not shutil.which("uv"):
-        print("uv not installed; report tooling not checked "
+        print("!! uv not installed; report tooling not checked "
               "(install uv, then `uv sync --project bench`)")
         return 0
     r = subprocess.run(

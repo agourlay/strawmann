@@ -869,6 +869,13 @@ class KernelAlignTests(unittest.TestCase):
              "dist.pq_adc.Pq8Adc.score"))
         self.assertIsNone(self.check.native_kernels("isa build: native\n"))
 
+    def test_a_report_check_without_uv_says_so_beside_its_pass(self):
+        """A passing step prints only its `!!` lines, so the skip was silent."""
+        with mock.patch.object(self.check.shutil, "which", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.check.check_report(), 0)
+        self.assertTrue(out.getvalue().startswith("!! uv not installed"))
+
     def test_aligned_out_of_line_kernels_pass(self):
         self.assertEqual(self.check.kernel_alignment(self.nm(0x1167640, 0x1167380),
                                                      self.NAMES), [])
