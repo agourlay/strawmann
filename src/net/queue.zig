@@ -124,3 +124,75 @@ test "close drains accepted work and refuses later pushes" {
     try std.testing.expectEqual(@as(?u32, 42), q.pop());
     try std.testing.expect(q.pop() == null);
 }
+
+const testing = std.testing;
+
+test "queue is FIFO and reports fullness rather than blocking the producer" {
+    var q: Queue(u32, 4) = .{};
+    try testing.expect(q.push(1));
+    try testing.expect(q.push(2));
+    try testing.expect(q.push(3));
+    try testing.expect(q.push(4));
+    // Full: the producer must learn this rather than block, so the I/O thread
+    // can shed load with RESOURCE_EXHAUSTED instead of stalling the event loop.
+    try testing.expect(!q.push(5));
+
+    try testing.expectEqual(@as(u32, 1), q.tryPop().?);
+    try testing.expectEqual(@as(u32, 2), q.tryPop().?);
+    try testing.expect(q.push(5));
+    try testing.expectEqual(@as(u32, 3), q.tryPop().?);
+    try testing.expectEqual(@as(u32, 4), q.tryPop().?);
+    try testing.expectEqual(@as(u32, 5), q.tryPop().?);
+    try testing.expectEqual(@as(?u32, null), q.tryPop());
+}
+
+test "queue wraps correctly around its ring" {
+    var q: Queue(u32, 3) = .{};
+    for (0..10) |i| {
+        try testing.expect(q.push(@intCast(i)));
+        try testing.expectEqual(@as(u32, @intCast(i)), q.tryPop().?);
+    }
+    try testing.expectEqual(@as(?u32, null), q.tryPop());
+}
+
+test "queue pop unblocks on close so workers can exit" {
+    var q: Queue(u32, 4) = .{};
+    const T = struct {
+        fn run(qq: *Queue(u32, 4), got: *?u32) void {
+            got.* = qq.pop();
+        }
+    };
+    var got: ?u32 = 0;
+    var th = try std.Thread.spawn(.{}, T.run, .{ &q, &got });
+    // Closing an empty queue must wake the waiter with null rather than
+    // leaving the worker parked forever at shutdown.
+    q.close();
+    th.join();
+    try testing.expectEqual(@as(?u32, null), got);
+}
+
+test "queue is safe under concurrent producers" {
+    var q: Queue(u32, 256) = .{};
+    const producers = 4;
+    const per = 500;
+
+    const T = struct {
+        fn produce(qq: *Queue(u32, 256), n: usize) void {
+            var pushed: usize = 0;
+            while (pushed < n) {
+                if (qq.push(1)) pushed += 1 else std.Thread.yield() catch {};
+            }
+        }
+    };
+
+    var threads: [producers]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, T.produce, .{ &q, per });
+
+    var consumed: usize = 0;
+    while (consumed < producers * per) {
+        if (q.tryPop()) |_| consumed += 1 else std.Thread.yield() catch {};
+    }
+    for (threads) |t| t.join();
+    try testing.expectEqual(producers * per, consumed);
+    try testing.expectEqual(@as(?u32, null), q.tryPop());
+}

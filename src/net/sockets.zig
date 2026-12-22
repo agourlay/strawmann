@@ -217,3 +217,33 @@ pub fn setNoDelay(fd: linux.fd_t) void {
     // accepted connection always is.
     sys.setsockoptInt(fd, linux.IPPROTO.TCP, 1, 1) catch |e| std.log.debug("TCP_NODELAY: {t}", .{e});
 }
+
+const testing = std.testing;
+
+test "SO_REUSEPORT lets two sockets bind the same port" {
+    // The property §6.3 depends on: without it the second bind fails with
+    // EADDRINUSE and the multi-I/O-thread design cannot work.
+    const a = listenReusePort(Address.init(Address.loopback, 0)) catch return error.SkipZigTest;
+    defer sys.close(a);
+
+    const port = try boundPort(a);
+    try testing.expect(port != 0);
+
+    const b = try listenReusePort(Address.init(Address.loopback, port));
+    defer sys.close(b);
+    try testing.expectEqual(port, try boundPort(b));
+}
+
+test "Address parses dotted-quad and rejects everything else" {
+    const a = Address.parseIp4("127.0.0.1", 6334).?;
+    try testing.expectEqual(@as(u32, 0x7f000001), a.ip);
+    try testing.expectEqual(@as(u16, 6334), a.port);
+
+    try testing.expectEqual(@as(u32, 0), Address.parseIp4("0.0.0.0", 1).?.ip);
+    try testing.expectEqual(@as(u32, 0xc0a80101), Address.parseIp4("192.168.1.1", 1).?.ip);
+
+    try testing.expectEqual(@as(?Address, null), Address.parseIp4("1.2.3", 1));
+    try testing.expectEqual(@as(?Address, null), Address.parseIp4("1.2.3.4.5", 1));
+    try testing.expectEqual(@as(?Address, null), Address.parseIp4("1.2.3.256", 1));
+    try testing.expectEqual(@as(?Address, null), Address.parseIp4("localhost", 1));
+}

@@ -211,6 +211,7 @@ fn notify(event_fd: linux.fd_t) void {
 }
 
 const sockets_mod = @import("sockets.zig");
+pub const StopSignals = @import("signals.zig").StopSignals;
 pub const sys = sockets_mod.sys;
 pub const Address = sockets_mod.Address;
 pub const listenReusePort = sockets_mod.listenReusePort;
@@ -507,61 +508,6 @@ pub const Server = struct {
         return acc;
     }
 };
-
-/// SIGTERM and SIGINT, read as data rather than handled: `block` masks them
-/// on the calling thread, so every thread it spawns afterwards inherits the
-/// mask and none of them is interrupted, and `wait` reads the next one from a
-/// signalfd. The caller then stops the server from an ordinary thread, which
-/// is what `Server.stop` (it joins threads) needs and a handler cannot give.
-pub const StopSignals = struct {
-    fd: linux.fd_t,
-    old: linux.sigset_t,
-
-    fn set() linux.sigset_t {
-        var s = linux.sigemptyset();
-        linux.sigaddset(&s, .TERM);
-        linux.sigaddset(&s, .INT);
-        return s;
-    }
-
-    pub fn block() sys.SysError!StopSignals {
-        const s = set();
-        // SAFETY: written by the sigprocmask call below before any read.
-        var old: linux.sigset_t = undefined;
-        _ = try sys.check(linux.sigprocmask(linux.SIG.BLOCK, &s, &old));
-        errdefer _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
-        const fd: linux.fd_t = @intCast(try sys.check(linux.signalfd(-1, &s, linux.SFD.CLOEXEC)));
-        return .{ .fd = fd, .old = old };
-    }
-
-    /// The next stop signal's number, blocking until one arrives.
-    pub fn wait(self: StopSignals) sys.SysError!u32 {
-        // SAFETY: read only after a read that filled it returned success.
-        var info: linux.signalfd_siginfo = undefined;
-        while (true) {
-            const rc = linux.read(self.fd, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));
-            switch (linux.errno(rc)) {
-                .SUCCESS => return info.signo,
-                .INTR => continue,
-                else => return sys.SysError.SyscallFailed,
-            }
-        }
-    }
-
-    /// Closes the fd and restores the mask `block` found.
-    pub fn deinit(self: StopSignals) void {
-        sys.close(self.fd);
-        _ = linux.sigprocmask(linux.SIG.SETMASK, &self.old, null);
-    }
-};
-
-test "a stop signal is read, not delivered" {
-    const signals = try StopSignals.block();
-    defer signals.deinit();
-    // To this thread only: blocked, it stays pending until the read takes it.
-    _ = linux.tgkill(linux.getpid(), linux.gettid(), .TERM);
-    try std.testing.expectEqual(@as(u32, @backingInt(linux.SIG.TERM)), try signals.wait());
-}
 
 /// epoll user-data tags. Connections are tagged by index so a wakeup resolves
 /// without a lookup.
@@ -1226,90 +1172,6 @@ fn wantEvents(c: *const Connection, want_out: bool) u32 {
 const testing = std.testing;
 const hpack = @import("hpack.zig");
 
-test "queue is FIFO and reports fullness rather than blocking the producer" {
-    var q: Queue(u32, 4) = .{};
-    try testing.expect(q.push(1));
-    try testing.expect(q.push(2));
-    try testing.expect(q.push(3));
-    try testing.expect(q.push(4));
-    // Full: the producer must learn this rather than block, so the I/O thread
-    // can shed load with RESOURCE_EXHAUSTED instead of stalling the event loop.
-    try testing.expect(!q.push(5));
-
-    try testing.expectEqual(@as(u32, 1), q.tryPop().?);
-    try testing.expectEqual(@as(u32, 2), q.tryPop().?);
-    try testing.expect(q.push(5));
-    try testing.expectEqual(@as(u32, 3), q.tryPop().?);
-    try testing.expectEqual(@as(u32, 4), q.tryPop().?);
-    try testing.expectEqual(@as(u32, 5), q.tryPop().?);
-    try testing.expectEqual(@as(?u32, null), q.tryPop());
-}
-
-test "queue wraps correctly around its ring" {
-    var q: Queue(u32, 3) = .{};
-    for (0..10) |i| {
-        try testing.expect(q.push(@intCast(i)));
-        try testing.expectEqual(@as(u32, @intCast(i)), q.tryPop().?);
-    }
-    try testing.expectEqual(@as(?u32, null), q.tryPop());
-}
-
-test "queue pop unblocks on close so workers can exit" {
-    var q: Queue(u32, 4) = .{};
-    const T = struct {
-        fn run(qq: *Queue(u32, 4), got: *?u32) void {
-            got.* = qq.pop();
-        }
-    };
-    var got: ?u32 = 0;
-    var th = try std.Thread.spawn(.{}, T.run, .{ &q, &got });
-    // Closing an empty queue must wake the waiter with null rather than
-    // leaving the worker parked forever at shutdown.
-    q.close();
-    th.join();
-    try testing.expectEqual(@as(?u32, null), got);
-}
-
-test "queue is safe under concurrent producers" {
-    var q: Queue(u32, 256) = .{};
-    const producers = 4;
-    const per = 500;
-
-    const T = struct {
-        fn produce(qq: *Queue(u32, 256), n: usize) void {
-            var pushed: usize = 0;
-            while (pushed < n) {
-                if (qq.push(1)) pushed += 1 else std.Thread.yield() catch {};
-            }
-        }
-    };
-
-    var threads: [producers]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, T.produce, .{ &q, per });
-
-    var consumed: usize = 0;
-    while (consumed < producers * per) {
-        if (q.tryPop()) |_| consumed += 1 else std.Thread.yield() catch {};
-    }
-    for (threads) |t| t.join();
-    try testing.expectEqual(producers * per, consumed);
-    try testing.expectEqual(@as(?u32, null), q.tryPop());
-}
-
-test "SO_REUSEPORT lets two sockets bind the same port" {
-    // The property §6.3 depends on: without it the second bind fails with
-    // EADDRINUSE and the multi-I/O-thread design cannot work.
-    const a = listenReusePort(Address.init(Address.loopback, 0)) catch return error.SkipZigTest;
-    defer sys.close(a);
-
-    const port = try boundPort(a);
-    try testing.expect(port != 0);
-
-    const b = try listenReusePort(Address.init(Address.loopback, port));
-    defer sys.close(b);
-    try testing.expectEqual(port, try boundPort(b));
-}
-
 test "a server whose construction runs out of memory at any point frees what it had" {
     const T = struct {
         fn build(alloc: std.mem.Allocator) !void {
@@ -1344,20 +1206,6 @@ test "a second server on a taken port is refused, not given a share of its conne
     }, emptyOkDispatch, @ptrCast(&dummy));
     defer second.deinit();
     try testing.expectError(error.AddressInUse, second.bind());
-}
-
-test "Address parses dotted-quad and rejects everything else" {
-    const a = Address.parseIp4("127.0.0.1", 6334).?;
-    try testing.expectEqual(@as(u32, 0x7f000001), a.ip);
-    try testing.expectEqual(@as(u16, 6334), a.port);
-
-    try testing.expectEqual(@as(u32, 0), Address.parseIp4("0.0.0.0", 1).?.ip);
-    try testing.expectEqual(@as(u32, 0xc0a80101), Address.parseIp4("192.168.1.1", 1).?.ip);
-
-    try testing.expectEqual(@as(?Address, null), Address.parseIp4("1.2.3", 1));
-    try testing.expectEqual(@as(?Address, null), Address.parseIp4("1.2.3.4.5", 1));
-    try testing.expectEqual(@as(?Address, null), Address.parseIp4("1.2.3.256", 1));
-    try testing.expectEqual(@as(?Address, null), Address.parseIp4("localhost", 1));
 }
 
 test "ResponseBuf hands out non-overlapping regions" {
