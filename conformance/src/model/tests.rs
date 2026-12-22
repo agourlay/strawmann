@@ -1,5 +1,5 @@
 use super::state::{Change, Mode, Op, Payload, Predicate, Row, Search, Space, State, Target};
-use super::{Trace, generate, reduce};
+use super::{generate, reduce, trace::Trace};
 use std::path::Path;
 
 fn corpus(name: &str) -> Trace {
@@ -816,7 +816,7 @@ fn an_existing_schedule_file_is_refused_before_simulating() {
 
 #[test]
 fn budget_extends_fixed_seeds_until_deadline_or_first_mismatch() {
-    use super::another_seed;
+    use super::campaign::another_seed;
     use std::time::Duration;
     let at = Duration::from_secs;
     assert!(another_seed(6, 7, at(999), None, true));

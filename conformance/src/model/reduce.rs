@@ -1,4 +1,4 @@
-use super::{Op, Trace};
+use super::{state::Op, trace::Trace};
 use anyhow::Result;
 
 // The triggering operation is immutable. Use the same chunk search first

@@ -1,43 +1,13 @@
 //! The virtual clock stops at the public RPC boundary. Compile all randomness
 //! into ordinary replayable events before either target starts.
-use super::Trace;
 use super::state::{
     Change, Client, Delivery, Dispatch, Input, Layout, Metric, Mode, Op, Payload, Predicate, Row,
     Search, Space, Storage, Target, Vector,
 };
+use super::trace::Trace;
 use rand::seq::SliceRandom;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::BTreeMap;
-
-// A failing prefix may end before a timeout. Gaps in request numbers are
-// legal after reduction, but removing the cause of a retry is never legal.
-#[derive(Default)]
-pub struct Timeline<'a> {
-    tick: u32,
-    last: BTreeMap<Client, &'a Dispatch>,
-}
-
-impl<'a> Timeline<'a> {
-    pub fn accept(&mut self, event: &'a Dispatch) -> bool {
-        if event.tick < self.tick {
-            return false;
-        }
-        self.tick = event.tick;
-        match self.last.insert(event.client, event) {
-            Some(prev) if matches!(prev.delivery, Delivery::DropRequest | Delivery::LoseReply) => {
-                event.delivery == Delivery::Retry
-                    && event.tick > prev.tick
-                    && event.request == prev.request
-                    && event.action == prev.action
-            }
-            prev => {
-                event.delivery != Delivery::Retry
-                    && prev.is_none_or(|p| event.request > p.request && event.tick > p.tick)
-            }
-        }
-    }
-}
 
 fn write(mode: Mode, id: u8, tag: &str, value: i8) -> Op {
     Op::Write {

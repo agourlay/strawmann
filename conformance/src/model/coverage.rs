@@ -1,8 +1,8 @@
 //! Count exercised semantics, without consuming any random draws or touching
 //! the server. An operation that selected no rows does not count as a hit.
-use super::Trace;
 use super::state::Delivery;
 use super::state::{Input, Op, Predicate, Search, State, Target};
+use super::trace::Trace;
 use std::collections::BTreeSet;
 
 #[derive(Default, Debug)]

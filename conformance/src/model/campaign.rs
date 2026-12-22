@@ -1,0 +1,295 @@
+//! Run histories against each target, and save, reduce and count what fails.
+use super::artifacts::write_manifest;
+use super::runner::Target;
+use super::trace::Trace;
+use super::{Args, coverage, divergence, generate, reduce, reference, scenarios, simulation};
+use anyhow::{Context, Result, ensure};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+impl Args {
+    /// The command that repeats a failure from its saved trace on `target`.
+    pub(super) fn replay_command(&self, target: &Target<'_>, file: &Path) -> String {
+        let reference = match (target, &self.qdrant_binary) {
+            (Target::Local(_), _) => String::new(),
+            (Target::Reference(_), Some(binary)) => format!("--qdrant-binary {binary:?} "),
+            (Target::Reference(url), None) => format!("--qdrant {url} "),
+        };
+        format!(
+            "cargo run --locked -- model --binary {:?} {reference}--replay {file:?}",
+            self.binary
+        )
+    }
+}
+
+/// Only a recorded model mismatch is recoverable between generated seeds.
+/// Setup, cleanup, serialization and other infrastructure errors stop the run.
+#[derive(Debug)]
+struct Mismatch(String);
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Mismatch {}
+
+async fn check(args: &Args, trace: &Trace, target: &Target<'_>) -> Result<()> {
+    let Some(failure) = target.trial(trace).await? else {
+        return Ok(());
+    };
+    let label = target.label();
+    let mut prefix = trace.clone();
+    prefix.ops.truncate(failure.at + 1);
+    eprintln!(
+        "{label} seed {} step {} {:?}: {}",
+        trace.seed,
+        prefix.ops.len(),
+        prefix.ops.last().unwrap(),
+        failure.detail
+    );
+    let dir = args.artifacts.join(format!(
+        "{}-{label}-{:016x}",
+        trace.seed,
+        rand::random::<u64>()
+    ));
+    fs::create_dir_all(&dir)?;
+    write_manifest(
+        &dir,
+        serde_json::json!({
+            "target":label, "step":prefix.ops.len(), "seed":trace.seed,"capacity":trace.capacity,
+            "layout":trace.layout,"metric":trace.metric,"storage":trace.storage,
+            "version":trace.version,
+            "shrink_attempts":args.shrink_attempts,
+        }),
+    )?;
+    let mut file = dir.join("original.json");
+    fs::write(&file, serde_json::to_vec_pretty(&prefix)?)?;
+    fs::write(
+        dir.join("error.txt"),
+        format!("{label} step {}: {}\n", prefix.ops.len(), failure.detail),
+    )?;
+    eprintln!("saved failing prefix at {}", file.display());
+    // Preserve the local failure even if the second engine is unreachable.
+    let comparison = match (target, args.qdrant.as_deref()) {
+        (Target::Reference(_), _) => {
+            Some("Qdrant only. Strawmann passed the full history.".to_owned())
+        }
+        (Target::Local(_), Some(url)) if prefix.portable() => {
+            Some(match Target::Reference(url).trial(&prefix).await {
+                Ok(None) => "Strawmann only. Qdrant passed the failing prefix.".to_owned(),
+                Ok(Some(other)) => format!(
+                    "Both targets diverged. Qdrant failed at step {}: {}",
+                    other.at + 1,
+                    other.detail
+                ),
+                Err(error) => format!("Reference run failed: {error:#}"),
+            })
+        }
+        (Target::Local(_), _) => None,
+    };
+    if let Some(message) = comparison {
+        use std::io::Write;
+        eprintln!("{message}");
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("error.txt"))?,
+            "{message}"
+        )?;
+    }
+    let reduced = reduce::shrink(&prefix, args.shrink_attempts, async |candidate: &Trace| {
+        let Some(f) = target.trial(candidate).await? else {
+            return Ok(false);
+        };
+        Ok(f.at + 1 == candidate.ops.len() && f.class == failure.class)
+    })
+    .await?;
+    if reduced != prefix {
+        file = dir.join("reduced.json");
+        fs::write(&file, serde_json::to_vec_pretty(&reduced)?)?;
+        eprintln!(
+            "reduced {} operations to {} ({} to {} written rows)",
+            prefix.ops.len(),
+            reduced.ops.len(),
+            prefix.write_rows(),
+            reduced.write_rows()
+        );
+    }
+    // CI only prints the tail of a failed gate. Include the portable trace
+    // on one line so a regression survives the ephemeral workspace.
+    if std::env::var_os("CI").is_some() {
+        eprintln!("trace {}", serde_json::to_string(&reduced)?);
+    }
+    Err(Mismatch(format!(
+        "{label} mismatch. Replay with {}",
+        args.replay_command(target, &file)
+    ))
+    .into())
+}
+
+async fn run_trace(args: &Args, trace: &Trace) -> Result<()> {
+    check(args, trace, &Target::Local(&args.binary)).await?;
+    if trace.portable()
+        && let Some(url) = &args.qdrant
+    {
+        check(args, trace, &Target::Reference(url)).await?;
+    }
+    println!(
+        "{} seed {} {:?} {:?}: {} operations passed, {:?}",
+        if args.qdrant.is_some() && trace.portable() {
+            "strawmann + qdrant"
+        } else {
+            "strawmann"
+        },
+        trace.seed,
+        trace.layout,
+        trace.metric,
+        trace.ops.len(),
+        coverage::summarize(trace)
+    );
+    Ok(())
+}
+
+/// Known Qdrant divergences, loaded once per campaign. Explicit replays and
+/// directed scenarios run without it, so they compare strictly.
+pub(super) static LEDGER: std::sync::OnceLock<divergence::Ledger> = std::sync::OnceLock::new();
+pub(super) static KNOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn corpus_names(root: &Path) -> Result<BTreeSet<String>> {
+    let mut cases = BTreeSet::new();
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json")
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            cases.insert(name.to_owned());
+        }
+    }
+    Ok(cases)
+}
+
+async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
+    let cases = corpus_names(root)?;
+    let ledger = LEDGER.get_or_init(divergence::Ledger::default);
+    let mut stale = Vec::new();
+    for name in &cases {
+        let file = root.join(name);
+        println!("corpus {}", file.display());
+        let trace = Trace::load(&file)?;
+        let Some(entry) = ledger.get(name) else {
+            run_trace(args, &trace).await?;
+            continue;
+        };
+        check(args, &trace, &Target::Local(&args.binary)).await?;
+        if trace.portable()
+            && let Some(url) = &args.qdrant
+        {
+            let failure = Target::Reference(url).trial(&trace).await?;
+            match divergence::confirm(entry, failure.as_ref()) {
+                Ok(()) => println!("{name}: known Qdrant divergence ({})", entry.qdrant),
+                Err(e) => stale.push(format!("{e:#}")),
+            }
+        }
+    }
+    ensure!(
+        stale.is_empty(),
+        "divergence ledger out of date:\n{}",
+        stale.join("\n")
+    );
+    Ok(())
+}
+
+pub(super) async fn campaign(args: Args) -> Result<()> {
+    if let Some(seed) = args.simulate {
+        let trace = simulation::trace(seed);
+        ensure!(trace.valid(), "invalid simulated history");
+        if args.print_trace {
+            println!("{}", serde_json::to_string_pretty(&trace)?);
+            return Ok(());
+        }
+        return run_trace(&args, &trace).await;
+    }
+    if let Some(case) = args.scenario {
+        return scenarios::run(&args, case).await;
+    }
+    if let Some(file) = &args.replay {
+        return run_trace(&args, &Trace::load(file)?).await;
+    }
+    args.seed
+        .checked_add(u64::from(args.seeds - 1))
+        .context("seed range overflows u64")?;
+    let started = std::time::Instant::now();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("model-corpus");
+    let ledger = divergence::Ledger::load(
+        &root.with_file_name("model-divergences.json"),
+        &corpus_names(&root)?,
+    )?;
+    ensure!(LEDGER.set(ledger).is_ok(), "ledger loaded twice");
+    run_corpus(&args, &root).await?;
+    let directed = scenarios::run(&args, scenarios::Case::All).await;
+    if let Err(e) = &directed {
+        eprintln!("Directed scenarios failed: {e:#}");
+    }
+    let mut failures = Vec::new();
+    let mut seed = args.seed;
+    let mut ran = 0;
+    while another_seed(
+        ran,
+        args.seeds,
+        started.elapsed(),
+        args.budget,
+        directed.is_err() || !failures.is_empty(),
+    ) {
+        let Some(next) = args.seed.checked_add(ran) else {
+            break;
+        };
+        seed = next;
+        ran += 1;
+        for (kind, trace) in [
+            ("simulation", simulation::trace(seed)),
+            ("history", generate::trace(seed, args.steps)),
+        ] {
+            ensure!(trace.valid(), "invalid {kind} at seed {seed}");
+            println!("{kind} seed {seed}");
+            if let Err(error) = run_trace(&args, &trace).await {
+                if !error.is::<Mismatch>() {
+                    return Err(error);
+                }
+                eprintln!("{error}");
+                failures.push((kind, seed));
+            }
+        }
+    }
+    println!(
+        "ran seeds {}..={seed} ({ran} seeds) in {:.0?}, {} known Qdrant divergences",
+        args.seed,
+        started.elapsed(),
+        KNOWN.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    ensure!(
+        failures.is_empty(),
+        "model mismatches at seeds {failures:?}"
+    );
+    directed?;
+    let replaced = reference::Reference::get().map_or(0, reference::Reference::replaced);
+    ensure!(
+        replaced == 0,
+        "Qdrant died {replaced} times between histories that passed"
+    );
+    Ok(())
+}
+
+/// The fixed seeds always run. A budget extends the campaign until its
+/// deadline, but not past a mismatch: each one costs a reduction, and
+/// further seeds mostly find the same bug again.
+pub(super) fn another_seed(
+    ran: u64,
+    seeds: u32,
+    elapsed: std::time::Duration,
+    budget: Option<u64>,
+    failed: bool,
+) -> bool {
+    ran < u64::from(seeds) || budget.is_some_and(|secs| !failed && elapsed.as_secs() < secs)
+}

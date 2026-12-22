@@ -8,6 +8,7 @@ mod queries;
 pub(super) mod vectors;
 
 use super::Args;
+use super::artifacts::write_manifest;
 use super::failure::status;
 use super::rpc::completed;
 use super::runner::{Session, Target};
@@ -70,7 +71,7 @@ pub(super) async fn run(args: &Args, selected: Case) -> Result<()> {
                 ));
                 fs::create_dir_all(&dir)?;
                 fs::write(dir.join("error.txt"), &report)?;
-                super::write_manifest(&dir, serde_json::json!({"scenario":name,"target":label}))?;
+                write_manifest(&dir, serde_json::json!({"scenario":name,"target":label}))?;
                 failures.push(report);
             } else {
                 println!("{label} --scenario {name} passed");

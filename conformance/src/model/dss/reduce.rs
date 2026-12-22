@@ -182,7 +182,7 @@ pub(super) fn save(
         dir.join("original.json"),
         serde_json::to_vec_pretty(original)?,
     )?;
-    super::super::write_manifest(
+    crate::model::artifacts::write_manifest(
         &dir,
         serde_json::json!({
             "target":"dss","version":original.version,"seed":original.seed,

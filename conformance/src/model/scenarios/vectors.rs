@@ -1,8 +1,8 @@
 use super::{Fixture, dense, main_dense, num, point, q, query, ranked, records, write};
 use crate::model::{
-    Trace,
     rpc::Collection,
     state::{Layout, Op, Predicate, Space},
+    trace::Trace,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, HashMap};

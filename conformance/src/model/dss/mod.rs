@@ -10,7 +10,7 @@ mod process;
 mod reduce;
 mod workload;
 
-use super::{Args, State};
+use super::{Args, artifacts, state::State};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -401,7 +401,7 @@ fn checked_trial(
         } else if let Some(process::Failed(plan)) = error.downcast_ref() {
             let dir = failure_dir(args, seed, &error)?;
             fs::write(dir.join("plan.json"), plan)?;
-            super::write_manifest(
+            artifacts::write_manifest(
                 &dir,
                 json!({"target":"dss","version":history.version,"seed":seed,"reason":"simulator process failed"}),
             )?;
@@ -432,7 +432,7 @@ pub(super) fn run(args: &Args, binary: &Path) -> Result<()> {
     let mut coverage = audit::Coverage::default();
     for index in 0..count {
         let mut history: History = if let Some(path) = &args.replay {
-            let history: History = super::read_json(path)?;
+            let history: History = artifacts::read_json(path)?;
             history.validate_replay()?;
             history
         } else {

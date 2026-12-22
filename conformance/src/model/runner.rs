@@ -8,10 +8,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use super::{
-    Op, State, Trace,
     failure::{Failure, Phase},
     rpc::Collection,
-    state::{Client, Delivery, Dispatch},
+    state::{Client, Delivery, Dispatch, Op, State},
+    trace::Trace,
 };
 
 // Each attempt owns its process. This also lets a crash participate in shrinking.
@@ -223,7 +223,7 @@ impl Target<'_> {
                 // A known Qdrant divergence that clears once the optimizers
                 // are done does not end the history. Campaigns only; replays
                 // load no ledger.
-                if let Some(ledger) = super::LEDGER.get()
+                if let Some(ledger) = super::campaign::LEDGER.get()
                     && let Some(entry) = ledger.known(&found)
                 {
                     let lasting = ledger
@@ -240,7 +240,7 @@ impl Target<'_> {
                         failure = lasting;
                         break;
                     }
-                    super::KNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    super::campaign::KNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     println!(
                         "seed {} step {}: known Qdrant divergence ({}): {}",
                         trace.seed,
