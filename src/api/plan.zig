@@ -224,7 +224,7 @@ const testing = std.testing;
 test "a selective filter scores its matching set; a permissive one traverses" {
     // The regime W12 measured: 200 of 200,000 at ef=128, m0=32. It traversed,
     // and the traversal visited the whole graph because the result heap never
-    // filled — 4.5 qps against the 192 qps of a full fp32 scan of five times
+    // filled: 4.5 qps against the 192 qps of a full fp32 scan of five times
     // the data.
     try testing.expect(plainFilteredSearch(200, 200_000, 128, 32));
     // The crossover, sqrt(ef*m0*n) = 28,621: either side of it.

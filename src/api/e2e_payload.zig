@@ -411,7 +411,7 @@ test "e2e: W12's shape: CreateFieldIndex, keyword payloads, filtered QueryBatch 
     // collection this small: a `must_not` alone has no indexed `must` for
     // `select` to build a bitset from, so the filter is evaluated against
     // the blobs *during* a graph walk. Permissive (590 of 600 admitted) at a
-    // narrow `ef`, so the result heap fills and the walk terminates — the
+    // narrow `ef`, so the result heap fills and the walk terminates, the
     // regime the dispatch keeps for the traversal. Approximate by
     // construction at ef=16, so what is asserted is the filter's own
     // property: a full page, and nothing on it that the filter excludes.

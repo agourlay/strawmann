@@ -37,7 +37,7 @@ pub const Engine = struct {
     /// `pinned` because §5.5 is "everything loaded in memory by default" and
     /// every result row on disk was measured that way. Qdrant's default for
     /// dense vectors is `Cached`, so an unconfigured bfb run puts the two
-    /// engines in different placements — that is the §2 semantic gap, and
+    /// engines in different placements: that is the §2 semantic gap, and
     /// `--default-placement` exists so the gap can be closed for a run rather
     /// than only described.
     default_placement: core.storage.Placement = .pinned,
@@ -53,7 +53,7 @@ pub const Engine = struct {
     ///
     /// This said "conformance runs use the deterministic serial build", which
     /// they do not and never did: nothing outside a unit test assigned this
-    /// field, so every run — conformance included — built in `parallel`.
+    /// field, so every run, conformance included, built in `parallel`.
     /// `spec.md` §8.7 states the true position ("(c) exists as `buildSerial`
     /// (tested bit-reproducible) but is not selectable at runtime, so
     /// conformance runs against the parallel build"), and the flag is what
@@ -229,7 +229,7 @@ pub const Engine = struct {
                 // build pool. This thread was spawned by a worker pinned to
                 // one core, and `std.Thread.spawn` children inherit the
                 // parent's affinity, so without this every build thread lands
-                // on that one core — §6.3 pins a worker to a core, it does not
+                // on that one core: §6.3 pins a worker to a core, it does not
                 // pin the *engine* to one.
                 if (cpus) |set| thread_place.pinToCpus(set);
                 // Below the search workers, as Qdrant runs its HNSW builds:

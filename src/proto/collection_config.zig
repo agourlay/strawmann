@@ -51,7 +51,7 @@ pub const VectorParams = struct {
     size: u64 = 0,
     distance: i32 = 0,
     /// Deprecated upstream. `null` means the client did not send it, which is
-    /// not the same as `false` — absent means "use the default placement",
+    /// not the same as `false`: absent means "use the default placement",
     /// `false` means "Cached", and collapsing the two would silently move
     /// every collection off the pinned default.
     on_disk: ?bool = null,

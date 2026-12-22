@@ -122,10 +122,10 @@ pub fn writeOperationResponse(req: *const server.Request, out: *server.ResponseB
 // qdrant.Points/CreateFieldIndex, qdrant.Points/SetPayload
 // =========================================================================
 
-/// §2 phase 3: "`/qdrant.Points/CreateFieldIndex` — any payload flag without
+/// §2 phase 3: "`/qdrant.Points/CreateFieldIndex`: any payload flag without
 /// `--skip-field-indices`." bfb calls it once per `-k` field, before the
 /// upload, with `FieldType::Keyword` and `wait: true`, and `unwrap()`s the
-/// answer — which is why W12 carried `--skip-field-indices` for as long as
+/// answer, which is why W12 carried `--skip-field-indices` for as long as
 /// this returned UNIMPLEMENTED, and why Qdrant's W12 was a full scan.
 ///
 /// Keyword, integer, float, datetime, boolean, UUID and text indexes.

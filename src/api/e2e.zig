@@ -330,7 +330,7 @@ pub fn writeIntegerPayloadEntry(w: *wire.Writer, key: []const u8, value: i64) !v
 }
 
 /// `buildUpsert` with a keyword payload `a` and an integer payload `n` per
-/// point — bfb's `-k` shape plus the integer `tag` docs/workloads.md asks
+/// point: bfb's `-k` shape plus the integer `tag` docs/workloads.md asks
 /// W12 to grow into.
 pub fn buildUpsertWithPayload(buf: []u8, name: []const u8, ids: []const u64, vecs: []const []const f32, kws: []const []const u8, ints: []const i64) ![]const u8 {
     var w = wire.Writer.init(buf);

@@ -176,8 +176,8 @@ fn createWithPlacement(
     try w.writeVarintField(1, dim);
     try w.writeVarintField(2, 3); // Dot
     // Written as a raw tag rather than through `writeBoolField`, which elides
-    // `false` as a proto3 default. `on_disk` is `optional bool` — explicit
-    // presence — so a real client puts `5: 0` on the wire and means "Cached",
+    // `false` as a proto3 default. `on_disk` is `optional bool` (explicit
+    // presence), so a real client puts `5: 0` on the wire and means "Cached",
     // not "unstated". Eliding it here would make the test agree with the
     // server for the wrong reason.
     if (on_disk) |d| {

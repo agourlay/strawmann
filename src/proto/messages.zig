@@ -910,7 +910,7 @@ pub const ScoredPoint = struct {
         // whether a response can be encoded at all, and answers before a byte
         // is written. If this function ever writes more than the promise, that
         // sizer says yes to what does not fit and the encode fails mid-response
-        // — after the headers, where there is no status left to send. The two
+        // (after the headers, where there is no status left to send). The two
         // are hand-kept in different scopes, so the relation is stated here
         // rather than trusted.
         const start = w.pos;
