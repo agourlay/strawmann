@@ -563,12 +563,14 @@ def dataset_spec_of(a_label: str, b_label: str) -> dict:
 
 
 def floor_dataset_mismatch(meta: dict, a_label: str, b_label: str) -> str | None:
-    """The rows' dataset when the floor is stamped with another, else None."""
+    """The rows' datasets when the floor is stamped with another than either
+    arm's, else None. Both arms, as `regression.floor_refusals` asks: reading
+    the first alone banded a pair whose second arm ran another corpus."""
     floor_ds = meta.get("dataset")
-    if not floor_ds:
+    rows_ds = {dataset_of(a_label), dataset_of(b_label)} - {None}
+    if not floor_ds or not rows_ds or rows_ds == {floor_ds}:
         return None
-    row_ds = dataset_spec_of(a_label, b_label).get("name")
-    return row_ds if row_ds and row_ds != floor_ds else None
+    return ", ".join(sorted(rows_ds))
 
 
 def floor_refused(meta: dict, a_label: str, b_label: str) -> str | None:

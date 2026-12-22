@@ -528,6 +528,15 @@ class EnvironmentFloorTests(unittest.TestCase):
         with mock.patch.object(self.m["compare_row"], "read_noise_meta", return_value=floor):
             self.assertIsNotNone(cmp.parity_band("W4", "a", "b"))
 
+    def test_either_arm_on_another_corpus_refuses_the_floor(self):
+        """The tables read the first arm's dataset alone, the verdict tool both."""
+        for lab, ds in (("a", "sift1m"), ("b", "dbpedia"), ("c", "sift1m")):
+            self.fx.label(lab, [_row("W4", 100.0)], good_stamp(), dataset=ds)
+        cmp = self.m["compare"]
+        floor = {"rsd": {"W4": 0.01}, "arms": ["a", "b", "c"], "dataset": "sift1m"}
+        self.assertEqual(cmp.floor_refused(floor, "a", "b"), "dataset")
+        self.assertIsNone(cmp.floor_refused(floor, "a", "c"))
+
     def test_the_verdict_tool_refuses_it_too(self):
         """`regression.floor_refusals` applies the same rule to `cmd_compare`."""
         self._label("a", "smt-on")
