@@ -248,6 +248,16 @@ class MatchedLineTests(unittest.TestCase):
             self.assertIn("lowest 1.70x at 0.9985", text)
         self.assertIn("2.22x at recall 0.9989, the top of the curve", line)
 
+    def test_a_low_between_the_best_and_the_top_is_named(self):
+        """sm/qd-hnm-perf-1201 read `2.23x ... falling to 2.08x at 0.9989` over
+        a curve that reaches 1.91x: the low was computed and never printed."""
+        cmp = self.m["compare"]
+        best, low, top = ({"ratio": 2.23, "recall": 0.9977}, {"ratio": 1.91, "recall": 0.9985},
+                          {"ratio": 2.08, "recall": 0.9989})
+        self.assertEqual(cmp.anchor_tail(best, top, low),
+                         ", falling to 2.08x at 0.9989, lowest 1.91x at 0.9985")
+        self.assertNotIn("lowest", cmp.anchor_tail(best, top, top))
+
     def test_the_landing_best_anchor_carries_its_own_interval(self):
         """The panel's headline showed the best anchor without its interval,
         which held 1.0, while README's line said "not a measured lead"."""

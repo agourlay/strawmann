@@ -658,11 +658,14 @@ def unsettled(anchor: dict) -> str:
 def anchor_tail(best: dict, top: dict, low: dict) -> str:
     """What follows the best anchor. "Falling to" the top of the curve is
     false when the best *is* the top: sm/qd-hnm-perf-1109 read `best at recall
-    0.9989, falling to 2.22x at 0.9989` and never named its low, 1.70x."""
+    0.9989, falling to 2.22x at 0.9989` and never named its low, 1.70x. A low
+    between the two is named as well: sm/qd-hnm-perf-1201 read `falling to
+    2.08x` over a curve that reaches 1.91x."""
+    lowest = f"lowest {fmt_ratio(low['ratio'])} at {low['recall']:.4f}{unsettled(low)}"
     if best is top:
-        return (f", the top of the curve; lowest {fmt_ratio(low['ratio'])} "
-                f"at {low['recall']:.4f}{unsettled(low)}")
-    return f", falling to {fmt_ratio(top['ratio'])} at {top['recall']:.4f}{unsettled(top)}"
+        return f", the top of the curve; {lowest}"
+    tail = f", falling to {fmt_ratio(top['ratio'])} at {top['recall']:.4f}{unsettled(top)}"
+    return f"{tail}, {lowest}" if low["ratio"] < top["ratio"] else tail
 
 
 def matched_line(a_label: str, b_label: str) -> str | None:
