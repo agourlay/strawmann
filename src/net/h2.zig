@@ -765,6 +765,9 @@ pub const Connection = struct {
         }
         @memcpy(s.body[s.body_len..][0..body.len], body);
         s.body_len += body.len;
+        // Padding is charged to the window but takes no room in the body, so
+        // the bound on the body does not bound it: give it back.
+        if (!end_stream) try self.creditStreamWindow(out, h.stream_id, h.length - @as(u32, @intCast(body.len)));
 
         if (end_stream) {
             s.state = .dispatched;
@@ -774,8 +777,9 @@ pub const Connection = struct {
     }
 
     /// Hand `n` bytes of stream-level window back to the peer. Only needed for
-    /// a body being discarded: an accepted body fits the request buffer, which
-    /// is smaller than the initial stream window, so it never runs dry. Once
+    /// a body being discarded, and for padding: an accepted body fits the
+    /// request buffer, which is no larger than the initial stream window, so
+    /// its own bytes never run it dry. Once
     /// the error response is out the slot is freed and later DATA for the id
     /// is dropped uncredited; a real client has reset the stream by then, and
     /// one that ignores the response can still push a further window's worth.
@@ -1367,6 +1371,35 @@ test "padded DATA strips padding and still charges it to the window" {
     }
     // The full padded length is charged, not just the 2 data bytes.
     try testing.expectEqual(before - 6, c.recv_window);
+}
+
+test "padding on an accepted body is credited back to its stream, data is not" {
+    var tc = try TestConn.init(1, 1024);
+    defer tc.deinit();
+    const c = &tc.c;
+    _ = try c.openStream(1);
+    var out = tc.out();
+    try c.sendInitialFrames(&out);
+    out.reset();
+
+    // Pad length 3, body "hi", 3 pad bytes: 4 of the 6 bytes are padding.
+    var f: [frame_header_len + 6]u8 = undefined;
+    (FrameHeader{ .length = 6, .frame_type = .data, .flags = Flags.padded, .stream_id = 1 }).write(f[0..frame_header_len]);
+    f[frame_header_len..][0..6].* = .{ 3, 'h', 'i', 0, 0, 0 };
+    _ = try c.readFrame(&f, &out);
+    const wu = FrameHeader.parse(out.buf[0..frame_header_len]);
+    try testing.expectEqual(FrameType.window_update, wu.frame_type);
+    try testing.expectEqual(@as(u31, 1), wu.stream_id);
+    try testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, out.buf[frame_header_len..][0..4], .big));
+
+    // An unpadded frame, and one that ends the stream, credit nothing.
+    out.reset();
+    (FrameHeader{ .length = 6, .frame_type = .data, .flags = 0, .stream_id = 1 }).write(f[0..frame_header_len]);
+    _ = try c.readFrame(&f, &out);
+    (FrameHeader{ .length = 6, .frame_type = .data, .flags = Flags.padded | Flags.end_stream, .stream_id = 1 }).write(f[0..frame_header_len]);
+    f[frame_header_len] = 3;
+    _ = try c.readFrame(&f, &out);
+    try testing.expectEqual(@as(usize, 0), out.len);
 }
 
 test "window update overflow is a flow-control error" {

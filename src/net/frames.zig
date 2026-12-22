@@ -191,9 +191,9 @@ pub const OutBuf = struct {
     /// down.
     pub const reserve: usize = 1024;
     /// The most output a single inbound frame can generate: at most two
-    /// control frames of 13 bytes each (a DATA frame being drained after an
-    /// over-sized body credits both the connection and the stream window),
-    /// or one PING ack of 17. The reader stops parsing input while less than
+    /// control frames of 13 bytes each (a DATA frame that is padded, or being
+    /// drained after an over-sized body, credits both the connection and the
+    /// stream window), or one PING ack of 17. The reader stops parsing input while less than
     /// this is free and resumes once the buffer has been flushed.
     pub const control_reserve: usize = 64;
 
