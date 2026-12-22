@@ -119,7 +119,7 @@ const Machine = struct {
         // drained before the next round starts.
         for (self.engine.collections.items) |coll| {
             switch (kind) {
-                .build => if (coll.index_state.load(.acquire) == .building) return coll,
+                .build => if (coll.index.state.load(.acquire) == .building) return coll,
                 .drain => if (coll.lifecycle.drain_running.load(.acquire)) return coll,
             }
         }
@@ -134,7 +134,7 @@ const Machine = struct {
         const parallel = straw.sysinfo.IndexSchedule.current != null;
         straw.core.collection.buildIndex(coll, if (parallel) .parallel else .serial, if (parallel) 2 else 1) catch |err| {
             if (!inject or err != error.OutOfMemory) return err;
-            coll.buildFailed(err);
+            coll.index.buildFailed(err);
             if (coll.status() != .red) return error.UnreportedBuildFailure;
             return;
         };
@@ -326,7 +326,7 @@ const Machine = struct {
         if (self.failure) |err| return err;
         try self.workers.verify();
         for (self.engine.collections.items) |coll| {
-            const count = coll.graph_count.load(.acquire);
+            const count = coll.index.graph_count.load(.acquire);
             if (count > coll.id_space.count()) return error.GraphBeyondRows;
             if (straw.core.collection.publishedGraph(coll)) |graph| {
                 if (graph.count != count) return error.GraphCountMismatch;
@@ -397,7 +397,7 @@ fn drive(alloc: std.mem.Allocator, machine: *Machine, keep: bool) !void {
         return error.MissedFaultInjection;
     if (machine.options.mode == .recovery) {
         const coll = machine.engine.find("dss") orelse return error.MissingCollection;
-        if (coll.index_state.load(.acquire) != .ready or coll.lifecycle.failure.load(.acquire) != 0)
+        if (coll.index.state.load(.acquire) != .ready or coll.index.failure.load(.acquire) != 0)
             return error.UnrecoveredBuild;
     }
     // SAFETY: emit only the prefix initialized in the loop below.

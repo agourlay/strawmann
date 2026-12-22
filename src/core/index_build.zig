@@ -16,32 +16,14 @@ const vector_space = collection.Scoring;
 
 const Collection = collection.Collection;
 const Error = collection.Error;
+const QuantizedIndex = @import("published_index.zig").QuantizedIndex;
 const monotonicNs = collection.monotonicNs;
 const publishedGraph = collection.publishedGraph;
 const CodeScorer = vector_space.CodeScorer;
 const scorerFor = vector_space.scorerFor;
 
-/// Free everything retired by an earlier rebuild, if no search can hold it.
-///
-/// Called by the build thread after it has published a replacement. Retained
-/// memory is not a leak in the "forgot to free" sense, it is a leak in the
-/// sense that matters: measured at 676 KB per graph at capacity 4096, which is
-/// ~181 MB per graph at the headline capacity of 1.1M, plus ~141 MB per
-/// retired SQ8 store. Five rebuilds under a write-heavy workload held about
-/// 1.3 GB that could never be returned, and `rebuild_ratio` bounds the pending
-/// tail rather than the number of rebuilds.
-///
-/// Returns the number of items freed, which is what the test asserts on.
 pub fn reclaimRetired(coll: *Collection) usize {
-    // Zero readers means every search that could have observed a replaced
-    // pointer has returned: a search that starts after this load reads the
-    // *current* graph, because publication happened before the caller invoked
-    // this. A non-zero count is not a failure, it just defers the work to the
-    // drainer or the next rebuild.
-    // seq_cst: the writer half of the store-buffering pair `SearchGuard.begin`
-    // describes, against the publication a few lines above the call site.
-    if (coll.readers.active.load(.seq_cst) != 0) return 0;
-    return coll.freeRetired();
+    return coll.index.reclaim(coll.alloc, &coll.readers);
 }
 
 /// A graph whose links live under `placement`, Qdrant's
@@ -119,8 +101,8 @@ pub const BuildMode = enum {
 pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // The drainer links into the published graph, which this copies to extend
     // and then replaces; neither may run while the other writes it.
-    coll.index_writer.lock();
-    defer coll.index_writer.unlock();
+    coll.index.writer.lock();
+    defer coll.index.writer.unlock();
     const n = coll.id_space.count();
     if (n == 0) {
         // Nothing to build over, but the same publish rule as below: under
@@ -131,7 +113,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         // until the next upsert happened to invalidate.
         coll.write_lock.lock();
         defer coll.write_lock.unlock();
-        coll.buildReady();
+        coll.index.buildReady();
         invalidateIndex(coll);
         return;
     }
@@ -150,10 +132,10 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // to settle it, and a rebuild is bounded by `rebuild_ratio` so this cannot
     // become chatter.
     const build_started_ns = monotonicNs();
-    const pending_at_entry = n -| coll.graph_count.load(.acquire);
+    const pending_at_entry = n -| coll.index.graph_count.load(.acquire);
     if (log_rebuilds) index_log.print(
         "index: rebuild start points={d} pending={d} overwritten={d} threads={d} mode={s}\n",
-        .{ n, pending_at_entry, coll.overwritten_since_build.load(.acquire), threads, @tagName(mode) },
+        .{ n, pending_at_entry, coll.index.overwritten_since_build.load(.acquire), threads, @tagName(mode) },
     );
 
     const g = try coll.alloc.create(hnsw.Graph);
@@ -174,12 +156,12 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // From here until publish, every overwrite is logged as well as applied:
     // the builder is about to read rows it will not look at again.
     coll.write_lock.lock();
-    coll.overwrite_log.active = true;
+    coll.index.overwrite_log.active = true;
     coll.write_lock.unlock();
     // If the build fails partway, close the log so the next one starts clean.
     errdefer {
         coll.write_lock.lock();
-        coll.overwrite_log.close();
+        coll.index.overwrite_log.close();
         coll.write_lock.unlock();
     }
 
@@ -211,12 +193,12 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     const extend_from: usize = blk: {
         if (mode != .parallel) break :blk 0;
         const old_g = prior orelse break :blk 0;
-        if (coll.overwritten_since_build.load(.acquire) != 0) break :blk 0;
+        if (coll.index.overwritten_since_build.load(.acquire) != 0) break :blk 0;
         // A vacuum is a whole rebuild: the copy would keep every tombstone
         // it links.
         if (vacuumDue(coll)) break :blk 0;
         // Nor would it link a point an earlier vacuum left out.
-        if (coll.revived_unlinked.load(.acquire) != 0) break :blk 0;
+        if (coll.index.revived_unlinked.load(.acquire) != 0) break :blk 0;
         if (old_g.count == 0 or old_g.count >= n) break :blk 0;
         if (!std.meta.eql(old_g.params, g.params)) break :blk 0;
         if (old_g.capacity != g.capacity) break :blk 0;
@@ -236,17 +218,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     {
         coll.write_lock.lock();
         defer coll.write_lock.unlock();
-        var it = coll.deleted.bits.iterator(.{});
-        while (it.next()) |off| {
-            // An extension copies the rows of the points an earlier vacuum left
-            // out: still left out here, or the repair pass takes them for
-            // orphans and evicts the entry point's links to reach them.
-            if (off < n and (off >= extend_from or coll.unlinked.isSet(off))) left_out.set(off);
-        }
-        // A whole build links every live point, so it also forgets one an
-        // earlier vacuum left out and an upsert revived in place.
-        if (extend_from == 0) coll.unlinked.unsetAll();
-        coll.unlinked.setUnion(left_out);
+        coll.index.leaveOut(&coll.deleted, extend_from, n, &left_out);
     }
     const opts: build_hnsw.BuildOptions = .{ .cancel = &coll.drop_requested, .left_out = &left_out };
     // §6.7's codes first, and the graph built with them where a code-to-code
@@ -298,14 +270,10 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
         },
     }
     try buildPayloadLinks(coll, g, scorer, n, threads);
-    // Free any previous graph only after the new one is ready, so a concurrent
-    // search never observes a freed pointer.
-    const old = coll.graph;
     // Reserve all fallible bookkeeping before making either pointer visible.
-    if (old != null) try coll.retired_graphs.ensureUnusedCapacity(coll.alloc, 1);
-    if (coll.quant.load(.acquire) != null) try coll.retired_quant.ensureUnusedCapacity(coll.alloc, 1);
+    try coll.index.reserveRetired(coll.alloc);
     const next = if (pending) |st| blk: {
-        const snapshot = try coll.alloc.create(Collection.QuantizedIndex);
+        const snapshot = try coll.alloc.create(QuantizedIndex);
         snapshot.* = .{ .graph = g, .store = st };
         break :blk snapshot;
     } else null;
@@ -320,7 +288,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     coll.write_lock.lock();
     var moved: usize = 0;
     {
-        var it = coll.overwrite_log.rows.iterator(.{});
+        var it = coll.index.overwrite_log.rows.iterator(.{});
         while (it.next()) |off| {
             // Past `n` is the tail: neither in this graph nor in these codes,
             // and the next build reads it fresh.
@@ -328,39 +296,9 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
             moved += 1;
             if (next) |idx| idx.store.encodeRow(@intCast(off), coll.space.readInto(@intCast(off), widen));
         }
-        coll.overwrite_log.close();
+        coll.index.overwrite_log.close();
     }
-    // An atomic store: since the previous graph is served throughout a
-    // rebuild, a search may be loading this pointer at this very moment
-    // (`publishedGraph`). It sees the old one or the new one, each whole, and
-    // the old one is retired below rather than freed while it is held.
-    @atomicStore(?*hnsw.Graph, &coll.graph, g, .seq_cst);
-    if (coll.quant.swap(next, .seq_cst)) |previous| coll.retired_quant.appendAssumeCapacity(previous);
-    coll.graph_count.store(n, .release);
-    // Not zero: the rows overwritten after the builder read them are in the
-    // graph at the wrong position, and `needsRebuild` must know. Storing (not
-    // subtracting) is exact here because every writer of this counter holds
-    // the lock this thread holds.
-    coll.overwritten_since_build.store(moved, .release);
-    // Tombstones this graph links: deleted after the snapshot above, or below
-    // `extend_from` in the copied graph. What the next vacuum would drop.
-    // Not the ones any vacuum left out (`unlinked`), this one's or an earlier
-    // one's, which an extension copies unlinked: `delete` counts the same way.
-    {
-        var linked_dead: usize = 0;
-        var it = coll.deleted.bits.iterator(.{});
-        while (it.next()) |off| {
-            if (off < n and !coll.unlinked.isSet(off)) linked_dead += 1;
-        }
-        coll.deleted_since_build.store(linked_dead, .release);
-        // Left out by this build, and revived in place while it ran.
-        var revived: usize = 0;
-        var left = coll.unlinked.iterator(.{});
-        while (left.next()) |off| {
-            if (!coll.deleted.isSet(off)) revived += 1;
-        }
-        coll.revived_unlinked.store(revived, .release);
-    }
+    coll.index.publish(g, next, n, moved, &coll.deleted);
 
     // Publish first, *then* ask whether ingest already outran this graph.
     //
@@ -378,7 +316,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     // Under the lock, so the count `needsRebuild` reads covers every write
     // that observed `.building`; a write that observes `.ready` runs the
     // same check itself from the API layer. Both downgrades are idempotent.
-    coll.buildReady();
+    coll.index.buildReady();
     const due_again = needsRebuild(coll);
     invalidateIndex(coll);
     coll.write_lock.unlock();
@@ -393,11 +331,7 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     );
     if (log_rebuilds) logGraphQuality(coll.alloc, g);
 
-    // Retire, never free *here*: a search may still be traversing it. See
-    // `retired_graphs`.
-    if (old) |o| coll.retired_graphs.appendAssumeCapacity(o);
-
-    // Then reclaim, now that the replacement is published. Without this the
+    // Reclaim, now that the replacement is published. Without this the
     // retired list only ever grew: every rebuild added a graph (and, on a
     // quantized collection, a store) that lived until the collection was
     // dropped. If a search is in flight the reclaim is skipped and the drainer
@@ -594,7 +528,7 @@ const log_rebuilds = !builtin.is_test;
 /// costs time in proportion to the tail. So the graph is kept and a rebuild is
 /// scheduled only once the tail is large enough to matter.
 pub fn invalidateIndex(coll: *Collection) void {
-    switch (coll.index_state.load(.acquire)) {
+    switch (coll.index.state.load(.acquire)) {
         .ready => {
             // Keep serving from the graph; `search` scans whatever is past
             // `graph.count`. Only step aside for a rebuild when the tail has
@@ -606,7 +540,7 @@ pub fn invalidateIndex(coll: *Collection) void {
             // in the same state reported 1,220,500. The rebuild's publish
             // stores the new count.
             if (needsRebuild(coll)) {
-                coll.index_state.store(.absent, .release);
+                coll.index.state.store(.absent, .release);
             }
         },
         // Points that arrive *during* a build are not in the graph it will
@@ -643,14 +577,14 @@ pub const drain_chunk: usize = 1024;
 pub fn drainTail(coll: *Collection, threads: usize) void {
     defer coll.lifecycle.drain_running.store(false, .release);
     const t0 = monotonicNs();
-    const from = coll.graph_count.load(.acquire);
+    const from = coll.index.graph_count.load(.acquire);
     var chunks: usize = 0;
     while (drainChunk(coll, threads)) chunks += 1;
     // One line per drain, as a rebuild has two: whether the drainer kept up
     // with the writer is the whole question a mixed row asks of it, and
     // `pending` at exit is the answer (0 when it caught up, or the tail it
     // left to a rebuild).
-    const to = coll.graph_count.load(.acquire);
+    const to = coll.index.graph_count.load(.acquire);
     if (log_rebuilds and chunks > 0) index_log.print(
         "index: drain linked={d} chunks={d} ms={d} pending={d} rebuild_due={}\n",
         .{ to - from, chunks, (monotonicNs() -| t0) / std.time.ns_per_ms, coll.id_space.count() -| to, needsRebuild(coll) },
@@ -663,16 +597,16 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     // scanned tail until a rebuild links their payload blocks, as Qdrant's
     // stay in its unindexed appendable segment.
     if (coll.config.hnsw_m == 0) return false;
-    coll.index_writer.lock();
-    defer coll.index_writer.unlock();
+    coll.index.writer.lock();
+    defer coll.index.writer.unlock();
     if (coll.drop_requested.load(.acquire)) return false;
     // A rebuild that found a search in flight left its predecessor retired;
     // under steady appends the drainer runs long before the next rebuild does.
-    if (coll.retired_graphs.items.len + coll.retired_quant.items.len != 0) _ = reclaimRetired(coll);
-    if (coll.index_state.load(.acquire) != .ready) return false;
-    if (coll.quant.load(.acquire) != null) return false;
+    if (coll.index.retired_graphs.items.len + coll.index.retired_quant.items.len != 0) _ = reclaimRetired(coll);
+    if (coll.index.state.load(.acquire) != .ready) return false;
+    if (coll.index.quant.load(.acquire) != null) return false;
     if (needsRebuild(coll)) return false;
-    // Stable while `index_writer` is held: only a rebuild replaces it.
+    // Stable while `Index.writer` is held: only a rebuild replaces it.
     const g = publishedGraph(coll) orelse return false;
     const from = @atomicLoad(usize, &g.count, .acquire);
     const total = coll.id_space.count();
@@ -680,15 +614,13 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     const to = @min(total, from + drain_chunk);
 
     coll.write_lock.lock();
-    coll.drain_to.store(to, .release);
+    coll.index.beginDrain(to);
     coll.write_lock.unlock();
 
     Interleave.pause(.drain_link);
     build_hnsw.drainLive(coll.alloc, g, scorerFor(coll), from, to, threads, &coll.drop_requested) catch {
-        // Nothing was published, so the chunk is tail again: an overwrite in
-        // it must not count against the graph (`noteOverwrite`).
         coll.write_lock.lock();
-        coll.drain_to.store(coll.graph_count.load(.acquire), .release);
+        coll.index.abandonDrain();
         coll.write_lock.unlock();
         return false;
     };
@@ -700,12 +632,7 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     @atomicStore(usize, &g.count, to, .release);
     coll.write_lock.lock();
     defer coll.write_lock.unlock();
-    coll.graph_count.store(to, .release);
-    // Deleted while still in the tail, where `delete` does not count it. The
-    // graph links it from here, so the next vacuum has it to drop.
-    var linked_dead: usize = 0;
-    for (from..to) |off| linked_dead += @intFromBool(coll.deleted.isSet(off));
-    _ = coll.deleted_since_build.fetchAdd(linked_dead, .release);
+    coll.index.publishDrained(from, to, &coll.deleted);
     return true;
 }
 

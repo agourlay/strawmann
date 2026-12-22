@@ -134,7 +134,7 @@ pub fn searchQuantized(
     const snapshot = switch (collection.choosePath(coll, .approximate, qp.use)) {
         // `.approximate`: this path never chooses the exact scan.
         .exact => unreachable,
-        .quantized => coll.quant.load(.seq_cst),
+        .quantized => coll.index.quant.load(.seq_cst),
         // Without a graph there is nothing for the quantized traversal to
         // accelerate, and brute-forcing quantized codes then rescoring would
         // be strictly worse than brute-forcing fp32 directly. With no store,

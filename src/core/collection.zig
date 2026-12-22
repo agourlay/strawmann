@@ -68,14 +68,13 @@ pub const default_full_scan_threshold_kb = config.default_full_scan_threshold_kb
 pub const Status = config.Status;
 pub const IndexState = config.IndexState;
 pub const Config = config.Config;
-pub const OverwriteLog = state.OverwriteLog;
 pub const Error = state.Error;
 pub const RowVersions = state.RowVersions;
 pub const Collection = state.Collection;
 pub const monotonicNs = state.monotonicNs;
 pub const SearchGuard = state.SearchGuard;
 pub const publishedGraph = state.publishedGraph;
-pub const rebuild_ratio = state.rebuild_ratio;
+pub const rebuild_ratio = @import("published_index.zig").rebuild_ratio;
 pub const needsRebuild = state.needsRebuild;
 pub const vacuumDue = state.vacuumDue;
 
@@ -145,7 +144,7 @@ pub fn choosePath(coll: *const Collection, exact: Exactness, quant: QuantUse) Se
     // `.ready` reader always had with a publish, and is closed the same way:
     // the old graph is retired, never freed, while a `SearchGuard` is held.
     if (publishedGraph(coll) == null) return .brute;
-    if (coll.quant.load(.seq_cst) != null and quant == .use) return .quantized;
+    if (coll.index.quant.load(.seq_cst) != null and quant == .use) return .quantized;
     return .graph;
 }
 

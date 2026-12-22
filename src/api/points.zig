@@ -85,7 +85,7 @@ pub fn writePoints(ctx: *Context, req: *const server.Request, coll: *core.Collec
     };
 
     core.collection.invalidateIndex(coll);
-    if (coll.index_state.load(.acquire) == .ready) ctx.engine.ensureTailDraining(coll);
+    if (coll.index.state.load(.acquire) == .ready) ctx.engine.ensureTailDraining(coll);
 
     @import("checkpoint.zig").pause(.write_committed);
     // §2: "**`wait` on upsert.** `--wait-on-upsert` sets `wait: true`. Honour

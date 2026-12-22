@@ -19,6 +19,7 @@ const multi_mod = @import("multivector.zig");
 const text_mod = @import("../text/text.zig");
 const vector_space = @import("vector_space.zig");
 const config_mod = @import("config.zig");
+const Index = @import("published_index.zig").Index;
 const Config = config_mod.Config;
 const IndexState = config_mod.IndexState;
 const Status = config_mod.Status;
@@ -29,24 +30,6 @@ const scorerFor = Scoring.scorerFor;
 pub const Metric = dist.Metric;
 pub const ExternalId = ids.ExternalId;
 pub const Candidate = heap.Candidate;
-
-/// `Collection.overwrite_log`: the rows, and whether a build is between its
-/// first arena read and its publish, which is when they are recorded.
-pub const OverwriteLog = struct {
-    rows: std.bit_set.Dynamic,
-    active: bool = false,
-
-    /// Record `offset` if a build is reading the arena.
-    fn note(self: *OverwriteLog, offset: u32) void {
-        if (self.active) self.rows.set(offset);
-    }
-
-    /// Stop recording and forget what was recorded.
-    pub fn close(self: *OverwriteLog) void {
-        self.active = false;
-        self.rows.unsetAll();
-    }
-};
 
 pub const Error = error{
     DuplicateIndex,
@@ -110,14 +93,6 @@ pub const GraphLifecycle = struct {
     /// cleared as the drainer returns.
     drain_running: std.atomic.Value(bool) = .init(false),
 
-    // A retry keeps the last error visible until a successful publication.
-    failure: std.atomic.Value(u16) = .init(0),
-
-    pub fn lastError(self: *const GraphLifecycle) ?anyerror {
-        const code = self.failure.load(.acquire);
-        return if (code == 0) null else @errorFromInt(code);
-    }
-
     pub fn join(self: *GraphLifecycle) void {
         if (self.build_thread) |t| t.join();
         if (self.drain_thread) |t| t.join();
@@ -128,12 +103,6 @@ pub const GraphLifecycle = struct {
 
 /// An in-memory collection. §6.4 persistence lives in `persist.zig`.
 pub const Collection = struct {
-    /// One publication for a quantized traversal. The graph and codes have
-    /// the same reader lifetime and are retired together by the builder.
-    pub const QuantizedIndex = struct {
-        graph: *hnsw.Graph,
-        store: quantized.Store,
-    };
     alloc: std.mem.Allocator,
     name: []u8,
     config: Config,
@@ -165,24 +134,6 @@ pub const Collection = struct {
     /// Monotonic operation counter, returned as `UpdateResult.operation_id`.
     operation_id: u64 = 0,
 
-    /// §6.5, the HNSW graph, built in bulk once ingest stops.
-    graph: ?*hnsw.Graph = null,
-    /// `graph.?.count`, published atomically alongside `graph` (0 when there
-    /// is no graph: a graph is only ever built over a non-empty collection).
-    ///
-    /// For the readers that need the number and not the graph: `needsRebuild`
-    /// runs on the upsert handler's thread *without* `SearchGuard`, and it
-    /// used to dereference `graph` for `count`, which a concurrent rebuild
-    /// could retire and `reclaimRetired` free between the load and the
-    /// read. A scalar that travels with the pointer needs no guard.
-    ///
-    /// Also what `indexed_vectors_count` reports: below `count()` while a
-    /// build is pending.
-    graph_count: std.atomic.Value(usize) = .init(0),
-    /// Guards `graph` publication. A search reads it with acquire ordering, so
-    /// a graph is either fully built and visible or not visible at all; there
-    /// is no window in which a search can traverse a half-built graph.
-    index_state: std.atomic.Value(IndexState) = .init(.absent),
     /// Guards every mutation of the collection: the id space, the arena, the
     /// tombstone bitmap and the counters.
     ///
@@ -204,18 +155,6 @@ pub const Collection = struct {
     /// rows are replaced in place (`api/output.zig`, `search.zig`, `examples.zig`).
     write_lock: lock.Mutex = .{},
 
-    /// §6.7, quantized codes, when a mode is configured. `null` until the
-    /// first build on a quantized collection.
-    ///
-    /// A pointer, published atomically, rather than the `Store` by value it
-    /// used to be. `Store` is a tagged union several words wide, and
-    /// the build assigned it whole while `searchQuantized` read it whole from
-    /// another thread with no lock between them, so a reader could observe
-    /// the new tag with the old payload (or half of each): a `.scalar` tag
-    /// over a `.binary` codes slice, dereferenced as scalar codes. A pointer
-    /// swap is one word, and the store behind it is immutable once published
-    /// and retired-not-freed on replacement, exactly like `graph`.
-    quant: std.atomic.Value(?*QuantizedIndex) = .init(null),
     /// The mode requested at collection creation, applied after the bulk
     /// build. Kept separate from `quant` so that "configured" and "built" are
     /// distinguishable, a collection that asked for binary but has not been
@@ -228,29 +167,6 @@ pub const Collection = struct {
     /// measured row used.
     quant_quantile: f32 = quant_mod.scalar.default_quantile,
 
-    /// The builder live insertion runs through, made on first use and kept.
-    ///
-    /// One per collection rather than one per worker, because every live insert
-    /// happens under `write_lock`: there is exactly one writer, so the builder
-    /// runs unsynchronised exactly as the serial build does. Null until a point
-    /// is appended to a collection that already has a published graph, which on
-    /// most collections is never.
-    live_builder: ?build_hnsw.Builder = null,
-
-    /// Graphs and quantized stores replaced by a rebuild, kept alive until no
-    /// search can still be holding one.
-    ///
-    /// A rebuild cannot free the artefacts it replaces. A search reads
-    /// `index_state` with acquire ordering and *then* dereferences `graph`, so
-    /// a rebuild that freed the old graph in between would pull it out from
-    /// under a traversal already in progress, a use-after-free reachable by
-    /// W11 ("mixed read/write"), which is a workload the spec explicitly runs.
-    ///
-    /// Retired entries are freed by `reclaimRetired`, from the build thread
-    /// after the next publish, once `readers.active` reads zero; whatever is
-    /// still here at `deinit` is freed there, when no searches can be running.
-    retired_graphs: std.ArrayList(*hnsw.Graph) = .empty,
-    retired_quant: std.ArrayList(*QuantizedIndex) = .empty,
     /// The searches and scrolls in flight, which decide when a replaced graph,
     /// store or scroll order can be freed.
     readers: Readers = .{},
@@ -263,17 +179,9 @@ pub const Collection = struct {
 
     lifecycle: GraphLifecycle = .{},
 
-    /// Held by whatever mutates or copies the published graph: a rebuild for
-    /// its whole length (it copies the graph to extend it) and the tail
-    /// drainer for each chunk it links. The two never write one graph at
-    /// once, and a drainer waiting on a rebuild follows the graph it
-    /// publishes. Taken before `write_lock` wherever both are.
-    index_writer: lock.Mutex = .{},
-    /// The end of the chunk the drainer is linking, set under `write_lock`
-    /// before it reads a row. An in-place overwrite below it lands on a node
-    /// the graph will hold at its old vector's position, so `noteOverwrite`
-    /// counts it as the graph's, not as the tail's.
-    drain_to: std.atomic.Value(usize) = .init(0),
+    /// The graph and codes searches read, and how far behind they are.
+    index: Index,
+
     /// `--build-prefetch`: the fp32 build and the drainer ask for each
     /// neighbour's row before scoring it (`build.Scorer.prefetch`). Set by
     /// `Engine.ensureIndexBuilding` before it spawns a build.
@@ -299,44 +207,6 @@ pub const Collection = struct {
     /// `dropScrollOrder` frees a retired order only when no reader can be
     /// inside one.
     scroll_state: scroll_state.Scroll = .{},
-    /// Points overwritten in place since the published graph was built.
-    ///
-    /// `needsRebuild` counts the *appended* tail as `total - graph.count`,
-    /// which is zero for an overwrite: the row is already in the graph, at the
-    /// position its old vector had. Search stays correct in the meantime, the
-    /// scorer reads the arena, so an overwritten point is ranked by its new
-    /// vector wherever the traversal reaches it, but its edges were chosen for
-    /// the old one and stop being useful as it moves. bfb's default upload
-    /// into a populated collection (W11: ids from `--offset` 0) is *all*
-    /// overwrites, so without this the graph never rebuilt however far every
-    /// point had moved. Reset when a build publishes.
-    overwritten_since_build: std.atomic.Value(usize) = .init(0),
-    /// Points the published graph links that have been deleted since: what
-    /// a vacuum would drop (`vacuumDue`). Written under `write_lock`.
-    deleted_since_build: std.atomic.Value(usize) = .init(0),
-    /// Offsets a build left out of its graph (`build.BuildOptions.left_out`): every
-    /// one is a tombstone, and nothing links to it. An upsert of the point
-    /// moves it to a fresh offset at the tail instead of reviving the old one
-    /// in place, where no search would reach it (`revived_unlinked` when there
-    /// is no tail left). Moving is correct for any tombstone, and a reload
-    /// sets every one (`persist`).
-    unlinked: std.bit_set.Dynamic,
-    /// `unlinked` points a full collection had to revive in place: live, and
-    /// neither in the graph nor in the tail. One is enough to make a rebuild
-    /// due, as no search finds it before that. Written under `write_lock`.
-    revived_unlinked: std.atomic.Value(usize) = .init(0),
-    /// Rows overwritten while a build is running, one bit per offset.
-    ///
-    /// The builder reads the arena over tens of seconds and publishes at the
-    /// end. A row overwritten after the builder read it but before it
-    /// published is in the new graph and the new codes at its *old* position,
-    /// and `noteOverwrite` re-encoded only the store that was current at the
-    /// time, the one about to be retired. Recording the offset lets the
-    /// builder re-encode those rows into the store it is about to publish and
-    /// count them as pending for the graph it is about to publish. Written by
-    /// `noteOverwrite` and read/cleared by `buildIndex`, both under
-    /// `write_lock`.
-    overwrite_log: OverwriteLog,
     /// Test hook: called by `buildIndex` after the graph and codes are built
     /// and before either is published, so a test can land an overwrite in
     /// exactly the read-to-publish window without racing a thread.
@@ -399,12 +269,8 @@ pub const Collection = struct {
         errdefer alloc.free(versions);
         for (versions) |*v| v.* = .init(0);
 
-        // One bit per row, allocated up front for the same reason as
-        // `versions.rows`: the write that needs it has already been accepted.
-        var overwrite_log = try std.bit_set.Dynamic.initEmpty(alloc, config.capacity);
-        errdefer overwrite_log.deinit(alloc);
-        var unlinked = try std.bit_set.Dynamic.initEmpty(alloc, config.capacity);
-        errdefer unlinked.deinit(alloc);
+        var index = try Index.init(alloc, config.capacity);
+        errdefer index.deinit(alloc);
 
         var payload = try payload_mod.Store.init(alloc, config.capacity);
         errdefer payload.deinit(alloc);
@@ -453,8 +319,7 @@ pub const Collection = struct {
             .point_versions = point_versions,
             .payload = payload,
             .versions = .{ .rows = versions },
-            .overwrite_log = .{ .rows = overwrite_log },
-            .unlinked = unlinked,
+            .index = index,
         };
     }
 
@@ -462,49 +327,9 @@ pub const Collection = struct {
         // Join before freeing anything the build touches. Callers must have
         // stopped accepting requests first, so no new build can start here.
         self.lifecycle.join();
-        self.resetIndex();
+        self.index.reset(self.alloc);
         self.scroll_state.deinit(self.alloc);
         self.freeData();
-    }
-
-    /// Free every retired graph and store, and return how many there were. The
-    /// caller knows no search still reads one (`reclaimRetired`, `resetIndex`).
-    pub fn freeRetired(self: *Collection) usize {
-        const freed = self.retired_graphs.items.len + self.retired_quant.items.len;
-        for (self.retired_graphs.items) |g| {
-            g.deinit();
-            self.alloc.destroy(g);
-        }
-        self.retired_graphs.clearRetainingCapacity();
-        for (self.retired_quant.items) |q| destroyStore(self.alloc, q);
-        self.retired_quant.clearRetainingCapacity();
-        return freed;
-    }
-
-    /// Requires exclusive access and a joined builder. The next index request
-    /// will build from the live rows using the updated settings.
-    pub fn resetIndex(self: *Collection) void {
-        // Before the graph it points at, though it owns none of it: the
-        // builder holds six of its own allocations and nothing else frees them.
-        if (self.live_builder) |*b| {
-            b.deinit(self.alloc);
-            self.live_builder = null;
-        }
-        if (self.graph) |g| {
-            g.deinit();
-            self.alloc.destroy(g);
-        }
-        _ = self.freeRetired();
-        self.retired_graphs.deinit(self.alloc);
-        self.retired_quant.deinit(self.alloc);
-        if (self.quant.load(.acquire)) |q| destroyStore(self.alloc, q);
-        self.retired_graphs = .empty;
-        self.retired_quant = .empty;
-        self.graph = null;
-        self.quant.store(null, .release);
-        self.graph_count.store(0, .release);
-        self.index_state.store(.absent, .release);
-        self.lifecycle.failure.store(0, .release);
     }
 
     fn freeData(self: *Collection) void {
@@ -513,8 +338,7 @@ pub const Collection = struct {
         self.alloc.free(self.versions.rows);
         self.id_space.deinit(self.alloc);
         self.deleted.bits.deinit(self.alloc);
-        self.overwrite_log.rows.deinit(self.alloc);
-        self.unlinked.deinit(self.alloc);
+        self.index.deinit(self.alloc);
         self.payload.deinit(self.alloc);
         if (self.sparse) |*sp| sp.deinit();
         if (self.multi) |*m| m.deinit();
@@ -535,16 +359,6 @@ pub const Collection = struct {
 
     pub fn status(self: *const Collection) Status {
         return std.meta.activeTag(self.health());
-    }
-
-    pub fn buildFailed(self: *Collection, cause: anyerror) void {
-        self.lifecycle.failure.store(@intFromError(cause), .release);
-        self.index_state.store(.absent, .release);
-    }
-
-    pub fn buildReady(self: *Collection) void {
-        self.lifecycle.failure.store(0, .release);
-        self.index_state.store(.ready, .release);
     }
 
     /// §2: "`wait_index` drives indexing semantics... We can accept upserts
@@ -572,10 +386,10 @@ pub const Collection = struct {
     /// forever for a Green that could not come. `indexed_vectors_count` still
     /// tells the truth about the tail.
     pub fn health(self: *const Collection) Health {
-        if (self.lifecycle.lastError()) |cause| return .{ .red = cause };
+        if (self.index.lastError()) |cause| return .{ .red = cause };
         // An empty collection is trivially fully indexed.
         if (self.id_space.count() == 0) return .green;
-        if (self.index_state.load(.acquire) != .ready) return .yellow;
+        if (self.index.state.load(.acquire) != .ready) return .yellow;
         // Past the ratio the collection is about to step aside for a rebuild
         // (`invalidateIndex`), and until it does the answers are still
         // complete, but the cost is no longer that of an indexed collection.
@@ -746,7 +560,11 @@ pub const Collection = struct {
                 if (slot) |prepared| self.multi.?.commit(off, prepared);
                 self.space.write(off, vec);
                 ver.store(v + 2, .release);
-                noteOverwrite(self, off, vec);
+                if (self.index.noteOverwrite(off)) {
+                    const guard = SearchGuard.begin(self);
+                    defer guard.end();
+                    self.index.encodeRow(off, vec);
+                }
             },
         }
 
@@ -754,12 +572,7 @@ pub const Collection = struct {
         // upsert means.
         if (self.deleted.isSet(off)) {
             self.deleted.unset(off);
-            // `delete` counted it only if the graph links it.
-            if (self.unlinked.isSet(off)) {
-                _ = self.revived_unlinked.fetchAdd(1, .release);
-            } else if (off < self.graph_count.load(.acquire) and
-                self.deleted_since_build.load(.acquire) > 0)
-                _ = self.deleted_since_build.fetchSub(1, .release);
+            self.index.noteRevive(off);
         }
 
         // A write that lands while a build is running needs no mark: the
@@ -835,11 +648,7 @@ pub const Collection = struct {
         if (self.deleted.isSet(off)) return false;
         self.deleted.set(off);
         self.deleted.publish(self.id_space.count());
-        if (self.unlinked.isSet(off)) {
-            _ = self.revived_unlinked.fetchSub(1, .release);
-        } else if (off < self.graph_count.load(.acquire)) {
-            _ = self.deleted_since_build.fetchAdd(1, .release);
-        }
+        self.index.noteDelete(off);
         // BM25's statistics are exact: a deleted point leaves N and df now,
         // not at a rebuild (decisions.md, the deletions gap).
         self.payload.forgetPoint(off);
@@ -929,50 +738,6 @@ pub const Collection = struct {
     }
 };
 
-/// Record an in-place overwrite of a row the published graph already covers,
-/// and keep the quantized codes for that row current.
-///
-/// Called from `upsert` with the write lock held. A row past `graph_count` is
-/// in the pending tail, which is scanned from the arena and re-encoded by the
-/// next build, so it needs neither.
-///
-/// The re-encode is what keeps `searchQuantized` honest between builds. Stage
-/// 1 scores on the codes, so a row whose codes still describe its old vector
-/// is admitted (or not) to the rescore set on the strength of a position it no
-/// longer occupies; the fp32 rescore then ranks it correctly, but only if it
-/// was admitted. Encoding one row is a few hundred nanoseconds under a lock
-/// the write already holds. A concurrent stage-1 read of the row being
-/// re-encoded may see a mixed code and mis-score that one candidate for that
-/// one query; it can never see freed memory, since the store is only ever
-/// replaced when `buildIndex` publishes a new snapshot and retires the old one.
-///
-/// Held under `SearchGuard` for the same reason `search` is: this thread
-/// holds the write lock, not the guard, and `reclaimRetired` frees a retired
-/// store as soon as `readers.active` is zero. Loading the store here and
-/// encoding into it while the build thread swapped and reclaimed it was a
-/// write into freed memory. The guard cannot deadlock against
-/// `beginInPlace`'s drain: that drain runs on this same thread, earlier in
-/// the same `upsert`, and has returned by the time this is reached; no other
-/// writer can be inside `beginInPlace` because this thread holds the lock.
-fn noteOverwrite(self: *Collection, offset: u32, vec: []const f32) void {
-    // Under the write lock, so the builder's read of this bit and its
-    // publish are ordered against this write; see `overwrite_log`.
-    self.overwrite_log.note(offset);
-
-    if (offset >= @max(self.graph_count.load(.acquire), self.drain_to.load(.acquire))) return;
-    _ = self.overwritten_since_build.fetchAdd(1, .monotonic);
-
-    const guard = SearchGuard.begin(self);
-    defer guard.end();
-    if (self.quant.load(.acquire)) |store| {
-        store.store.encodeRow(offset, vec);
-        // The builder swaps the store under the write lock this
-        // thread holds, so the store just written is still the published one:
-        // it was not retired under this write, let alone freed.
-        std.debug.assert(self.quant.load(.acquire) == store);
-    }
-}
-
 // =========================================================================
 // §6.5, index construction and the Yellow -> Green flow
 // =========================================================================
@@ -984,118 +749,23 @@ fn noteOverwrite(self: *Collection, offset: u32, vec: []const f32) void {
 /// timer needs anyway (§7.2 wants build time as a first-class W2 measurement).
 pub const monotonicNs = @import("../sysinfo.zig").monotonicNs;
 
-/// The graph a search may traverse, or null. Loaded once per query, under
-/// the caller's `SearchGuard`; a rebuild publishes with a release store.
+/// The graph a search may traverse, or null (`Index.published`).
 pub inline fn publishedGraph(coll: *const Collection) ?*hnsw.Graph {
-    // seq_cst rather than acquire: see `SearchGuard.begin`. A reader that
-    // takes the guard and then reads a stale pointer here, while
-    // `reclaimRetired` reads a stale zero from the counter, is exactly the
-    // outcome acquire/release permits and this forbids.
-    return @atomicLoad(?*hnsw.Graph, &coll.graph, .seq_cst);
+    return coll.index.published();
 }
 
-/// Fraction of the collection allowed to sit outside the graph before a
-/// rebuild is worth starting.
-///
-/// The pending tail is scanned exhaustively on every query (see `search`), so
-/// its cost is linear and this ratio is the knob that bounds it. Ten percent of
-/// a 1M collection is a 100k-vector scan, around 51 MB at d=128 (512-byte
-/// padded rows), comparable to one graph traversal's random-access cost, so
-/// the tail roughly doubles query time in the worst case before a rebuild
-/// reclaims it.
-///
-/// Lower would rebuild more often. §6.5 puts the bulk build at 26 s for 1M
-/// points; measurement puts it at 15-45 s for 1M at d=128, 250-348 s for
-/// 990,000 at d=1536, and 105 s when it runs against the searches of the row
-/// that triggered it (W11). It runs in the background, but it is
-/// not free, it is not a constant, and a write-heavy workload should not spend
-/// all its cores rebuilding.
-///
-/// This ratio is therefore a guess that has never been swept. It is the one
-/// knob that decides whether W11 measures a rebuild or a graph, and 0.20 —
-/// the ratio `w11_n` holds to the corpus — sits deliberately above it.
-pub const rebuild_ratio: f64 = 0.10;
-
-/// True when enough points have accumulated outside the graph to justify a
-/// rebuild.
-///
-/// "Outside the graph" is the appended tail plus every point overwritten in
-/// place since the build (`overwritten_since_build`): an overwritten point is
-/// *in* the graph, but at the position its old vector had, so for the purpose
-/// of "is this graph still the graph of this collection" it counts the same
-/// as a point the graph has never seen.
-///
-/// Reads `graph_count`, not `graph`: this runs on request threads with no
-/// `SearchGuard`, and the graph itself may be retired and freed underneath.
 pub fn needsRebuild(coll: *const Collection) bool {
-    // The graph's count first. Points are only added, so the total read after
-    // it covers it; read the other way round, an upsert and the drain that
-    // linked it could land in between and leave `covered_n > total`.
-    const covered_n = coll.graph_count.load(.acquire);
-    const total = coll.id_space.count();
-    if (covered_n == 0) return total > 0;
-    std.debug.assert(covered_n <= total);
-    if (vacuumDue(coll)) return true;
-    if (coll.revived_unlinked.load(.acquire) != 0) return true;
-    const overwritten = coll.overwritten_since_build.load(.acquire);
-    if (total <= covered_n and overwritten == 0) return false;
-    const pending: f64 = @floatFromInt(total - covered_n + overwritten);
-    const covered: f64 = @floatFromInt(covered_n);
-    return pending / covered >= rebuild_ratio;
+    return coll.index.needsRebuild(&coll.id_space, &coll.config);
 }
 
-/// Qdrant's vacuum condition: more than `deleted_threshold` of a graph of at
-/// least `vacuum_min_vector_number` points deleted since it was built. Strictly
-/// more, as Qdrant's `littered_ratio > deleted_threshold`: with a threshold of
-/// 0, `>=` held for a graph with no deletions at all, so the collection stayed
-/// Yellow and every rebuild left the vacuum due again. The
-/// rebuild it triggers leaves every tombstone out (`buildIndex`), so a query
-/// no longer walks through them.
 pub fn vacuumDue(coll: *const Collection) bool {
-    const covered = coll.graph_count.load(.acquire);
-    if (covered == 0 or covered < coll.config.vacuum_min_vector_number) return false;
-    const dead: f64 = @floatFromInt(coll.deleted_since_build.load(.acquire));
-    return dead > coll.config.deleted_threshold * @as(f64, @floatFromInt(covered));
+    return coll.index.vacuumDue(&coll.config);
 }
 
-pub fn destroyStore(alloc: std.mem.Allocator, store: *Collection.QuantizedIndex) void {
-    store.store.deinit(alloc);
-    alloc.destroy(store);
-}
-
-/// Extend the published graph by the point just appended, or leave it to the
-/// tail scan.
-///
-/// Best effort by design: every reason to decline leaves the point exactly
-/// where it would have been without the flag, in `[graph.count, total)`, which
-/// `scanPendingTail` covers exhaustively. So a declined insert costs the tail
-/// scan it already cost and never correctness.
-///
-/// Declines when there is no graph to extend, when the graph is already behind
-/// (a tail exists, and filling the frontier out of order would strand the
-/// nodes in between), and when the builder cannot be made or the CSR is full.
-///
+/// Link the point just appended into the published graph (`Index.insertLive`).
 /// The caller holds `write_lock`.
 pub fn liveInsert(coll: *Collection, offset: u32) void {
     // No main graph to link into (`m: 0`), as `drainChunk` declines.
     if (coll.config.hnsw_m == 0) return;
-    const g = publishedGraph(coll) orelse return;
-    if (@atomicLoad(usize, &g.count, .acquire) != offset) return;
-    // Never into a quantized collection. §6.7's stage 1 traverses on *codes*,
-    // and the quantizer encoded the points the build covered: a live-inserted
-    // point would be reachable in the graph with no code to score it by. The
-    // pending tail is what scores those, in fp32, and it only does so while the
-    // graph does not claim them. Caught by the quantized path's differential
-    // test against the exact scan, which returned a stale point as the nearest.
-    if (coll.quant.load(.acquire) != null) return;
-
-    if (coll.live_builder) |*b| {
-        // A rebuild publishes a new graph; the builder follows it. The scratch
-        // is sized to the collection's capacity, which does not change.
-        b.graph = g;
-    } else {
-        coll.live_builder = build_hnsw.Builder.init(coll.alloc, g, scorerFor(coll)) catch return;
-    }
-    build_hnsw.insertLive(&coll.live_builder.?, offset) catch return;
-    coll.graph_count.store(@as(usize, offset) + 1, .release);
+    coll.index.insertLive(coll.alloc, scorerFor(coll), offset);
 }

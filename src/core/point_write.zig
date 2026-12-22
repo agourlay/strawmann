@@ -96,7 +96,7 @@ pub fn Batch(comptime Collection: type, comptime Error: type) type {
             if (sparse_input != null and c.sparse == null) return Error.DimensionMismatch;
             const alloc = self.scratch.allocator();
             const multiple = self.points.len > 1;
-            const mutation = try self.destinations.reserve(alloc, &c.id_space, id, &c.unlinked, multiple);
+            const mutation = try self.destinations.reserve(alloc, &c.id_space, id, &c.index.unlinked, multiple);
             const off = mutation.offset();
             const blob = c.payload.stage(c.alloc, payload, map_field) catch |e| return Collection.payloadError(e);
             const vec = flat[0..dim];

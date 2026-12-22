@@ -659,7 +659,7 @@ test "e2e: exact search bypasses the index and matches brute force" {
     // index the exact path and the default path are the same brute force.
     _ = try waitGreen(&c, "ex", &req_buf, &out);
     try testing.expectEqual(@as(u64, n), (try getInfo(&c, "ex", &req_buf, &out)).indexed);
-    try testing.expectEqual(core.collection.IndexState.ready, h.engine.find("ex").?.index_state.load(.acquire));
+    try testing.expectEqual(core.collection.IndexState.ready, h.engine.find("ex").?.index.state.load(.acquire));
 
     // Build a QueryBatch with params.exact = true.
     const q = stored[0..8];
@@ -796,7 +796,7 @@ test "e2e: §6.7 quantization is configured on the collection and used for searc
         try testing.expectEqual(@as(u64, 0), info.quant_kind);
         const coll = h.engine.find("q").?;
         try testing.expectEqual(@import("../quant/quant.zig").Mode.scalar, coll.quant_mode);
-        try testing.expect(coll.quant.load(.acquire) != null);
+        try testing.expect(coll.index.quant.load(.acquire) != null);
     }
 
     // Query with oversampling + rescore, the configuration §6.7 recommends.
@@ -895,7 +895,7 @@ test "e2e: a TurboQuant collection serves its nearest neighbours, and with Manha
         try uploadRandom(&c, name, dim, stored, &req_buf, &out);
         _ = try waitGreen(&c, name, &req_buf, &out);
         const coll = h.engine.find(name).?;
-        try testing.expect(coll.quant.load(.acquire).?.store == .turbo);
+        try testing.expect(coll.index.quant.load(.acquire).?.store == .turbo);
         // Rescored top-1 of a stored vector is itself, at every width.
         var hits: usize = 0;
         for (0..20) |i| {

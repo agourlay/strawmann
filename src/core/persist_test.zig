@@ -86,8 +86,8 @@ test "§6.4: a point moved by a vacuum reloads at its new offset" {
     try testing.expectEqual(@as(?u32, 100), reloaded.id_space.lookup(.{ .num = 3 }));
     try testing.expectEqual(c.count(), reloaded.count());
     // A tombstone the vacuum left out is still left out after a reload.
-    try testing.expect(reloaded.unlinked.isSet(10));
-    try testing.expectEqual(@as(usize, 0), reloaded.deleted_since_build.load(.acquire));
+    try testing.expect(reloaded.index.unlinked.isSet(10));
+    try testing.expectEqual(@as(usize, 0), reloaded.index.deleted_since_build.load(.acquire));
 }
 
 test "§6.4: a tombstone the reloaded graph links counts toward the next vacuum" {
@@ -97,16 +97,16 @@ test "§6.4: a tombstone the reloaded graph links counts toward the next vacuum"
     try tu.upsertRandom(&c, prng.random(), 8, 0, 100);
     try buildIndex(&c, .serial, 1);
     for (0..10) |i| _ = c.delete(.{ .num = i });
-    try testing.expectEqual(@as(usize, 10), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 10), c.index.deleted_since_build.load(.acquire));
 
     var dir_buf: [128]u8 = undefined;
     const dir = storage.testPath(&dir_buf, "linked-dead");
     try save(&c, dir);
     var reloaded = try load(testing.allocator, "test", dir, .pinned);
     defer reloaded.deinit();
-    try testing.expectEqual(@as(usize, 10), reloaded.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 10), reloaded.index.deleted_since_build.load(.acquire));
     // Linked, so an upsert revives it in place, as before the save.
-    try testing.expect(!reloaded.unlinked.isSet(3));
+    try testing.expect(!reloaded.index.unlinked.isSet(3));
     var v = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
     try testing.expectEqual(@as(u32, 3), try reloaded.upsert(.{ .num = 3 }, &v));
 }
@@ -149,8 +149,8 @@ test "§6.4: a collection round-trips through save and load" {
         try testing.expectEqual(c.id_space.lookup(.{ .num = i * 3 }), reloaded.id_space.lookup(.{ .num = i * 3 }));
     }
     // §6.4: "no index rebuild", the graph came back, not rebuilt.
-    try testing.expect(reloaded.graph != null);
-    try testing.expectEqual(c.graph.?.checksum(), reloaded.graph.?.checksum());
+    try testing.expect(reloaded.index.graph != null);
+    try testing.expectEqual(c.index.graph.?.checksum(), reloaded.index.graph.?.checksum());
     try testing.expectEqual(Status.green, reloaded.status());
 
     // And it answers queries identically.
@@ -432,7 +432,7 @@ test "§6.4: hnsw_m, ef_construct and both id kinds survive the round-trip" {
         _ = try c.upsert(id, &v);
     }
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(@as(usize, 24), c.graph.?.params.m);
+    try testing.expectEqual(@as(usize, 24), c.index.graph.?.params.m);
 
     var dir_buf: [128]u8 = undefined;
 
@@ -443,8 +443,8 @@ test "§6.4: hnsw_m, ef_construct and both id kinds survive the round-trip" {
 
     try testing.expectEqual(@as(usize, 24), reloaded.config.hnsw_m);
     try testing.expectEqual(@as(usize, 77), reloaded.config.hnsw_ef_construct);
-    try testing.expectEqual(@as(usize, 24), reloaded.graph.?.params.m);
-    try testing.expectEqual(@as(usize, 77), reloaded.graph.?.params.ef_construct);
+    try testing.expectEqual(@as(usize, 24), reloaded.index.graph.?.params.m);
+    try testing.expectEqual(@as(usize, 77), reloaded.index.graph.?.params.ef_construct);
     for (0..30) |i| {
         const id: ExternalId = if (i % 2 == 0) .{ .num = i * 7 } else .{ .uuid = (@as(u128, i) << 64) | 0xabcd };
         try testing.expectEqual(@as(?u32, @intCast(i)), reloaded.id_space.lookup(id));
@@ -452,9 +452,9 @@ test "§6.4: hnsw_m, ef_construct and both id kinds survive the round-trip" {
     }
     // A rebuild after reload keeps the shape it was created with.
     invalidateIndex(&reloaded);
-    reloaded.index_state.store(.absent, .release);
+    reloaded.index.state.store(.absent, .release);
     try buildIndex(&reloaded, .serial, 1);
-    try testing.expectEqual(@as(usize, 24), reloaded.graph.?.params.m);
+    try testing.expectEqual(@as(usize, 24), reloaded.index.graph.?.params.m);
 }
 
 test "§6.4: a save over an earlier one leaves none of its optional files behind" {
@@ -497,7 +497,7 @@ test "§6.4: a save over an earlier one leaves none of its optional files behind
         var preserved = try load(testing.allocator, "test", dir, .pinned);
         defer preserved.deinit();
         try testing.expectEqual(@as(usize, 20), preserved.count());
-        try testing.expect(preserved.graph != null);
+        try testing.expect(preserved.index.graph != null);
         try testing.expectEqual(@as(usize, 20), preserved.payload.with_payload);
     }
     try save(&b, dir);
@@ -505,7 +505,7 @@ test "§6.4: a save over an earlier one leaves none of its optional files behind
     var reloaded = try load(testing.allocator, "test", dir, .pinned);
     defer reloaded.deinit();
     try testing.expectEqual(@as(usize, 5), reloaded.count());
-    try testing.expect(reloaded.graph == null);
+    try testing.expect(reloaded.index.graph == null);
     try testing.expectEqual(@as(usize, 0), reloaded.payload.with_payload);
     try testing.expectEqual(@as(usize, 0), reloaded.payload.fields.items.len);
 }
@@ -718,7 +718,7 @@ test "§8.7: a corrupted graph file is refused rather than silently degrading re
         }
     };
 
-    const g = c.graph.?;
+    const g = c.index.graph.?;
     const w = @sizeOf(u32);
     const upper_off = storage.header_size + g.level0.len * w;
     const offsets_off = upper_off + g.upper_neighbours.len * w;
@@ -780,7 +780,7 @@ test "§8.7: a corrupted graph file is refused rather than silently degrading re
         try save(&c, dir);
         var reloaded = try load(testing.allocator, "c", dir, .pinned);
         defer reloaded.deinit();
-        try testing.expectEqual(g.checksum(), reloaded.graph.?.checksum());
+        try testing.expectEqual(g.checksum(), reloaded.index.graph.?.checksum());
     }
 }
 
@@ -820,8 +820,8 @@ test "a rebuild retires the old graph rather than freeing it under a search" {
     try tu.upsertRandom(&c, rnd, dim, 0, 200);
 
     try buildIndex(&c, .serial, 1);
-    const first = c.graph.?;
-    try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);
+    const first = c.index.graph.?;
+    try testing.expectEqual(@as(usize, 0), c.index.retired_graphs.items.len);
 
     // A second build must publish a new graph and retire the old one, and
     // must *not* free it while a search could still be traversing it. The
@@ -832,9 +832,9 @@ test "a rebuild retires the old graph rather than freeing it under a search" {
     const guard = collection.SearchGuard.begin(&c);
     invalidateIndex(&c);
     try buildIndex(&c, .serial, 1);
-    try testing.expect(c.graph.? != first);
-    try testing.expectEqual(@as(usize, 1), c.retired_graphs.items.len);
-    try testing.expectEqual(first, c.retired_graphs.items[0]);
+    try testing.expect(c.index.graph.? != first);
+    try testing.expectEqual(@as(usize, 1), c.index.retired_graphs.items.len);
+    try testing.expectEqual(first, c.index.retired_graphs.items[0]);
 
     // The retired graph is still readable, that is the whole point.
     try testing.expect(first.count > 0);

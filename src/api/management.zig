@@ -73,7 +73,7 @@ fn whenIdle(ctx: *Context, req: *const server.Request, attempt: anytype, args: a
 /// has no threads: there `.building` is a queued job, and nothing to wait for.
 fn idle(c: *const core.Collection) bool {
     return sysinfo.simulation or
-        (c.index_state.load(.acquire) != .building and !c.lifecycle.drain_running.load(.acquire));
+        (c.index.state.load(.acquire) != .building and !c.lifecycle.drain_running.load(.acquire));
 }
 
 fn exclusive(c: *core.Collection, req: *const server.Request, timeout: ?u64, busy: *?Busy) ?server.Completion {
@@ -188,7 +188,7 @@ fn changeVector(ctx: *Context, req: *const server.Request, change: Change, out: 
             const dense = column.? == .dense;
             for (0..c.id_space.count()) |i| c.removeVectorsLocked(@intCast(i), .{ .dense = dense, .sparse = !dense });
             if (dense) {
-                c.resetIndex();
+                c.index.reset(c.alloc);
                 c.config.has_dense = false;
                 c.quant_mode = .none;
                 if (c.multi) |*multi| multi.deinit();
@@ -399,7 +399,7 @@ fn applyPatch(ctx: *Context, req: *const server.Request, name: []const u8, body:
     c.config.limits.deinit(c.alloc);
     c.config = cfg.*;
     if (c.sparse) |*sp| sp.modifier = cfg.sparse_modifier;
-    if (patch.rebuild) c.resetIndex();
+    if (patch.rebuild) c.index.reset(c.alloc);
     // A lower vacuum threshold can make a rebuild due with no write to
     // notice it: step aside here as a write would, so the next status poll
     // starts the build instead of reporting Yellow until the next write.

@@ -44,8 +44,8 @@ pub fn fingerprint(workers: *Workers, engine: *Engine) u64 {
         }
         add(&h, coll.operation_id);
         add(&h, coll.users.load(.acquire));
-        add(&h, coll.index_state.load(.acquire));
-        add(&h, coll.graph_count.load(.acquire));
+        add(&h, coll.index.state.load(.acquire));
+        add(&h, coll.index.graph_count.load(.acquire));
         add(&h, coll.lifecycle.drain_running.load(.acquire));
         add(&h, coll.writes.credit);
         if (straw.core.collection.publishedGraph(coll)) |graph| add(&h, graph.checksum());
@@ -99,8 +99,8 @@ pub fn quiescent(workers: *Workers, engine: *Engine, keep: bool) !void {
     for (engine.collections.items) |coll| {
         if (coll.users.load(.acquire) != 1 or coll.readers.active.load(.acquire) != 0 or
             coll.readers.before_in_place.load(.acquire) != 0) return error.LeakedHandle;
-        if (coll.index_state.load(.acquire) == .building or coll.lifecycle.drain_running.load(.acquire) or
-            coll.overwrite_log.active) return error.StrandedBackgroundWork;
+        if (coll.index.state.load(.acquire) == .building or coll.lifecycle.drain_running.load(.acquire) or
+            coll.index.overwrite_log.active) return error.StrandedBackgroundWork;
         var live: usize = 0;
         for (0..coll.id_space.count()) |i| {
             const off: u32 = @intCast(i);

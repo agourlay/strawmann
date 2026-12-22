@@ -102,7 +102,7 @@ fn decodeId(in: *const [id_record_size]u8) !ids.ExternalId {
 /// multivectors, the payload-block links, and the configuration the header
 /// does not carry. Each would reload as its absence or its default.
 pub fn save(coll: *const Collection, dir: []const u8) !void {
-    if (coll.quant_mode != .none or coll.quant.load(.acquire) != null) return error.QuantizedNotPersisted;
+    if (coll.quant_mode != .none or coll.index.quant.load(.acquire) != null) return error.QuantizedNotPersisted;
     try refuseUnpersisted(coll);
     var target_buf: [512]u8 = undefined;
     const target = try snapshotDir(&target_buf, dir);
@@ -183,7 +183,7 @@ fn writeSnapshot(coll: *const Collection, dir: []const u8) !void {
                 0,
             .datatype = @backingInt(coll.config.datatype),
             .seed = coll.config.seed,
-            .graph_checksum = if (coll.graph) |g| g.checksum() else 0,
+            .graph_checksum = if (coll.index.graph) |g| g.checksum() else 0,
             .hnsw_m = @intCast(coll.config.hnsw_m),
             .hnsw_ef_construct = @intCast(coll.config.hnsw_ef_construct),
             .header_crc = 0,
@@ -292,7 +292,7 @@ fn writeSnapshot(coll: *const Collection, dir: []const u8) !void {
     }
 
     // --- graph.bin ---
-    if (coll.graph) |g| {
+    if (coll.index.graph) |g| {
         const l0 = std.mem.sliceAsBytes(g.level0);
         const upper = std.mem.sliceAsBytes(g.upper_neighbours);
         const offs = std.mem.sliceAsBytes(g.upper_offsets);
@@ -342,7 +342,7 @@ fn writeSnapshot(coll: *const Collection, dir: []const u8) !void {
 fn refuseUnpersisted(coll: *const Collection) !void {
     if (coll.sparse != null) return error.SparseNotPersisted;
     if (coll.multi != null) return error.MultivectorNotPersisted;
-    if (coll.graph) |g| if (g.payload_links.len > 0) return error.PayloadLinksNotPersisted;
+    if (coll.index.graph) |g| if (g.payload_links.len > 0) return error.PayloadLinksNotPersisted;
     const c = coll.config;
     const d: collection.Config = .{ .dim = c.dim, .metric = c.metric, .capacity = c.capacity };
     if (!c.has_dense or coll.optional_dense.load(.acquire) or c.dense_name.len > 0 or c.metadata.len > 0 or
@@ -539,7 +539,7 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
         // validating a persisted open-addressed table, and it cannot be stale.
         // In offset order and the later offset wins: a point a vacuum left
         // out and that was upserted again is in the table twice, its old
-        // offset a tombstone and its new one live (`Collection.unlinked`).
+        // offset a tombstone and its new one live (`Index.unlinked`).
         coll.id_space.map.clear();
         for (0..n) |i| {
             try coll.id_space.map.put(coll.id_space.table.ids[i], @intCast(i));
@@ -732,32 +732,11 @@ pub fn load(alloc: std.mem.Allocator, name: []const u8, root: []const u8, placem
             // results were measured against.
             if (g.checksum() != gh.graph_checksum) return error.GraphChecksumMismatch;
 
-            coll.graph = g;
-            coll.graph_count.store(@intCast(gh.count), .release);
-            coll.index_state.store(.ready, .release);
+            coll.index.restore(g);
         }
     }
 
-    // --- which tombstones the graph links ---
-    //
-    // Not recorded, but readable: a point a vacuum left out has an empty
-    // level-0 row (`build.BuildOptions.left_out`), and any other node of a graph of
-    // two or more has a neighbour. A linked tombstone is what the next vacuum
-    // drops (`deleted_since_build`) and revives in place on an upsert; every
-    // other one is `unlinked`, as the build that left it out recorded.
-    {
-        var linked_dead: usize = 0;
-        var it = coll.deleted.bits.iterator(.{});
-        while (it.next()) |off| {
-            const linked = if (coll.graph) |g|
-                off < g.count and g.params.m0 > 0 and g.level0Slice(@intCast(off))[0] != hnsw.empty_neighbour
-            else
-                false;
-            if (linked) linked_dead += 1 else coll.unlinked.set(off);
-        }
-        coll.deleted_since_build.store(linked_dead, .release);
-    }
-
+    coll.index.restoreUnlinked(&coll.deleted);
     return coll;
 }
 

@@ -101,7 +101,7 @@ test "a quantized build searches on codes, SQ8 choosing its edges on fp32, and t
         c.quant_mode = mode;
         try tu.upsertRandom(&c, rnd, dim, 0, 200);
         try buildIndex(&c, .serial, 1);
-        const store = &c.quant.load(.acquire).?.store;
+        const store = &c.index.quant.load(.acquire).?.store;
         var cs: CodeScorer = undefined;
         const bound = cs.bind(&c, store);
         switch (mode) {
@@ -135,7 +135,7 @@ test "a quantized build searches on codes, SQ8 choosing its edges on fp32, and t
     for (0..4) |i| _ = try e.upsert(.{ .num = i }, &v);
     try buildIndex(&e, .serial, 1);
     var cs: CodeScorer = undefined;
-    try testing.expect(cs.bind(&e, &e.quant.load(.acquire).?.store) == null);
+    try testing.expect(cs.bind(&e, &e.index.quant.load(.acquire).?.store) == null);
 }
 
 test "fp32 rows are prefetched whole up to eight lines, and by their first past it" {

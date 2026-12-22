@@ -84,18 +84,18 @@ test "e2e: an exact query does not start a background build, an approximate one 
     for (stored) |*x| x.* = rnd.floatNorm(f32);
     try uploadRandom(&c, "ex2", 8, stored, &req_buf, &out);
     const coll = h.engine.find("ex2").?;
-    try testing.expectEqual(core.collection.IndexState.absent, coll.index_state.load(.acquire));
+    try testing.expectEqual(core.collection.IndexState.absent, coll.index.state.load(.acquire));
 
     const q = stored[0..8];
     for (0..5) |_| {
         const resp = try c.call("/qdrant.Points/QueryBatch", try buildQuery(&req_buf, "ex2", q, .{ .limit = 5, .exact = true }), &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
     }
-    try testing.expectEqual(core.collection.IndexState.absent, coll.index_state.load(.acquire));
+    try testing.expectEqual(core.collection.IndexState.absent, coll.index.state.load(.acquire));
 
     const resp = try c.call("/qdrant.Points/QueryBatch", try buildQuery(&req_buf, "ex2", q, .{ .limit = 5 }), &out);
     try testing.expectEqual(grpc.Status.ok, resp.status);
-    try testing.expect(coll.index_state.load(.acquire) != .absent);
+    try testing.expect(coll.index.state.load(.acquire) != .absent);
 }
 
 test "e2e: --exact-gather answers exact queries as before, and without it nothing gathers" {
@@ -171,7 +171,7 @@ test "e2e: below full_scan_threshold, an approximate query does not start a buil
     for (stored) |*x| x.* = rnd.floatNorm(f32);
     try uploadRandom(&c, "tiny", 8, stored, &req_buf, &out);
     const coll = h.engine.find("tiny").?;
-    try testing.expectEqual(core.collection.IndexState.absent, coll.index_state.load(.acquire));
+    try testing.expectEqual(core.collection.IndexState.absent, coll.index.state.load(.acquire));
 
     // No Collections/Get here (that path polls a build on purpose): only
     // approximate queries, which are answered by the plain scan.
@@ -179,7 +179,7 @@ test "e2e: below full_scan_threshold, an approximate query does not start a buil
         const resp = try c.call("/qdrant.Points/QueryBatch", try buildQuery(&req_buf, "tiny", stored[0..8], .{ .limit = 5, .hnsw_ef = 16 }), &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
     }
-    try testing.expectEqual(core.collection.IndexState.absent, coll.index_state.load(.acquire));
+    try testing.expectEqual(core.collection.IndexState.absent, coll.index.state.load(.acquire));
 }
 
 test "e2e: two concurrent Creates of one name: one result=true, one ALREADY_EXISTS, config from the winner" {
@@ -279,9 +279,9 @@ test "e2e: deletes past deleted_threshold vacuum the graph, and the wait for gre
     try testing.expect(core.collection.vacuumDue(coll));
     _ = try waitGreen(&c, "vac", &req_buf, &out);
     try testing.expect(!core.collection.vacuumDue(coll));
-    try testing.expect(coll.unlinked.isSet(0));
-    try testing.expect(coll.unlinked.isSet(3));
-    try testing.expect(!coll.unlinked.isSet(1));
+    try testing.expect(coll.index.unlinked.isSet(0));
+    try testing.expect(coll.index.unlinked.isSet(3));
+    try testing.expect(!coll.index.unlinked.isSet(1));
 }
 
 test "e2e: a collection created with m 0 reads m 0 back, as Qdrant does" {

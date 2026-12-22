@@ -222,7 +222,7 @@ fn resolve(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, ef: usize,
     }
 
     if (exact) return .exact;
-    if (coll.quant.load(.acquire) == null) return .approximate;
+    if (coll.index.quant.load(.acquire) == null) return .approximate;
     return .{ .quantized = .{
         .use = if (q.params.quantization.ignore orelse false) .ignore else .use,
         .rescore = q.params.quantization.rescore orelse defaultRescore(coll),

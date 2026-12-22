@@ -208,7 +208,7 @@ pub const Engine = struct {
         // Cheap early out for the steady state (`.ready` or `.building`), so
         // a poll per second or a query per microsecond does not contend on
         // the lock below.
-        switch (coll.index_state.load(.acquire)) {
+        switch (coll.index.state.load(.acquire)) {
             .ready => return self.ensureTailDraining(coll),
             .building => return,
             .absent => {},
@@ -221,7 +221,7 @@ pub const Engine = struct {
         // flipped the state and is exiting, and the spawn does not block.
         coll.lifecycle.build_thread_lock.lock();
         defer coll.lifecycle.build_thread_lock.unlock();
-        if (coll.index_state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic) != null) return;
+        if (coll.index.state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic) != null) return;
 
         const Task = struct {
             fn run(c: *core.Collection, mode: core.collection.BuildMode, threads: usize, cpus: ?[]const usize) void {
@@ -236,7 +236,7 @@ pub const Engine = struct {
                 // inherited by every thread the build spawns.
                 thread_place.lowerThreadPriority();
                 core.collection.buildIndex(c, mode, threads) catch |cause| {
-                    c.buildFailed(cause);
+                    c.index.buildFailed(cause);
                 };
             }
         };
@@ -252,7 +252,7 @@ pub const Engine = struct {
         // scheduler runs buildIndex on this thread in a later transition.
         if (@import("../sysinfo.zig").simulation) return;
         const t = std.Thread.spawn(.{}, Task.run, .{ coll, self.build_mode, self.build_threads, self.build_cpus }) catch |cause| {
-            coll.buildFailed(cause);
+            coll.index.buildFailed(cause);
             return;
         };
         coll.lifecycle.build_thread = t;
@@ -266,9 +266,9 @@ pub const Engine = struct {
         if (!self.drain_tail or build_options.live_insert) return;
         // Both bounds are physical offsets. Deleting a point in the graph
         // does not shrink the tail or cancel an append.
-        if (coll.config.hnsw_m == 0 or coll.graph_count.load(.acquire) >= coll.id_space.count()) return;
+        if (coll.config.hnsw_m == 0 or coll.index.graph_count.load(.acquire) >= coll.id_space.count()) return;
         if (coll.lifecycle.drain_running.load(.acquire)) return;
-        if (coll.quant.load(.acquire) != null) return;
+        if (coll.index.quant.load(.acquire) != null) return;
 
         coll.lifecycle.build_thread_lock.lock();
         defer coll.lifecycle.build_thread_lock.unlock();
@@ -451,17 +451,17 @@ test "a poll on a built collection with a tail starts the drainer, and --no-drai
         if (drain) {
             // The drainer runs on its own thread: wait for its publish.
             var spins: usize = 0;
-            while (c.graph_count.load(.acquire) < 1050) : (spins += 1) {
+            while (c.index.graph_count.load(.acquire) < 1050) : (spins += 1) {
                 if (spins > 10_000) return error.DrainerNeverPublished;
                 const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
                 _ = std.os.linux.nanosleep(&ts, null);
             }
         } else {
             try testing.expect(c.lifecycle.drain_thread == null);
-            try testing.expectEqual(@as(usize, 1000), c.graph_count.load(.acquire));
+            try testing.expectEqual(@as(usize, 1000), c.index.graph_count.load(.acquire));
         }
         // Either way the collection stays on the graph it has.
-        try testing.expectEqual(core.collection.IndexState.ready, c.index_state.load(.acquire));
+        try testing.expectEqual(core.collection.IndexState.ready, c.index.state.load(.acquire));
     }
 }
 
@@ -482,7 +482,7 @@ test "--build-prefetch reaches the scorer the engine's build and drainer use, an
         e.ensureIndexBuilding(c);
         c.lifecycle.build_thread.?.join();
         c.lifecycle.build_thread = null;
-        try testing.expectEqual(core.collection.IndexState.ready, c.index_state.load(.acquire));
+        try testing.expectEqual(core.collection.IndexState.ready, c.index.state.load(.acquire));
         try testing.expectEqual(pf, core.collection.scorerFor(c).prefetch != null);
     }
 }
@@ -548,7 +548,7 @@ test "ensureIndexBuilding under a storm of polls joins every build it spawns" {
     const Poller = struct {
         fn run(engine: *Engine, c: *core.Collection) void {
             for (0..40) |_| {
-                c.index_state.store(.absent, .release);
+                c.index.state.store(.absent, .release);
                 engine.ensureIndexBuilding(c);
             }
         }
@@ -563,6 +563,6 @@ test "ensureIndexBuilding under a storm of polls joins every build it spawns" {
         t.join();
         coll.lifecycle.build_thread = null;
     }
-    try testing.expect(coll.index_state.load(.acquire) != .building);
-    try testing.expect(coll.graph != null);
+    try testing.expect(coll.index.state.load(.acquire) != .building);
+    try testing.expect(coll.index.graph != null);
 }

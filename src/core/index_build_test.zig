@@ -6,7 +6,7 @@ const Collection = collection.Collection;
 const publishedGraph = collection.publishedGraph;
 const scorerFor = vector_space.scorerFor;
 const liveInsert = @import("collection_state.zig").liveInsert;
-const rebuild_ratio = @import("collection_state.zig").rebuild_ratio;
+const rebuild_ratio = @import("published_index.zig").rebuild_ratio;
 const needsRebuild = @import("collection_state.zig").needsRebuild;
 const vacuumDue = @import("collection_state.zig").vacuumDue;
 const build = @import("index_build.zig");
@@ -112,7 +112,7 @@ test "a live insert into an m 0 graph leaves the point to the tail" {
     try buildIndex(&c, .serial, 1);
     try tu.upsertRandom(&c, rnd, 8, 32, 1);
     liveInsert(&c, 32);
-    try testing.expectEqual(@as(usize, 32), c.graph_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 32), c.index.graph_count.load(.acquire));
 }
 
 test "m 0 builds no main graph, links each tenant as its own, and a tenant's walk finds its neighbours" {
@@ -209,14 +209,14 @@ test "index build flips the collection to Green and search uses the graph" {
     try tu.upsertRandom(&c, rnd, 16, 0, n);
 
     // Before the build: no graph, count not indexed.
-    try testing.expectEqual(IndexState.absent, c.index_state.load(.acquire));
-    try testing.expectEqual(@as(usize, 0), c.graph_count.load(.acquire));
+    try testing.expectEqual(IndexState.absent, c.index.state.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.graph_count.load(.acquire));
 
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
     try testing.expectEqual(Status.green, c.status());
-    try testing.expectEqual(@as(usize, n), c.graph_count.load(.acquire));
-    try testing.expect(c.graph != null);
+    try testing.expectEqual(@as(usize, n), c.index.graph_count.load(.acquire));
+    try testing.expect(c.index.graph != null);
 
     // And the graph path agrees with brute force on most queries.
     var scratch = try hnsw.Index.Scratch.init(testing.allocator, 2048, 256);
@@ -266,14 +266,14 @@ test "a vacuum leaves the deleted points out of the graph, at Qdrant's threshold
     try buildIndex(&c, .parallel, 2);
     try testing.expect(!vacuumDue(&c));
     try testing.expectEqual(Status.green, c.status());
-    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.deleted_since_build.load(.acquire));
 
     // Nothing links a tombstone, and none is the entry point.
     const g = publishedGraph(&c).?;
     try testing.expect(!c.deleted.isSet(g.entry_point));
     for (0..n) |i| {
         if (c.deleted.isSet(i)) {
-            try testing.expect(c.unlinked.isSet(i));
+            try testing.expect(c.index.unlinked.isSet(i));
             try testing.expectEqual(hnsw.empty_neighbour, g.level0Slice(@intCast(i))[0]);
         }
         for (g.level0Slice(@intCast(i))) |nb| {
@@ -327,7 +327,7 @@ test "a point the vacuum left out comes back at the tail; one deleted since, in 
     try buildIndex(&c, .parallel, 2);
     for (0..n / 2) |i| _ = c.delete(.{ .num = i });
     try buildIndex(&c, .parallel, 2); // the vacuum
-    try testing.expect(c.unlinked.isSet(0));
+    try testing.expect(c.index.unlinked.isSet(0));
 
     // Left out: a new offset, the old one stays a tombstone, and it is found.
     var v = [_]f32{ 9, 9, 9, 9, 9, 9, 9, 9 };
@@ -348,9 +348,9 @@ test "a point the vacuum left out comes back at the tail; one deleted since, in 
 
     // Deleted after the vacuum, so still linked: revived in place.
     try testing.expect(c.delete(.{ .num = n - 1 }));
-    try testing.expectEqual(@as(usize, 1), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), c.index.deleted_since_build.load(.acquire));
     try testing.expectEqual(@as(u32, n - 1), try c.upsert(.{ .num = n - 1 }, &v));
-    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.deleted_since_build.load(.acquire));
 }
 
 test "a point the vacuum left out is revived in place at full capacity, and the next build links it" {
@@ -364,26 +364,26 @@ test "a point the vacuum left out is revived in place at full capacity, and the 
     try buildIndex(&c, .parallel, 2);
     for (0..n / 2) |i| _ = c.delete(.{ .num = i });
     try buildIndex(&c, .parallel, 2); // the vacuum
-    try testing.expect(c.unlinked.isSet(0));
+    try testing.expect(c.index.unlinked.isSet(0));
 
     // No tail to move to: an update of a known point still succeeds.
     var v = [_]f32{ 9, 9, 9, 9, 9, 9, 9, 9 };
     try testing.expectEqual(@as(u32, 0), try c.upsert(.{ .num = 0 }, &v));
     try testing.expect(!c.deleted.isSet(0));
-    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.deleted_since_build.load(.acquire));
     try testing.expectEqual(@as(usize, n / 2 + 1), c.count());
     // No search reaches it, so that build is due now, unless it goes again.
     try testing.expect(needsRebuild(&c));
     try testing.expectEqual(.yellow, c.status());
     try testing.expect(c.delete(.{ .num = 0 }));
-    try testing.expectEqual(@as(usize, 0), c.revived_unlinked.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.revived_unlinked.load(.acquire));
     try testing.expectEqual(@as(u32, 0), try c.upsert(.{ .num = 0 }, &v));
 
     // The next build is a whole one, links it, and it is no longer unlinked.
     try buildIndex(&c, .parallel, 2);
     try testing.expect(!needsRebuild(&c));
-    try testing.expect(!c.unlinked.isSet(0));
-    try testing.expect(c.unlinked.isSet(1));
+    try testing.expect(!c.index.unlinked.isSet(0));
+    try testing.expect(c.index.unlinked.isSet(1));
     var scratch = try hnsw.Index.Scratch.init(testing.allocator, n, 64);
     defer scratch.deinit(testing.allocator);
     var gb: [1]Candidate = undefined;
@@ -409,11 +409,11 @@ test "a point left out by a build and revived in place while it runs makes anoth
     }.revive;
     try buildIndex(&c, .parallel, 2); // the vacuum
     c.build_hook = null;
-    try testing.expectEqual(@as(usize, 1), c.revived_unlinked.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), c.index.revived_unlinked.load(.acquire));
     try testing.expect(needsRebuild(&c));
     try buildIndex(&c, .parallel, 2);
     try testing.expect(!needsRebuild(&c));
-    try testing.expect(!c.unlinked.isSet(0));
+    try testing.expect(!c.index.unlinked.isSet(0));
 }
 
 test "an extension after a vacuum does not count the tombstones the vacuum left out" {
@@ -427,13 +427,13 @@ test "an extension after a vacuum does not count the tombstones the vacuum left 
     try buildIndex(&c, .parallel, 2);
     for (0..n / 2) |i| _ = c.delete(.{ .num = i });
     try buildIndex(&c, .parallel, 2); // the vacuum
-    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.deleted_since_build.load(.acquire));
 
     // New points at the tail: the next build extends the vacuumed graph, and
     // the hundred tombstones it copies are still unlinked, not linked dead.
     try tu.upsertRandom(&c, rnd, 8, n, n);
     try buildIndex(&c, .parallel, 2);
-    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.deleted_since_build.load(.acquire));
     try testing.expect(!vacuumDue(&c));
 
     // Unlinked in the graph too: the repair pass once gave each an in-edge,
@@ -481,13 +481,13 @@ test "the graph is only dropped once the tail is worth rebuilding for" {
     for (0..under) |i| _ = try c.upsert(.{ .num = indexed + i }, &v);
     invalidateIndex(&c);
     try testing.expect(!needsRebuild(&c));
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
 
     // Cross it: now a rebuild is worth the cores, so step aside for one.
     for (0..20) |i| _ = try c.upsert(.{ .num = indexed + under + i }, &v);
     invalidateIndex(&c);
     try testing.expect(needsRebuild(&c));
-    try testing.expectEqual(IndexState.absent, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.absent, c.index.state.load(.acquire));
     try testing.expectEqual(Status.yellow, c.status());
 }
 
@@ -520,19 +520,19 @@ test "points upserted during a build are not stranded outside the index" {
         }
     };
     c.build_hook = H.one;
-    c.index_state.store(.building, .release);
+    c.index.state.store(.building, .release);
     try buildIndex(&c, .serial, 1);
     c.build_hook = null;
 
     // Published, not thrown away: one point is under the ratio.
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
-    try testing.expectEqual(@as(usize, n), c.graph_count.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
+    try testing.expectEqual(@as(usize, n), c.index.graph_count.load(.acquire));
     try testing.expectEqual(@as(usize, n + 1), c.count());
     try testing.expect(!needsRebuild(&c));
     // Green with `graph_count < count()`, the same answer as for a write
     // after publish (see "a write keeps the graph...").
     try testing.expectEqual(Status.green, c.status());
-    try testing.expect(c.graph_count.load(.acquire) < c.count());
+    try testing.expect(c.index.graph_count.load(.acquire) < c.count());
 
     // The point written during the build is found, via the tail scan.
     var scratch = try hnsw.Index.Scratch.init(testing.allocator, 1024, 128);
@@ -550,7 +550,7 @@ test "building an empty collection is Green immediately" {
     defer c.deinit();
     try buildIndex(&c, .serial, 1);
     try testing.expectEqual(Status.green, c.status());
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
 }
 
 test "an empty build leaves a state the first upsert can build from" {
@@ -563,20 +563,20 @@ test "an empty build leaves a state the first upsert can build from" {
     defer c.deinit();
     var v = [_]f32{ 1, 0, 0, 0 };
 
-    c.index_state.store(.building, .release);
+    c.index.state.store(.building, .release);
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
 
     // The first upsert after an empty build must trigger a build.
     _ = try c.upsert(.{ .num = 1 }, &v);
     invalidateIndex(&c);
-    try testing.expectEqual(IndexState.absent, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.absent, c.index.state.load(.acquire));
     try testing.expectEqual(Status.yellow, c.status());
-    try testing.expectEqual(@as(?IndexState, null), c.index_state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic));
+    try testing.expectEqual(@as(?IndexState, null), c.index.state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic));
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
     try testing.expectEqual(Status.green, c.status());
-    try testing.expectEqual(@as(usize, 1), c.graph_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), c.index.graph_count.load(.acquire));
 }
 
 test "a rebuild after an append extends the graph, and an overwrite forces a full one" {
@@ -624,10 +624,10 @@ test "a rebuild after an append extends the graph, and an overwrite forces a ful
     // Overwrite in place: `overwritten_since_build` is nonzero, so the next
     // build must NOT extend.
     try put(&c, 42, &vec, rnd);
-    try testing.expect(c.overwritten_since_build.load(.acquire) > 0);
+    try testing.expect(c.index.overwritten_since_build.load(.acquire) > 0);
     try buildIndex(&c, .parallel, 4);
     try testing.expectEqual(@as(usize, 600), publishedGraph(&c).?.count);
-    try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.overwritten_since_build.load(.acquire));
 }
 
 test "the previous graph is served while the collection has stepped aside and while it rebuilds" {
@@ -656,17 +656,17 @@ test "the previous graph is served while the collection has stepped aside and wh
     for (stored) |*x| x.* = rnd.floatNorm(f32);
     for (0..n) |i| _ = try c.upsert(.{ .num = i }, stored[i * dim ..][0..dim]);
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
-    const g0 = c.graph.?;
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
+    const g0 = c.index.graph.?;
 
     // Append past the ratio: the collection steps aside for a rebuild...
     for (n..2 * n) |i| _ = try c.upsert(.{ .num = i }, stored[i * dim ..][0..dim]);
     invalidateIndex(&c);
-    try testing.expectEqual(IndexState.absent, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.absent, c.index.state.load(.acquire));
     try testing.expectEqual(Status.yellow, c.status());
     // The rows the graph covers are still indexed, and the count says so
     // rather than dropping to zero.
-    try testing.expectEqual(@as(usize, n), c.graph_count.load(.acquire));
+    try testing.expectEqual(@as(usize, n), c.index.graph_count.load(.acquire));
     // ...and still traverses the graph it had, rather than brute-forcing.
     try testing.expectEqual(SearchPath.graph, choosePath(&c, .approximate, .use));
     var scratch = try hnsw.Index.Scratch.init(testing.allocator, 4096, 128);
@@ -718,7 +718,7 @@ test "the previous graph is served while the collection has stepped aside and wh
     const t2 = try std.Thread.spawn(.{}, H.searcher, .{ &c, stored, &failures, &stop });
     // The state machine the API layer drives: `.absent -> .building`, build,
     // publish.
-    try testing.expect(c.index_state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic) == null);
+    try testing.expect(c.index.state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic) == null);
     const builder = try std.Thread.spawn(.{}, struct {
         fn run(coll: *Collection) void {
             buildIndex(coll, .serial, 1) catch unreachable;
@@ -726,14 +726,14 @@ test "the previous graph is served while the collection has stepped aside and wh
     }.run, .{&c});
     while (!H.in_hook.load(.acquire)) std.Thread.yield() catch {};
     // Mid-build: still the old graph, still traversed.
-    try testing.expectEqual(IndexState.building, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.building, c.index.state.load(.acquire));
     try testing.expectEqual(SearchPath.graph, choosePath(&c, .approximate, .use));
     try testing.expectEqual(g0, publishedGraph(&c).?);
     // Let it publish under the two readers.
     H.gate.store(true, .release);
     builder.join();
     c.build_hook = null;
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
     try testing.expect(publishedGraph(&c).? != g0);
     // Readers keep going against the new graph for a moment, then stop.
     for (0..2000) |_| std.Thread.yield() catch {};
@@ -742,10 +742,10 @@ test "the previous graph is served while the collection has stepped aside and wh
     t2.join();
     try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
     try testing.expectEqual(Status.green, c.status());
-    try testing.expectEqual(@as(usize, 2 * n), c.graph_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 2 * n), c.index.graph_count.load(.acquire));
     // Nothing holds the old graph now; the next rebuild's reclaim frees it.
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);
+    try testing.expectEqual(@as(usize, 0), c.index.retired_graphs.items.len);
 }
 
 test "rebuilds do not accumulate retired graphs" {
@@ -760,7 +760,7 @@ test "rebuilds do not accumulate retired graphs" {
 
     // Every rebuild retires its predecessor and then reclaims it, because no
     // search is in flight in this test.
-    try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);
+    try testing.expectEqual(@as(usize, 0), c.index.retired_graphs.items.len);
 }
 
 test "a graph in use by a search is not reclaimed" {
@@ -777,13 +777,13 @@ test "a graph in use by a search is not reclaimed" {
     try buildIndex(&c, .serial, 1);
     // The reclaim ran and correctly declined: the old graph is still reachable
     // from the reader that has not returned.
-    try testing.expectEqual(@as(usize, 1), c.retired_graphs.items.len);
+    try testing.expectEqual(@as(usize, 1), c.index.retired_graphs.items.len);
     try testing.expectEqual(@as(usize, 0), reclaimRetired(&c));
 
     guard.end();
     // Once the reader is out, the same call frees it.
     try testing.expectEqual(@as(usize, 1), reclaimRetired(&c));
-    try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);
+    try testing.expectEqual(@as(usize, 0), c.index.retired_graphs.items.len);
 }
 
 test "the drainer reclaims a graph the rebuild had to leave retired" {
@@ -799,11 +799,11 @@ test "the drainer reclaims a graph the rebuild had to leave retired" {
     try tu.upsertRandom(&c, rnd, 8, 200, 4);
     // The search is still inside it.
     try testing.expect(drainChunk(&c, 1));
-    try testing.expectEqual(@as(usize, 1), c.retired_graphs.items.len);
+    try testing.expectEqual(@as(usize, 1), c.index.retired_graphs.items.len);
     guard.end();
     // Nothing left to link, and it goes all the same.
     try testing.expect(!drainChunk(&c, 1));
-    try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);
+    try testing.expectEqual(@as(usize, 0), c.index.retired_graphs.items.len);
 }
 
 test "a quantized store is reclaimed on the same rule as the graph" {
@@ -818,8 +818,8 @@ test "a quantized store is reclaimed on the same rule as the graph" {
 
     // `buildIndex` re-quantizes on every build, so without reclamation this
     // grew a store per rebuild as well as a graph per rebuild.
-    try testing.expectEqual(@as(usize, 0), c.retired_quant.items.len);
-    try testing.expect(c.quant.load(.acquire) != null);
+    try testing.expectEqual(@as(usize, 0), c.index.retired_quant.items.len);
+    try testing.expect(c.index.quant.load(.acquire) != null);
 }
 
 test "an overwrite in the builder's read-to-publish window lands in the published codes and counter" {
@@ -851,7 +851,7 @@ test "an overwrite in the builder's read-to-publish window lands in the publishe
         }
         c.quant_mode = .scalar;
         try buildIndex(&c, .serial, 1);
-        try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), c.index.overwritten_since_build.load(.acquire));
 
         H.moved = moved;
         c.build_hook = H.hook;
@@ -860,20 +860,20 @@ test "an overwrite in the builder's read-to-publish window lands in the publishe
 
         // The published store's codes for the moved rows are the codes of
         // the *new* vector.
-        const store = &c.quant.load(.acquire).?.store;
+        const store = &c.index.quant.load(.acquire).?.store;
         var want: [dim]u8 = undefined;
         quant_mod.scalar.encode(store.scalar.params, &want, &H.far);
         for (0..moved) |i| try testing.expectEqualSlices(u8, &want, store.scalar.row(@intCast(i)));
         // And the counter says so, so `needsRebuild` and `status` see it.
-        try testing.expectEqual(moved, c.overwritten_since_build.load(.acquire));
+        try testing.expectEqual(moved, c.index.overwritten_since_build.load(.acquire));
         try testing.expectEqual(moved > 1, needsRebuild(&c));
         try testing.expectEqual(if (moved > 1) Status.yellow else Status.green, c.status());
-        try testing.expectEqual(@as(usize, 0), c.overwrite_log.rows.count());
-        try testing.expect(!c.overwrite_log.active);
+        try testing.expectEqual(@as(usize, 0), c.index.overwrite_log.rows.count());
+        try testing.expect(!c.index.overwrite_log.active);
 
         // A build with nothing in the window publishes clean.
         try buildIndex(&c, .serial, 1);
-        try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), c.index.overwritten_since_build.load(.acquire));
         try testing.expectEqual(Status.green, c.status());
     }
 }
@@ -897,12 +897,12 @@ test "a build that cannot quantize publishes neither the graph nor a store over 
     const rnd = prng.random();
     try tu.upsertRandom(&c, rnd, dim, 0, 100);
     try buildIndex(&c, .serial, 1);
-    const g0 = c.graph.?;
-    const s0 = c.quant.load(.acquire).?;
+    const g0 = c.index.graph.?;
+    const s0 = c.index.quant.load(.acquire).?;
     // The one allocation a build is allowed to fail without reporting it:
     // retiring the replaced graph keeps it alive rather than freeing it
     // (bounded, by design). Reserve it so the sweep's leak check is exact.
-    try c.retired_graphs.ensureUnusedCapacity(c.alloc, 1);
+    try c.index.retired_graphs.ensureUnusedCapacity(c.alloc, 1);
 
     // Append a tail so the new store's codes would differ from the old.
     for (100..140) |i| {
@@ -920,15 +920,15 @@ test "a build that cannot quantize publishes neither the graph nor a store over 
         if (buildIndex(&c, .serial, 1)) |_| {
             // Success only once no allocation of the build was denied.
             try testing.expect(!fa.has_induced_failure);
-            try testing.expect(c.graph.? != g0);
-            try testing.expect(c.quant.load(.acquire).? != s0);
+            try testing.expect(c.index.graph.? != g0);
+            try testing.expect(c.index.quant.load(.acquire).? != s0);
             break;
         } else |e| {
             failed_at_least_once = true;
             try testing.expectEqual(error.OutOfMemory, e);
-            try testing.expectEqual(g0, c.graph.?);
-            try testing.expectEqual(s0, c.quant.load(.acquire).?);
-            try testing.expect(!c.overwrite_log.active);
+            try testing.expectEqual(g0, c.index.graph.?);
+            try testing.expectEqual(s0, c.index.quant.load(.acquire).?);
+            try testing.expect(!c.index.overwrite_log.active);
         }
     }
     try testing.expect(failed_at_least_once);
@@ -957,25 +957,25 @@ test "a build outrun by ingest steps aside on its own, per point and not only pe
         }
     };
     c.build_hook = H.many;
-    c.index_state.store(.building, .release);
+    c.index.state.store(.building, .release);
     try buildIndex(&c, .serial, 1);
     c.build_hook = null;
 
     // The build published (the graph is there and counted) and then stepped
     // aside for the rebuild the tail warrants, without an `invalidateIndex`
     // from anyone else.
-    try testing.expect(c.graph != null);
-    try testing.expectEqual(@as(usize, n), c.graph_count.load(.acquire));
+    try testing.expect(c.index.graph != null);
+    try testing.expectEqual(@as(usize, n), c.index.graph_count.load(.acquire));
     try testing.expect(needsRebuild(&c));
-    try testing.expectEqual(IndexState.absent, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.absent, c.index.state.load(.acquire));
     try testing.expectEqual(Status.yellow, c.status());
 
     // So the next poll wins `.absent -> .building` and that build covers
     // every point.
-    try testing.expectEqual(@as(?IndexState, null), c.index_state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic));
+    try testing.expectEqual(@as(?IndexState, null), c.index.state.cmpxchgStrong(.absent, .building, .acq_rel, .monotonic));
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
-    try testing.expectEqual(c.count(), c.graph_count.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
+    try testing.expectEqual(c.count(), c.index.graph_count.load(.acquire));
     try testing.expectEqual(Status.green, c.status());
 }
 
@@ -995,7 +995,7 @@ test "live insertion keeps every appended point findable exactly once" {
     const built = 800;
     try tu.upsertRandom(&c, rnd, dim, 0, built);
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(@as(usize, built), c.graph.?.count);
+    try testing.expectEqual(@as(usize, built), c.index.graph.?.count);
 
     // Append past the built graph. With the flag on these join it directly.
     const appended = 400;
@@ -1005,7 +1005,7 @@ test "live insertion keeps every appended point findable exactly once" {
         _ = try c.upsert(.{ .num = i }, &v);
     }
     // The graph grew with the collection: no pending tail is left.
-    try testing.expectEqual(@as(usize, built + appended), c.graph.?.count);
+    try testing.expectEqual(@as(usize, built + appended), c.index.graph.?.count);
     try testing.expectEqual(@as(usize, built + appended), c.count());
 
     var scratch = try hnsw.Index.Scratch.init(testing.allocator, 4096, 256);
@@ -1065,14 +1065,14 @@ test "live insertion leaves the collection searchable after a rebuild" {
     }
     // Rebuild over everything, then append again.
     try buildIndex(&c, .serial, 1);
-    const g_after = c.graph.?;
+    const g_after = c.index.graph.?;
     for (500..560) |i| {
         var v: [dim]f32 = undefined;
         for (&v) |*x| x.* = rnd.floatNorm(f32);
         _ = try c.upsert(.{ .num = i }, &v);
     }
-    try testing.expectEqual(g_after, c.graph.?);
-    try testing.expectEqual(@as(usize, 560), c.graph.?.count);
+    try testing.expectEqual(g_after, c.index.graph.?);
+    try testing.expectEqual(@as(usize, 560), c.index.graph.?.count);
 
     var scratch = try hnsw.Index.Scratch.init(testing.allocator, 4096, 256);
     defer scratch.deinit(testing.allocator);
@@ -1116,9 +1116,9 @@ fn drainWhileSearching(build_prefetch: bool) !void {
     try buildIndex(&c, .parallel, 4);
     for (built..total) |i| _ = try c.upsert(.{ .num = i }, stored[i * dim ..][0..dim]);
     invalidateIndex(&c);
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
     try testing.expectEqual(build_prefetch, scorerFor(&c).prefetch != null);
-    const g = c.graph.?;
+    const g = c.index.graph.?;
     const entry = g.entry_point;
     const max_level = g.max_level;
 
@@ -1162,10 +1162,10 @@ fn drainWhileSearching(build_prefetch: bool) !void {
     try testing.expectEqual(@as(u32, 0), missing.load(.acquire));
     // Linked in place, and published: the same graph, covering everything,
     // with no tail left, and the entry point where readers left it.
-    try testing.expect(c.graph.? == g);
+    try testing.expect(c.index.graph.? == g);
     try testing.expectEqual(@as(usize, total), g.count);
-    try testing.expectEqual(@as(usize, total), c.graph_count.load(.acquire));
-    try testing.expectEqual(@as(usize, total), c.graph_count.load(.acquire));
+    try testing.expectEqual(@as(usize, total), c.index.graph_count.load(.acquire));
+    try testing.expectEqual(@as(usize, total), c.index.graph_count.load(.acquire));
     try testing.expectEqual(entry, g.entry_point);
     try testing.expectEqual(max_level, g.max_level);
     try testing.expect(!c.lifecycle.drain_running.load(.acquire));
@@ -1203,7 +1203,7 @@ test "the drainer leaves a tail past the rebuild ratio to the rebuild" {
     try testing.expect(needsRebuild(&c));
     c.lifecycle.drain_running.store(true, .release);
     drainTail(&c, 2);
-    try testing.expectEqual(@as(usize, 500), c.graph.?.count);
+    try testing.expectEqual(@as(usize, 500), c.index.graph.?.count);
     try testing.expect(!c.lifecycle.drain_running.load(.acquire));
 }
 
@@ -1225,7 +1225,7 @@ test "needsRebuild never sees a graph ahead of the collection it covers" {
     defer stop.store(true, .release);
     for (1..n + 1) |i| {
         c.id_space.next.store(i, .release);
-        c.graph_count.store(i, .release);
+        c.index.graph_count.store(i, .release);
     }
 }
 
@@ -1240,13 +1240,13 @@ test "a tail point deleted before the drain links it counts toward the vacuum" {
     try buildIndex(&c, .serial, 1);
     try tu.upsertRandom(&c, rnd, dim, 100, 8);
     for (102..105) |i| try testing.expect(c.delete(.{ .num = i }));
-    try testing.expectEqual(@as(usize, 0), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.deleted_since_build.load(.acquire));
     try testing.expect(drainChunk(&c, 1));
-    try testing.expectEqual(@as(usize, 3), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 3), c.index.deleted_since_build.load(.acquire));
     // Linked now, so an upsert revives it in place and takes it back.
     var v = [_]f32{ 1, 2, 3, 4 };
     try testing.expectEqual(@as(u32, 103), try c.upsert(.{ .num = 103 }, &v));
-    try testing.expectEqual(@as(usize, 2), c.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), c.index.deleted_since_build.load(.acquire));
 }
 
 test "a drain that fails gives its chunk back to the tail" {
@@ -1268,11 +1268,11 @@ test "a drain that fails gives its chunk back to the tail" {
     const drained = drainChunk(&c, 1);
     c.alloc = real;
     try testing.expect(!drained);
-    try testing.expectEqual(@as(usize, 100), c.graph_count.load(.acquire));
-    try testing.expectEqual(c.graph_count.load(.acquire), c.drain_to.load(.acquire));
+    try testing.expectEqual(@as(usize, 100), c.index.graph_count.load(.acquire));
+    try testing.expectEqual(c.index.graph_count.load(.acquire), c.index.drain_to.load(.acquire));
     // So an overwrite in the chunk it gave up is the tail's business.
     _ = try c.upsert(.{ .num = 102 }, &v);
-    try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.overwritten_since_build.load(.acquire));
 }
 
 test "an overwrite of a row being drained counts against the graph" {
@@ -1292,11 +1292,11 @@ test "an overwrite of a row being drained counts against the graph" {
     }
     // Row 19 is tail: overwriting it is the tail's business.
     _ = try c.upsert(.{ .num = 19 }, &v);
-    try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.overwritten_since_build.load(.acquire));
     // With a chunk covering it in flight, it is the graph's.
-    c.drain_to.store(20, .release);
+    c.index.drain_to.store(20, .release);
     _ = try c.upsert(.{ .num = 19 }, &v);
-    try testing.expectEqual(@as(usize, 1), c.overwritten_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), c.index.overwritten_since_build.load(.acquire));
 }
 
 test "a collection with no main graph (m: 0) builds under a mapped graph placement" {

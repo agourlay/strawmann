@@ -232,7 +232,7 @@ test "e2e: an update that makes a vacuum due rebuilds without waiting for a writ
         const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
         _ = std.os.linux.nanosleep(&ts, null);
     }
-    try testing.expectEqual(@as(usize, 0), coll.deleted_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), coll.index.deleted_since_build.load(.acquire));
 }
 
 test "e2e: strict unindexed writes allow point conditions but reject collection selectors" {
@@ -379,7 +379,7 @@ test "e2e: a schema change waits for a build without blocking other collections"
     };
     // A build no thread runs: only this test ends it. The updater's handle
     // says that it is waiting.
-    coll.index_state.store(.building, .release);
+    coll.index.state.store(.building, .release);
     var status: Status = .unknown;
     const updater = try std.Thread.spawn(.{}, Updater.run, .{ h.port, &status });
     for (0..5000) |_| {
@@ -395,7 +395,7 @@ test "e2e: a schema change waits for a build without blocking other collections"
     const second = c.call(update, "\x0a\x01x", &out);
     // A reader that outlives the build by a little does not fail the change.
     const reader = h.engine.acquire("x").?;
-    coll.index_state.store(.absent, .release);
+    coll.index.state.store(.absent, .release);
     var ts = std.os.linux.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
     _ = std.os.linux.nanosleep(&ts, null);
     reader.release();
@@ -407,8 +407,8 @@ test "e2e: a schema change waits for a build without blocking other collections"
     try testing.expectEqual(24, coll.config.hnsw_m);
 
     // The timeout ends the wait, and the change does not apply.
-    coll.index_state.store(.building, .release);
-    defer coll.index_state.store(.absent, .release);
+    coll.index.state.store(.building, .release);
+    defer coll.index.state.store(.absent, .release);
     try call(&c, update, "\x0a\x01x\x2a\x02\x08\x10\x18\x01", .deadline_exceeded);
     try testing.expectEqual(24, coll.config.hnsw_m);
     try testing.expectEqual(1, coll.users.load(.acquire));

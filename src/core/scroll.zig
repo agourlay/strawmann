@@ -10,7 +10,7 @@
 //!
 //! The reclamation rule is why this is a file and not a section. It is
 //! `readers.active`-gated quiescence -- the same discipline
-//! `Collection.retired_graphs` uses and a *different instance* of it -- and
+//! `Collection.index.retired_graphs` uses and a *different instance* of it -- and
 //! the two were interleaved across 3,700 lines where neither could be read
 //! without tripping over the other.
 

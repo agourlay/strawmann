@@ -102,9 +102,9 @@ test "e2e: top-level hnsw_config and quantization_config take effect, and read b
     for (stored) |*x| x.* = rnd.floatNorm(f32);
     try uploadRandom(&c, "top", 16, stored, &req_buf, &out);
     _ = try waitGreen(&c, "top", &req_buf, &out);
-    try testing.expect(coll.quant.load(.acquire) != null);
-    try testing.expect(coll.quant.load(.acquire).?.store == .scalar);
-    try testing.expectEqual(@as(usize, 32), coll.graph.?.params.m);
+    try testing.expect(coll.index.quant.load(.acquire) != null);
+    try testing.expect(coll.index.quant.load(.acquire).?.store == .scalar);
+    try testing.expectEqual(@as(usize, 32), coll.index.graph.?.params.m);
 }
 
 test "e2e: a quantization set on the vector reads back on the vector, and moves with the update that sets it" {
@@ -406,13 +406,13 @@ test "e2e: a small write after Green keeps the collection Green, and a query sta
     // query must kick the build off; before, nothing did, and the collection
     // brute-forced (and reported Yellow) for the whole run.
     const coll = h.engine.find("tail").?;
-    try testing.expectEqual(core.collection.IndexState.absent, coll.index_state.load(.acquire));
+    try testing.expectEqual(core.collection.IndexState.absent, coll.index.state.load(.acquire));
     {
         const q = stored[0..8];
         const resp = try c.call("/qdrant.Points/QueryBatch", try buildQuery(&req_buf, "tail", q, .{ .limit = 5 }), &out);
         try testing.expectEqual(grpc.Status.ok, resp.status);
     }
-    try testing.expect(coll.index_state.load(.acquire) != .absent);
+    try testing.expect(coll.index.state.load(.acquire) != .absent);
     _ = try waitGreen(&c, "tail", &req_buf, &out);
 
     // A handful of new points, well under `rebuild_ratio`: still Green, with
@@ -495,12 +495,12 @@ test "e2e: an append to a built collection is linked with no read after it" {
     }
     _ = try c.call("/qdrant.Points/Upsert", try buildUpsert(&req_buf, "drain", true, &ids, &sl), &out);
     var spins: usize = 0;
-    while (coll.graph_count.load(.acquire) < n + 40) : (spins += 1) {
+    while (coll.index.graph_count.load(.acquire) < n + 40) : (spins += 1) {
         if (spins > 10_000) return error.DrainerNeverPublished;
         const ts: linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
         _ = linux.nanosleep(&ts, null);
     }
-    try testing.expectEqual(core.collection.IndexState.ready, coll.index_state.load(.acquire));
+    try testing.expectEqual(core.collection.IndexState.ready, coll.index.state.load(.acquire));
 }
 
 test "e2e: score_threshold is strict, as Qdrant's check_threshold is" {

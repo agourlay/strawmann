@@ -16,7 +16,11 @@ pub const Readers = struct {
     /// epochs or hazard pointers. It is enough here because there is exactly
     /// one writer (the build thread), replacements are rare, and the readers
     /// are short: the longest is W9's exact scan at ~28 ms.
-    active: std.atomic.Value(usize) = .init(0),
+    ///
+    /// On a cache line of its own (the alignment pads the struct to one):
+    /// every search writes it, and what the collection keeps beside it, the
+    /// row versions, is read per scored node.
+    active: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
     /// The searches among `active` that began before
     /// `versions.in_place` was set (`SearchGuard.before_in_place`).
     before_in_place: std.atomic.Value(usize) = .init(0),
@@ -85,7 +89,7 @@ pub const SearchGuard = struct {
         // acquire/release does not forbid the outcome that breaks it -- the
         // reader seeing the old pointer while the writer sees a zero count,
         // and freeing it underneath. Only seq_cst on all four accesses does,
-        // so `publishedGraph`, `Collection.quant`, `Scroll.published` and the
+        // so `publishedGraph`, `Index.quant`, `Scroll.published` and the
         // two counter loads (`reclaimRetired`, `Scroll.retire`) are seq_cst
         // as well. On x86 every one of them is the instruction it already
         // was, a locked RMW or a plain mov; the guarantee is for the weaker

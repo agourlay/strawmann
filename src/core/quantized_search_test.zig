@@ -329,7 +329,7 @@ test "points written after the build are found on the quantized path too" {
         var target: [dim]f32 = @splat(1.0);
         const answer = try c.upsert(.{ .num = 9999 }, &target);
         collection.invalidateIndex(&c);
-        try testing.expectEqual(collection.IndexState.ready, c.index_state.load(.acquire));
+        try testing.expectEqual(collection.IndexState.ready, c.index.state.load(.acquire));
         try testing.expectEqual(collection.SearchPath.quantized, collection.choosePath(&c, .approximate, .use));
 
         var hs = try hnsw.Index.Scratch.init(testing.allocator, 1024, 256);
@@ -570,10 +570,10 @@ test "rebuilds racing overwrites and searches never touch a freed store, and end
     try testing.expect(sh.searches > 0);
 
     // End state: codes are the codes of what is stored, for every indexed row.
-    const store = &c.quant.load(.acquire).?.store;
+    const store = &c.index.quant.load(.acquire).?.store;
     var widen: [dim]f32 = undefined;
     var want: [dim]u8 = undefined;
-    const covered = c.graph_count.load(.acquire);
+    const covered = c.index.graph_count.load(.acquire);
     try testing.expectEqual(@as(usize, n), covered);
     for (0..covered) |off| {
         const row = c.space.readInto(@intCast(off), &widen);
@@ -582,11 +582,11 @@ test "rebuilds racing overwrites and searches never touch a freed store, and end
     }
     // Nothing is left mid-flight: the log is closed and empty, and whatever
     // was retired under a reader is reclaimable now that none is running.
-    try testing.expect(!c.overwrite_log.active);
-    try testing.expectEqual(@as(usize, 0), c.overwrite_log.rows.count());
+    try testing.expect(!c.index.overwrite_log.active);
+    try testing.expectEqual(@as(usize, 0), c.index.overwrite_log.rows.count());
     _ = collection.reclaimRetired(&c);
-    try testing.expectEqual(@as(usize, 0), c.retired_quant.items.len);
-    try testing.expectEqual(@as(usize, 0), c.retired_graphs.items.len);
+    try testing.expectEqual(@as(usize, 0), c.index.retired_quant.items.len);
+    try testing.expectEqual(@as(usize, 0), c.index.retired_graphs.items.len);
 
     // And a search now agrees with the exact scan on the moved points: the
     // published store and graph describe the collection as it is.
@@ -668,8 +668,8 @@ test "randomised differential: approximate search against the exact scan under m
             for (vec[0..dim]) |*x| x.* = rnd.floatNorm(f32);
             _ = try c.upsert(.{ .num = n + i }, vec[0..dim]);
         }
-        try testing.expectEqual(collection.IndexState.ready, c.index_state.load(.acquire));
-        const covered: u32 = @intCast(c.graph_count.load(.acquire));
+        try testing.expectEqual(collection.IndexState.ready, c.index.state.load(.acquire));
+        const covered: u32 = @intCast(c.index.graph_count.load(.acquire));
         // Either the appended tail is pending (the default), or `-Dlive-insert`
         // put it in the graph and there is no tail. Both are correct states and
         // this test is about the *answers*, which must match the exact scan

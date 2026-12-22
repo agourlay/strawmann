@@ -91,7 +91,7 @@ test "an overwrite with a payload the store refuses changes neither the row nor 
         try testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, c.space.row(off)[0..4]);
         try testing.expectEqualSlices(u8, blob_before, c.payload.get(off));
         try testing.expectEqual(ver_before, c.versions.rows[off].load(.monotonic));
-        try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), c.index.overwritten_since_build.load(.acquire));
     }
 }
 
@@ -331,7 +331,7 @@ test "a write keeps the graph and the pending tail is searched exhaustively" {
     const indexed = 800;
     try tu.upsertRandom(&c, rnd, 4, 0, indexed);
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
 
     // A handful of new points: well under `rebuild_ratio`, so the graph stays.
     var target: [4]f32 = .{ 9, 9, 9, 9 };
@@ -339,7 +339,7 @@ test "a write keeps the graph and the pending tail is searched exhaustively" {
     // The last point is the exact answer to `target`, and it is in the tail.
     const answer = try c.upsert(.{ .num = 9999 }, &target);
 
-    try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
     try testing.expect(!needsRebuild(&c));
     // Green, with `graph_count < count()`: the tail is served exhaustively
     // so every answer is complete, which is what Qdrant reports for a small
@@ -347,7 +347,7 @@ test "a write keeps the graph and the pending tail is searched exhaustively" {
     // Yellow, and since a tail this size never triggers a rebuild it stayed
     // Yellow forever, so any write after the first build wedged the poll.
     try testing.expectEqual(Status.green, c.status());
-    try testing.expect(c.graph_count.load(.acquire) < c.count());
+    try testing.expect(c.index.graph_count.load(.acquire) < c.count());
 
     // And the tail is found: exhaustive on the tail means recall is unaffected
     // by a point being outside the graph.
@@ -625,7 +625,7 @@ test "the graph builds and searches on every datatype" {
         }
         const answer = try c.upsert(.{ .num = 9999 }, &target);
         try buildIndex(&c, .serial, 1);
-        try testing.expectEqual(IndexState.ready, c.index_state.load(.acquire));
+        try testing.expectEqual(IndexState.ready, c.index.state.load(.acquire));
 
         var scratch = try hnsw.Index.Scratch.init(testing.allocator, 1024, 128);
         defer scratch.deinit(testing.allocator);
@@ -794,12 +794,12 @@ test "an in-place overwrite counts toward the rebuild and is searched at its new
     try tu.upsertRandom(&c, rnd, dim, 0, n);
     try buildIndex(&c, .serial, 1);
     try testing.expectEqual(Status.green, c.status());
-    try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.overwritten_since_build.load(.acquire));
 
     // Move one point far away from everything.
     var far: [dim]f32 = @splat(50.0);
     const moved = try c.upsert(.{ .num = 7 }, &far);
-    try testing.expectEqual(@as(usize, 1), c.overwritten_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), c.index.overwritten_since_build.load(.acquire));
     // One point in 500 is under the ratio: still Green, still served from
     // the graph, and correctly, because the scorer reads the arena.
     try testing.expect(!needsRebuild(&c));
@@ -832,14 +832,14 @@ test "an in-place overwrite counts toward the rebuild and is searched at its new
     try testing.expect(needsRebuild(&c));
     try testing.expectEqual(Status.yellow, c.status());
     invalidateIndex(&c);
-    try testing.expectEqual(IndexState.absent, c.index_state.load(.acquire));
+    try testing.expectEqual(IndexState.absent, c.index.state.load(.acquire));
 
     // After the rebuild the counter is reset, the collection is Green again,
     // and exact and approximate agree near the moved point and near where it
     // used to be (nothing is there any more, so the two must agree that the
     // moved point is *not* the answer).
     try buildIndex(&c, .serial, 1);
-    try testing.expectEqual(@as(usize, 0), c.overwritten_since_build.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), c.index.overwritten_since_build.load(.acquire));
     try testing.expectEqual(Status.green, c.status());
     var scratch2 = try hnsw.Index.Scratch.init(testing.allocator, 1024, 128);
     defer scratch2.deinit(testing.allocator);
@@ -873,7 +873,7 @@ test "an overwrite re-encodes the quantized row in place" {
         }
         c.quant_mode = mode;
         try buildIndex(&c, .serial, 1);
-        const store = &c.quant.load(.acquire).?.store;
+        const store = &c.index.quant.load(.acquire).?.store;
 
         // Move point 3 to a corner and query there: it must come back first
         // through the quantized path, which it cannot unless its codes moved
@@ -888,7 +888,7 @@ test "an overwrite re-encodes the quantized row in place" {
         try testing.expectEqual(@as(u32, 3), moved);
         const after = quantized.Query.score(@ptrCast(&q), 3);
         try testing.expect(after > before);
-        try testing.expectEqual(@as(usize, 1), c.overwritten_since_build.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), c.index.overwritten_since_build.load(.acquire));
     }
 }
 
@@ -908,7 +908,7 @@ test "an overwrite's codes are the ones a build encodes from the stored row" {
         }
         c.quant_mode = .scalar;
         try buildIndex(&c, .serial, 1);
-        const store = &c.quant.load(.acquire).?.store;
+        const store = &c.index.quant.load(.acquire).?.store;
         for (0..200) |i| {
             var v: [dim]f32 = undefined;
             for (&v) |*x| x.* = rnd.float(f32) * 6;
@@ -928,10 +928,10 @@ test "the quantized store is published as one pointer and retired, never freed, 
     var prng = std.Random.DefaultPrng.init(0x9a1);
     const rnd = prng.random();
     try tu.upsertRandom(&c, rnd, 8, 0, 200);
-    try testing.expect(c.quant.load(.acquire) == null);
+    try testing.expect(c.index.quant.load(.acquire) == null);
     c.quant_mode = .scalar;
     try buildIndex(&c, .serial, 1);
-    const first = c.quant.load(.acquire).?;
+    const first = c.index.quant.load(.acquire).?;
     try testing.expect(first.store == .scalar);
 
     // A reader that loaded `first` and is still scoring against it.
@@ -940,14 +940,14 @@ test "the quantized store is published as one pointer and retired, never freed, 
     c.quant_mode = .{ .binary = .one };
     try buildIndex(&c, .serial, 1);
     try testing.expectEqual(@as(usize, 200), first.graph.count);
-    try testing.expectEqual(c.graph.?, c.quant.load(.acquire).?.graph);
-    try testing.expect(first.graph != c.graph.?);
-    const second = c.quant.load(.acquire).?;
+    try testing.expectEqual(c.index.graph.?, c.index.quant.load(.acquire).?.graph);
+    try testing.expect(first.graph != c.index.graph.?);
+    const second = c.index.quant.load(.acquire).?;
     try testing.expect(second != first);
     try testing.expect(second.store == .binary);
     // The reader's store is intact and reachable, on the retired list.
-    try testing.expectEqual(@as(usize, 1), c.retired_quant.items.len);
-    try testing.expectEqual(first, c.retired_quant.items[0]);
+    try testing.expectEqual(@as(usize, 1), c.index.retired_quant.items.len);
+    try testing.expectEqual(first, c.index.retired_quant.items[0]);
     try testing.expect(first.store == .scalar);
     try testing.expectEqual(@as(usize, 0), reclaimRetired(&c));
     guard.end();
@@ -1033,7 +1033,7 @@ test "a graph covering more than the reader's snapshot returns a point twice" {
     {
         var buf: [Probe.max_buffer]u8 align(Probe.buffer_align) = undefined;
         const probe = Probe.init(&c, &q, &buf);
-        const idx = hnsw.Index{ .graph = c.graph.?, .scorer = .of(&probe) };
+        const idx = hnsw.Index{ .graph = c.index.graph.?, .scorer = .of(&probe) };
         idx.searchFiltered(64, &scratch, &out, null);
         scanPendingTail(&c, &q, covered, null, &out);
     }
@@ -1064,7 +1064,7 @@ test "a graph covering more than the reader's snapshot returns a point twice" {
         const b = Bound{ .limit = covered };
         var buf: [Probe.max_buffer]u8 align(Probe.buffer_align) = undefined;
         const probe = Probe.init(&c, &q, &buf);
-        const idx = hnsw.Index{ .graph = c.graph.?, .scorer = .of(&probe) };
+        const idx = hnsw.Index{ .graph = c.index.graph.?, .scorer = .of(&probe) };
         idx.searchFiltered(64, &scratch, &one_region, .{ .ctx = @ptrCast(&b), .pred = Bound.pred });
         scanPendingTail(&c, &q, covered, null, &one_region);
     }
@@ -1082,7 +1082,7 @@ test "a graph covering more than the reader's snapshot returns a point twice" {
     {
         var buf: [Probe.max_buffer]u8 align(Probe.buffer_align) = undefined;
         const probe = Probe.init(&c, &q, &buf);
-        const idx = hnsw.Index{ .graph = c.graph.?, .scorer = .of(&probe), .bound = covered };
+        const idx = hnsw.Index{ .graph = c.index.graph.?, .scorer = .of(&probe), .bound = covered };
         idx.searchFiltered(64, &scratch, &bounded_out, null);
         scanPendingTail(&c, &q, covered, null, &bounded_out);
     }
@@ -1174,12 +1174,12 @@ test "concurrent writers leave both vector spaces on the same revision" {
 test "index failures remain visible until successful publication" {
     var c = try makeCollection(4, .dot, 16);
     defer c.deinit();
-    c.buildFailed(error.OutOfMemory);
+    c.index.buildFailed(error.OutOfMemory);
     try testing.expectEqual(Status.red, c.status());
-    try testing.expectEqual(error.OutOfMemory, c.lifecycle.lastError().?);
+    try testing.expectEqual(error.OutOfMemory, c.index.lastError().?);
     try buildIndex(&c, .serial, 1);
     try testing.expectEqual(Status.green, c.status());
-    try testing.expect(c.lifecycle.lastError() == null);
+    try testing.expect(c.index.lastError() == null);
 }
 
 test "deletion and revival publish bounded counts while readers scan" {

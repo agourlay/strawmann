@@ -556,7 +556,7 @@ pub fn getCollectionInfo(ctx: *Context, req: *const server.Request, body: []cons
         w.writeVarintField(1, coll.created_at) catch return err(req, .internal, "response buffer overflow");
         w.endNested(timestamp) catch return err(req, .internal, "response buffer overflow");
     }
-    w.writeVarintFieldAlways(10, coll.graph_count.load(.acquire)) catch return err(req, .internal, "response buffer overflow");
+    w.writeVarintFieldAlways(10, coll.index.graph_count.load(.acquire)) catch return err(req, .internal, "response buffer overflow");
 
     w.endNested(outer) catch return err(req, .internal, "response buffer overflow");
     return ok(req, out.commit(w.pos));
