@@ -1088,6 +1088,16 @@ class ReportHostTests(ReportCase):
                 # And is described, `FEATURES` or not: the page printed bare ids.
                 self.assertTrue(row_lookup.describe(w.id), w.id)
 
+    def test_a_one_engine_page_explains_a_row_with_no_output(self):
+        """It kept its own copy of the status notes, without this one."""
+        rows = [_row("W3", None, status="no-output"), _row("W4", 10.0)]
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(Path(tmp), rows, rows)
+            one = df[df["engine"] == runs[0].label]
+            text = str(importlib.import_module("compare_row").status_notes(
+                runs[0].label, rows[0])[0].text)
+            self.assertIn(text, report.throughput_table(runs[:1], one))
+
     def test_an_upload_row_is_described_as_an_upload(self):
         """The ingest table called W6-upload "search, SQ8 scalar quantization"."""
         with tempfile.TemporaryDirectory() as tmp:

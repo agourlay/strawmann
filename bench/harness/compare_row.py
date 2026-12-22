@@ -76,6 +76,19 @@ SATURATED_P50_US = 1_000_000.0
 SERVED_FRACTION = 0.95
 
 
+def status_notes(label: str, r) -> list[Note]:
+    """What one arm's own row says against it: contamination, and a status
+    that is not `ok`. A one-engine page, which joins nothing, asks it too."""
+    out = [note(NoteKind.contaminated, label, foreign=r["foreign"])] if r.get("foreign") else []
+    if r["status"] == Status.not_applicable:
+        out.append(note(NoteKind.declined, label, detail=r.get("detail") or ""))
+    elif r["status"] == Status.failed:
+        out.append(note(NoteKind.failed, label))
+    elif r["status"] == Status.no_output:
+        out.append(note(NoteKind.no_output, label))
+    return out
+
+
 class Row:
     """One joined row, with the arithmetic and the refusals in one place."""
 
@@ -147,19 +160,10 @@ class Row:
 
     def _status_notes(self) -> list[str]:
         """Contamination and status notes per arm; the contaminated labels."""
-        ra, rb = self.ra, self.rb
-        dirty = []
-        for lbl, r in ((self.a_label, ra), (self.b_label, rb)):
-            if r.get("foreign"):
-                self.notes.append(note(NoteKind.contaminated, lbl, foreign=r["foreign"]))
-                dirty.append(lbl)
-            if r["status"] == Status.not_applicable:
-                self.notes.append(note(NoteKind.declined, lbl, detail=r.get("detail") or ""))
-            elif r["status"] == Status.failed:
-                self.notes.append(note(NoteKind.failed, lbl))
-            elif r["status"] == Status.no_output:
-                self.notes.append(note(NoteKind.no_output, lbl))
-        return dirty
+        arms = ((self.a_label, self.ra), (self.b_label, self.rb))
+        for lbl, r in arms:
+            self.notes += status_notes(lbl, r)
+        return [lbl for lbl, r in arms if r.get("foreign")]
 
     def _row_notes(self) -> None:
         """Each arm's own row note, said once when both carry the same one."""

@@ -12,7 +12,6 @@ import pandas as pd
 
 import compare_markdown
 import compare_row
-from compare_notes import NoteKind, note
 from compare_ratio import ComparisonStatus
 from report_cells import RESCORE_FOOTNOTE, caveat_span, note_span, ratio_cell, short_notes
 from report_data import Run, pair_rows, ratio_value
@@ -303,15 +302,8 @@ def throughput_table(runs: list[Run], df: pd.DataFrame) -> str:
             notes += [note_span(n) for n in jr.notes]
         else:
             for lab, r in ((a, x), (b, y)):
-                if r is None:
-                    continue
-                if r["foreign"]:
-                    notes.append(note_span(note(NoteKind.contaminated, lab, foreign=r["foreign"])))
-                if r["status"] == Status.not_applicable:
-                    notes.append(note_span(note(NoteKind.declined, lab,
-                                                detail=r.get("detail") or "")))
-                elif r["status"] == Status.failed:
-                    notes.append(note_span(note(NoteKind.failed, lab)))
+                if r is not None:
+                    notes += [note_span(n) for n in compare_row.status_notes(lab, r)]
         if caveat := caveat_span(wid, caveats_shown):
             notes.append(caveat)
 
