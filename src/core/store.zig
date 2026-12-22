@@ -50,6 +50,15 @@ pub const Selection = struct {
     count: usize,
 };
 
+/// What `CreateFieldIndex` asks of a scalar field.
+pub const IndexSpec = struct {
+    kind: ScalarKind,
+    /// Read for an integer index only.
+    mode: value_mod.IntegerMode = .both,
+    nested: bool = false,
+    tenant: bool = false,
+};
+
 pub const Store = struct {
     slots: []std.atomic.Value(u64),
     chunks: []std.atomic.Value(?[*]u8),
@@ -551,29 +560,25 @@ pub const Store = struct {
     /// stored so far, and every point written from now on. Idempotent for the
     /// same type and options. A changed definition rebuilds the field.
     pub fn createIndex(self: *Store, alloc: std.mem.Allocator, name: []const u8, kind: ScalarKind, count: usize) !void {
-        return self.createIndexWithMode(alloc, name, kind, count, .both, null);
+        return self.createScopedIndex(alloc, name, .{ .kind = kind }, count, null);
     }
 
-    pub fn createIndexWithMode(self: *Store, alloc: std.mem.Allocator, name: []const u8, kind: ScalarKind, count: usize, mode: value_mod.IntegerMode, deleted: ?*const std.bit_set.Dynamic) !void {
-        return self.createScopedIndex(alloc, name, kind, count, mode, deleted, false, false);
-    }
-
-    pub fn createScopedIndex(self: *Store, alloc: std.mem.Allocator, name: []const u8, kind: ScalarKind, count: usize, mode: value_mod.IntegerMode, deleted: ?*const std.bit_set.Dynamic, nested: bool, tenant: bool) !void {
+    pub fn createScopedIndex(self: *Store, alloc: std.mem.Allocator, name: []const u8, spec: IndexSpec, count: usize, deleted: ?*const std.bit_set.Dynamic) !void {
         if (try self.fieldPath(name)) |f| {
-            if (f.tenant == tenant and f.nested == nested and f.kind() == kind.kind() and (f.index != .integer or f.index.integer.mode == mode)) return;
+            if (f.tenant == spec.tenant and f.nested == spec.nested and f.kind() == spec.kind.kind() and (f.index != .integer or f.index.integer.mode == spec.mode)) return;
         }
-        const index: Field.Index = switch (kind) {
+        const index: Field.Index = switch (spec.kind) {
             .boolean => .{ .boolean = .{ .{}, .{} } },
             .geo => .{ .geo = .empty },
             .uuid => .{ .uuid = .empty },
             .keyword => .{ .keyword = .empty },
-            .integer => .{ .integer = .{ .mode = mode } },
+            .integer => .{ .integer = .{ .mode = spec.mode } },
             .float => .{ .float = .{} },
             .datetime => .{ .datetime = .{ .sorted = .{} } },
         };
         var f = try Field.init(alloc, name, index, self.slots.len);
-        f.nested = nested;
-        f.tenant = tenant;
+        f.nested = spec.nested;
+        f.tenant = spec.tenant;
         errdefer f.deinit(alloc);
         try self.backfillAndPublish(alloc, &f, count, deleted);
     }

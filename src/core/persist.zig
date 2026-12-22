@@ -16,11 +16,61 @@ const ids = @import("ids.zig");
 const hnsw = @import("../index/hnsw.zig");
 const dist = @import("../dist/dist.zig");
 const payload_mod = @import("payload.zig");
+const Field = @import("field_index.zig").Field;
 
-// Preserve the original schema tag for the default integer index. Older
-// readers reject unfamiliar tags instead of silently enabling a capability.
-const lookup_only_tag = @backingInt(payload_mod.Kind.integer) | 0x40;
-const range_only_tag = @backingInt(payload_mod.Kind.integer) | 0x80;
+/// A field's first byte in `payload.schema`. `kind` alone is the original
+/// tag, which the default integer index keeps; a reader older than a flag
+/// rejects the tag instead of silently enabling a capability.
+const FieldTag = packed struct(u8) {
+    kind: u4,
+    tenant: bool = false,
+    nested: bool = false,
+    lookup_only: bool = false,
+    range_only: bool = false,
+
+    fn of(f: *const Field) FieldTag {
+        const mode: payload_mod.IntegerMode = if (f.index == .integer) f.index.integer.mode else .both;
+        return .{
+            .kind = @intCast(@backingInt(f.kind())),
+            .tenant = f.tenant,
+            .nested = f.nested,
+            .lookup_only = mode == .lookup_only,
+            .range_only = mode == .range_only,
+        };
+    }
+
+    const Decoded = struct { kind: payload_mod.Kind, mode: payload_mod.IntegerMode };
+
+    fn decode(self: FieldTag) error{BadPayloadIndexKind}!Decoded {
+        const kind = std.enums.fromInt(payload_mod.Kind, self.kind) orelse return error.BadPayloadIndexKind;
+        if (!self.lookup_only and !self.range_only) return .{ .kind = kind, .mode = .both };
+        // Only an integer index is limited, and to one of the two.
+        if (kind != .integer or (self.lookup_only and self.range_only)) return error.BadPayloadIndexKind;
+        return .{ .kind = kind, .mode = if (self.lookup_only) .lookup_only else .range_only };
+    }
+};
+
+/// A text field's option byte, after its name.
+const TextFlags = packed struct(u8) {
+    lowercase: bool,
+    english_stopwords: bool,
+    english_stemmer: bool,
+    /// No `scoring`: stored inverted, so a file from before it reads as the
+    /// scoring index it was.
+    filter_only: bool,
+    phrase_matching: bool,
+    /// The tokenizer byte, the lengths and the custom stopwords follow.
+    extended: bool,
+    unknown: u2 = 0,
+};
+
+comptime {
+    // The bytes on disk.
+    std.debug.assert(@as(u8, @bitCast(FieldTag{ .kind = 2, .lookup_only = true })) == 0x42);
+    std.debug.assert(@as(u8, @bitCast(FieldTag{ .kind = 2, .range_only = true })) == 0x82);
+    std.debug.assert(@as(u8, @bitCast(FieldTag{ .kind = 1, .tenant = true, .nested = true })) == 0x31);
+    std.debug.assert(@as(u8, @bitCast(TextFlags{ .lowercase = true, .english_stopwords = false, .english_stemmer = true, .filter_only = true, .phrase_matching = false, .extended = true })) == 0b101101);
+}
 
 // =========================================================================
 // §6.4, persistence
@@ -281,7 +331,7 @@ fn readIds(coll: *Collection, dir: []const u8, vh: storage.Header) !void {
     for (coll.id_space.table.ids[0..n], 0..) |*id, i| {
         id.* = try decodeId(buf[i * id_record_size ..][0..id_record_size]);
     }
-    @memset(coll.presence[0..n], 1);
+    @memset(coll.presence[0..n], .{ .dense = true });
     @memset(coll.point_versions[0..n], 0);
     coll.id_space.table.len = n;
     coll.id_space.next.store(n, .release);
@@ -394,14 +444,10 @@ fn readPayload(coll: *Collection, dir: []const u8, vh: storage.Header) !void {
 
 /// The postings are rebuilt from the blobs on load (§6.4 calls the id map
 /// "rebuildable" for the same reason), so only the schema is written:
-/// per field, `[u8 kind][u16 name_len][name]`, and for a text field one
-/// more byte of tokenizer options (bit 0 lowercase, 1 English stopwords,
-/// 2 English stemmer, 3 filter-only: no `scoring`, set so a file from
-/// before it reads as the scoring index it was, 4 `phrase_matching`). A
-/// file from before text fields holds none, so it reads as it always did.
-/// Kind bits 4 and 5 indicate tenant and nested indexes. Text option
-/// bit 5 adds a tokenizer byte, min/max lengths, and length-prefixed
-/// custom stopwords. The three lengths are little-endian u32 values.
+/// per field, `[FieldTag][u16 name_len][name]`, and for a text field a
+/// `TextFlags`, a tokenizer byte, min and max lengths, and length-prefixed
+/// custom stopwords, the three lengths little-endian u32 values. A file from
+/// before text fields, or before their extension, reads as it always did.
 fn writeSchema(coll: *const Collection, dir: []const u8) !void {
     if (coll.payload.fields.items.len > 0) {
         var total: usize = 0;
@@ -410,26 +456,20 @@ fn writeSchema(coll: *const Collection, dir: []const u8) !void {
         defer coll.alloc.free(buf);
         var w: usize = 0;
         for (coll.payload.fields.items) |f| {
-            buf[w] = switch (f.index) {
-                .integer => |*ii| switch (ii.mode) {
-                    .lookup_only => lookup_only_tag,
-                    .range_only => range_only_tag,
-                    .both => @backingInt(f.kind()),
-                },
-                else => @backingInt(f.kind()),
-            };
-            if (f.nested) buf[w] |= 0x20;
-            if (f.tenant) buf[w] |= 0x10;
+            buf[w] = @bitCast(FieldTag.of(&f));
             std.mem.writeInt(u16, buf[w + 1 ..][0..2], @intCast(f.name.len), .little);
             @memcpy(buf[w + 3 ..][0..f.name.len], f.name);
             w += 3 + f.name.len;
             if (f.index == .text) {
                 const ti = f.index.text;
-                buf[w] = @as(u8, @intFromBool(ti.opts.lowercase)) |
-                    @as(u8, @intFromBool(ti.opts.english_stopwords)) << 1 |
-                    @as(u8, @intFromBool(ti.opts.english_stemmer)) << 2 |
-                    @as(u8, @intFromBool(!ti.opts.scoring)) << 3 |
-                    @as(u8, @intFromBool(ti.opts.phrase_matching)) << 4 | 32;
+                buf[w] = @bitCast(TextFlags{
+                    .lowercase = ti.opts.lowercase,
+                    .english_stopwords = ti.opts.english_stopwords,
+                    .english_stemmer = ti.opts.english_stemmer,
+                    .filter_only = !ti.opts.scoring,
+                    .phrase_matching = ti.opts.phrase_matching,
+                    .extended = true,
+                });
                 w += 1;
                 buf[w] = @backingInt(ti.opts.kind);
                 w += 1;
@@ -457,36 +497,26 @@ fn readSchema(coll: *Collection, dir: []const u8, n: usize) !void {
         var r: usize = 0;
         for (0..@intCast(sh.count)) |_| {
             if (r + 3 > bytes) return error.ShortFile;
-            const nested = buf[r] & 0x20 != 0;
-            const tenant = buf[r] & 0x10 != 0;
-            const tag = buf[r] & ~@as(u8, 0x30);
-            const mode: payload_mod.IntegerMode = switch (tag) {
-                lookup_only_tag => .lookup_only,
-                range_only_tag => .range_only,
-                else => .both,
-            };
-            const kind: payload_mod.Kind = if (mode == .both)
-                std.enums.fromInt(payload_mod.Kind, tag) orelse return error.BadPayloadIndexKind
-            else
-                .integer;
+            const tag: FieldTag = @bitCast(buf[r]);
+            const field = try tag.decode();
             const name_len = std.mem.readInt(u16, buf[r + 1 ..][0..2], .little);
             r += 3;
             if (r + name_len > bytes) return error.ShortFile;
             const field_name = buf[r..][0..name_len];
             r += name_len;
-            if (kind == .text) {
+            if (field.kind == .text) {
                 if (r + 1 > bytes) return error.ShortFile;
-                const flags = buf[r];
+                const flags: TextFlags = @bitCast(buf[r]);
                 r += 1;
-                if (flags & ~@as(u8, 0b111111) != 0) return error.BadPayloadIndexKind;
+                if (flags.unknown != 0) return error.BadPayloadIndexKind;
                 var opts: tokenizer.Options = .{
-                    .lowercase = flags & 1 != 0,
-                    .english_stopwords = flags & 2 != 0,
-                    .english_stemmer = flags & 4 != 0,
-                    .scoring = flags & 8 == 0,
-                    .phrase_matching = flags & 16 != 0,
+                    .lowercase = flags.lowercase,
+                    .english_stopwords = flags.english_stopwords,
+                    .english_stemmer = flags.english_stemmer,
+                    .scoring = !flags.filter_only,
+                    .phrase_matching = flags.phrase_matching,
                 };
-                if (flags & 32 != 0) {
+                if (flags.extended) {
                     if (r + 13 > bytes) return error.ShortFile;
                     opts.kind = std.enums.fromInt(tokenizer.Kind, buf[r]) orelse return error.BadPayloadIndexKind;
                     opts.min_len = std.mem.readInt(u32, buf[r + 1 ..][0..4], .little);
@@ -498,10 +528,10 @@ fn readSchema(coll: *Collection, dir: []const u8, n: usize) !void {
                     if (size != 0) opts.custom = buf[r..][0..size];
                     r += size;
                 }
-                opts.nested = nested;
+                opts.nested = tag.nested;
                 try coll.payload.createTextIndex(coll.alloc, field_name, opts, n, &coll.deleted.bits);
             } else {
-                try coll.payload.createScopedIndex(coll.alloc, field_name, kind.scalar().?, n, mode, &coll.deleted.bits, nested, tenant);
+                try coll.payload.createScopedIndex(coll.alloc, field_name, .{ .kind = field.kind.scalar().?, .mode = field.mode, .nested = tag.nested, .tenant = tag.tenant }, n, &coll.deleted.bits);
             }
         }
     }

@@ -117,7 +117,7 @@ pub const Collection = struct {
     deleted: @import("tombstones.zig"),
     // The aligned arena keeps one row per point. Presence distinguishes
     // missing vectors from actual zero vectors (including empty sparse ones).
-    presence: []u8,
+    presence: []columns.Presence,
     extra: []columns.Column,
     point_versions: []u64,
     optional_dense: std.atomic.Value(bool) = .init(false),
@@ -261,7 +261,7 @@ pub const Collection = struct {
         // 4 bytes per point, against 512 for the vector itself at d=128. Not
         // allocated lazily on the first update: that would put an allocation
         // (and a failure path) inside a write that has already been accepted.
-        const presence = try alloc.alloc(u8, config.capacity);
+        const presence = try alloc.alloc(columns.Presence, config.capacity);
         errdefer alloc.free(presence);
         const point_versions = try alloc.alloc(u64, config.capacity);
         errdefer alloc.free(point_versions);
@@ -426,11 +426,11 @@ pub const Collection = struct {
     }
 
     pub fn hasDense(self: *const Collection, off: u32) bool {
-        return @atomicLoad(u8, &self.presence[off], .acquire) & 1 != 0;
+        return @atomicLoad(columns.Presence, &self.presence[off], .acquire).dense;
     }
 
     pub fn hasSparse(self: *const Collection, off: u32) bool {
-        return @atomicLoad(u8, &self.presence[off], .acquire) & 2 != 0;
+        return @atomicLoad(columns.Presence, &self.presence[off], .acquire).sparse;
     }
 
     pub fn liveOffset(self: *const Collection, id: ExternalId) ?u32 {
@@ -524,8 +524,7 @@ pub const Collection = struct {
         const has_dense = if (changes.dense) point.has_dense else self.hasDense(off);
         const has_sparse = if (changes.sparse) point.pairs != null else self.hasSparse(off);
         if (!has_dense) self.optional_dense.store(true, .release);
-        const mask: u8 = @as(u8, @intFromBool(has_dense)) | (@as(u8, @intFromBool(has_sparse)) << 1);
-        @atomicStore(u8, &self.presence[off], mask, .release);
+        @atomicStore(columns.Presence, &self.presence[off], .{ .dense = has_dense, .sparse = has_sparse }, .release);
         for (self.extra, 0..) |*column, i| {
             if (changes.extra & columns.Mask.bit(i) == 0) continue;
             column.replace(self.alloc, off, if (point.extra.len > 0) point.extra[i] else .none);
@@ -608,7 +607,7 @@ pub const Collection = struct {
     pub fn createPayloadIndexWithMode(self: *Collection, name: []const u8, kind: payload_mod.ScalarKind, mode: payload_mod.IntegerMode) Error!void {
         self.write_lock.lock();
         defer self.write_lock.unlock();
-        self.payload.createIndexWithMode(self.alloc, name, kind, self.id_space.count(), mode, &self.deleted.bits) catch |e| return payloadError(e);
+        self.payload.createScopedIndex(self.alloc, name, .{ .kind = kind, .mode = mode }, self.id_space.count(), &self.deleted.bits) catch |e| return payloadError(e);
     }
 
     /// `CreateFieldIndex` for a BM25 text field (decisions.md, 2026-10-07).
@@ -626,16 +625,16 @@ pub const Collection = struct {
 
     /// The caller holds write_lock over both selection and mutation.
     pub fn removeVectorsLocked(self: *Collection, off: u32, mask: columns.Mask) void {
-        var presence = @atomicLoad(u8, &self.presence[off], .acquire);
+        var presence = @atomicLoad(columns.Presence, &self.presence[off], .acquire);
         if (mask.dense) {
             self.optional_dense.store(true, .release);
-            presence &= ~@as(u8, 1);
+            presence.dense = false;
         }
         if (mask.sparse) {
             if (self.sparse) |*sp| sp.clear(off);
-            presence &= ~@as(u8, 2);
+            presence.sparse = false;
         }
-        @atomicStore(u8, &self.presence[off], presence, .release);
+        @atomicStore(columns.Presence, &self.presence[off], presence, .release);
         for (self.extra, 0..) |*column, i| if (mask.extra & columns.Mask.bit(i) != 0) {
             column.replace(self.alloc, off, .none);
         };

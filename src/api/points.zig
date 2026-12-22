@@ -177,7 +177,12 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
         };
         break :blk coll.payload.createTextIndex(coll.alloc, cf.field_name, opts, coll.id_space.count(), &coll.deleted.bits);
     } else blk: {
-        break :blk coll.payload.createScopedIndex(coll.alloc, cf.field_name, kind.scalar().?, coll.id_space.count(), if (cf.params) |p| p.integerMode() else .both, &coll.deleted.bits, nested != null, if (cf.params) |p| p.tenant() else false);
+        break :blk coll.payload.createScopedIndex(coll.alloc, cf.field_name, .{
+            .kind = kind.scalar().?,
+            .mode = if (cf.params) |p| p.integerMode() else .both,
+            .nested = nested != null,
+            .tenant = if (cf.params) |p| p.tenant() else false,
+        }, coll.id_space.count(), &coll.deleted.bits);
     };
     built catch |e| return switch (e) {
         error.OutOfMemory => err(req, .resource_exhausted, "out of memory building the payload index"),

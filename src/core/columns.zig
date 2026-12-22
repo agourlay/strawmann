@@ -28,6 +28,14 @@ pub const Spec = struct {
     kind: union(enum) { dense: Dense, sparse },
 };
 
+/// Which unnamed vectors a point has, one byte a point: a missing vector is
+/// not an all-zero one.
+pub const Presence = packed struct(u8) {
+    dense: bool = false,
+    sparse: bool = false,
+    _: u6 = 0,
+};
+
 pub const Mask = struct {
     dense: bool = false,
     sparse: bool = false,

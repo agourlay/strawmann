@@ -601,7 +601,7 @@ test "a flat condition on a nested index is answered per element, but for a coun
         v.list(&.{}),
     };
     for (elements, 0..) |list, i| try store.set(testing.allocator, @intCast(i), v.payload(&.{.{ "a", list }}), 3);
-    try store.createScopedIndex(testing.allocator, "a[].b", .integer, 4, .both, null, true, false);
+    try store.createScopedIndex(testing.allocator, "a[].b", .{ .kind = .integer, .nested = true }, 4, null);
     for ([_]struct { filter_mod.Match, [4]bool }{
         .{ .{ .is_null = false }, .{ true, true, false, false } },
         .{ .{ .is_null = true }, .{ false, true, true, false } },
