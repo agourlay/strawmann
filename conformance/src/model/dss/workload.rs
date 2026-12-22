@@ -1,9 +1,9 @@
 //! An independent row model linearized at handler execution. Replies may
 //! drain in a different order or be suppressed entirely by cancellation.
 use super::super::{
+    response::{check_row, check_top},
     rpc::{id, point},
     state::{Change, Input, Metric, Mode, Op, Payload, Row, Search, Space, State, Target, Vector},
-    verify::{check_row, check_top},
 };
 use anyhow::{Result, ensure};
 use prost::Message;

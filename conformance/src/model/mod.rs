@@ -11,6 +11,7 @@ mod rebuild;
 mod reduce;
 mod reference;
 mod rerank;
+mod response;
 mod rpc;
 mod runner;
 mod scenarios;

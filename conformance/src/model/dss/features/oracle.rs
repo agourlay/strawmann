@@ -2,9 +2,9 @@ use super::super::Reply;
 use super::*;
 use crate::model::{
     batch, order,
+    response::{check_facets, check_hits, check_row},
     rpc::id,
     scenarios,
-    verify::{check_facets, check_hits, check_row},
 };
 use anyhow::{Context, Result, ensure};
 use prost::Message;
@@ -141,7 +141,7 @@ impl Models {
                     state.rows.len(),
                     info.points_count
                 );
-                crate::model::verify::check_schema(Metric::Dot, state, info)?;
+                crate::model::response::check_schema(Metric::Dot, state, info)?;
             }
             Probe::Idf => self.idf(bytes)?,
             Probe::Lookup => check(

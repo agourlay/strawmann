@@ -978,8 +978,8 @@ fn no_restart_after_deleting_a_vector_name_that_held_data() {
 
 #[test]
 fn reported_storage_must_match_the_model() {
+    use super::response::reports_storage;
     use super::state::Storage;
-    use super::verify::reports_storage;
     use q::quantization_config::Quantization;
     use qdrant_client::qdrant as q;
     let params =
@@ -1026,8 +1026,8 @@ fn reported_storage_must_match_the_model() {
 
 #[test]
 fn a_stale_index_does_not_hide_wrong_vector_storage() {
+    use super::response::check_schema;
     use super::state::{Layout, Metric, Storage};
-    use super::verify::check_schema;
     use super::{failure::Violation, rpc::Requests};
     use qdrant_client::qdrant as q;
     let state = State::default();
