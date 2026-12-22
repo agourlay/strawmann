@@ -97,7 +97,7 @@ pub const Store = union(enum) {
     pub const Binary = struct {
         codes: quant.binary.Codes,
         dim: usize,
-        encoding: quant.binary.Encoding = .one,
+        encoding: quant.binary.BitEncoding = .one,
         /// Per-dimension mean and deviation, for every encoding but `.one`:
         /// what an overwritten row and every query are encoded against.
         stats: ?quant.binary.Stats = null,
@@ -403,7 +403,7 @@ fn buildScalar(alloc: std.mem.Allocator, src: Source, capacity: usize, opts: Bui
     return .{ .scalar = store };
 }
 
-fn buildBinary(alloc: std.mem.Allocator, src: Source, capacity: usize, enc: quant.binary.Encoding, opts: BuildOptions) Error!Store {
+fn buildBinary(alloc: std.mem.Allocator, src: Source, capacity: usize, enc: quant.binary.BitEncoding, opts: BuildOptions) Error!Store {
     const words = quant.binary.paddedWordsFor(enc.bits(src.dim));
     const codes = try allocCodes(alloc, u64, words * capacity, opts);
     errdefer freeCodes(alloc, u64, codes.data, codes.map);
@@ -595,7 +595,7 @@ pub const QueryScratch = struct {
     tq_planes: []i8,
 
     pub fn init(alloc: std.mem.Allocator, max_dim: usize, max_candidates: usize) !QueryScratch {
-        // Two bits a component at most (`binary.Encoding.two`).
+        // Two bits a component at most (`binary.BitEncoding.two`).
         const bin_codes = try alloc.alloc(u64, quant.binary.paddedWordsFor(2 * max_dim));
         errdefer alloc.free(bin_codes);
         const sq_signed = try alloc.alloc(i8, max_dim);

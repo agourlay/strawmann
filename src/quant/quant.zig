@@ -85,7 +85,7 @@ pub const Mode = union(enum) {
     none,
     scalar,
     /// The payload is the storage encoding: 1, 2 or 1.5 bits per component.
-    binary: binary.Encoding,
+    binary: binary.BitEncoding,
     /// `product-xN`; the payload is the compression ratio.
     product: CompressionRatio,
     /// TurboQuant (`turbo.zig`); the payload is the bits per coordinate.
@@ -184,20 +184,20 @@ test "§6.7: bfb's turbo spellings parse, and nothing near them does" {
 
 test "binary encodings and turbo bit sizes map to Qdrant's proto values and back" {
     const testing = std.testing;
-    for ([_]binary.Encoding{ .one, .two, .one_half }, 0..) |e, v| {
+    for ([_]binary.BitEncoding{ .one, .two, .one_half }, 0..) |e, v| {
         try testing.expectEqual(@as(u32, @intCast(v)), e.toProto());
-        try testing.expectEqual(e, binary.Encoding.fromProto(v).?);
+        try testing.expectEqual(e, binary.BitEncoding.fromProto(v).?);
     }
     for ([_]turbo.Bits{ .b1, .b1_5, .b2, .b4 }, 0..) |b, v| {
         try testing.expectEqual(@as(u32, @intCast(v)), b.toProto());
         try testing.expectEqual(b, turbo.Bits.fromProto(v).?);
     }
-    try testing.expect(binary.Encoding.fromProto(3) == null);
+    try testing.expect(binary.BitEncoding.fromProto(3) == null);
     try testing.expect(turbo.Bits.fromProto(4) == null);
 }
 
 test "every binary and turbo mode parses from its name" {
-    inline for (.{ binary.Encoding, turbo.Bits }, .{ "binary", "turbo" }) |T, tag| {
+    inline for (.{ binary.BitEncoding, turbo.Bits }, .{ "binary", "turbo" }) |T, tag| {
         inline for (comptime std.enums.values(T)) |v| {
             const m = @unionInit(Mode, tag, v);
             try std.testing.expectEqual(m, Mode.parse(m.name()).mode);
@@ -234,12 +234,12 @@ test "§5.4 working-set sizes per encoding at d=768" {
     // rows are padded to a whole 512-bit register, so what the memory system
     // actually touches is 128 B.
     try testing.expectEqual(@as(usize, 96), binary.wordsFor(dim) * 8);
-    try testing.expectEqual(@as(usize, 128), binary.paddedWordsFor(binary.Encoding.one.bits(dim)) * 8);
+    try testing.expectEqual(@as(usize, 128), binary.paddedWordsFor(binary.BitEncoding.one.bits(dim)) * 8);
     // Two bits a component is 1,536 bits, 24 words exactly; 1.5 bits is 1,152
     // bits, 18 words, padded to the same 24.
-    try testing.expectEqual(@as(usize, 192), binary.paddedWordsFor(binary.Encoding.two.bits(dim)) * 8);
-    try testing.expectEqual(@as(usize, 192), binary.paddedWordsFor(binary.Encoding.one_half.bits(dim)) * 8);
-    try testing.expectEqual(@as(usize, 1152), binary.Encoding.one_half.bits(dim));
+    try testing.expectEqual(@as(usize, 192), binary.paddedWordsFor(binary.BitEncoding.two.bits(dim)) * 8);
+    try testing.expectEqual(@as(usize, 192), binary.paddedWordsFor(binary.BitEncoding.one_half.bits(dim)) * 8);
+    try testing.expectEqual(@as(usize, 1152), binary.BitEncoding.one_half.bits(dim));
 }
 
 test "§5.4 the product store builds the subquantizer count that divides" {

@@ -682,14 +682,14 @@ pub fn decodeQuantization(raw: []const u8, diff: bool) DecodeError!QuantSpec {
                 //                      optional Memory memory = 4; }
                 //
                 // Qdrant 1.19's three storage encodings, one, two and one and
-                // a half bits (`quant.binary.Encoding`), which bfb reaches as
+                // a half bits (`quant.binary.BitEncoding`), which bfb reaches as
                 // `--quantization binary`, `binary2bit` and `binary1p5bit`.
                 // Its `Scalar4Bits`/`Scalar8Bits` asymmetric query encodings
                 // are not implemented, and skipping the field would answer
                 // them with a query encoded like the rows and publish a
                 // comparison against a path that was never built.
                 var sub = r.nested() catch return invalidArgument("malformed binary quantization");
-                var encoding: quant.binary.Encoding = .one;
+                var encoding: quant.binary.BitEncoding = .one;
                 var spec = QuantSpec{};
                 while (!sub.atEnd()) {
                     const st = sub.tag() catch return invalidArgument("malformed binary quantization");
@@ -697,7 +697,7 @@ pub fn decodeQuantization(raw: []const u8, diff: bool) DecodeError!QuantSpec {
                     switch (st.field) {
                         2 => {
                             const v = sub.varint() catch return invalidArgument("malformed binary quantization encoding");
-                            encoding = quant.binary.Encoding.fromProto(v) orelse
+                            encoding = quant.binary.BitEncoding.fromProto(v) orelse
                                 return invalidArgument("quantization_config.binary.encoding: unknown encoding");
                         },
                         3 => {

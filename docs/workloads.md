@@ -333,7 +333,7 @@ W7 with --quantization binary2bit, and with --quantization binary1p5bit
 ```
 
 Qdrant 1.19's `TwoBits` and `OneAndHalfBits` storage encodings, which
-strawmANN implements to Qdrant's rule (`quant.binary.Encoding`): three zones
+strawmANN implements to Qdrant's rule (`quant.binary.BitEncoding`): three zones
 around each dimension's mean at ±2/3 of its deviation, 1.5 bits ORing the
 second bits in pairs. Searched exactly as W7 is, each in its own collection
 (`bench7b2`, `bench7b15`) with its own upload row and recall sweep, and

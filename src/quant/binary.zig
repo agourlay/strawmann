@@ -128,13 +128,13 @@ pub fn encode(dst: []u64, v: []const f32) void {
 /// one. Scoring is the 1-bit rule for all three, `dim − 2·XOR` over the whole
 /// row with `dim` the vector's own width, so a set second bit weighs as much
 /// as a sign.
-pub const Encoding = enum {
+pub const BitEncoding = enum {
     one,
     two,
     one_half,
 
     /// Stored bits for a `dim`-wide vector.
-    pub fn bits(self: Encoding, dim: usize) usize {
+    pub fn bits(self: BitEncoding, dim: usize) usize {
         return switch (self) {
             .one => dim,
             .two => 2 * dim,
@@ -143,12 +143,12 @@ pub const Encoding = enum {
     }
 
     /// Whether encoding needs the per-dimension `Stats`.
-    pub fn needsStats(self: Encoding) bool {
+    pub fn needsStats(self: BitEncoding) bool {
         return self != .one;
     }
 
     /// `BinaryQuantizationEncoding { OneBit = 0; TwoBits = 1; OneAndHalfBits = 2; }`.
-    pub fn toProto(self: Encoding) u32 {
+    pub fn toProto(self: BitEncoding) u32 {
         return switch (self) {
             .one => 0,
             .two => 1,
@@ -157,8 +157,8 @@ pub const Encoding = enum {
     }
 
     /// The inverse, or null for a value `toProto` never yields.
-    pub fn fromProto(v: u64) ?Encoding {
-        inline for (comptime std.enums.values(Encoding)) |e| {
+    pub fn fromProto(v: u64) ?BitEncoding {
+        inline for (comptime std.enums.values(BitEncoding)) |e| {
             if (e.toProto() == v) return e;
         }
         return null;
@@ -192,7 +192,7 @@ fn twoBits(v: f32, mean: f32, sd: f32) struct { bool, bool } {
 
 /// Encode `v` under `enc` into `dst`, which must hold `paddedWordsFor(enc.bits(v.len))`
 /// words; `stats` is required for every encoding but `.one`.
-pub fn encodeWith(enc: Encoding, stats: ?*const Stats, dst: []u64, v: []const f32) void {
+pub fn encodeWith(enc: BitEncoding, stats: ?*const Stats, dst: []u64, v: []const f32) void {
     if (enc == .one) return encode(dst, v);
     @memset(dst, 0);
     const st = stats.?;
@@ -238,7 +238,7 @@ pub const Codes = struct {
     words: usize,
     data: []u64,
 
-    /// `bits` per row: the vector's width for `.one`, `Encoding.bits` otherwise.
+    /// `bits` per row: the vector's width for `.one`, `BitEncoding.bits` otherwise.
     pub fn init(alloc: std.mem.Allocator, bits: usize, capacity: usize) !Codes {
         const w = paddedWordsFor(bits);
         const data = try alloc.alloc(u64, w * capacity);
@@ -694,12 +694,12 @@ test "2-bit and 1.5-bit encode as Qdrant's encode_two_bits_value does" {
     var two = [_]u64{0};
     encodeWith(.two, &st, &two, &v);
     try testing.expectEqual(@as(u64, 0b100_110), two[0]);
-    try testing.expectEqual(@as(usize, 6), Encoding.two.bits(3));
+    try testing.expectEqual(@as(usize, 6), BitEncoding.two.bits(3));
     // One and a half: the first bits, then second bits ORed by pair: (0|0), (1).
     var half = [_]u64{0};
     encodeWith(.one_half, &st, &half, &v);
     try testing.expectEqual(@as(u64, 0b10_110), half[0]);
-    try testing.expectEqual(@as(usize, 5), Encoding.one_half.bits(3));
+    try testing.expectEqual(@as(usize, 5), BitEncoding.one_half.bits(3));
     // One bit is the sign, whatever the stats say.
     var one = [_]u64{0};
     encodeWith(.one, null, &one, &v);
