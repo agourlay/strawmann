@@ -1,0 +1,19 @@
+{
+  "version": 1, "capacity": 256, "seed": 0, "metric": "dot",
+  "ops": [
+    {"op":"write","mode":"upsert","rows":[
+      {"id":1,"payload":{"fields":{"word":true,"uid":"red","num":"1"}},"vectors":{}},
+      {"id":2,"payload":{"fields":{"word":[["blue"]],"uid":"00000000-0000-4000-8000-000000000001","num":[1.0,null]}},"vectors":{}},
+      {"id":3,"payload":{"fields":{"word":["red","blue"],"uid":[true,null],"num":[1,2.0]}},"vectors":{}},
+      {"id":4,"payload":{"fields":{"word":["red",null]}},"vectors":{}}
+    ]},
+    {"op":"select","filter":{"field":{"field":"word","parts":[{"except":["red"]}]}},"page":2},
+    {"op":"select","filter":{"field":{"field":"num","parts":[{"except_int":[1]}]}},"page":2},
+    {"op":"field_index","field":"word","kind":"keyword"},
+    {"op":"field_index","field":"uid","kind":"uuid"},
+    {"op":"field_index","field":"num","kind":"integer"},
+    {"op":"select","filter":{"field":{"field":"word","parts":[{"except":["red"]}]}},"page":2},
+    {"op":"select","filter":{"field":{"field":"uid","parts":[{"except":["5C4704CD90984C78A401AC7D3F26735F"]}]}},"page":2},
+    {"op":"select","filter":{"field":{"field":"num","parts":[{"except_int":[1]}]}},"page":2}
+  ]
+}

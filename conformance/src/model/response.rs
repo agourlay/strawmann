@@ -3,6 +3,7 @@
 //! and top-k exactly, without requiring any particular order among points tied
 //! at the cutoff.
 use super::failure::{Violation, invariant};
+use super::fields::Field;
 use super::rpc::id;
 use super::state::{Id, Layout, Metric, Predicate, Row, Search, Space, State, Storage, Vector};
 use anyhow::{Context, Result};
@@ -77,7 +78,7 @@ pub(super) fn check_row(
         rank == row
             .payload
             .rank
-            .map(|n| Some(q::value::Kind::IntegerValue(n.into()))),
+            .map(|n| Some(q::value::Kind::IntegerValue(n))),
         "payload rank: slot {key} expected {:?}, got {rank:?}",
         row.payload.rank
     );
@@ -91,6 +92,14 @@ pub(super) fn check_row(
             .map(|offers| serde_json::json!({"offers":offers})),
         "payload offers: slot {key} got {meta:?}"
     );
+    for (field, value) in &row.payload.fields {
+        let stored = fields.remove(field.name()).map(q::Value::into_json);
+        invariant!(
+            "typed field",
+            stored.as_ref() == Some(value),
+            "slot {key} {field:?} expected {value}, got {stored:?}"
+        );
+    }
     invariant!(
         "extra payload",
         fields.is_empty(),
@@ -312,20 +321,34 @@ pub(super) fn check_schema(metric: Metric, state: &State, info: q::CollectionInf
     }
     // Last: the ledger can excuse a stale index, and must not hide a wrong
     // vector config behind it.
-    for (field, enabled, kind) in [
-        ("tag", state.indexed, q::PayloadSchemaType::Keyword),
-        ("rank", state.rank_index, q::PayloadSchemaType::Integer),
-    ] {
+    let typed = Field::ALL
+        .into_iter()
+        .map(|field| (field.path(), state.field_indexes.get(&field)));
+    let typed = typed.map(|(path, kind)| (path, kind.map(|k| k.schema())));
+    let schema = [
+        (
+            "tag",
+            state.indexed.then_some(q::PayloadSchemaType::Keyword),
+        ),
+        (
+            "rank",
+            state.rank_index.then_some(q::PayloadSchemaType::Integer),
+        ),
+    ];
+    for (field, kind) in schema.into_iter().chain(typed) {
         invariant!(
             "index schema",
-            info.payload_schema.get(field).map(|p| p.data_type) == enabled.then_some(kind as i32),
-            "expected {field} {kind:?}, enabled={enabled}, got {:?}",
+            info.payload_schema.get(field).map(|p| p.data_type) == kind.map(|k| k as i32),
+            "expected {field} {kind:?}, got {:?}",
             info.payload_schema
         );
     }
     invariant!(
         "extra indexes",
-        info.payload_schema.len() == usize::from(state.indexed) + usize::from(state.rank_index),
+        info.payload_schema.len()
+            == usize::from(state.indexed)
+                + usize::from(state.rank_index)
+                + state.field_indexes.len(),
         "got {:?}",
         info.payload_schema
     );

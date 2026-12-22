@@ -9,7 +9,7 @@ use qdrant_client::qdrant as q;
 use std::collections::BTreeSet;
 
 impl Order {
-    pub fn expected(&self, state: &State) -> Vec<(Id, i16)> {
+    pub fn expected(&self, state: &State) -> Vec<(Id, i64)> {
         let mut rows: Vec<_> = state
             .selected(self.filter.as_ref())
             .into_iter()
@@ -32,7 +32,7 @@ impl Order {
 struct OrderedRows<'a> {
     state: &'a State,
     metric: Metric,
-    expected: Vec<(Id, i16)>,
+    expected: Vec<(Id, i64)>,
     seen: BTreeSet<Id>,
 }
 
@@ -62,7 +62,7 @@ impl OrderedRows<'_> {
                 "order value",
                 rank == own
                     && p.order_value.and_then(|v| v.variant)
-                        == Some(q::order_value::Variant::Int(rank.into())),
+                        == Some(q::order_value::Variant::Int(rank)),
                 "slot {key} expected rank {rank}, stored {own}, returned {:?}",
                 p.order_value
             );

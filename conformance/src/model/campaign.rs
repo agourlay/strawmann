@@ -267,7 +267,10 @@ pub(super) async fn run(args: Args) -> Result<()> {
         ran += 1;
         for (kind, trace) in [
             ("simulation", simulation::trace(seed)),
-            ("history", generate::trace(seed, args.steps)),
+            (
+                "history",
+                generate::trace(seed, args.steps, args.qdrant.is_some()),
+            ),
         ] {
             ensure!(trace.valid(), "invalid {kind} at seed {seed}");
             println!("{kind} seed {seed}");

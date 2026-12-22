@@ -6,7 +6,7 @@ impl State {
     pub fn selected<'a>(&'a self, pred: Option<&Predicate>) -> Vec<&'a Row> {
         self.rows
             .values()
-            .filter(|r| pred.is_none_or(|f| f.matches(r)))
+            .filter(|r| pred.is_none_or(|f| f.matches(r, &self.field_indexes)))
             .collect()
     }
 

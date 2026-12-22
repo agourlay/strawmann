@@ -1,5 +1,6 @@
 //! Count exercised semantics, without consuming any random draws or touching
 //! the server. An operation that selected no rows does not count as a hit.
+use super::fields::Field;
 use super::state::Delivery;
 use super::state::{Input, Op, Predicate, Search, State, Target};
 use super::trace::Trace;
@@ -31,12 +32,32 @@ pub struct Coverage {
     pub optimizations: usize,
     pub quantizations: usize,
     pub restarts: usize,
+    /// Typed fields a condition admitted some rows on and not others, and
+    /// whether the field was indexed.
+    pub typed: BTreeSet<(Field, bool)>,
+    pub two_part_hits: usize,
 }
 
 impl Coverage {
+    fn typed(&mut self, state: &State, filter: &Predicate) {
+        if let Predicate::Not(inner) = filter {
+            self.typed(state, inner);
+        } else if let Predicate::MinShould { conditions, .. } = filter {
+            conditions.iter().for_each(|c| self.typed(state, c));
+        } else if let Predicate::Field { field, parts } = filter {
+            let hits = state.selected(Some(filter)).len();
+            if hits > 0 && hits < state.rows.len() {
+                let indexed = state.field_indexes.contains_key(field);
+                self.typed.insert((*field, indexed));
+                self.two_part_hits += usize::from(parts.len() > 1);
+            }
+        }
+    }
+
     fn filter(&mut self, state: &State, filter: &Predicate) {
         let hits = state.selected(Some(filter)).len();
         self.filter_hits += hits;
+        self.typed(state, filter);
         if hits > 0 && matches!(filter, Predicate::Not(_) | Predicate::MinShould { .. }) {
             self.compound_filters += 1;
         }
@@ -77,7 +98,7 @@ pub fn summarize(trace: &Trace) -> Coverage {
             Op::Write { mode, rows } => {
                 for row in rows {
                     let old = state.rows.get(&row.id);
-                    if !mode.accepts(old) {
+                    if !mode.accepts(old, &state.field_indexes) {
                         stats.skipped_rows += 1;
                     } else if old.is_none() && !seen.insert(row.id) {
                         stats.resurrected += 1;
@@ -136,6 +157,7 @@ pub fn summarize(trace: &Trace) -> Coverage {
             | Op::Get { .. }
             | Op::RankIndex { .. }
             | Op::Index { .. }
+            | Op::FieldIndex { .. }
             | Op::Aux { .. } => {}
         }
         state.apply(op);

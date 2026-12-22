@@ -1,5 +1,7 @@
 //! Pure reference semantics. Keep this independent of the client and the server.
+use super::fields::{self, Field, Kind as IndexKind, Part};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub type Id = u8;
@@ -244,7 +246,15 @@ pub struct Payload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offers: Option<Vec<Offer>>,
     pub tag: Option<String>,
-    pub rank: Option<i16>,
+    pub rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<Field, Value>,
+}
+
+impl Payload {
+    fn has_null(&self) -> bool {
+        self.fields.values().any(Value::is_null)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +263,12 @@ pub struct Row {
     pub id: Id,
     pub vectors: BTreeMap<Space, Vector>,
     pub payload: Payload,
+}
+
+impl Row {
+    pub fn bare(&self) -> bool {
+        self.payload == Payload::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +288,11 @@ pub enum Predicate {
     MissingTag,
     Both(String, i16),
     Offer(String, i16),
+    /// One condition on one typed field. Its parts are ORed.
+    Field {
+        field: Field,
+        parts: Vec<Part>,
+    },
 }
 
 impl Predicate {
@@ -292,6 +313,10 @@ impl Predicate {
                     && conditions.len() <= 8
                     && conditions.iter().all(|c| c.valid(state, depth + 1))
             }
+            Self::Field { field, parts } => {
+                let indexed = state.field_indexes.contains_key(field);
+                fields::valid(*field, parts, state.portable && indexed)
+            }
             Self::Tag(_)
             | Self::Prefix(_)
             | Self::AtLeast(_)
@@ -301,19 +326,31 @@ impl Predicate {
         }
     }
 
-    pub fn matches(&self, row: &Row) -> bool {
+    pub fn matches(&self, row: &Row, indexes: &Indexes) -> bool {
         let p = &row.payload;
         match self {
+            Self::Field { field, parts } => fields::matches(
+                *field,
+                indexes.get(field).copied(),
+                parts,
+                p.fields.get(field),
+            ),
             Self::Except(tags) => p.tag.as_ref().is_some_and(|t| !tags.contains(t)),
             Self::Ids(ids) => ids.contains(&row.id),
-            Self::Not(condition) => !condition.matches(row),
+            Self::Not(condition) => !condition.matches(row, indexes),
             Self::MinShould {
                 minimum,
                 conditions,
-            } => conditions.iter().filter(|c| c.matches(row)).count() >= usize::from(*minimum),
+            } => {
+                conditions
+                    .iter()
+                    .filter(|c| c.matches(row, indexes))
+                    .count()
+                    >= usize::from(*minimum)
+            }
             Self::Tag(t) => p.tag.as_ref() == Some(t),
             Self::Prefix(s) => p.tag.as_ref().is_some_and(|t| t.starts_with(s)),
-            Self::AtLeast(n) => p.rank.is_some_and(|r| r >= *n),
+            Self::AtLeast(n) => p.rank.is_some_and(|r| r >= i64::from(*n)),
             Self::Has(v) => row.vectors.contains_key(v),
             Self::MissingTag => p.tag.is_none(),
             Self::Offer(shop, price) => p
@@ -321,7 +358,9 @@ impl Predicate {
                 .iter()
                 .flatten()
                 .any(|o| &o.shop == shop && o.price <= *price),
-            Self::Both(t, n) => p.tag.as_ref() == Some(t) && p.rank.is_some_and(|r| r >= *n),
+            Self::Both(t, n) => {
+                p.tag.as_ref() == Some(t) && p.rank.is_some_and(|r| r >= i64::from(*n))
+            }
         }
     }
 }
@@ -334,10 +373,10 @@ pub enum Target {
 }
 
 impl Target {
-    fn matches(&self, row: &Row) -> bool {
+    fn matches(&self, row: &Row, indexes: &Indexes) -> bool {
         match self {
             Self::Id(i) => row.id == *i,
-            Self::Filter(f) => f.matches(row),
+            Self::Filter(f) => f.matches(row, indexes),
         }
     }
 }
@@ -353,13 +392,13 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn accepts(&self, old: Option<&Row>) -> bool {
+    pub fn accepts(&self, old: Option<&Row>, indexes: &Indexes) -> bool {
         match self {
             Mode::Upsert => true,
             Mode::Insert => old.is_none(),
             Mode::Update => old.is_some(),
-            Mode::UpdateIf(f) => old.is_some_and(|r| f.matches(r)),
-            Mode::If(f) => old.is_none_or(|r| f.matches(r)),
+            Mode::UpdateIf(f) => old.is_some_and(|r| f.matches(r, indexes)),
+            Mode::If(f) => old.is_none_or(|r| f.matches(r, indexes)),
         }
     }
 }
@@ -371,6 +410,7 @@ pub enum Change {
     Merge(Payload),
     Replace(Payload),
     RemoveTag,
+    RemoveField(Field),
     Clear,
     Delete,
     DropVector(Space),
@@ -423,7 +463,7 @@ pub enum Direction {
 #[serde(deny_unknown_fields)]
 pub struct Order {
     pub direction: Direction,
-    pub start: Option<i16>,
+    pub start: Option<i64>,
     pub filter: Option<Predicate>,
     pub page: u8,
 }
@@ -517,6 +557,11 @@ pub enum Op {
     Index {
         enabled: bool,
     },
+    /// Index one typed field, or drop its index.
+    FieldIndex {
+        field: Field,
+        kind: Option<IndexKind>,
+    },
     Aux {
         enabled: bool,
     },
@@ -558,6 +603,9 @@ pub enum Op {
     Restart,
 }
 
+/// The indexed typed fields. They decide which stored values a condition sees.
+pub type Indexes = BTreeMap<Field, IndexKind>;
+
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct State {
     pub layout: Layout,
@@ -565,6 +613,9 @@ pub struct State {
     pub rows: BTreeMap<Id, Row>,
     pub indexed: bool,
     pub rank_index: bool,
+    pub field_indexes: Indexes,
+    /// Refuse the conditions the two engines answer differently on purpose.
+    pub portable: bool,
     pub aux: bool,
 }
 
@@ -596,7 +647,10 @@ impl Op {
                 Kind::Rows
             }
             Self::Reject { .. } | Self::RejectBatch { .. } => Kind::Refused,
-            Self::RankIndex { .. } | Self::Index { .. } | Self::Aux { .. } => Kind::Schema,
+            Self::RankIndex { .. }
+            | Self::Index { .. }
+            | Self::FieldIndex { .. }
+            | Self::Aux { .. } => Kind::Schema,
             Self::Optimize | Self::Quantize { .. } => Kind::Segments,
             Self::Get { .. }
             | Self::Order(_)
@@ -702,6 +756,10 @@ impl State {
                     && rescore.space != Space::Sparse
             }
             Op::Index { enabled } => *enabled != self.indexed,
+            Op::FieldIndex { field, kind } => {
+                kind.is_some() != self.field_indexes.contains_key(field)
+                    && kind.is_none_or(|k| field.kinds().contains(&k))
+            }
             Op::Aux { enabled } => *enabled != self.aux,
             Op::Vector { id, space, value } => {
                 self.layout.accepts(*space, *value)
@@ -709,7 +767,12 @@ impl State {
                     && self.rows.contains_key(id)
             }
             Op::Modify { target, change } => {
-                !matches!(target,Target::Filter(f) if !valid_filter(f))
+                // Merged into a point with no payload, the pinned Qdrant
+                // stores a null where it otherwise removes the key.
+                let stored_null = matches!(change, Change::Merge(p) if p.has_null())
+                    && self.rows.values().any(Row::bare);
+                !(self.portable && stored_null)
+                    && !matches!(target,Target::Filter(f) if !valid_filter(f))
                     && !matches!(change,Change::DropVector(s) if !self.active(*s))
             }
             Op::Select { filter, page } => *page > 0 && valid_filter(filter),
@@ -772,19 +835,19 @@ impl State {
             Op::Write { mode, rows } => {
                 for row in rows {
                     let old = self.rows.get(&row.id);
-                    if mode.accepts(old) {
+                    if mode.accepts(old, &self.field_indexes) {
                         self.rows.insert(row.id, self.kept(row));
                     }
                 }
             }
             Op::Batch { row, rank, mark } => {
                 let mut new = self.kept(row);
-                new.payload.rank = Some(*rank);
+                new.payload.rank = Some(i64::from(*rank));
                 self.rows.insert(new.id, new);
                 // Each filter observes the results of all previous operations.
                 if let Some(tag) = mark {
                     for row in self.rows.values_mut() {
-                        if row.payload.rank.is_some_and(|n| n >= *rank) {
+                        if row.payload.rank.is_some_and(|n| n >= i64::from(*rank)) {
                             row.payload.tag = Some(tag.clone());
                         }
                         if row.payload.tag.as_ref() == Some(tag) {
@@ -794,7 +857,7 @@ impl State {
                 }
             }
             Op::Modify { target, change } => self.rows.retain(|_, r| {
-                if !target.matches(r) {
+                if !target.matches(r, &self.field_indexes) {
                     return true;
                 }
                 match change {
@@ -805,6 +868,9 @@ impl State {
                     Change::SetOffers(offers) => r.payload.offers = Some(offers.clone()),
                     Change::Clear => r.payload = Payload::default(),
                     Change::RemoveTag => r.payload.tag = None,
+                    Change::RemoveField(field) => {
+                        r.payload.fields.remove(field);
+                    }
                     Change::Replace(p) => r.payload = p.clone(),
                     Change::Merge(p) => {
                         if p.offers.is_some() {
@@ -816,6 +882,14 @@ impl State {
                         if p.rank.is_some() {
                             r.payload.rank = p.rank;
                         }
+                        // A merged null removes the key. A replaced one stays.
+                        for (field, value) in &p.fields {
+                            if value.is_null() {
+                                r.payload.fields.remove(field);
+                            } else {
+                                r.payload.fields.insert(*field, value.clone());
+                            }
+                        }
                     }
                 }
                 true
@@ -826,6 +900,12 @@ impl State {
             }
             Op::RankIndex { enabled } => self.rank_index = *enabled,
             Op::Index { enabled } => self.indexed = *enabled,
+            Op::FieldIndex { field, kind } => {
+                match kind {
+                    Some(kind) => self.field_indexes.insert(*field, *kind),
+                    None => self.field_indexes.remove(field),
+                };
+            }
             Op::Aux { enabled } => {
                 self.aux = *enabled;
                 if !enabled {

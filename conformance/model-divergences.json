@@ -3,6 +3,7 @@
     "ops": [
       "rank_index",
       "index",
+      "field_index",
       "optimize",
       "quantize",
       "aux"

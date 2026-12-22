@@ -134,6 +134,7 @@ impl Collection<'_> {
         let mut expected = state.rows[&key].clone();
         expected.payload.rank = None;
         expected.payload.offers = None;
+        expected.payload.fields.clear();
         expected.vectors.retain(|s, _| *s == space);
         check_row(&expected, records.pop().unwrap(), self.metric, self.storage)
     }
@@ -259,6 +260,7 @@ impl Collection<'_> {
             // A restart reads back everything acknowledged before the crash.
             Op::RankIndex { .. }
             | Op::Index { .. }
+            | Op::FieldIndex { .. }
             | Op::Optimize
             | Op::Quantize { .. }
             | Op::Aux { .. }

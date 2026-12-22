@@ -45,6 +45,7 @@ impl Trace {
                 | Op::Order(_)
                 | Op::Rerank { .. }
                 | Op::Index { .. }
+                | Op::FieldIndex { .. }
                 | Op::Aux { .. }
                 | Op::Select { .. }
                 | Op::Search(_)
@@ -63,9 +64,15 @@ impl Trace {
             .ops
             .iter()
             .any(|op| matches!(op, Op::RejectBatch { .. }))
+            && self.valid_from(State {
+                portable: true,
+                ..self.initial()
+            })
     }
     pub(super) fn valid(&self) -> bool {
-        let mut state = self.initial();
+        self.valid_from(self.initial())
+    }
+    fn valid_from(&self, mut state: State) -> bool {
         let mut timeline = Timeline::default();
         self.version == 1
             && (self.layout == Layout::Dense || self.metric == Metric::Dot)

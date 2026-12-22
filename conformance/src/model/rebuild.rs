@@ -34,7 +34,14 @@ impl Collection<'_> {
                 state.rank_index.then_some(Op::RankIndex { enabled: true }),
                 state.indexed.then_some(Op::Index { enabled: true }),
             ];
-            for op in setup.into_iter().flatten() {
+            let typed = state
+                .field_indexes
+                .iter()
+                .map(|(field, kind)| Op::FieldIndex {
+                    field: *field,
+                    kind: Some(*kind),
+                });
+            for op in setup.into_iter().flatten().chain(typed) {
                 copy.apply(&op);
                 Box::pin(fresh.check(&copy, &op))
                     .await

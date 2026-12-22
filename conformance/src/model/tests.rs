@@ -14,14 +14,14 @@ fn corpus(name: &str) -> Trace {
 #[test]
 fn generation_is_repeatable_and_round_trips_without_rng_state() {
     for seed in 0..14 {
-        let trace = generate::trace(seed, 200);
+        let trace = generate::trace(seed, 200, false);
         assert!(trace.valid());
         assert!(matches!(&trace.ops[64], Op::Rebuild { .. }));
         assert!(super::coverage::summarize(&trace).rebuild_probes > 0);
         let json = serde_json::to_string(&trace).unwrap();
         assert_eq!(
             json,
-            serde_json::to_string(&generate::trace(seed, 200)).unwrap()
+            serde_json::to_string(&generate::trace(seed, 200, false)).unwrap()
         );
         assert_eq!(trace, serde_json::from_str(&json).unwrap());
     }
@@ -49,8 +49,7 @@ fn conditions_read_the_old_row_and_do_not_gate_inserts() {
         id,
         payload: Payload {
             rank: Some(rank),
-            offers: None,
-            tag: None,
+            ..Payload::default()
         },
         vectors: Default::default(),
     };
@@ -201,6 +200,9 @@ fn fixed_histories_reach_the_intended_branches() {
     assert_eq!(stats("conditional-mixed.json").skipped_rows, 3);
     assert_eq!(stats("rejected-batch.json").rejection_checks, 1);
     assert!(!corpus("rejected-batch.json").portable());
+    let local = generate::trace(0, super::DEFAULT_STEPS, false);
+    assert!(local.valid() && !local.portable());
+    assert!(generate::trace(0, super::DEFAULT_STEPS, true).portable());
     assert_eq!(stats("nested-offers.json").filter_hits, 2);
     assert_eq!(stats("cursor-tie.json").filter_hits, 4);
     for name in [
@@ -363,7 +365,7 @@ fn default_campaign_exercises_each_profile_and_observation() {
     let mut profiles = Vec::new();
     let mut stats = Vec::new();
     for seed in 0..u64::from(super::DEFAULT_SEEDS) {
-        let t = generate::trace(seed, super::DEFAULT_STEPS);
+        let t = generate::trace(seed, super::DEFAULT_STEPS, false);
         assert!(t.valid());
         assert_eq!(t.ops.len(), super::DEFAULT_STEPS as usize);
         profiles.push((t.layout, t.metric, t.storage));
@@ -381,6 +383,14 @@ fn default_campaign_exercises_each_profile_and_observation() {
             (Layout::Vectorless, Metric::Dot, Storage::Float32),
         ]
     );
+    // Every typed field, with and without its index.
+    let typed: std::collections::BTreeSet<_> = stats.iter().flat_map(|c| &c.typed).collect();
+    assert_eq!(
+        typed.len(),
+        2 * super::fields::Field::ALL.len(),
+        "{typed:?}"
+    );
+    assert!(stats.iter().map(|c| c.two_part_hits).sum::<usize>() > 7);
     assert!(stats.iter().any(|c| c.split_ties > 0));
     assert!(stats.iter().any(|c| c.dependent_batches > 0));
     assert!(stats.iter().any(|c| c.batch_errors > 0));
@@ -412,8 +422,9 @@ fn nested_conditions_distinguish_absent_fields_and_validate_all_branches() {
     let mut state = trace.initial();
     state.apply(&trace.ops[0]);
     let except = Predicate::Except(vec!["red".into()]);
-    assert!(!except.matches(&state.rows[&3]));
-    assert!(Predicate::Not(Box::new(Predicate::Tag("red".into()))).matches(&state.rows[&3]));
+    assert!(!except.matches(&state.rows[&3], &state.field_indexes));
+    let not_red = Predicate::Not(Box::new(Predicate::Tag("red".into())));
+    assert!(not_red.matches(&state.rows[&3], &state.field_indexes));
     let select = |minimum, space| Op::Select {
         filter: Predicate::MinShould {
             minimum,
@@ -488,7 +499,7 @@ fn score_windows_exclude_source_and_apply_strict_metric_thresholds() {
 
 #[tokio::test]
 async fn reduction_removes_irrelevant_rows_without_changing_trigger_or_capacity() {
-    let mut trace = generate::trace(0, 1);
+    let mut trace = generate::trace(0, 1, false);
     trace.ops.push(Op::Select {
         filter: Predicate::Ids(vec![202]),
         page: 1,
@@ -609,7 +620,7 @@ fn batch_reduction_preserves_the_error_category_and_slot() {
 #[test]
 fn longer_histories_keep_rebuilding_through_index_transitions() {
     for seed in 0..14 {
-        let trace = generate::trace(seed, 350);
+        let trace = generate::trace(seed, 350, false);
         assert!(trace.valid());
         assert_eq!(
             trace
@@ -873,7 +884,7 @@ fn storage_keeps_what_the_datatype_holds_and_scores_it() {
     // exclusions.
     let mut seen = std::collections::BTreeSet::new();
     for seed in 0..35 {
-        let trace = generate::trace(seed, 1);
+        let trace = generate::trace(seed, 1, false);
         let storage = generate::storage(seed, trace.layout, trace.metric);
         assert_eq!(trace.storage, storage);
         assert!(trace.layout != Layout::Vectorless || storage == Storage::Float32);
@@ -889,7 +900,7 @@ fn storage_keeps_what_the_datatype_holds_and_scores_it() {
 #[test]
 fn generation_never_samples_an_empty_collection() {
     for seed in 0..400 {
-        generate::trace(seed, 250);
+        generate::trace(seed, 250, false);
     }
 }
 
@@ -925,7 +936,7 @@ fn quantize_rotates_float32_vectors_and_is_scheduled() {
         assert!(!state.valid(&to_scalar), "{layout:?} {storage:?}");
     }
     let quantized = (0..35)
-        .map(|seed| generate::trace(seed, 128))
+        .map(|seed| generate::trace(seed, 128, false))
         .filter(|t| t.ops.iter().any(|op| matches!(op, Op::Quantize { .. })))
         .count();
     assert!(quantized >= 10, "{quantized} of 35 histories quantize");
@@ -955,7 +966,7 @@ fn no_restart_after_deleting_a_vector_name_that_held_data() {
     // Seeds 101 and 112 crashed on qdrant#11079; neither restarts after the
     // deletion now, while most histories still restart.
     for seed in [101, 112] {
-        let ops = generate::trace(seed, 250).ops;
+        let ops = generate::trace(seed, 250, false).ops;
         let mut wal = Wal::default();
         for op in &ops {
             assert!(
@@ -967,7 +978,7 @@ fn no_restart_after_deleting_a_vector_name_that_held_data() {
     }
     let restarting = (0..35)
         .filter(|&seed| {
-            generate::trace(seed, 250)
+            generate::trace(seed, 250, false)
                 .ops
                 .iter()
                 .any(|op| matches!(op, Op::Restart))
@@ -1075,7 +1086,7 @@ fn a_restart_follows_each_quantization_change_on_indexed_segments() {
     // next step crashes Qdrant mid-optimization.
     let mut crashed = 0;
     for seed in 0..70 {
-        let ops = generate::trace(seed, 128).ops;
+        let ops = generate::trace(seed, 128, false).ops;
         let quantized = matches!(ops.get(88), Some(Op::Quantize { .. }));
         if quantized {
             assert!(

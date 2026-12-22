@@ -1,4 +1,5 @@
 //! One gRPC encoding for both targets. All mutations wait for completion.
+use super::fields::{Bounds, Field, Kind, Part, Point};
 use super::state::{
     Change, Direction, Id, Input, Layout, Metric, Mode, Op, Order, Payload, Predicate, Row, Search,
     Space, Storage, Target, Vector,
@@ -70,6 +71,7 @@ pub fn filter(f: &Predicate) -> q::Filter {
                 ),
             ]),
         )],
+        Predicate::Field { field, parts } => vec![field_condition(*field, parts).into()],
         Predicate::Ids(ids) => vec![C::has_id(ids.iter().copied().map(id))],
         Predicate::Except(tags) => vec![C::matches(
             "tag",
@@ -94,6 +96,109 @@ pub fn filter(f: &Predicate) -> q::Filter {
         Predicate::MissingTag => vec![C::is_empty("tag")],
         Predicate::Prefix(s) => vec![C::matches_prefix("tag", s.clone())],
     })
+}
+
+impl Kind {
+    fn wire(self) -> q::FieldType {
+        match self {
+            Self::Integer => q::FieldType::Integer,
+            Self::Float => q::FieldType::Float,
+            Self::Keyword => q::FieldType::Keyword,
+            Self::Text => q::FieldType::Text,
+            Self::Datetime => q::FieldType::Datetime,
+            Self::Geo => q::FieldType::Geo,
+            Self::Uuid => q::FieldType::Uuid,
+        }
+    }
+
+    pub(super) fn schema(self) -> q::PayloadSchemaType {
+        match self {
+            Self::Integer => q::PayloadSchemaType::Integer,
+            Self::Float => q::PayloadSchemaType::Float,
+            Self::Keyword => q::PayloadSchemaType::Keyword,
+            Self::Text => q::PayloadSchemaType::Text,
+            Self::Datetime => q::PayloadSchemaType::Datetime,
+            Self::Geo => q::PayloadSchemaType::Geo,
+            Self::Uuid => q::PayloadSchemaType::Uuid,
+        }
+    }
+}
+
+fn field_condition(field: Field, parts: &[Part]) -> q::FieldCondition {
+    use q::r#match::MatchValue;
+    let mut out = q::FieldCondition {
+        key: field.path().into(),
+        ..Default::default()
+    };
+    let point = |p: Point| {
+        let (lon, lat) = p.degrees();
+        Some(q::GeoPoint { lon, lat })
+    };
+    let strings = |s: &[String]| q::RepeatedStrings {
+        strings: s.to_vec(),
+    };
+    let integers = |n: &[i64]| q::RepeatedIntegers {
+        integers: n.to_vec(),
+    };
+    for part in parts {
+        let matched = match part {
+            Part::Is(s) => MatchValue::Keyword(s.clone()),
+            Part::Any(list) => MatchValue::Keywords(strings(list)),
+            Part::Except(list) => MatchValue::ExceptKeywords(strings(list)),
+            Part::IsInt(n) => MatchValue::Integer(*n),
+            Part::AnyInt(list) => MatchValue::Integers(integers(list)),
+            Part::ExceptInt(list) => MatchValue::ExceptIntegers(integers(list)),
+            Part::Prefix(s) => MatchValue::Prefix(s.clone()),
+            Part::Substring(s) => MatchValue::Substring(s.clone()),
+            Part::Text(s) => MatchValue::Text(s.clone()),
+            Part::TextAny(s) => MatchValue::TextAny(s.clone()),
+            Part::Range(b) => {
+                let Bounds { gt, gte, lt, lte } = b.each(|n| n as f64 / 2.0);
+                out.range = Some(q::Range { gt, gte, lt, lte });
+                continue;
+            }
+            Part::During(b) => {
+                let Bounds { gt, gte, lt, lte } =
+                    b.each(|seconds| q::Timestamp { seconds, nanos: 0 });
+                out.datetime_range = Some(q::DatetimeRange { gt, gte, lt, lte });
+                continue;
+            }
+            Part::Radius { center, km } => {
+                out.geo_radius = Some(q::GeoRadius {
+                    center: point(*center),
+                    radius: f32::from(*km) * 1000.0,
+                });
+                continue;
+            }
+            Part::Box {
+                top_left,
+                bottom_right,
+            } => {
+                out.geo_bounding_box = Some(q::GeoBoundingBox {
+                    top_left: point(*top_left),
+                    bottom_right: point(*bottom_right),
+                });
+                continue;
+            }
+            Part::Count(b) => {
+                let Bounds { gt, gte, lt, lte } = b.each(u64::from);
+                out.values_count = Some(q::ValuesCount { gt, gte, lt, lte });
+                continue;
+            }
+            Part::Empty(want) => {
+                out.is_empty = Some(*want);
+                continue;
+            }
+            Part::Null(want) => {
+                out.is_null = Some(*want);
+                continue;
+            }
+        };
+        out.r#match = Some(q::Match {
+            match_value: Some(matched),
+        });
+    }
+    out
 }
 
 fn vector(v: Vector) -> q::Vector {
@@ -123,7 +228,10 @@ pub fn payload(p: &Payload) -> HashMap<String, q::Value> {
         m.insert("tag".into(), t.clone().into());
     }
     if let Some(n) = p.rank {
-        m.insert("rank".into(), i64::from(n).into());
+        m.insert("rank".into(), n.into());
+    }
+    for (field, value) in &p.fields {
+        m.insert(field.name().into(), value.clone().into());
     }
     m
 }
@@ -178,7 +286,7 @@ pub(super) enum Mutation {
 }
 
 impl Order {
-    fn by(&self, start: Option<i16>) -> q::OrderBy {
+    fn by(&self, start: Option<i64>) -> q::OrderBy {
         q::OrderBy {
             key: "rank".into(),
             direction: Some(match self.direction {
@@ -186,7 +294,7 @@ impl Order {
                 Direction::Desc => q::Direction::Desc,
             } as i32),
             start_from: start.map(|v| q::StartFrom {
-                value: Some(q::start_from::Value::Integer(v.into())),
+                value: Some(q::start_from::Value::Integer(v)),
             }),
         }
     }
@@ -210,7 +318,7 @@ impl Requests<'_> {
     pub fn order_scroll(
         &self,
         order: &Order,
-        start: Option<i16>,
+        start: Option<i64>,
         seen: &BTreeSet<Id>,
     ) -> q::ScrollPoints {
         let req = self.scroll(None, order.page).order_by(order.by(start));
@@ -382,13 +490,19 @@ impl Requests<'_> {
                 points: Some(sel),
                 ..Default::default()
             }),
-            Change::RemoveTag => Mutation::Remove(q::DeletePayloadPoints {
-                collection_name,
-                wait,
-                points_selector: Some(sel),
-                keys: vec!["tag".into()],
-                ..Default::default()
-            }),
+            Change::RemoveTag | Change::RemoveField(_) => {
+                Mutation::Remove(q::DeletePayloadPoints {
+                    collection_name,
+                    wait,
+                    points_selector: Some(sel),
+                    keys: vec![if let Change::RemoveField(field) = change {
+                        field.name().into()
+                    } else {
+                        "tag".into()
+                    }],
+                    ..Default::default()
+                })
+            }
             Change::DropVector(s) => Mutation::DeleteVectors(q::DeletePointVectors {
                 collection_name,
                 wait,
@@ -418,8 +532,11 @@ impl Requests<'_> {
     pub fn mutation(&self, op: &Op) -> Mutation {
         let collection_name = self.name.into();
         let wait = Some(true);
-        let (field_name, kind) = if matches!(op, Op::RankIndex { .. }) {
+        let (field_name, kind) = if let Op::RankIndex { .. } = op {
             ("rank".into(), q::FieldType::Integer)
+        } else if let Op::FieldIndex { field, kind } = op {
+            let kind = kind.map_or(q::FieldType::Keyword, Kind::wire);
+            (field.path().into(), kind)
         } else {
             ("tag".into(), q::FieldType::Keyword)
         };
@@ -530,7 +647,9 @@ impl Requests<'_> {
                     ..Default::default()
                 })
             }
-            Op::RankIndex { enabled: true } | Op::Index { enabled: true } => {
+            Op::RankIndex { enabled: true }
+            | Op::Index { enabled: true }
+            | Op::FieldIndex { kind: Some(_), .. } => {
                 Mutation::CreateIndex(q::CreateFieldIndexCollection {
                     collection_name,
                     wait,
@@ -539,7 +658,9 @@ impl Requests<'_> {
                     ..Default::default()
                 })
             }
-            Op::RankIndex { enabled: false } | Op::Index { enabled: false } => {
+            Op::RankIndex { enabled: false }
+            | Op::Index { enabled: false }
+            | Op::FieldIndex { kind: None, .. } => {
                 Mutation::DropIndex(q::DeleteFieldIndexCollection {
                     collection_name,
                     wait,

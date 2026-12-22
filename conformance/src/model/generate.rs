@@ -1,5 +1,6 @@
 //! A small, hot ID pool exercises overwrites, deletes and resurrection.
 //! Bias selectors towards live rows without excluding misses.
+use super::generate_fields;
 use super::state::{
     Change, Direction, Id, Input, Layout, Metric, MissingKind, MissingQuery, Mode, Offer, Op,
     Order, Payload, Predicate, Row, Search, Space, State, Storage, Target, Vector,
@@ -8,17 +9,43 @@ use super::trace::Trace;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-pub(super) struct Generator(pub ChaCha8Rng);
+pub(super) struct Generator {
+    pub(super) rng: ChaCha8Rng,
+    /// Draws for the typed fields, kept apart so that they do not shift the
+    /// rest of a history. `None` leaves those fields out.
+    typed: Option<ChaCha8Rng>,
+}
 
 impl Generator {
+    pub(super) fn new(seed: u64) -> Self {
+        Self {
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            typed: None,
+        }
+    }
+
+    fn with_fields(seed: u64) -> Self {
+        Self {
+            typed: Some(ChaCha8Rng::seed_from_u64(seed ^ 0xF1E1D)),
+            ..Self::new(seed)
+        }
+    }
+
+    /// Three in four of a history's conditions stay on the plain fields.
+    fn typed_condition(&mut self, state: &State) -> Option<Predicate> {
+        let rng = self.typed.as_mut()?;
+        rng.random_ratio(1, 4)
+            .then(|| generate_fields::condition(rng, state))
+    }
+
     fn coin(&mut self) -> bool {
-        self.0.random()
+        self.rng.random()
     }
     fn vector(&mut self, state: &State, space: Space) -> Vector {
-        let mut dense = || std::array::from_fn(|_| self.0.random_range(-4..=4));
+        let mut dense = || std::array::from_fn(|_| self.rng.random_range(-4..=4));
         match space {
             Space::Sparse => Vector::Sparse {
-                indices: [self.0.random_range(0..4), self.0.random_range(100..104)],
+                indices: [self.rng.random_range(0..4), self.rng.random_range(100..104)],
                 values: std::array::from_fn(|_| if self.coin() { 1 } else { -2 }),
             },
             Space::Main if state.layout == Layout::Multi => Vector::Multi([dense(), dense()]),
@@ -26,16 +53,20 @@ impl Generator {
         }
     }
     fn tag(&mut self) -> String {
-        ["red", "rose", "blue", "绿"][self.0.random_range(0..4)].into()
+        ["red", "rose", "blue", "绿"][self.rng.random_range(0..4)].into()
     }
     fn payload(&mut self) -> Payload {
         let tag = self.coin().then(|| self.tag());
-        let rank = (tag.is_none() || self.coin()).then(|| self.0.random_range(-3..=4));
-        Payload {
+        let rank = (tag.is_none() || self.coin()).then(|| self.rng.random_range(-3..=4));
+        let mut payload = Payload {
             tag,
             rank,
-            offers: None,
+            ..Payload::default()
+        };
+        if let Some(rng) = &mut self.typed {
+            generate_fields::fill(rng, &mut payload);
         }
+        payload
     }
     fn row(&mut self, id: Id, state: &State) -> Row {
         let mut row = Row {
@@ -43,7 +74,7 @@ impl Generator {
             payload: self.payload(),
             vectors: Default::default(),
         };
-        if state.active(Space::Main) && self.0.random_ratio(4, 5) {
+        if state.active(Space::Main) && self.rng.random_ratio(4, 5) {
             row.vectors
                 .insert(Space::Main, self.vector(state, Space::Main));
         }
@@ -61,7 +92,7 @@ impl Generator {
         *state
             .rows
             .keys()
-            .nth(self.0.random_range(0..state.rows.len()))
+            .nth(self.rng.random_range(0..state.rows.len()))
             .unwrap()
     }
     fn space(&mut self, state: &State) -> Space {
@@ -81,8 +112,8 @@ impl Generator {
         {
             tag = t.clone();
         }
-        let n = self.0.random_range(-3..=4);
-        match self.0.random_range(0..9) {
+        let n = self.rng.random_range(-3..=4);
+        let plain = match self.rng.random_range(0..9) {
             0 if state.active(Space::Main) || state.aux => Predicate::Has(self.space(state)),
             1 => Predicate::AtLeast(n),
             2 => Predicate::Both(tag, n),
@@ -92,11 +123,12 @@ impl Generator {
             6 => Predicate::Except(vec![tag]),
             7 => Predicate::Ids(vec![self.live(state), 255]),
             _ => Predicate::Tag(tag),
-        }
+        };
+        self.typed_condition(state).unwrap_or(plain)
     }
 
     fn predicate(&mut self, state: &State) -> Predicate {
-        match self.0.random_range(0..5) {
+        match self.rng.random_range(0..5) {
             0 => Predicate::Not(Box::new(self.leaf(state))),
             1 => Predicate::MinShould {
                 minimum: 2,
@@ -119,30 +151,30 @@ impl Generator {
             .collect();
         let query = if !candidates.is_empty() && self.coin() {
             Input::ById {
-                id: candidates[self.0.random_range(0..candidates.len())].id,
+                id: candidates[self.rng.random_range(0..candidates.len())].id,
             }
         } else {
             Input::Vector(self.vector(state, space))
         };
         // Cosine equality at zero can depend on rounding in normalization.
-        let threshold = (metric != Metric::Cosine && self.0.random_ratio(1, 3)).then(|| {
+        let threshold = (metric != Metric::Cosine && self.rng.random_ratio(1, 3)).then(|| {
             if metric.higher_is_better() {
-                self.0.random_range(-2..=2)
+                self.rng.random_range(-2..=2)
             } else {
-                self.0.random_range(1..=12)
+                self.rng.random_range(1..=12)
             }
         });
         Search {
             space,
             query,
             threshold,
-            offset: if self.0.random_ratio(1, 3) {
-                self.0.random_range(1..=3)
+            offset: if self.rng.random_ratio(1, 3) {
+                self.rng.random_range(1..=3)
             } else {
                 0
             },
             filter: self.coin().then(|| self.predicate(state)),
-            limit: self.0.random_range(1..=8),
+            limit: self.rng.random_range(1..=8),
             with_data: self.coin(),
         }
     }
@@ -164,7 +196,7 @@ impl Generator {
             query: Input::Vector(g.vector(state, space)),
             filter: None,
             offset: 0,
-            limit: g.0.random_range(1..=5),
+            limit: g.rng.random_range(1..=5),
             threshold: None,
             with_data: false,
         };
@@ -183,9 +215,16 @@ impl Generator {
             } else {
                 Direction::Desc
             },
-            start: self.coin().then(|| self.0.random_range(-3..=4)),
+            start: self.coin().then(|| {
+                let near = self.rng.random_range(-3..=4);
+                let far = self.typed.as_mut().and_then(|rng| {
+                    let far = rng.random_ratio(1, 4);
+                    far.then(|| generate_fields::big_rank(rng))
+                });
+                far.unwrap_or(near)
+            }),
             filter: (!state.rows.is_empty() && self.coin()).then(|| self.predicate(state)),
-            page: self.0.random_range(2..=5),
+            page: self.rng.random_range(2..=5),
         })
     }
 
@@ -194,10 +233,14 @@ impl Generator {
         let id = if live && self.coin() {
             self.live(state)
         } else {
-            self.0.random_range(0..16)
+            self.rng.random_range(0..16)
         };
         // As the model empties, raise the chance of repopulation.
-        let choice = if !live { 0 } else { self.0.random_range(0..31) };
+        let choice = if !live {
+            0
+        } else {
+            self.rng.random_range(0..31)
+        };
         // When the last vector name is absent, keep exercising payload
         // changes, filters and schema transitions without inventing a space.
         let choice = match choice {
@@ -222,7 +265,7 @@ impl Generator {
             }
             24 => Op::Batch {
                 row: self.row(id, state),
-                rank: self.0.random_range(-4..=5),
+                rank: self.rng.random_range(-4..=5),
                 mark: state.rank_index.then(|| "red".into()),
             },
             7..=13 => {
@@ -232,9 +275,18 @@ impl Generator {
                     Target::Filter(self.predicate(state))
                 };
                 let change = match choice {
-                    7 | 8 => Change::Merge(self.payload()),
+                    7 | 8 => {
+                        let mut merged = self.payload();
+                        if state.portable && state.rows.values().any(Row::bare) {
+                            merged.fields.retain(|_, v| !v.is_null());
+                        }
+                        Change::Merge(merged)
+                    }
                     9 => Change::Replace(self.payload()),
-                    10 => Change::RemoveTag,
+                    10 => {
+                        let field = self.typed.as_mut().and_then(generate_fields::removed);
+                        field.map_or(Change::RemoveTag, Change::RemoveField)
+                    }
                     11 => Change::Clear,
                     12 => Change::DropVector(self.space(state)),
                     _ => Change::Delete,
@@ -247,7 +299,7 @@ impl Generator {
                     (0..2)
                         .map(|_| Offer {
                             shop: self.tag(),
-                            price: self.0.random_range(-3..=4),
+                            price: self.rng.random_range(-3..=4),
                         })
                         .collect(),
                 ),
@@ -277,12 +329,12 @@ impl Generator {
             },
             18..=20 => Op::Select {
                 filter: self.predicate(state),
-                page: self.0.random_range(1..=4),
+                page: self.rng.random_range(1..=4),
             },
             28 if !state.indexed => Op::Index { enabled: true },
             28 => Op::Facet {
                 filter: self.coin().then(|| self.predicate(state)),
-                limit: self.0.random_range(1..=4),
+                limit: self.rng.random_range(1..=4),
             },
             29..=30 => {
                 let searches = vec![self.search(state, metric), self.search(state, metric)];
@@ -397,7 +449,8 @@ pub fn storage(seed: u64, layout: Layout, metric: Metric) -> Storage {
     }
 }
 
-pub fn trace(seed: u64, steps: u32) -> Trace {
+/// `portable` keeps to what the pinned Qdrant answers as Strawmann does.
+pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
     let (layout, metric) = match seed % 7 {
         0 => (Layout::Dense, Metric::Dot),
         1 => (Layout::Dense, Metric::Manhattan),
@@ -408,12 +461,13 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
         _ => (Layout::Vectorless, Metric::Dot),
     };
     let storage = storage(seed, layout, metric);
-    let mut g = Generator(ChaCha8Rng::seed_from_u64(seed));
+    let mut g = Generator::with_fields(seed);
     // Independent draws keep extra observations from perturbing later mutations.
-    let mut reads = Generator(ChaCha8Rng::seed_from_u64(!seed));
+    let mut reads = Generator::with_fields(!seed);
     let mut state = State {
         layout,
         storage,
+        portable,
         ..State::default()
     };
     let mut ops = Vec::new();
@@ -458,6 +512,14 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
                 search.offset = 0;
                 Some(Op::Approximate(search))
             }
+            n if n % 16 == 11 => g
+                .typed
+                .as_mut()
+                .map(|rng| generate_fields::index(rng, &state)),
+            n if n % 16 == 3 => reads.typed.as_mut().map(|rng| Op::Select {
+                filter: generate_fields::telling(rng, &state),
+                page: 3,
+            }),
             n if n % 16 == 14 => reads.rerank(&state, metric),
             _ => None,
         };
@@ -475,7 +537,9 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             ops.push(op);
             continue;
         }
-        let op = follow_up.take().unwrap_or_else(|| g.next(&state, metric));
+        // A new index can leave a pending two-part condition without an answer.
+        let pending = follow_up.take().filter(|op| state.valid(op));
+        let op = pending.unwrap_or_else(|| g.next(&state, metric));
         debug_assert!(state.valid(&op));
         wal.observe(&op);
         // Observe an affected key immediately. Store the observation in the
@@ -515,6 +579,7 @@ pub fn trace(seed: u64, steps: u32) -> Trace {
             | Op::RejectBatch { .. }
             | Op::Get { .. }
             | Op::Index { enabled: false }
+            | Op::FieldIndex { .. }
             | Op::Aux { .. }
             | Op::Select { .. }
             | Op::Search(_)

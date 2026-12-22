@@ -3,8 +3,7 @@ use crate::model::{
     generate::Generator,
     state::{Direction, MissingKind, MissingQuery, Mode as Write, Offer, Order, Payload, Row},
 };
-use rand::{RngExt, SeedableRng};
-use rand_chacha::ChaCha8Rng;
+use rand::RngExt;
 
 pub(super) fn label(op: &Op) -> &'static str {
     match op {
@@ -18,6 +17,7 @@ pub(super) fn label(op: &Op) -> &'static str {
             Change::Replace(_) => "replace",
             Change::Merge(_) => "merge",
             Change::RemoveTag => "remove",
+            Change::RemoveField(_) => "remove_field",
             Change::SetOffers(_) => "nested",
             Change::Clear => "clear",
             Change::DropVector(_) => "drop_vector",
@@ -41,6 +41,7 @@ pub(super) fn label(op: &Op) -> &'static str {
         Op::Vector { .. } => "vector",
         Op::Index { enabled: true } => "index",
         Op::Index { enabled: false } => "drop_index",
+        Op::FieldIndex { .. } => "field_index",
         Op::RankIndex { .. } => "rank_index",
         Op::Aux { enabled: true } => "aux",
         Op::Aux { enabled: false } => "drop_aux",
@@ -69,8 +70,8 @@ fn row(id: Id, x: i8, y: i8) -> Row {
         .into(),
         payload: Payload {
             tag: Some(if id < 6 { "red" } else { "blue" }.into()),
-            rank: Some(i16::from(id / 4)),
-            offers: None,
+            rank: Some(i64::from(id / 4)),
+            ..Payload::default()
         },
     }
 }
@@ -312,10 +313,10 @@ pub(in crate::model::dss) fn extend(rounds: &mut Vec<Round>, seed: u64) {
     for step in cases::steps(seed) {
         b.push(Probe::Case(step));
     }
-    let mut g = Generator(ChaCha8Rng::seed_from_u64(seed));
+    let mut g = Generator::new(seed);
     // Keep underrepresented operation families in play without sharing
     // mutable feedback across seeds. Retain the winning inputs in the trace.
-    for _ in 0..g.0.random_range(14..=28) {
+    for _ in 0..g.rng.random_range(14..=28) {
         let op = (0..6)
             .map(|_| g.next(&b.models.main, Metric::Dot))
             .min_by_key(|op| b.counts.get(label(op)).copied().unwrap_or_default())
