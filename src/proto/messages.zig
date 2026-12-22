@@ -533,6 +533,7 @@ pub const TextIndexParams = struct {
     nested: ?[]const u8 = null,
     tokenizer: TokenizerType = .unknown,
     lowercase: ?bool = null,
+    /// uint64 on the wire: one past u32 bounds no token, so it saturates.
     min_len: u32 = 1,
     max_len: u32 = std.math.maxInt(u32),
     /// `StopwordsSet.languages` (field 1), each a language name.
@@ -576,8 +577,8 @@ pub const TextIndexParams = struct {
             switch (t.field) {
                 1 => out.tokenizer = @fromBackingInt(@intCast(try r.varint())),
                 2 => out.lowercase = try r.boolean(),
-                3 => out.min_len = try r.varint32(),
-                4 => out.max_len = try r.varint32(),
+                3 => out.min_len = std.math.lossyCast(u32, try r.varint()),
+                4 => out.max_len = std.math.lossyCast(u32, try r.varint()),
                 6 => {
                     var sub = try r.nested();
                     while (!sub.atEnd()) {

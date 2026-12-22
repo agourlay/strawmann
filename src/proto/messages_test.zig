@@ -1414,3 +1414,13 @@ test "point mutations reject conflicting selectors before applying IDs" {
         try testing.expectError(DecodeError.InvalidArgument, decodeOptions(T, &.{ tag, 2, 10, 0, tag, 2, 18, 0 }));
     }
 }
+
+test "a token length past u32 is no bound, not its low bits" {
+    var buf: [32]u8 = undefined;
+    var w = wire.Writer.init(&buf);
+    try w.writeVarintField(3, 2);
+    try w.writeVarintField(4, (1 << 32) + 1);
+    const params = try decodeOptions(messages.TextIndexParams, w.written());
+    try testing.expectEqual(2, params.min_len);
+    try testing.expectEqual(std.math.maxInt(u32), params.max_len);
+}
