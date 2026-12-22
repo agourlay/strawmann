@@ -243,6 +243,7 @@ const Patch = struct {
                     if (self.strict.max_query_limit) |limit| self.cfg.max_query_limit = limit;
                 },
                 10 => {
+                    if (t.wire_type != .length_delimited) return error.InvalidWireType;
                     try msg.validateEntry(try r.bytes());
                     self.metadata = true;
                 },

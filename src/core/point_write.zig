@@ -82,7 +82,10 @@ pub fn Batch(comptime Collection: type, comptime Error: type) type {
         }
 
         pub fn stage(self: *WriteBatch, id: ids.ExternalId, vector: Collection.Vector, sparse_input: ?sparse.Space.Input, payload: []const u8, map_field: u32) Error!u32 {
-            std.debug.assert(!self.committed and self.len < self.points.len);
+            std.debug.assert(!self.committed);
+            // The slots were sized from a client's request. An error, not an
+            // assert: ReleaseFast drops asserts and would write past them.
+            if (self.len == self.points.len) return Error.CapacityExceeded;
             const c = self.coll;
             const dim = c.config.dim;
             const flat = switch (vector) {

@@ -1207,6 +1207,17 @@ test "deletion and revival publish bounded counts while readers scan" {
     try testing.expect(c.deleted.isSet(0));
 }
 
+test "staging past the slots a batch was given is an error" {
+    var c = try Collection.init(testing.allocator, "full", .{ .dim = 2, .metric = .dot, .capacity = 8 });
+    defer c.deinit();
+    var one: [1]Collection.PreparedPoint = undefined;
+    var batch = c.beginWrite(&one);
+    defer batch.end();
+    var v = [_]f32{ 1, 2 };
+    _ = try batch.stage(.{ .num = 1 }, .{ .dense = &v }, null, &.{}, 0);
+    try testing.expectError(error.CapacityExceeded, batch.stage(.{ .num = 2 }, .{ .dense = &v }, null, &.{}, 0));
+}
+
 test "upsert batch rolls back arena and posting reservations, reuses duplicate ids at capacity" {
     const n = 20;
     var c = try Collection.init(testing.allocator, "mixed", .{ .dim = 2, .metric = .dot, .capacity = n, .sparse_name = "s", .multivector = true });

@@ -310,3 +310,52 @@ test "e2e: strict payload storage limits apply before batch execution and still 
     try call(&c, "/qdrant.Points/ClearPayload", header ++ "\x1a\x06" ++ ids, .ok);
     try testing.expectEqual(0, coll.payload.get(0).len);
 }
+
+/// An `UpdateBatch` holding one operation on `x`: `kind` is the operation's
+/// oneof field, `op` its message.
+fn buildOperation(buf: []u8, kind: u32, op: []const u8) ![]const u8 {
+    var w = wire.Writer.init(buf);
+    try w.writeStringField(1, "x");
+    const outer = try w.beginNested(3, 2);
+    try w.writeStringField(kind, op);
+    try w.endNested(outer);
+    return w.written();
+}
+
+test "e2e: a batch refuses points whose count and iteration would disagree" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    var pts: [256]u8 = undefined;
+    var pw = wire.Writer.init(&pts);
+    for ([_]u64{ 1, 2 }) |id| {
+        const p = try pw.beginNested(1, 2);
+        try client.writePointId(&pw, id);
+        try client.writePointVector(&pw, &.{ 1, 2 });
+        try pw.endNested(p);
+    }
+    const path = "/qdrant.Points/UpdateBatch";
+    // Field 1 as a varint holding the length of what follows: read as bytes
+    // it is one entry, skipped as a varint it uncovers both points.
+    var op: [260]u8 = undefined;
+    op[0] = 0x08;
+    op[1] = @intCast(pw.pos);
+    @memcpy(op[2..][0..pw.pos], pw.written());
+    for ([_]u32{ 1, 7 }) |kind| {
+        try call(&c, path, try buildOperation(&buf, kind, op[0 .. pw.pos + 2]), .invalid_argument);
+    }
+    try testing.expectEqual(0, h.engine.find("x").?.id_space.count());
+    try call(&c, path, try buildOperation(&buf, 1, pw.written()), .ok);
+    try testing.expectEqual(2, h.engine.find("x").?.id_space.count());
+
+    // The same disagreement in a payload entry, and in Update's metadata.
+    const selector = "\x12\x06\x0a\x04\x0a\x02\x08\x01";
+    const entry = "\x0a\x01k\x12\x02\x18\x01";
+    inline for (.{ "\x0a", "\x08" }, .{ Status.ok, Status.invalid_argument }) |tag, status| {
+        try call(&c, path, try buildOperation(&buf, 3, tag ++ "\x07" ++ entry ++ selector), status);
+    }
+    try call(&c, "/qdrant.Collections/Update", "\x50\x07" ++ entry ++ "\x0a\x01x", .invalid_argument);
+}

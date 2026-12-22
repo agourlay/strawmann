@@ -345,7 +345,20 @@ pub const WriteOptions = struct {
 /// Count point envelopes here to size the batch. The handler decodes
 /// each point once and stages new vectors in unpublished arena rows.
 pub const UpsertPoints = struct {
-    pub const Mode = enum { upsert, insert_only, update_only };
+    pub const Mode = enum {
+        upsert,
+        insert_only,
+        update_only,
+
+        pub fn decode(r: *Reader) DecodeError!Mode {
+            return switch (try r.varint()) {
+                0 => .upsert,
+                1 => .insert_only,
+                2 => .update_only,
+                else => DecodeError.InvalidArgument,
+            };
+        }
+    };
     mode: Mode = .upsert,
     update_filter: ?[]const u8 = null,
     point_count: usize = 0,
@@ -364,27 +377,27 @@ pub const UpsertPoints = struct {
             switch (t.field) {
                 1 => out.collection_name = try r.bytes(),
                 2 => out.options.wait = try r.boolean(),
-                3 => {
-                    if (t.wire_type != .length_delimited) return DecodeError.InvalidArgument;
-                    // At minimum an id and a vector envelope. Reject short
-                    // entries before allocating the staging array.
-                    if ((try r.bytes()).len < 4) return DecodeError.InvalidArgument;
-                    out.point_count += 1;
-                },
+                3 => try out.countPoint(r, t.wire_type),
                 4 => try r.skip(t.wire_type), // WriteOrdering: accepted, ignored
                 5 => return unimplemented("sharding (§1 non-goal)"),
                 6 => out.update_filter = try r.bytes(),
                 7 => out.options.timeout = try queries_mod.readTimeout(r),
-                8 => out.mode = switch (try r.varint()) {
-                    0 => .upsert,
-                    1 => .insert_only,
-                    2 => .update_only,
-                    else => return DecodeError.InvalidArgument,
-                },
+                8 => out.mode = try Mode.decode(r),
                 else => try r.skip(t.wire_type),
             }
         }
         return out;
+    }
+
+    /// Pass over one entry of the points field. The count sizes the staging
+    /// array, so it must agree with `RepeatedField`, which skips an entry of
+    /// any other wire type by that type rather than as bytes.
+    pub fn countPoint(self: *UpsertPoints, r: *Reader, wire_type: wire.WireType) DecodeError!void {
+        if (wire_type != .length_delimited) return DecodeError.InvalidArgument;
+        // At minimum an id and a vector envelope. Reject short entries
+        // before allocating the staging array.
+        if ((try r.bytes()).len < 4) return DecodeError.InvalidArgument;
+        self.point_count += 1;
     }
 
     /// Iterate the `points` field without materialising a list.

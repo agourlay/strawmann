@@ -25,6 +25,8 @@ const Header = struct {
                 1 => h.name = try r.bytes(),
                 2 => h.options.wait = try r.boolean(),
                 3 => {
+                    // `run` iterates only length-delimited operations.
+                    if (t.wire_type != .length_delimited) return error.InvalidWireType;
                     h.field = try r.bytes();
                     h.count += 1;
                 },
@@ -73,22 +75,15 @@ const Op = union(enum) {
             const f = try sub.tag();
             switch (kind) {
                 .upsert, .update_vectors => switch (f.field) {
-                    1 => {
-                        _ = try sub.bytes();
-                        up.point_count += 1;
-                    },
+                    1 => try up.countPoint(&sub, f.wire_type),
                     2 => return errors.unimplemented("sharding"),
                     3 => up.update_filter = try sub.bytes(),
-                    4 => up.mode = switch (try sub.varint()) {
-                        0 => .upsert,
-                        1 => .insert_only,
-                        2 => .update_only,
-                        else => return error.InvalidArgument,
-                    },
+                    4 => up.mode = try msg.UpsertPoints.Mode.decode(&sub),
                     else => try sub.skip(f.wire_type),
                 },
                 .merge, .replace, .remove => switch (f.field) {
                     1 => {
+                        if (f.wire_type != .length_delimited) return error.InvalidWireType;
                         const item = try sub.bytes();
                         if (kind != .remove) try msg.validateEntry(item);
                         sp.payload_raw = sub.buf;
