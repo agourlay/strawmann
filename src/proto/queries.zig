@@ -8,6 +8,7 @@ const Writer = wire.Writer;
 const errs = @import("decode_error.zig");
 const DecodeError = errs.DecodeError;
 const unimplemented = errs.unimplemented;
+const sharding = errs.sharding;
 const invalidArgument = errs.invalidArgument;
 const vector_mod = @import("vectors.zig");
 const packedBytes = vector_mod.packedBytes;
@@ -276,13 +277,6 @@ pub const VectorInput = union(enum) {
     }
 };
 
-/// `Query { oneof variant { VectorInput nearest = 1; RecommendInput recommend = 2;
-///          DiscoverInput discover = 3; ContextInput context = 4;
-///          OrderByInput order_by = 5; Fusion fusion = 6; uint32 sample = 7;
-///          Formula formula = 8; NearestInputWithMmr nearest_with_mmr = 9; } }`
-///
-/// §2: "We need `QueryPoints` with `query = Query{ nearest: VectorInput{ dense } }`
-/// ... Everything else in the `Query` oneof → `UNIMPLEMENTED`."
 /// `TextQuery { string query = 1; oneof scoring { Bm25Params bm25 = 2; } }` and
 /// `Bm25Params { optional float k = 1; optional float b = 2; }` (VERIFIED,
 /// points.proto at Qdrant 1cb0f1800): BM25 over the text index of the payload
@@ -428,6 +422,10 @@ pub const Examples = struct {
     }
 };
 
+/// `Query { oneof variant { VectorInput nearest = 1; RecommendInput recommend = 2;
+///          DiscoverInput discover = 3; ContextInput context = 4;
+///          OrderByInput order_by = 5; Fusion fusion = 6; uint32 sample = 7;
+///          Formula formula = 8; NearestInputWithMmr nearest_with_mmr = 9; ... } }`
 pub const Query = union(enum) {
     examples: Examples,
     nearest: VectorInput,
@@ -531,7 +529,7 @@ pub const QueryPoints = struct {
                 switch (t.field) {
                     1 => out.collection = try sub.bytes(),
                     2 => out.vector = try sub.bytes(),
-                    3 => return unimplemented("sharding"),
+                    3 => return sharding(),
                     else => try sub.skip(t.wire_type),
                 }
             }
@@ -593,7 +591,7 @@ pub const QueryPoints = struct {
                 12 => try readConsistency(r),
                 // Refused as `Scroll` refuses it: a query scoped to a shard
                 // answered from all data is the silent degradation §1 forbids.
-                f_shard_key_selector => return unimplemented("sharding (§1 non-goal)"),
+                f_shard_key_selector => return sharding(),
                 14 => out.lookup = try Lookup.decode(r),
                 15 => out.timeout = try queryTimeout(r),
                 16 => if (try withPrefetchScores(r)) return unimplemented("with_prefetch_scores"),
@@ -768,7 +766,7 @@ pub const QueryPointGroups = struct {
                 14 => try readConsistency(r),
                 15 => out.lookup = try WithLookup.decode(r),
                 16 => q.timeout = try queryTimeout(r),
-                17 => return unimplemented("sharding (§1 non-goal)"),
+                17 => return sharding(),
                 else => try r.skip(t.wire_type),
             }
         }

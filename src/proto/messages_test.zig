@@ -964,7 +964,7 @@ test "PointStruct.payload_raw spans every map entry, not the last one" {
         try w.endNested(vs);
     }
     var r = Reader.init(w.written());
-    const pt = try PointStruct.decode(&r);
+    const pt = try PointStruct.decodeWrite(&r, false);
     var it = payload.WireEntries.init(pt.payload_raw.?, PointStruct.payload_field);
     var n: usize = 0;
     while (try it.next()) |e| : (n += 1) {

@@ -80,7 +80,7 @@ const Request = struct {
 
 pub fn handle(kind: Kind, ctx: *Context, req: *const server.Request, body: []const u8, out: *server.ResponseBuf) server.Completion {
     const params = Request.decode(kind, body) catch |e| return switch (e) {
-        error.ShardKey => reply.err(req, .unimplemented, "sharding"),
+        error.ShardKey => reply.err(req, .unimplemented, @import("../proto/decode_error.zig").sharding_detail),
         else => reply.decodeErr(req, e),
     };
     if (reply.queryExpired(req, params.timeout)) |failure| return failure;

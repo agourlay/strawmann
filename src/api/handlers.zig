@@ -1,24 +1,9 @@
-//! §2 / §12, the RPC surface, derived from what `bfb` actually issues.
+//! §2 / §12, the RPC surface: `Rpc` lists every path with a handler, and
+//! `Rpc.disposition` why another is refused.
 //!
-//! The complete set, from §2's table:
-//!
-//! | gRPC path | Trigger | Required from day one |
-//! |---|---|---|
-//! | `/qdrant.Qdrant/HealthCheck` | every client construction | yes |
-//! | `/qdrant.Collections/CollectionExists` | `--create-if-missing` | yes |
-//! | `/qdrant.Collections/Delete` | collection setup | yes |
-//! | `/qdrant.Collections/Create` | collection setup | yes |
-//! | `/qdrant.Collections/Get` | `wait_index` polling loop | yes |
-//! | `/qdrant.Points/Upsert` | upload phase | yes |
-//! | `/qdrant.Points/QueryBatch` | `--search` | yes |
-//! | `/qdrant.Points/Scroll` | `--scroll`, UUID pre-fetch | phase 2 |
-//! | `/qdrant.Points/SetPayload` | `--set-payload` | phase 2 |
-//! | `/qdrant.Points/CreateFieldIndex` | payload flags | phase 3 |
-//!
-//! §12: "Everything else on `qdrant.Points` and `qdrant.Collections` returns
-//! `UNIMPLEMENTED` with a message naming the RPC, so an unexpected bfb flag
-//! fails loudly and immediately rather than producing a subtly wrong
-//! benchmark."
+//! §12: everything else answers `UNIMPLEMENTED` "with a message naming the
+//! RPC, so an unexpected bfb flag fails loudly and immediately rather than
+//! producing a subtly wrong benchmark."
 //!
 //! This file is the dispatch. The RPCs live by family: `collections.zig`,
 //! `points.zig` (writes and field indexes), `scroll.zig`, `search.zig` (one

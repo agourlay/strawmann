@@ -135,7 +135,7 @@ pub fn orderSearchOne(ctx: *Context, coll: *core.Collection, ob: msg.OrderBy, fi
     return orderHits(ctx, rows);
 }
 
-pub fn orderHits(ctx: *Context, rows: []const core.order.Row) Searched {
+fn orderHits(ctx: *Context, rows: []const core.order.Row) Searched {
     const ws = &ctx.workspace;
     for (rows, ws.results[0..rows.len], ws.order_values[0..rows.len]) |row, *c, *v| {
         c.* = .{ .id = row.off, .score = 1 };

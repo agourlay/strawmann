@@ -23,6 +23,13 @@ pub fn unimplemented(what: []const u8) DecodeError {
     return DecodeError.Unimplemented;
 }
 
+/// The one refusal of a shard selector, which every RPC may carry.
+pub const sharding_detail = "sharding: strawmann keeps one shard (spec §1 non-goal)";
+
+pub fn sharding() DecodeError {
+    return unimplemented(sharding_detail);
+}
+
 /// The same for INVALID_ARGUMENT: which field, and why. Empty when the decoder
 /// had nothing more specific to say than "missing or invalid field". The API
 /// layer reads it once and clears it, so a detail cannot outlive the request

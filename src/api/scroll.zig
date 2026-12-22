@@ -55,7 +55,7 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
 
     // Validate the projection even on an empty page.
     const vectors = output.resolve(coll, sp.with_vectors) orelse return err(req, .invalid_argument, "unknown vector name in with_vectors");
-    if (sp.has_shard_key) return err(req, .unimplemented, "sharding (§1 non-goal)");
+    if (sp.has_shard_key) return err(req, .unimplemented, @import("../proto/decode_error.zig").sharding_detail);
     if (sp.order_by) |ob| return scrollOrdered(ctx, req, coll, sp, ob, out);
 
     const start: ?core.ExternalId = if (sp.offset) |o| toExternalId(o) orelse

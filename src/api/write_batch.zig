@@ -76,7 +76,7 @@ const Op = union(enum) {
             switch (kind) {
                 .upsert, .update_vectors => switch (f.field) {
                     1 => try up.countPoint(&sub, f.wire_type),
-                    2 => return errors.unimplemented("sharding"),
+                    2 => return errors.sharding(),
                     3 => up.update_filter = try sub.bytes(),
                     4 => up.mode = try msg.UpsertPoints.Mode.decode(&sub),
                     else => try sub.skip(f.wire_type),
@@ -89,7 +89,7 @@ const Op = union(enum) {
                         sp.payload_raw = sub.buf;
                     },
                     2 => sp.selector = try msg.PointsSelector.decode(&sub, sp.selector),
-                    3 => return errors.unimplemented("sharding"),
+                    3 => return errors.sharding(),
                     4 => sp.key = try sub.bytes(),
                     else => try sub.skip(f.wire_type),
                 },
@@ -97,8 +97,8 @@ const Op = union(enum) {
                     1 => dp.selector = try msg.PointsSelector.decode(&sub, dp.selector),
                     2 => if (kind == .delete_vectors) {
                         dp.vectors_raw = try sub.bytes();
-                    } else return errors.unimplemented("sharding"),
-                    3 => return errors.unimplemented("sharding"),
+                    } else return errors.sharding(),
+                    3 => return errors.sharding(),
                     else => try sub.skip(f.wire_type),
                 },
                 else => unreachable,

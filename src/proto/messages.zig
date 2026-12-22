@@ -46,6 +46,7 @@ const errs = @import("decode_error.zig");
 pub const DecodeError = errs.DecodeError;
 pub const takeInvalidDetail = errs.takeInvalidDetail;
 const unimplemented = errs.unimplemented;
+const sharding = errs.sharding;
 const invalidArgument = errs.invalidArgument;
 
 // =========================================================================
@@ -148,10 +149,6 @@ pub const PointStruct = struct {
 
     /// `map<string, Value> payload = 3`.
     pub const payload_field: u32 = 3;
-
-    pub fn decode(r: *Reader) DecodeError!PointStruct {
-        return decodeWrite(r, false);
-    }
 
     pub fn decodeWrite(r: *Reader, vectors_only: bool) DecodeError!PointStruct {
         var id: ?PointId = null;
@@ -379,7 +376,7 @@ pub const UpsertPoints = struct {
                 2 => out.options.wait = try r.boolean(),
                 3 => try out.countPoint(r, t.wire_type),
                 4 => try r.skip(t.wire_type), // WriteOrdering: accepted, ignored
-                5 => return unimplemented("sharding (§1 non-goal)"),
+                5 => return sharding(),
                 6 => out.update_filter = try r.bytes(),
                 7 => out.options.timeout = try queries_mod.readTimeout(r),
                 8 => out.mode = try Mode.decode(r),
@@ -728,7 +725,7 @@ pub const SetPayloadPoints = struct {
                     payload_end = r.pos;
                 },
                 5 => out.selector = try PointsSelector.decode(r, out.selector),
-                7 => return unimplemented("sharding (§1 non-goal)"),
+                7 => return sharding(),
                 8 => if (remove) {
                     out.options.timeout = try queries_mod.readTimeout(r);
                 } else {
@@ -742,10 +739,6 @@ pub const SetPayloadPoints = struct {
         return out;
     }
 };
-
-// =========================================================================
-// Responses
-// =========================================================================
 
 /// `DeletePoints { collection_name = 1; wait = 2; PointsSelector points = 3;
 /// ordering = 4; shard_key_selector = 5; timeout = 6; }`, `PointsSelector {
@@ -772,8 +765,8 @@ pub const DeletePoints = struct {
                 4 => if (vectors_only) {
                     out.vectors_raw = try r.bytes();
                 } else try r.skip(t.wire_type),
-                5 => if (vectors_only) try r.skip(t.wire_type) else return unimplemented("sharding (§1 non-goal)"),
-                6 => if (vectors_only) return unimplemented("sharding (§1 non-goal)") else {
+                5 => if (vectors_only) try r.skip(t.wire_type) else return sharding(),
+                6 => if (vectors_only) return sharding() else {
                     out.options.timeout = try queries_mod.readTimeout(r);
                 },
                 7 => if (vectors_only) {
@@ -785,6 +778,10 @@ pub const DeletePoints = struct {
         return out;
     }
 };
+
+// =========================================================================
+// Responses
+// =========================================================================
 
 /// `ScoredPoint { PointId id = 1; map<string,Value> payload = 2; float score = 3;
 ///                uint64 version = 5; Vectors vectors = 6; ... }`
