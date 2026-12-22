@@ -6,15 +6,7 @@ from __future__ import annotations
 import contextlib
 import re
 
-
-def _table() -> list:
-    """§4's rows from `workloads.table`, imported here rather than at the top
-    with the rest, or [] where `workloads` cannot be imported at all."""
-    try:
-        from workloads import table
-    except ImportError:  # pragma: no cover - only if run from outside bench/harness
-        return []
-    return table()
+import workloads
 
 
 def recall_required_of() -> dict[str, bool]:
@@ -26,7 +18,7 @@ def recall_required_of() -> dict[str, bool]:
     both sides), scroll (no ranking). A row not in the table is not exempt.
     """
     out = {}
-    for w in _table():
+    for w in workloads.table():
         if w.upload_only:
             continue
         # W16 searches through bfb's config file, which spells no `--search`.
@@ -41,54 +33,34 @@ def recall_required_of() -> dict[str, bool]:
 
 def collection_of() -> dict[str, str]:
     """Which collection each row searches, from §4's one definition."""
-    rows = _table()
-    if not rows:
-        return {}
-    from workloads import collection_of as _coll
     out = {}
-    for w in rows:
-        c = _coll(w)
+    for w in workloads.table():
+        c = workloads.collection_of(w)
         if c:
             out[w.id] = c
     return out
 
 
 def recall_joinable_of() -> dict[str, bool]:
-    return {w.id: w.recall_joinable for w in _table()}
+    return {w.id: w.recall_joinable for w in workloads.table()}
 
 
 def needs_payload_index_of() -> dict[str, bool]:
     """`Workload.needs_payload_index` per row, for rows measured before it was
     recorded — the same fallback `ratio_policy_of` exists for, and for the same
     reason: the check must cover the results already on disk."""
-    return {w.id: w.needs_payload_index for w in _table() if w.needs_payload_index}
+    return {w.id: w.needs_payload_index for w in workloads.table() if w.needs_payload_index}
 
 
 def payload_index_suppressed_of() -> dict[str, bool]:
     """`payload_index_suppressed` per row, the same fallback for rows on disk."""
-    rows = _table()
-    if not rows:
-        return {}
-    from workloads import payload_index_suppressed
-    return {w.id: True for w in rows if payload_index_suppressed(w)}
+    return {w.id: True for w in workloads.table() if workloads.payload_index_suppressed(w)}
 
 
 def ratio_policy_of() -> dict[str, str]:
     """`Workload.ratio_policy` per row, for rows measured before it was recorded."""
-    return {w.id: w.ratio_policy for w in _table() if w.ratio_policy}
+    return {w.id: w.ratio_policy for w in workloads.table() if w.ratio_policy}
 
-
-#: Rows §4's table no longer carries, and what they were. A result set is an
-#: archive: `W4-rps500` was a real row measured at a constant 500/s before the
-#: arms became §4's fractions of measured saturation, and a table rendered over
-#: that archive must still name it. Without this the regenerated block printed
-#: those three rows with an empty description, which reads as a row nobody
-#: bothered to describe rather than a row the table has moved on from.
-RETIRED_PURPOSES = {
-    "W4-rps500": "search, fixed 500/s (open loop, pre-§4 constant rate)",
-    "W4-rps1000": "search, fixed 1000/s (open loop, pre-§4 constant rate)",
-    "W4-rps2000": "search, fixed 2000/s (open loop, pre-§4 constant rate)",
-}
 
 #: A harness collection name (`bench2`, `bench12`, `bench14t1`) in prose.
 _COLLECTION_NAME = re.compile(r"\bbench\w+\b")
@@ -99,14 +71,6 @@ def reader_purpose(text: str) -> str:
     while" named a harness collection the page never introduces. The
     collection table keeps the names, where they are the subject."""
     return _COLLECTION_NAME.sub("the collection", text)
-
-
-def purpose_of() -> dict[str, str]:
-    """§4's own name for each row, read from the one definition of the table,
-    plus the retired ids an archived result set may still contain, as a
-    reader gets it (`reader_purpose`)."""
-    return {k: reader_purpose(v)
-            for k, v in {**RETIRED_PURPOSES, **{w.id: w.purpose for w in _table()}}.items()}
 
 
 #: The upload rows of §4's own table, which every host can name: the floor
@@ -124,7 +88,6 @@ def _all_workloads() -> list:
     which has no vector file to name) is skipped: its rows cannot be on a
     page this process renders.
     """
-    import workloads
     out = []
     for t in (workloads.table, workloads.text_table, *workloads.FEATURE_TABLES.values()):
         with contextlib.suppress(SystemExit, OSError, ValueError):
@@ -213,9 +176,14 @@ def purposes() -> dict[str, str]:
     return out
 
 
-def describe(wid: str) -> str:
+def describe(wid: str, names: dict[str, str] | None = None) -> str:
+    """What `wid` is, as every table and chart says it. `names` is a caller's
+    own `purposes()`: the cached one is of the first run context asked under,
+    and `compare.py --check-published` renders eight."""
     global _PURPOSES
-    if _PURPOSES is None:
-        _PURPOSES = purposes()
-    return (_PURPOSES.get(wid) or VARIANTS.get(wid) or DESCRIPTIONS.get(wid)
+    if names is None:
+        if _PURPOSES is None:
+            _PURPOSES = purposes()
+        names = _PURPOSES
+    return (names.get(wid) or VARIANTS.get(wid) or DESCRIPTIONS.get(wid)
             or DESCRIPTIONS.get(wid.split("-", maxsplit=1)[0], ""))

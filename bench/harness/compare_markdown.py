@@ -31,7 +31,7 @@ from compare_licence import (
 from compare_notes import Note
 from compare_ratio import fmt_ratio
 from compare_row import RECALL_TOL, joined
-from row_lookup import purpose_of
+from row_lookup import describe, purposes
 
 
 def scope_line(a_label: str, b_label: str) -> str:
@@ -679,7 +679,7 @@ def full_block(a_label: str, b_label: str,
     measured at 7,260 qps, and that number stays in the narrative because it is
     what the fix measured). This block is the current run, always, and says so.
     """
-    purpose = purpose_of()
+    described = purposes()
     names = prose_names(a_label, b_label)
     a_name, b_name = names[a_label], names[b_label]
     rows = []
@@ -693,7 +693,7 @@ def full_block(a_label: str, b_label: str,
              "|---|---|--:|--:|--:|--:|--:|--:|---|"]
     for r in detail_rows(a_label, b_label, a, b):
         wid = r["id"]
-        name = purpose.get(wid, "")
+        name = describe(wid, described)
         note = as_names(md_note(r["notes"]), names)
         # Recall is a property of the configuration, not of the engine, when
         # both engines searched the same ef; two cells that always agree are
