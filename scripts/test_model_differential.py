@@ -1,6 +1,8 @@
 """Exercise the comparison launcher without binding ports or starting servers."""
 
 import hashlib
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +30,14 @@ class ComparisonTests(unittest.TestCase):
         self.assertLess(model.BUDGET + 3 * 60, model.RUNNER_TIMEOUT)
         self.assertNotIn("--budget", plan("--budget", "0"))
         self.assertEqual(plan("--scenario", "all"), ["--scenario", "all"])
+
+    def test_a_timed_out_runner_can_clean_up_before_the_kill(self):
+        with tempfile.TemporaryDirectory() as root:
+            cleaned = Path(root) / "cleaned"
+            runner = f"trap 'touch {cleaned}; exit 1' TERM; while :; do sleep 0.05; done"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                model.supervise(["sh", "-c", runner], dict(os.environ), 0.5)
+            self.assertTrue(cleaned.exists())
 
     def test_runner_owns_a_pinned_qdrant(self):
         command = model.runner_command(

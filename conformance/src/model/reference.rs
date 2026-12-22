@@ -68,13 +68,14 @@ impl Reference {
     /// Start the server and register it for `restart`. Call `stop` (or let
     /// `Stop` do it) before the process exits: statics are never dropped.
     pub(super) async fn start(binary: &Path, commit: Option<String>) -> Result<&'static Self> {
+        let binary = binary
+            .canonicalize()
+            .with_context(|| binary.display().to_string())?;
         let (http, grpc) = (free_port()?, free_port()?);
         let dir = std::env::temp_dir().join(format!("model-qdrant-{:016x}", rand::random::<u64>()));
         std::fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
         let reference = Self {
-            binary: binary
-                .canonicalize()
-                .with_context(|| binary.display().to_string())?,
+            binary,
             dir,
             env: environment(std::env::vars(), http, grpc),
             commit,
@@ -181,8 +182,8 @@ impl Reference {
     }
 }
 
-/// Stops the registered server when the campaign ends, including on error
-/// and on panic.
+/// Stops the registered server when the campaign ends, including on error,
+/// on panic, and on SIGINT or SIGTERM (`run` turns those into an error).
 pub(super) struct Stop;
 
 impl Drop for Stop {

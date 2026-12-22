@@ -81,6 +81,22 @@ def arguments():
     return parser
 
 
+def supervise(command, env, timeout):
+    # Include the runner's children (Qdrant among them) in timeout cleanup,
+    # even during reduction.
+    with subprocess.Popen(command, cwd=CONF, start_new_session=True, env=env) as process:
+        try:
+            return process.wait(timeout=timeout)
+        finally:
+            if process.poll() is None:
+                # The runner stops its servers and removes Qdrant's storage.
+                process.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=10)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+
+
 def main():
     args = arguments().parse_args()
     seed = args.seed if args.seed is not None else secrets.randbits(63)
@@ -102,15 +118,7 @@ def main():
         "MODEL_EXECUTABLES": json.dumps(hashes),
     }
     command = runner_command(runner, server, args.qdrant_binary, campaign)
-    # Include the runner's children (Qdrant among them) in timeout cleanup,
-    # even during reduction.
-    with subprocess.Popen(command, cwd=CONF, start_new_session=True, env=env) as process:
-        try:
-            return process.wait(timeout=RUNNER_TIMEOUT)
-        finally:
-            if process.poll() is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
+    return supervise(command, env, RUNNER_TIMEOUT)
 
 
 if __name__ == "__main__":

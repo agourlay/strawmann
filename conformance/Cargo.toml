@@ -26,7 +26,7 @@ edition = "2024"
 # the line bfb builds.
 [dependencies]
 qdrant-client = { git = "https://github.com/qdrant/rust-client", rev = "0309260ed7ba3cf1577d6104ac4308b37bef05a4" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 anyhow = "1"
 # The fp64 oracle is exhaustive by definition (§8.2 tier 1), so it is the one
 # part of the harness where wall-clock actually bites: SIFT1M is 10^10 distance

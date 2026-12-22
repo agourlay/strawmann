@@ -391,18 +391,31 @@ async fn run_corpus(args: &Args, root: &Path) -> Result<()> {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 pub async fn run(mut args: Args) -> Result<()> {
-    let _stop = reference::Stop;
-    if let Some(binary) = &args.qdrant_binary {
-        let started = reference::Reference::start(binary, args.qdrant_commit.clone()).await?;
-        args.qdrant = Some(started.url.clone());
-    }
-    campaign(args).await
-}
-
-async fn campaign(args: Args) -> Result<()> {
+    // Never yields, so it could not be interrupted below. It starts no server.
     if let Some(binary) = &args.dss {
         return dss::run(&args, binary);
     }
+    use tokio::signal::unix::{SignalKind, signal};
+    let _stop = reference::Stop;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    // Dropping the campaign stops the servers, which would otherwise outlive
+    // the runner and leave Qdrant's storage behind.
+    tokio::select! {
+        result = async {
+            if let Some(binary) = &args.qdrant_binary {
+                let started =
+                    reference::Reference::start(binary, args.qdrant_commit.clone()).await?;
+                args.qdrant = Some(started.url.clone());
+            }
+            campaign(args).await
+        } => result,
+        _ = interrupt.recv() => anyhow::bail!("interrupted"),
+        _ = terminate.recv() => anyhow::bail!("terminated"),
+    }
+}
+
+async fn campaign(args: Args) -> Result<()> {
     if let Some(seed) = args.simulate {
         let trace = simulation::trace(seed);
         ensure!(trace.valid(), "invalid simulated history");
