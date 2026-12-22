@@ -8,11 +8,50 @@ const options = @import("options.zig");
 const Options = options.Options;
 const refuse = options.refuse;
 
+/// What a `CpuPlan`'s slices point into.
+pub const Buffers = struct {
+    // SAFETY: `planCpus` hands out only the part it wrote.
+    allowed: [strawmann.threads.max_cpus]usize = undefined,
+    // SAFETY: as above.
+    listed: [strawmann.threads.max_cpus]usize = undefined,
+};
+
+/// The CPUs the server was given, and who gets which.
+pub const CpuPlan = struct { pool: []const usize, layout: CpuLayout };
+
+/// §6.3 / §7.1: pinning is explicit and declared. Workers take the low
+/// CPUs of the pool, one each; I/O threads take the spare ones.
+///
+/// The budget is the *workers*. I/O threads take spare cores when there are
+/// any and otherwise share a worker's, which is a change from requiring one
+/// core per thread and is worth a paragraph.
+///
+/// Requiring `io + workers` cores meant that on an eight-core set the server
+/// ran seven workers, and findings 36 measured what that costs: the I/O
+/// thread uses about 14% of a core and was holding a whole one, so search
+/// ran on seven cores while Qdrant multiplexed its threads across eight. On
+/// dbpedia-openai-100K at d=1536, where throughput is very nearly linear in
+/// core count, that is the whole of W4's 0.96x.
+///
+/// Refusing to oversubscribe was still the right instinct: two *busy*
+/// threads on one core is exactly the jitter §6.3's pinning exists to
+/// remove. The distinction this draws is between a busy thread and an idle
+/// one. Workers still get a core each and are still refused if they cannot;
+/// the I/O thread, which is measurably not busy, doubles up.
+pub fn planCpus(opts: Options, bufs: *Buffers, w: *Io.Writer) !CpuPlan {
+    const pool = try cpuPool(opts, strawmann.threads.allowedCpus(&bufs.allowed), &bufs.listed, w);
+    // Workers first, one core each. I/O threads take whatever is left over,
+    // and wrap onto the workers' cores when nothing is: with `--workers 8
+    // --io-threads 1` on eight cores the I/O thread shares the first worker's,
+    // which costs that worker its 14% and buys the other seven a full core.
+    return .{ .pool = pool, .layout = cpuLayout(pool, opts.workers, opts.io_threads) };
+}
+
 /// The CPUs `--pin` may use: every one `--cpus` lists, or, without it, as many
 /// of `allowed` (the process's own affinity) as there are threads. A worker
 /// without a CPU of its own is refused, since pinning it to a CPU the host
 /// lacks leaves it unpinned under a banner that says otherwise.
-pub fn cpuPool(opts: Options, allowed: []const usize, out: []usize, w: *Io.Writer) ![]const usize {
+fn cpuPool(opts: Options, allowed: []const usize, out: []usize, w: *Io.Writer) ![]const usize {
     const spec = opts.cpus orelse {
         if (allowed.len < opts.workers) {
             try refuse(w, "error: --pin gives each worker a CPU, but this process may run on {d} and --workers is {d}\n", .{ allowed.len, opts.workers });
@@ -59,7 +98,7 @@ pub const CpuLayout = struct { workers: []const usize, io: []const usize, io_sha
 /// worker first, then the spare CPUs to the I/O threads, or the workers' when
 /// too few are spare. With fewer CPUs than I/O threads, `io` is shorter than
 /// `io_threads`, and `ioMain` leaves the threads past its end unpinned.
-pub fn cpuLayout(cpus: []const usize, workers: usize, io_threads: usize) CpuLayout {
+fn cpuLayout(cpus: []const usize, workers: usize, io_threads: usize) CpuLayout {
     const spare = cpus.len - workers;
     if (spare >= io_threads) return .{
         .workers = cpus[0..workers],

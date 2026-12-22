@@ -328,6 +328,25 @@ pub const Options = struct {
     huge_pages: bool = true,
     bandwidth_probe: bool = true,
     probe_only: bool = false,
+
+    /// Set on `engine` every flag it has a field for.
+    pub fn apply(self: Options, engine: *api.Engine) void {
+        engine.default_capacity = self.capacity;
+        engine.huge_pages = self.huge_pages;
+        engine.data_dir = self.data_dir;
+        engine.default_placement = self.default_placement;
+        engine.build_threads = self.build_threads;
+        engine.build_mode = self.build_mode;
+        engine.drain_tail = self.drain_tail;
+        engine.batch_fanout = self.batch_fanout;
+        engine.exact_gather = self.exact_gather;
+        engine.build_prefetch = self.build_prefetch;
+        engine.filtered_plan = self.filtered_plan;
+        engine.rescore_prefetch = self.rescore_prefetch;
+        // Must match the per-worker scratch `main` sizes from it, or a
+        // collection could be created that no worker can serve.
+        engine.max_dim = self.max_dim;
+    }
 };
 
 fn usage(w: *Io.Writer) !void {

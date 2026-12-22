@@ -24,8 +24,7 @@ const pinning = @import("pinning.zig");
 const parseOptions = options.parseOptions;
 const serverDefault = options.serverDefault;
 const CpuLayout = pinning.CpuLayout;
-const cpuLayout = pinning.cpuLayout;
-const cpuPool = pinning.cpuPool;
+const Options = options.Options;
 
 test {
     _ = options;
@@ -83,160 +82,10 @@ fn printProbe(w: *Io.Writer, gpa: std.mem.Allocator, bandwidth: bool) !void {
     try w.flush();
 }
 
-/// Leave with 2 for a command line already explained on stderr.
-fn exitRefused(e: anyerror) noreturn {
-    switch (e) {
-        error.BadArgument, error.MissingValue => {},
-        else => std.log.err("{t}", .{e}),
-    }
-    std.process.exit(2);
-}
-
-/// Why the server cannot listen, for an operator rather than as an error name.
-fn listenFailure(e: anyerror) []const u8 {
-    return switch (e) {
-        error.AddressInUse => "another process already listens there",
-        error.AddressUnavailable => "no interface of this host has that address",
-        error.AccessDenied => "permission denied (ports below 1024 need privileges)",
-        else => @errorName(e),
-    };
-}
-
-pub fn main(init: std.process.Init) !void {
-    const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
-
-    var stdout_buffer: [8192]u8 = undefined;
-    var fw: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
-    const w = &fw.interface;
-
-    // Streaming: a harness sends both streams to one log, and a positional
-    // write would land on what the other had already written.
-    var stderr_buffer: [1024]u8 = undefined;
-    var ew: Io.File.Writer = .initStreaming(.stderr(), init.io, &stderr_buffer);
-    const err = &ew.interface;
-
-    const opts = (parseOptions(args, w, err) catch |e| exitRefused(e)) orelse return;
-    const gpa = init.gpa;
-
-    var engine = api.Engine.init(gpa);
-    defer engine.deinit();
-    engine.default_capacity = opts.capacity;
-    engine.huge_pages = opts.huge_pages;
-    engine.data_dir = opts.data_dir;
-    engine.default_placement = opts.default_placement;
-    engine.build_threads = opts.build_threads;
-    engine.build_mode = opts.build_mode;
-    engine.drain_tail = opts.drain_tail;
-    engine.batch_fanout = opts.batch_fanout;
-    engine.exact_gather = opts.exact_gather;
-    engine.build_prefetch = opts.build_prefetch;
-    engine.filtered_plan = opts.filtered_plan;
-    engine.rescore_prefetch = opts.rescore_prefetch;
-    // Must match the per-worker scratch below, or a collection could be created
-    // that no worker can serve.
-    engine.max_dim = opts.max_dim;
-
-    // One context per worker, so the per-query workspace is never shared
-    // (§6.3: "Per-worker preallocated: visited set, candidate heap, result
-    // heap, rescore buffer, distance scratch").
-    const contexts = try gpa.alloc(api.Context, opts.workers);
-    defer gpa.free(contexts);
-
-    // One cleanup, covering however many were built. An `errdefer` for the
-    // partial case *plus* a `defer` for the complete one would both fire on any
-    // later error return, the defers unwind in reverse and free the same
-    // workspaces twice.
-    var made: usize = 0;
-    defer for (contexts[0..made]) |*c| c.workspace.deinit(gpa);
-    for (contexts) |*c| {
-        c.* = .{ .engine = &engine, .workspace = try api.Workspace.init(gpa, opts.max_dim) };
-        made += 1;
-    }
-
-    // `--probe` answers "what is this host, and what can it do?" without
-    // binding a port or allocating a collection, so `scripts/doctor.py` can ask
-    // the real binary rather than reimplementing the capability checks and
-    // drifting from them.
-    if (opts.probe_only) return printProbe(w, gpa, opts.bandwidth_probe);
-
-    // §6.3 / §7.1: pinning is explicit and declared. Workers take the low
-    // CPUs of the pool, one each; I/O threads take the spare ones.
-    //
-    // The budget is the *workers*. I/O threads take spare cores when there are
-    // any and otherwise share a worker's, which is a change from requiring one
-    // core per thread and is worth a paragraph.
-    //
-    // Requiring `io + workers` cores meant that on an eight-core set the server
-    // ran seven workers, and findings 36 measured what that costs: the I/O
-    // thread uses about 14% of a core and was holding a whole one, so search
-    // ran on seven cores while Qdrant multiplexed its threads across eight. On
-    // dbpedia-openai-100K at d=1536, where throughput is very nearly linear in
-    // core count, that is the whole of W4's 0.96x.
-    //
-    // Refusing to oversubscribe was still the right instinct: two *busy*
-    // threads on one core is exactly the jitter §6.3's pinning exists to
-    // remove. The distinction this draws is between a busy thread and an idle
-    // one. Workers still get a core each and are still refused if they cannot;
-    // the I/O thread, which is measurably not busy, doubles up.
-    //
-    // Both buffers outlive the server: `engine.build_cpus` and the threads'
-    // pins point into them.
-    var allowed_buf: [strawmann.threads.max_cpus]usize = undefined;
-    var cpus_buf: [strawmann.threads.max_cpus]usize = undefined;
-    const cpus = if (opts.pin)
-        cpuPool(opts, strawmann.threads.allowedCpus(&allowed_buf), &cpus_buf, err) catch |e| exitRefused(e)
-    else
-        &.{};
-
-    // Workers first, one core each. I/O threads take whatever is left over,
-    // and wrap onto the workers' cores when nothing is: with `--workers 8
-    // --io-threads 1` on eight cores the I/O thread shares the first worker's,
-    // which costs that worker its 14% and buys the other seven a full core.
-    const layout: ?CpuLayout = if (opts.pin) cpuLayout(cpus, opts.workers, opts.io_threads) else null;
-
-    // §6.5 builds on "all cores", which means the set this server was given,
-    // not the single core of whichever worker happened to handle the upsert
-    // that triggered the build. All of `--cpus`, including the CPUs past
-    // `io_threads + workers` that no serving thread is pinned to.
-    if (opts.pin) engine.build_cpus = cpus;
-
-    var srv = try net.server.Server.init(gpa, .{
-        .addr = net.server.Address.parseIp4(opts.host, opts.port).?, // checked by `parseOptions`
-        .io_threads = opts.io_threads,
-        .worker_threads = opts.workers,
-        .streams_per_conn = opts.streams_per_conn,
-        .connections_per_io = opts.connections_per_io,
-        .idle_timeout_ms = @as(u64, opts.idle_timeout_s) * 1000,
-        .pin_io = if (layout) |l| l.io else null,
-        .pin_workers = if (layout) |l| l.workers else null,
-    }, dispatchToWorker, @ptrCast(contexts.ptr));
-    defer srv.deinit();
-    // §7.1: counters an operator can actually read. `connections_refused > 0`
-    // is the difference between "the server is broken" and "raise
-    // --connections"; without this the counter exists but nothing surfaces it,
-    // which is how a whole benchmark run was lost to an opaque transport error.
-    defer {
-        const st = srv.totalStats();
-        var buf: [512]u8 = undefined;
-        const line = std.mem.print(
-            &buf,
-            "\nstats: accepted={d} connections_refused={d} requests={d} submit_full={d} pauses={d} bytes_in={d} bytes_out={d}\n",
-            .{ st.accepted, st.connections_refused, st.requests, st.submit_full, st.pauses, st.bytes_in, st.bytes_out },
-        ) catch "";
-        // A closing stats line on stdout, after the banner; a failed write
-        // has nowhere to go.
-        w.print("{s}", .{line}) catch {};
-        w.flush() catch |e| std.log.debug("flush stats line: {t}", .{e});
-    }
-
-    const port = srv.bind() catch |e| {
-        // Before any stats or teardown: nothing has been served.
-        err.print("error: cannot listen on {s}:{d}: {s}\n", .{ opts.host, opts.port, listenFailure(e) }) catch |we| std.log.debug("write: {t}", .{we});
-        err.flush() catch |we| std.log.debug("flush stderr: {t}", .{we});
-        std.process.exit(1);
-    };
-
+/// The startup banner: §7.1's declared environment, which `provenance.py` and
+/// `engines.py` parse out of the server's log. `port` is the bound one, which
+/// `--port 0` leaves to the kernel.
+fn printBanner(w: *Io.Writer, gpa: std.mem.Allocator, opts: Options, engine: *const api.Engine, layout: ?CpuLayout, port: u16) !void {
     try w.print("strawmann listening on {s}:{d}\n", .{ opts.host, port });
     try w.print("  reports qdrant version : {s}\n", .{build_options.qdrant_version});
     try printBuildFacts(w, "  ", "vnni (u8xi8)           ");
@@ -323,6 +172,119 @@ pub fn main(init: std.process.Init) !void {
         try w.print("  memory bandwidth       : not probed (--no-bandwidth-probe)\n", .{});
     }
     try w.flush();
+}
+
+/// Leave with 2 for a command line already explained on stderr.
+fn exitRefused(e: anyerror) noreturn {
+    switch (e) {
+        error.BadArgument, error.MissingValue => {},
+        else => std.log.err("{t}", .{e}),
+    }
+    std.process.exit(2);
+}
+
+/// Why the server cannot listen, for an operator rather than as an error name.
+fn listenFailure(e: anyerror) []const u8 {
+    return switch (e) {
+        error.AddressInUse => "another process already listens there",
+        error.AddressUnavailable => "no interface of this host has that address",
+        error.AccessDenied => "permission denied (ports below 1024 need privileges)",
+        else => @errorName(e),
+    };
+}
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    var stdout_buffer: [8192]u8 = undefined;
+    var fw: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
+    const w = &fw.interface;
+
+    // Streaming: a harness sends both streams to one log, and a positional
+    // write would land on what the other had already written.
+    var stderr_buffer: [1024]u8 = undefined;
+    var ew: Io.File.Writer = .initStreaming(.stderr(), init.io, &stderr_buffer);
+    const err = &ew.interface;
+
+    const opts = (parseOptions(args, w, err) catch |e| exitRefused(e)) orelse return;
+    const gpa = init.gpa;
+
+    var engine = api.Engine.init(gpa);
+    defer engine.deinit();
+    opts.apply(&engine);
+
+    // One context per worker, so the per-query workspace is never shared
+    // (§6.3: "Per-worker preallocated: visited set, candidate heap, result
+    // heap, rescore buffer, distance scratch").
+    const contexts = try gpa.alloc(api.Context, opts.workers);
+    defer gpa.free(contexts);
+
+    // One cleanup, covering however many were built. An `errdefer` for the
+    // partial case *plus* a `defer` for the complete one would both fire on any
+    // later error return, the defers unwind in reverse and free the same
+    // workspaces twice.
+    var made: usize = 0;
+    defer for (contexts[0..made]) |*c| c.workspace.deinit(gpa);
+    for (contexts) |*c| {
+        c.* = .{ .engine = &engine, .workspace = try api.Workspace.init(gpa, opts.max_dim) };
+        made += 1;
+    }
+
+    // `--probe` answers "what is this host, and what can it do?" without
+    // binding a port or allocating a collection, so `scripts/doctor.py` can ask
+    // the real binary rather than reimplementing the capability checks and
+    // drifting from them.
+    if (opts.probe_only) return printProbe(w, gpa, opts.bandwidth_probe);
+
+    // The buffers outlive the server: `engine.build_cpus` and the threads'
+    // pins point into them.
+    var cpu_bufs: pinning.Buffers = .{};
+    const cpus: ?pinning.CpuPlan = if (opts.pin) pinning.planCpus(opts, &cpu_bufs, err) catch |e| exitRefused(e) else null;
+
+    // §6.5 builds on "all cores", which means the set this server was given,
+    // not the single core of whichever worker happened to handle the upsert
+    // that triggered the build. All of `--cpus`, including the CPUs past
+    // `io_threads + workers` that no serving thread is pinned to.
+    if (cpus) |c| engine.build_cpus = c.pool;
+
+    var srv = try net.server.Server.init(gpa, .{
+        .addr = net.server.Address.parseIp4(opts.host, opts.port).?, // checked by `parseOptions`
+        .io_threads = opts.io_threads,
+        .worker_threads = opts.workers,
+        .streams_per_conn = opts.streams_per_conn,
+        .connections_per_io = opts.connections_per_io,
+        .idle_timeout_ms = @as(u64, opts.idle_timeout_s) * 1000,
+        .pin_io = if (cpus) |c| c.layout.io else null,
+        .pin_workers = if (cpus) |c| c.layout.workers else null,
+    }, dispatchToWorker, @ptrCast(contexts.ptr));
+    defer srv.deinit();
+    // §7.1: counters an operator can actually read. `connections_refused > 0`
+    // is the difference between "the server is broken" and "raise
+    // --connections"; without this the counter exists but nothing surfaces it,
+    // which is how a whole benchmark run was lost to an opaque transport error.
+    defer {
+        const st = srv.totalStats();
+        var buf: [512]u8 = undefined;
+        const line = std.mem.print(
+            &buf,
+            "\nstats: accepted={d} connections_refused={d} requests={d} submit_full={d} pauses={d} bytes_in={d} bytes_out={d}\n",
+            .{ st.accepted, st.connections_refused, st.requests, st.submit_full, st.pauses, st.bytes_in, st.bytes_out },
+        ) catch "";
+        // A closing stats line on stdout, after the banner; a failed write
+        // has nowhere to go.
+        w.print("{s}", .{line}) catch {};
+        w.flush() catch |e| std.log.debug("flush stats line: {t}", .{e});
+    }
+
+    const port = srv.bind() catch |e| {
+        // Before any stats or teardown: nothing has been served.
+        err.print("error: cannot listen on {s}:{d}: {s}\n", .{ opts.host, opts.port, listenFailure(e) }) catch |we| std.log.debug("write: {t}", .{we});
+        err.flush() catch |we| std.log.debug("flush stderr: {t}", .{we});
+        std.process.exit(1);
+    };
+
+    try printBanner(w, gpa, opts, &engine, if (cpus) |c| c.layout else null, port);
 
     // Blocked before `start`, so the server's threads inherit the mask and
     // the signal reaches only the read below. Run until SIGTERM or SIGINT,
