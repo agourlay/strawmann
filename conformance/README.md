@@ -261,14 +261,17 @@ src/
   differ/            T0-T4 tiers (§8.5): claims, t0..t4, row
   metamorphic/       oracle-free invariants (§8.6)
   relevance/         recall@k, MRDE, nDCG@10 (§4.4)
-  text/              the BM25 oracle and the text differ
+  text/              the BM25 oracle: tokenizer, index, files, truth,
+                     agreement, and the text conformance row
   dataset_tests/     vector-db-benchmark filtered tests against our truth
   datasets/          fbin conversion, parquet shards (§9)
+  commands/          one driver per subcommand; `text-differ` and the tokenizer
+                     fixtures have files of their own beside text.rs
   report.rs          console lines and the JSON rows the harness reads
 
 Library modules form a DAG: oracle and datasets, then score and build,
 then relevance, metamorphic, dataset_tests, text, engine and the differ,
-then report; each `run.rs` is a driver on top.
+then report; `commands/` drives them all.
 datasets/
   datasets.json      the one definition of every dataset, with checksums
   datasets.py        fetch and verify
