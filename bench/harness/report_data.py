@@ -55,6 +55,8 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 #:      greyscale or read by someone with a red-green deficiency.
 SERIES = {"strawmann": "#C97A00", "qdrant": "#8E0A2E"}
 SERIES_DARK = {"strawmann": "#FFC65C", "qdrant": "#E8446A"}
+#: What `run_meta_tag` puts before the engine's name.
+SERIES_TAG = "engine-"
 FALLBACK = ("#4C9AFF", "#2EA44F", "#A970FF")
 
 
@@ -271,11 +273,15 @@ def run_meta_tag(run) -> dict:
     caption saying red means another process was on the box. Only a trace that
     opts in by carrying this tag is a series trace.
 
-    `THEME_JS` looks the tag up in a dict keyed `strawmann`/`qdrant`; a tag
+    `THEME_JS` looks the tag up in a dict keyed by engine; a tag
     carrying an arbitrary label misses it and the trace is simply never
     restyled, so dark mode left those series in their light-mode hue.
+
+    Prefixed because `report_page.renamed` rewrites labels in the figures'
+    JSON: under the default labels `strawmann` became `strawmANN` and missed
+    the dict. A label after a `-` is not a whole token, so it is left alone.
     """
-    return {"series": run_engine(run) or run.label.lower()}
+    return {"series": SERIES_TAG + (run_engine(run) or run.label.lower())}
 
 
 class CheckKind(StrEnum):

@@ -738,8 +738,20 @@ class ReportHostTests(ReportCase):
         after the first theme switch."""
         js = self.report.THEME_JS
         self.assertNotIn("__SERIES", js)
-        self.assertIn(f"series:{json.dumps(self.report.SERIES)}}}", js)
-        self.assertIn(f"series:{json.dumps(self.report.SERIES_DARK)}}}", js)
+        for palette in (self.report.SERIES, self.report.SERIES_DARK):
+            tagged = {f"engine-{e}": hue for e, hue in palette.items()}
+            self.assertIn(f"series:{json.dumps(tagged)}}}", js)
+
+    def test_the_theme_tag_survives_the_renaming(self):
+        """Under the default labels the figures' `"series":"strawmann"` was
+        renamed to `strawmANN`, missed the palette, and dark mode kept the
+        light hues."""
+        import report_data
+        run = self.report.Run("strawmann", [], "", True, "h",
+                              meta={"engine_comm": "strawmann"})
+        tag = json.dumps(report_data.run_meta_tag(run))
+        self.assertEqual(self.report.renamed(tag, {"strawmann": "strawmANN"}), tag)
+        self.assertIn(report_data.run_meta_tag(run)["series"], self.report.THEME_JS)
 
     def test_every_series_trace_carries_the_theme_tag(self):
         """`THEME_JS` re-colours by this tag, so a trace whose colour means the
@@ -755,13 +767,13 @@ class ReportHostTests(ReportCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             report, runs, df = self._pair(Path(tmp), [_row("W3", 4000)], [_row("W3", 2000)])
-            self.assertIn('"series":"a"', report.chart_throughput(runs, df)["html"])
+            self.assertIn('"series":"engine-a"', report.chart_throughput(runs, df)["html"])
             load = report.chart_load(runs, df)["html"]
             self.assertIn("a clean", load)
             # Tagged, and tagged per engine rather than with one shared status
             # colour: the two runs must not come out the same hue.
-            self.assertIn('"series":"a"', load)
-            self.assertIn('"series":"b"', load)
+            self.assertIn('"series":"engine-a"', load)
+            self.assertIn('"series":"engine-b"', load)
             hues = set(re.findall(r'"color":"(#[0-9A-Fa-f]{6})"', load))
             self.assertGreaterEqual(len(hues), 2, "both engines drawn in one colour")
 

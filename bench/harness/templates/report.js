@@ -29,6 +29,14 @@
         'hoverlabel.bgcolor': c.paper, 'hoverlabel.bordercolor': c.line,
         'hoverlabel.font.color': c.ink
       });
+      // A shape drawn for an engine (the p99 lines) carries the same tag as
+      // its name.
+      ((d.layout || {}).shapes || []).forEach(function (s, i) {
+        if (!c.series[s.name]) return;
+        var change = {};
+        change['shapes[' + i + '].line.color'] = c.series[s.name];
+        Plotly.relayout(d, change);
+      });
       // Series colours are per-trace, so they need restyle rather than relayout.
       var data = d.data || [];
       for (var i = 0; i < data.length; i++) {

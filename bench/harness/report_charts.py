@@ -300,7 +300,7 @@ def chart_latency_distribution(runs: list[Run]) -> dict | None:
     # that the visible shape is the whole distribution.
     for run, i, _s, full in series:
         fig.add_vline(x=float(full.quantile(0.99)), line_width=1.4, line_dash="dot",
-                      line_color=run_colour(run, i))
+                      line_color=run_colour(run, i), name=run_meta_tag(run)["series"])
     fig.update_layout(**layout(hovermode="x unified",
                               xaxis_title="request latency (ms), body clipped at p99.5",
                               yaxis_title="requests"))

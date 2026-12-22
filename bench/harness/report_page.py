@@ -54,6 +54,7 @@ from report_data import (
     HERE,
     SERIES,
     SERIES_DARK,
+    SERIES_TAG,
     Run,
     glance_of,
     is_text_pair,
@@ -205,7 +206,12 @@ CSS = "\n" + (HERE / "templates/report.css").read_text()
 #: is simply unreadable. Runs on load, and again whenever the OS theme flips or
 #: something sets data-theme, so a chart never disagrees with the page around it.
 THEME_JS = ("\n" + (HERE / "templates/report.js").read_text()).replace(
-    "__SERIES_DARK__", json.dumps(SERIES_DARK)).replace("__SERIES__", json.dumps(SERIES))
+    "__SERIES_DARK__", _tagged(SERIES_DARK)).replace("__SERIES__", _tagged(SERIES))
+
+
+def _tagged(series: dict[str, str]) -> str:
+    """The palette as the script reads it, keyed as `run_meta_tag` tags."""
+    return json.dumps({SERIES_TAG + engine: hue for engine, hue in series.items()})
 
 
 @dataclass(frozen=True)
