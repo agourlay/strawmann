@@ -43,6 +43,8 @@ const Group = struct {
     last: u32 = no_offset,
     /// Position among the best groups once distilled.
     rank: u32 = no_offset,
+    /// Its first hit once distilled.
+    first_hit: u32 = 0,
 };
 
 pub const Hit = struct { group: u32, offset: u32, score: f32, order_value: ?payload.OrderValue = null };
@@ -460,6 +462,12 @@ pub const Run = struct {
                 return c.by_score and a.score > b.score;
             }
         }.lt);
+        // Backwards, so the first of a group's run is what stays.
+        var i = s.hits.items.len;
+        while (i > 0) {
+            i -= 1;
+            s.groups.items[s.hits.items[i].group].first_hit = @intCast(i);
+        }
     }
 
     pub fn bestCount(self: *const Run) usize {
@@ -479,11 +487,10 @@ pub const Run = struct {
     pub fn groupHits(self: *const Run, i: usize) []const Hit {
         const g = self.s.best.items[i];
         const hits = self.s.hits.items;
-        var start: usize = 0;
-        while (start < hits.len and hits[start].group != g) start += 1;
-        var end = start;
-        while (end < hits.len and hits[end].group == g) end += 1;
-        return hits[start..@min(end, start + self.group_size)];
+        const start = self.s.groups.items[g].first_hit;
+        var end: usize = start;
+        while (end < hits.len and end - start < self.group_size and hits[end].group == g) end += 1;
+        return hits[start..end];
     }
 };
 
