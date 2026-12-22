@@ -340,7 +340,7 @@ def cmd_table(args) -> int:
         print(f"no results under {RESULTS}; run `isa_sweep.py run` first")
         return 1
     base = args.vs
-    order = [a.name for a in arms(None) if a.name in acc]
+    order = [a.name for a in arms(args.arms) if a.name in acc]
     rows = [r for r in rows_wanted if any(r in acc[a] for a in order)]
 
     print(f"§7.5 forced-ISA matrix, queries/second (median of reps), vs {base}\n")
@@ -384,7 +384,7 @@ def cmd_table(args) -> int:
                       for a in order if acc[a].get(r) and a != base]
             print(f"  {r}: {'  '.join(spread)}")
 
-    reps = {len(v) for arm in acc.values() for v in arm.values()}
+    reps = {len(v) for a in order for v in acc[a].values()}
     if reps == {1}:
         print("\nSingle repetition per arm: no variance estimate, so a ratio near 1.00x")
         print("cannot be distinguished from noise. Re-run with --reps 3 to bound it.")

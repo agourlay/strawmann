@@ -741,13 +741,20 @@ class IsaSweepTests(unittest.TestCase):
                 d.mkdir(parents=True)
                 (d / "rows.json").write_text(json.dumps(
                     [{"id": k, "qps": v, "status": "ok"} for k, v in rows.items()]))
-            args = type("A", (), {"rows": ["W3", "W13"], "vs": "baseline"})()
+            args = type("A", (), {"rows": ["W3", "W13"], "vs": "baseline", "arms": None})()
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = isa.cmd_table(args)   # W3 has one rep per arm: no spread to report
             self.assertEqual(rc, 0)
             self.assertIn("W3         n/a", buf.getvalue())
             self.assertIn("W13", buf.getvalue())
+            # `--arms` limits the table; the base it is read against stays.
+            args.arms = ["avx2"]
+            with contextlib.redirect_stdout(io.StringIO()) as only:
+                self.assertEqual(isa.cmd_table(args), 0)
+            head = next(ln for ln in only.getvalue().splitlines() if ln.startswith("row "))
+            self.assertEqual(head.split()[-1], "avx2")
+            self.assertIn("1.10x", only.getvalue())
 
 
 class GraphSeedProvenanceTests(unittest.TestCase):
