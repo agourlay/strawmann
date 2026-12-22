@@ -196,21 +196,24 @@ pub(super) fn check_top(
     Ok(keys)
 }
 
-/// Approximate results may miss eligible rows, but whatever they return must
-/// be eligible (live, matching filter and threshold), carry the model's score,
-/// appear once, come in score order, and fit the page.
+/// Approximate results may prefer the wrong eligible rows, but whatever they
+/// return must be eligible (live, matching filter and threshold), carry the
+/// model's score, appear once and come in score order. The page is full: the
+/// histories disable the graph (`m: 0`), so a scan always finds enough
+/// candidates. Only a threshold may shorten it, as it applies to candidates.
 pub(super) fn check_approximate(
     metric: Metric,
     scores: Vec<(Id, f32)>,
     search: &Search,
     got: &[q::ScoredPoint],
 ) -> Result<()> {
+    let full = scores.len().min(search.limit.into());
     invariant!(
         "query length",
-        got.len() <= usize::from(search.limit),
-        "limit {}, got {}",
-        search.limit,
-        got.len()
+        got.len() == full || (search.threshold.is_some() && got.len() < full),
+        "expected {full}, got {} (threshold {:?})",
+        got.len(),
+        search.threshold
     );
     let mut seen = std::collections::BTreeSet::new();
     for (rank, hit) in got.iter().enumerate() {
@@ -798,6 +801,28 @@ mod tests {
         assert!(check([hit(0, 2.), hit(0, 2.)]).is_err());
         assert!(check([hit(0, 2.), hit(3, 2.)]).is_err());
         assert!(check([hit(0, 2.), hit(1, f32::NAN)]).is_err());
+    }
+
+    #[test]
+    fn approximate_pages_are_full_unless_a_threshold_cuts_them() {
+        let check = |threshold, got: &[q::ScoredPoint]| {
+            let search = Search {
+                space: Space::Main,
+                query: super::super::state::Input::Vector(Vector::Dense([1, 0, 0])),
+                limit: 2,
+                offset: 0,
+                threshold,
+                filter: None,
+                with_data: false,
+            };
+            check_approximate(Metric::Dot, vec![(0, 3.), (1, 2.), (2, 1.)], &search, got).is_ok()
+        };
+        assert!(check(None, &[hit(1, 2.), hit(2, 1.)]), "a wrong neighbour");
+        assert!(!check(None, &[]));
+        assert!(!check(None, &[hit(0, 3.)]));
+        assert!(!check(None, &[hit(0, 3.), hit(1, 2.), hit(2, 1.)]));
+        assert!(check(Some(1), &[]));
+        assert!(check(Some(1), &[hit(0, 3.)]));
     }
 
     #[test]
