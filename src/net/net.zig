@@ -31,6 +31,7 @@ test {
     // happens to use would drop its tests without a word.
     _ = @import("connection.zig");
     _ = @import("queue.zig");
+    _ = @import("server_test.zig");
     _ = @import("signals.zig");
     _ = @import("sockets.zig");
     _ = @import("worker.zig");
