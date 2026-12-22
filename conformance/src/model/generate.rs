@@ -376,12 +376,13 @@ impl Wal {
     }
 }
 
-/// Every layout and metric meets every storage over 35 consecutive seeds.
+/// Every layout and metric meets every storage over 35 consecutive seeds: five
+/// storages against seven profiles, so the default seeds already see each one.
 /// Uint8 skips cosine: clamping can leave a zero vector, whose cosine neither
 /// engine defines. The vectorless layout has no main vector to store, and
 /// Strawmann does not quantize multivectors.
 pub fn storage(seed: u64, layout: Layout, metric: Metric) -> Storage {
-    let storage = match (seed / 7) % 5 {
+    let storage = match seed % 5 {
         0 => Storage::Float32,
         1 => Storage::Float16,
         2 => Storage::Uint8,

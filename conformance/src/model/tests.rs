@@ -359,26 +359,26 @@ async fn reduced_failure_must_repeat_before_promotion() {
 
 #[test]
 fn default_campaign_exercises_each_profile_and_observation() {
-    use super::state::{Layout, Metric};
+    use super::state::{Layout, Metric, Storage};
     let mut profiles = Vec::new();
     let mut stats = Vec::new();
     for seed in 0..u64::from(super::DEFAULT_SEEDS) {
         let t = generate::trace(seed, super::DEFAULT_STEPS);
         assert!(t.valid());
         assert_eq!(t.ops.len(), super::DEFAULT_STEPS as usize);
-        profiles.push((t.layout, t.metric));
+        profiles.push((t.layout, t.metric, t.storage));
         stats.push(super::coverage::summarize(&t));
     }
     assert_eq!(
         profiles,
         [
-            (Layout::Dense, Metric::Dot),
-            (Layout::Dense, Metric::Manhattan),
-            (Layout::Dense, Metric::Euclid),
-            (Layout::Dense, Metric::Cosine),
-            (Layout::Hybrid, Metric::Dot),
-            (Layout::Multi, Metric::Dot),
-            (Layout::Vectorless, Metric::Dot),
+            (Layout::Dense, Metric::Dot, Storage::Float32),
+            (Layout::Dense, Metric::Manhattan, Storage::Float16),
+            (Layout::Dense, Metric::Euclid, Storage::Uint8),
+            (Layout::Dense, Metric::Cosine, Storage::Scalar),
+            (Layout::Hybrid, Metric::Dot, Storage::Binary),
+            (Layout::Multi, Metric::Dot, Storage::Float32),
+            (Layout::Vectorless, Metric::Dot, Storage::Float32),
         ]
     );
     assert!(stats.iter().any(|c| c.split_ties > 0));
@@ -816,7 +816,8 @@ fn storage_keeps_what_the_datatype_holds_and_scores_it() {
         Some(0.92708695)
     );
 
-    // Every profile appears among 35 seeds; none breaks the stated exclusions.
+    // Every allowed pairing appears among 35 seeds; none breaks the stated
+    // exclusions.
     let mut seen = std::collections::BTreeSet::new();
     for seed in 0..35 {
         let trace = generate::trace(seed, 1);
@@ -825,9 +826,11 @@ fn storage_keeps_what_the_datatype_holds_and_scores_it() {
         assert!(trace.layout != Layout::Vectorless || storage == Storage::Float32);
         assert!(trace.metric != Metric::Cosine || storage != Storage::Uint8);
         assert!(trace.layout != Layout::Multi || !storage.quantized());
-        seen.insert(format!("{storage:?}"));
+        seen.insert(format!("{:?} {:?} {storage:?}", trace.layout, trace.metric));
     }
-    assert_eq!(seen.len(), 5, "{seen:?}");
+    // Four profiles keep all five storages, cosine loses uint8, multivectors
+    // lose both quantizations, and vectorless has only the default.
+    assert_eq!(seen.len(), 4 * 5 + 4 + 3 + 1, "{seen:?}");
 }
 
 #[test]
