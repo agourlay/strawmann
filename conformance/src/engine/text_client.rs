@@ -2,7 +2,7 @@ use super::*;
 
 impl Engine {
     /// A collection for the `text` query: a 4-dimension placeholder vector the
-    /// query never reads (both engines need one), and `field` indexed as text
+    /// query never reads (see `TEXT_PLACEHOLDER`), and `field` indexed as text
     /// with BM25 scoring and the tokenizer options in `params`
     /// (decisions.md, 2026-10-07).
     pub async fn recreate_text_collection(

@@ -23,9 +23,9 @@ use qdrant_client::qdrant::{
 };
 use qdrant_client::{Qdrant, config::QdrantConfig};
 
-/// The vector every text-collection point carries: strawmANN's collections
-/// require one (Qdrant's do not), both engines hold the same, and the `text`
-/// query never reads it.
+/// The vector every text-collection point carries. Neither engine requires
+/// one, but the measured text collections have it too. The `text` query never
+/// reads it.
 const TEXT_PLACEHOLDER_DIM: usize = 4;
 const TEXT_PLACEHOLDER: [f32; TEXT_PLACEHOLDER_DIM] = [1.0, 0.0, 0.0, 0.0];
 
@@ -716,16 +716,16 @@ impl Engine {
         };
         let cfg = r.config.as_ref();
         let params = cfg.and_then(|c| c.params.as_ref());
-        // The first named vector, or the unnamed one: §4's collections have a
-        // single vector field, and a config that grew a second is a difference
-        // the reader should see rather than a field this quietly averages.
+        // The unnamed vector, or the first by name: §4's collections have a
+        // single vector field, and with several the same one is always
+        // reported.
         let vp = params
             .and_then(|p| p.vectors_config.as_ref())
             .and_then(|v| {
                 use qdrant_client::qdrant::vectors_config::Config;
                 match v.config.as_ref()? {
                     Config::Params(p) => Some(*p),
-                    Config::ParamsMap(m) => m.map.values().next().copied(),
+                    Config::ParamsMap(m) => first_named(&m.map).copied(),
                 }
             });
         let hnsw = cfg.and_then(|c| c.hnsw_config.as_ref());
@@ -1037,6 +1037,12 @@ pub fn grpc_status_code(e: &qdrant_client::QdrantError) -> Option<i32> {
     }
 }
 
+/// The vector a report describes when a collection has several. Map order
+/// changes from one process to the next, so take the first name.
+fn first_named<V>(vectors: &std::collections::HashMap<String, V>) -> Option<&V> {
+    vectors.iter().min_by_key(|(name, _)| *name).map(|(_, v)| v)
+}
+
 // Position associates every returned list with its query. A missing list
 // shifts all subsequent results, including the first list of the next batch.
 fn check_batch_size(expected: usize, received: usize) -> anyhow::Result<()> {
@@ -1196,6 +1202,18 @@ mod tests {
         );
         assert!(EngineKind::from_title("").is_err());
         assert!(EngineKind::from_title("milvus").is_err());
+    }
+
+    #[test]
+    fn the_described_vector_does_not_depend_on_map_order() {
+        // Each map has its own random order, so `values().next()` would
+        // differ between some of them.
+        for _ in 0..64 {
+            let vectors = [("c", 3), ("a", 1), ("b", 2)]
+                .map(|(name, size)| (name.to_owned(), size))
+                .into();
+            assert_eq!(first_named(&vectors), Some(&1));
+        }
     }
 
     #[test]
