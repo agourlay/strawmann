@@ -118,6 +118,13 @@ def run(cli) -> int:
     assert cli.digest_from_head("HTTP/2 302\netag: \"" + "c" * 64 + "\"\n\n"
                             "HTTP/2 200\ncontent-length: 1\n\n") == "", \
         "a sha256-looking ETag on a redirect hop is not the file's"
+    # Hugging Face's two chains, 2026-12-23: the hop to the CDN names the oid and
+    # the Xet hash, and the CDN's own ETag is the Xet hash.
+    def hf(linked: str) -> str:
+        return (f'HTTP/2 302\nx-linked-etag: "{linked}"\nx-xet-hash: {"e" * 64}\n\n'
+                f'HTTP/2 200\netag: "{"e" * 64}"\n\n')
+    assert cli.digest_from_head(hf("d" * 64)) == "d" * 64, "a repo file: the LFS oid"
+    assert cli.digest_from_head(hf("e" * 64)) == "", "a bucket file: a Xet hash is no sha256"
     assert cli.digest_from_head("") == ""
 
     env = {"STRAWMANN_DATA": "/a", "STRAWMANN_CACHE": "/b", "XDG_CACHE_HOME": "/c"}

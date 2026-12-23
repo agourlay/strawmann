@@ -736,28 +736,33 @@ def bfb_path(d: Dataset) -> str:
 def digest_from_head(head_output: str) -> str:
     """The upstream sha256 in a `curl -sIL` transcript, or "" when there is none.
 
-    Only the FINAL response's headers count: `-L` prints one header block per
-    hop, and a redirecting hop's `ETag` (a CDN's opaque tag, an S3 md5) used to
-    be taken as the digest, since the first line containing "etag" won. Hugging
-    Face puts the LFS oid in `X-Linked-ETag` on the final response; anything
-    that is not a 64-hex sha256 is not a digest, and the caller writes `TODO`.
+    `-L` prints one header block per hop. Hugging Face names the LFS oid in
+    `X-Linked-ETag`, on the hop that redirects to its CDN, so that header counts
+    wherever it is. A plain `ETag` counts on the FINAL response only: a
+    redirecting hop's is a CDN's opaque tag or an S3 md5.
+
+    Whatever a hop calls `X-Xet-Hash` is never the digest. It is 64 hex
+    characters too, but a Merkle hash of the file's chunks: the CDN sends it as
+    the final `ETag`, and a storage bucket, which has no LFS oid, as its
+    `X-Linked-ETag`. Anything that is not a 64-hex sha256 is not a digest
+    either, and the caller writes `TODO`.
     """
     blocks = [b for b in head_output.replace("\r", "").split("\n\n") if b.strip()]
-    if not blocks:
-        return ""
-    candidates = []
-    for ln in blocks[-1].splitlines():
-        key, _, val = ln.partition(":")
-        key = key.strip().lower()
-        if key in ("x-linked-etag", "etag"):
-            val = val.strip().strip('"').removeprefix("sha256:").strip('"')
-            # x-linked-etag first: it is the LFS oid where both are present.
-            candidates.insert(0 if key == "x-linked-etag" else len(candidates), val)
+    linked, final, xet = [], [], set()
+    for i, block in enumerate(blocks):
+        for ln in block.splitlines():
+            key, _, val = ln.partition(":")
+            key = key.strip().lower()
+            val = val.strip().strip('"').removeprefix("sha256:").strip('"').lower()
+            if key == "x-xet-hash":
+                xet.add(val)
+            elif key == "x-linked-etag":
+                linked.append(val)
+            elif key == "etag" and i == len(blocks) - 1:
+                final.append(val)
     hexdigits = set("0123456789abcdef")
-    for c in candidates:
-        if len(c) == 64 and set(c.lower()) <= hexdigits:
-            return c.lower()
-    return ""
+    return next((c for c in [*reversed(linked), *final]
+                 if len(c) == 64 and set(c) <= hexdigits and c not in xet), "")
 
 
 def extract_zip(src: Path, root: Path) -> None:
