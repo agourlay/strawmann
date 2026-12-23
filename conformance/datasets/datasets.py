@@ -925,7 +925,10 @@ def cmd_add(args) -> int:
     for u in args.url:
         name = u.rsplit("/", 1)[-1].split("?")[0]
         print(f"  {name} ...", flush=True)
-        r = subprocess.run(["curl", "-sIL", u], capture_output=True, text=True)
+        r = subprocess.run(["curl", "--fail", "-sIL", u], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit(f"curl failed for {u} (exit {r.returncode}); "
+                             f"{DESCRIPTOR} is unchanged")
         size = next((int(ln.split(":")[1]) for ln in reversed(r.stdout.splitlines())
                      if ln.lower().startswith("content-length")), 0)
         entry["files"].append({"path": name, "link": u, "bytes": size,

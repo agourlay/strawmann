@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import shutil
+import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
@@ -77,6 +78,31 @@ def check_archive_commands(cli) -> None:
             (root / "one/corpus.jsonl").unlink()
             assert run(cli.cmd_extract, "one")[0] == 1, "named, with no archive to unpack"
             assert run(cli.cmd_extract)[0] == 0
+
+
+def check_add(cli) -> None:
+    """`add` writes an entry only when every URL answered."""
+    args = argparse.Namespace(name="new", role="", format="fbin", dim=4, metric="dot",
+                              url=["https://host/a.fbin"])
+    head = "HTTP/2 200\ncontent-length: 10\n\n"
+
+    def curl(cmd, **_):
+        # 22 is what `--fail` exits with on a 404; without it curl exits 0.
+        return subprocess.CompletedProcess(cmd, 22 if "--fail" in cmd else 0, head, "")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        descriptor = Path(tmp) / "datasets.json"
+        descriptor.write_text("[]\n")
+        with mock.patch.multiple(cli, DESCRIPTOR=descriptor), \
+                mock.patch.object(subprocess, "run", curl), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                cli.cmd_add(args)
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError("a URL that answers 404 must stop `add`")
+        assert descriptor.read_text() == "[]\n", "and leave the descriptor alone"
 
 
 def run(cli) -> int:
@@ -170,6 +196,7 @@ def run(cli) -> int:
         assert good.local(root).exists(), "a present file is not touched"
         assert part.local(root).exists(), "a partial transfer is resumed, not restarted"
     check_archive_commands(cli)
+    check_add(cli)
 
     # The descriptor itself: `check.py` calls this the consistency gate, so the
     # claims it makes about every entry are asserted rather than assumed.
