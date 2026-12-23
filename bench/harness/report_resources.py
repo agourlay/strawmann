@@ -5,6 +5,10 @@ table, and the writer rows that decide which disk figures can be compared.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+
 import procstat
 from report_data import Run
 from workloads import Direction
@@ -107,30 +111,52 @@ def written_before_writers(run: Run) -> tuple[int | None, int]:
     return procstat.io_total(pre, "disk_write_bytes"), rest
 
 
-#: The storage and I/O rows, in the order they are shown, as
-#: `(label, key, formatter, kind)`. `kind` separates end states from totals and
-#: keeps the syscall counts visibly apart from the block-layer ones: they count
-#: every descriptor, so on a search row they are the network.
+class StorageKind(StrEnum):
+    """How a storage row's figure is read off a run's rows."""
+    #: The end state: the last row before the writers.
+    level = "level"
+    #: Resident memory: the largest over the rows, like the peak it sits under.
+    resident = "resident"
+    #: Summed over the rows.
+    total = "total"
+    #: A total too, kept visibly apart from the block layer's: it counts every
+    #: descriptor, so on a search row it is the network.
+    syscall = "syscall"
+
+
+@dataclass(frozen=True)
+class StorageRow:
+    label: str
+    key: str
+    kind: StorageKind
+    show: Callable[[int], str] = procstat.human_bytes
+    #: What the summary's memory-and-disk card calls it, or "" when only the
+    #: full table has it: the anonymous/file split and the counts.
+    compact: str = ""
+
+
+#: The storage and I/O rows, in the order they are shown.
 #: Comparable rows first. `procstat`'s docstring: block-layer *bytes* are the
 #: only fields both interfaces supply, so they are what a comparison reads
 #: before anything that exists on one side only.
-STORAGE_ROWS = [
-    ("storage on disk", "storage_bytes", "bytes", "level"),
-    ("peak RSS", "rss_peak_bytes", "bytes", "level"),
+STORAGE_ROWS = (
+    StorageRow("storage on disk", "storage_bytes", StorageKind.level, compact="storage on disk"),
+    StorageRow("peak RSS", "rss_peak_bytes", StorageKind.resident, compact="peak memory (RSS)"),
     # The split under it, because two engines holding the same total are not
     # holding the same thing: anonymous is memory the engine allocated, file is
     # page cache it mapped and the kernel may reclaim. For a RAM-resident
     # engine against a disk-backed one that distinction is the section's whole
     # subject, and peak RSS alone hides it.
-    ("  of which anonymous", "rss_anon_bytes", "bytes", "level"),
-    ("  of which file-backed", "rss_file_bytes", "bytes", "level"),
-    ("disk read bytes", "disk_read_bytes", "bytes", "total"),
-    ("disk write bytes", "disk_write_bytes", "bytes", "total"),
-    ("disk read ops", "disk_read_ops", "count", "total"),
-    ("disk write ops", "disk_write_ops", "count", "total"),
-    ("syscall reads (all fds)", "syscall_reads", "count", "syscall"),
-    ("syscall writes (all fds)", "syscall_writes", "count", "syscall"),
-]
+    StorageRow("  of which anonymous", "rss_anon_bytes", StorageKind.resident),
+    StorageRow("  of which file-backed", "rss_file_bytes", StorageKind.resident),
+    StorageRow("disk read bytes", "disk_read_bytes", StorageKind.total, compact="read from disk"),
+    StorageRow("disk write bytes", "disk_write_bytes", StorageKind.total, compact="written to disk"),
+    StorageRow("disk read ops", "disk_read_ops", StorageKind.total, procstat.human_count),
+    StorageRow("disk write ops", "disk_write_ops", StorageKind.total, procstat.human_count),
+    StorageRow("syscall reads (all fds)", "syscall_reads", StorageKind.syscall, procstat.human_count),
+    StorageRow("syscall writes (all fds)", "syscall_writes", StorageKind.syscall,
+               procstat.human_count),
+)
 
 #: Which fields an interface simply does not carry. A cell missing for this
 #: reason is not a failed measurement, and printing both as "unknown" made the
@@ -141,11 +167,83 @@ NOT_IN_SOURCE = {
 }
 
 
-#: The rows the summary's memory-and-disk card keeps, and what it calls them.
-#: The anonymous/file split, the op counts and the syscall counts are in the
-#: full table.
-COMPACT_STORAGE = {"peak RSS": "peak memory (RSS)", "storage on disk": "storage on disk",
-                   "disk read bytes": "read from disk", "disk write bytes": "written to disk"}
+def _measured(rows: list[dict], key: str) -> list[int]:
+    return [r[key] for r in rows if r.get(key) is not None]
+
+
+def _storage_num(shown: str, sub: str = "") -> str:
+    return f'<td class="num">{shown}{sub}</td>'
+
+
+def _unmeasured_cell(run: Run, key: str) -> str:
+    # Runs measured before `procstat.store_bytes_for` recorded this can
+    # still be answered from provenance they did keep: an engine whose
+    # recorded command line has no `--data-dir` had nowhere to write, so
+    # its store is 0 rather than unmeasured. Derived, and only from what
+    # the run wrote down.
+    if key == "storage_bytes":
+        argv = (run.meta or {}).get("engine_cmdline") or ""
+        if argv and "--data-dir" not in argv and "qdrant" not in argv:
+            return _storage_num("0", '<span class="sub">no --data-dir</span>')
+    source = next((r["io_source"] for r in run.rows if r.get("io_source")), "")
+    for name, missing in NOT_IN_SOURCE.items():
+        if name in source and key in missing:
+            return f'<td class="num muted">n/a via {name}</td>'
+    return '<td class="num muted">unknown</td>'
+
+
+def _level_cell(run: Run, row: StorageRow, compact: bool) -> str:
+    # From the settled rows only: the run's last row is W11, and an end state
+    # sampled while Qdrant's optimiser rewrites segments is that rewrite rather
+    # than the corpus (findings 53, `procstat.settled_rows`).
+    settled = procstat.settled_rows(run.rows)
+    vals = _measured(settled, row.key)
+    if not vals:
+        return _unmeasured_cell(run, row.key)
+    # Named rather than silently dropped: the reader is owed the row the
+    # level came from when it is not the run's last one. The compact card's
+    # note says it once.
+    sub = ""
+    if len(settled) != len(run.rows) and not compact:
+        skipped = ", ".join(str(r.get("id")) for r in run.rows if procstat.is_mutating(r))
+        sub = f'<span class="sub">before {skipped}</span>'
+    # strawmANN sizes every arena at `--capacity` when it is created, so its
+    # figure is what it allocated, not what it holds: a 200,000-point W12
+    # upload moved dbpedia 0930's from 28.4 to 35.5 GiB (findings 65).
+    if "strawmann" in (run.meta or {}):
+        sub += '<span class="sub">allocated at --capacity</span>'
+    return _storage_num(row.show(vals[-1]), sub)
+
+
+def _resident_cell(run: Run, row: StorageRow, compact: bool) -> str:
+    # The full table's peak keeps every row and names the one before the
+    # writers; the compact card's is the summary tile's, before them, because
+    # `VmHWM` counts a mapped page once per mapping and Qdrant's rewrite
+    # read 68.1 GiB on a 54.6 GiB host (`memory_kpi`).
+    before = _measured(procstat.settled_rows(run.rows), row.key)
+    vals = before if compact else _measured(run.rows, row.key)
+    if not vals:
+        return _unmeasured_cell(run, row.key)
+    sub = ""
+    if not compact and before and max(before) != max(vals):
+        sub = f'<span class="sub">{row.show(max(before))} before the writers</span>'
+    return _storage_num(row.show(max(vals)), sub)
+
+
+def _total_cell(run: Run, row: StorageRow, compact: bool) -> str:
+    total = procstat.io_total(run.rows, row.key)
+    if total is None:
+        return _unmeasured_cell(run, row.key)
+    if compact and row.key == "disk_write_bytes":
+        # The summary tile's figure: the writers' bytes are the harness's
+        # write rate, not the engine's ingest.
+        before, _ = written_before_writers(run)
+        total = total if before is None else before
+    return _storage_num(row.show(total))
+
+
+_STORAGE_CELL = {StorageKind.level: _level_cell, StorageKind.resident: _resident_cell,
+                 StorageKind.total: _total_cell, StorageKind.syscall: _total_cell}
 
 
 def storage_table(runs: list[Run], compact: bool = False) -> str:
@@ -159,72 +257,15 @@ def storage_table(runs: list[Run], compact: bool = False) -> str:
     of zeros would read as "measured, and nothing happened", which is a
     different and much stronger claim.
     """
-    def cell(run: Run, key: str, fmt: str, kind: str) -> str:
-        # A level is read from the settled rows only: the run's last row is
-        # W11, and an end state sampled while Qdrant's optimiser rewrites
-        # segments is that rewrite rather than the corpus (findings 53,
-        # `procstat.settled_rows`). The full table's peak keeps every row; the
-        # compact card's is the summary tile's, before the writers, because
-        # `VmHWM` counts a mapped page once per mapping and Qdrant's rewrite
-        # read 68.1 GiB on a 54.6 GiB host (`memory_kpi`).
-        rss = key.startswith("rss_")
-        src = run.rows if (kind != "level" or (rss and not compact)) \
-            else procstat.settled_rows(run.rows)
-        vals = [r.get(key) for r in src if r.get(key) is not None]
-        if kind != "level" and procstat.io_total(src, key) is None:
-            vals = []  # a sum over some of the rows is not the run's total
-        if not vals:
-            # Runs measured before `procstat.store_bytes_for` recorded this can
-            # still be answered from provenance they did keep: an engine whose
-            # recorded command line has no `--data-dir` had nowhere to write, so
-            # its store is 0 rather than unmeasured. Derived, and only from what
-            # the run wrote down.
-            if key == "storage_bytes":
-                argv = (run.meta or {}).get("engine_cmdline") or ""
-                if argv and "--data-dir" not in argv and "qdrant" not in argv:
-                    return '<td class="num">0<span class="sub">no --data-dir</span></td>'
-            src = next((r.get("io_source") for r in run.rows if r.get("io_source")), "")
-            for name, missing in NOT_IN_SOURCE.items():
-                if name in (src or "") and key in missing:
-                    return f'<td class="num muted">n/a via {name}</td>'
-            return '<td class="num muted">unknown</td>'
-        # A level is the end state; a total is summed over the rows.
-        # The resident levels take the largest across the rows, like the peak
-        # they sit under; every other level is the end state.
-        if kind != "level" and compact and key == "disk_write_bytes":
-            # The summary tile's figure: the writers' bytes are the harness's
-            # write rate, not the engine's ingest (`written_before_writers`).
-            vals = [r.get(key) for r in procstat.settled_rows(run.rows)
-                    if r.get(key) is not None] or vals
-        v = (max(vals) if key.startswith("rss_") else vals[-1]) if kind == "level" else sum(vals)
-        shown = procstat.human_bytes(v) if fmt == "bytes" else procstat.human_count(v)
-        if kind == "level" and rss and not compact:
-            pre = [r.get(key) for r in procstat.settled_rows(run.rows) if r.get(key) is not None]
-            if pre and max(pre) != v:
-                return (f'<td class="num">{shown}<span class="sub">'
-                        f'{procstat.human_bytes(max(pre))} before the writers</span></td>')
-        # Named rather than silently dropped: the reader is owed the row the
-        # level came from when it is not the run's last one.
-        # strawmANN sizes every arena at `--capacity` when it is created, so its
-        # figure is what it allocated, not what it holds: a 200,000-point W12
-        # upload moved dbpedia 0930's from 28.4 to 35.5 GiB (findings 65).
-        alloc = ('<span class="sub">allocated at --capacity</span>'
-                 if key == "storage_bytes" and "strawmann" in (run.meta or {}) else "")
-        if (kind == "level" and not key.startswith("rss_") and len(src) != len(run.rows)
-                and not compact):  # the compact card's note says it once
-            skipped = [r.get("id") for r in run.rows if procstat.is_mutating(r)]
-            return (f'<td class="num">{shown}'
-                    f'<span class="sub">before {", ".join(str(x) for x in skipped)}</span>{alloc}</td>')
-        return f'<td class="num">{shown}{alloc}</td>'
-
     body = []
-    rows = ([(COMPACT_STORAGE[lab], k, f, kd) for lab, k, f, kd in STORAGE_ROWS
-             if lab in COMPACT_STORAGE] if compact else STORAGE_ROWS)
-    for label, key, fmt, kind in rows:
-        cells = "".join(cell(run, key, fmt, kind) for run in runs)
+    for row in STORAGE_ROWS:
+        if compact and not row.compact:
+            continue
+        cells = "".join(_STORAGE_CELL[row.kind](run, row, compact) for run in runs)
         if 'class="num"' not in cells:
             continue  # nothing measured this row on any engine
-        klass = ' class="syscall"' if kind == "syscall" else ""
+        klass = ' class="syscall"' if row.kind is StorageKind.syscall else ""
+        label = row.compact if compact else row.label
         body.append(f'<tr{klass}><td class="desc">{label}</td>{cells}</tr>')
     if not body:
         return ('<p class="note">Not measured for these runs. The kernel\'s I/O '
