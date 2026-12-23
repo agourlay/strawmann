@@ -624,3 +624,23 @@ test "index timeout reports the wait outcome separately from index creation" {
         _ = try call(&c, "/qdrant.Points/Facet", w, &out);
     }
 }
+
+test "ids and query_points of another wire type are refused, not read as none" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [256]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    _ = try c.call("/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "items", 2, 3), &out);
+
+    // Delete { points: PointsSelector { points: PointsIdsList { ids: 5 } } }
+    var w = try start(&buf);
+    try message(&w, 3, "\x0a\x02\x08\x05");
+    try testing.expectEqual(.invalid_argument, (try c.call("/qdrant.Points/Delete", w.written(), &out)).status);
+    for ([_][]const u8{ "/qdrant.Points/Get", "/qdrant.Points/QueryBatch" }) |method| {
+        w = try start(&buf);
+        try w.writeVarintFieldAlways(2, 5);
+        try testing.expectEqual(.invalid_argument, (try c.call(method, w.written(), &out)).status);
+    }
+}
