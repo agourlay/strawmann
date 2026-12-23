@@ -41,14 +41,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import pathlib
 import re
 import shutil
-import signal
 import socket
 import statistics
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -141,43 +138,6 @@ def cmd_list(args) -> int:
     return 0
 
 
-#: PIDs of the servers this sweep started and has not seen exit.
-STARTED: set[int] = set()
-
-
-def kill_stale_servers() -> list[str]:
-    """Kill any server this sweep started that is still running.
-
-    A survivor holds the port, the arm under test fails to bind, and bfb
-    happily measures the *previous* binary while the results are filed under
-    the new arm's name. That happened, and nothing in the harness noticed.
-
-    Only our own, by PID: matching every process named `strawmann*` also
-    SIGTERMed another driver's engine, a night run's included. A survivor this
-    sweep did not start is left to `port_is_free`, which refuses the arm.
-    """
-    killed = []
-    for pid in sorted(STARTED):
-        try:
-            name = pathlib.Path(f"/proc/{pid}/comm").read_text().strip()
-        except OSError:
-            STARTED.discard(pid)
-            continue
-        # A recycled PID is somebody else's process.
-        if not name.startswith("strawmann"):
-            STARTED.discard(pid)
-            continue
-        try:
-            os.kill(pid, signal.SIGTERM)
-            killed.append(f"{name}({pid})")
-        except OSError:
-            pass
-        STARTED.discard(pid)
-    if killed:
-        time.sleep(2)
-    return killed
-
-
 def port_is_free(port: int) -> bool:
     with socket.socket() as s:
         s.settimeout(1)
@@ -244,9 +204,6 @@ def run_arm(arm: Arm, rows: list[str], rep: int, port: int,
             perf: str | None = None) -> Path:
     out = RESULTS / f"{arm.name}-rep{rep}"
     out.mkdir(parents=True, exist_ok=True)
-    stale = kill_stale_servers()
-    if stale:
-        print(f"      killed stale server(s): {', '.join(stale)}")
     if not port_is_free(port):
         raise SystemExit(f"port {port} is still in use; refusing to run, because "
                          f"bfb would measure whatever is listening there and the "
@@ -260,8 +217,6 @@ def run_arm(arm: Arm, rows: list[str], rep: int, port: int,
                                   out / "server.log", wipe=False, scope=None)
     try:
         started = srv.start()
-        if srv.proc is not None:
-            STARTED.add(srv.proc.pid)
         if started is None:
             log = (out / "server.log").read_text().strip().splitlines()[-6:]
             raise SystemExit(f"arm {arm.name}: server exited immediately "
@@ -280,11 +235,9 @@ def run_arm(arm: Arm, rows: list[str], rep: int, port: int,
                             out, ROOT, f"arm {arm.name}", 7200,
                             f"arm {arm.name} wrote no rows.json to {out}")
     finally:
-        pid = srv.proc.pid if srv.proc is not None else None
         # Stopped and reaped, so the next arm's port check does not race a
         # dying server.
         srv.stop()
-        STARTED.discard(pid)
     return out
 
 
@@ -412,7 +365,8 @@ def main(argv: list[str]) -> int:
         p = sub.add_parser(name, help=helptext)
         p.add_argument("--arms", nargs="*", help="limit to these arms")
         p.add_argument("--rows", nargs="*", help="limit to these workload rows")
-        p.add_argument("--vs", default="baseline", help="arm to compare against")
+        p.add_argument("--vs", default="baseline",
+                       help="arm to compare against")
         p.add_argument("--results", default=None,
                        help="where the arms' results go (default bench/results/isa)")
         if name == "run":
