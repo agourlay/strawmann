@@ -26,6 +26,12 @@ impl<'a> Scratch<'a> {
         }
     }
 
+    /// Remove `name` at `cleanup`. Called before the first upload, so a partial
+    /// load is cleaned up too.
+    pub fn own(&mut self, engine: &'a Engine, name: &str) {
+        self.owned.push((engine, name.to_owned()));
+    }
+
     pub async fn load(
         &mut self,
         engine: &'a Engine,
@@ -36,8 +42,7 @@ impl<'a> Scratch<'a> {
         timeout: u64,
     ) -> anyhow::Result<()> {
         engine.create(name, spec).await?;
-        // Register before the first upload so a partial load is cleaned up too.
-        self.owned.push((engine, name.to_owned()));
+        self.own(engine, name);
         engine.populate(name, base, order, timeout).await?;
         Ok(())
     }

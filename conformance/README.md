@@ -228,9 +228,9 @@ cargo run --release -- differ \
   --json ../bench/results/strawmann/conformance.json
 ```
 
-The differ creates run-specific scratch collections on both engines. It removes the
-collections it created on success and on a returned error. An interrupted process
-can leave scratch collections behind. Use the names in its log with
+`differ` and `text-differ` create run-specific scratch collections on both engines. They remove the
+collections they created on success and on a returned error. An interrupted process
+can leave scratch collections behind. Use the names in the log with
 `drop-collections` to remove them.
 
 `bench/harness/fullrun.py` does all of this in order, and is the intended way

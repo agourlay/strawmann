@@ -1,6 +1,7 @@
 //! `text-differ`: both engines' `text` queries against the BM25 oracle and each
 //! other.
 
+use super::scratch::{Scratch, run_name};
 use super::text::{
     TextArgs, TextInputs, check_reusable, load_text_collection, load_text_inputs, parity_filter,
     read_judgements,
@@ -20,8 +21,10 @@ pub struct TextDifferRun {
     pub strawmann: String,
     #[arg(long, default_value = "http://localhost:6334")]
     pub qdrant: String,
-    #[arg(long, default_value = "text_differ")]
-    pub collection: String,
+    /// The loaded collection `--skip-upload` queries. Without that flag the
+    /// run loads collections of its own and removes them.
+    #[arg(long, requires = "skip_upload")]
+    pub collection: Option<String>,
     #[arg(long, default_value = "body")]
     pub field: String,
     #[command(flatten)]
@@ -44,7 +47,8 @@ pub struct TextDifferRun {
     /// Queries the metamorphic properties run over, from the start.
     #[arg(long, default_value_t = 100)]
     pub metamorphic_queries: usize,
-    #[arg(long)]
+    /// Query `--collection` as it is. The delete property removes a tenth of it.
+    #[arg(long, requires = "collection")]
     pub skip_upload: bool,
     /// The corpus's name, which the row the sink records is bound to.
     /// Required: no file here is named after the corpus (`corpus.jsonl`), so
@@ -146,11 +150,12 @@ fn text_tiers(
 /// What the tiers of one run read.
 struct TextDiffer<'a> {
     run: &'a TextDifferRun,
+    collection: &'a str,
     engines: &'a [Engine; 2],
     inputs: &'a TextInputs,
 }
 
-/// T1 and T2 of both engines, in `connect_both`'s order.
+/// The tiers run, with T1 and T2's rankings in `connect_both`'s order.
 struct ScoredRun {
     tiers: Vec<TierOutcome>,
     results: Vec<Vec<relevance::Returned>>,
@@ -184,7 +189,7 @@ impl TextDiffer<'_> {
         filter: Option<&Filter>,
     ) -> anyhow::Result<Vec<relevance::Returned>> {
         eng.query_text_filtered(
-            &self.run.collection,
+            self.collection,
             &self.run.field,
             queries,
             rule.limit as u64,
@@ -198,7 +203,7 @@ impl TextDiffer<'_> {
     /// T0: the two refusals a text query has, answered with the same status.
     async fn refusal_statuses(&self) -> anyhow::Result<TierOutcome> {
         let probe = self.inputs.queries.first().map_or("alpha", String::as_str);
-        let collection = &self.run.collection;
+        let collection = self.collection;
         let mut statuses = Vec::new();
         for eng in self.engines {
             statuses.push((
@@ -348,7 +353,7 @@ impl TextDiffer<'_> {
         let want = oracle_rankings(&after, queries, &rule);
         let mut tiers = Vec::new();
         for eng in self.engines {
-            eng.delete_points(&self.run.collection, &gone).await?;
+            eng.delete_points(self.collection, &gone).await?;
             let got = self.ask(eng, queries, &rule, None).await?;
             let c = text_tiers(&after, queries, &want, &got, &rule);
             let pass = c.holds(self.run.value_epsilon);
@@ -379,6 +384,39 @@ impl TextDiffer<'_> {
     }
 }
 
+/// Every tier in order, over collections `scratch` owns unless the run names a
+/// loaded one.
+async fn run_text_tiers(
+    scratch: &mut Scratch<'_>,
+    a: &TextDifferRun,
+    inputs: &TextInputs,
+) -> anyhow::Result<ScoredRun> {
+    let engines = scratch.engines;
+    let collection = a.collection.clone().unwrap_or_else(run_name);
+    for eng in engines {
+        if a.skip_upload {
+            let held = eng.count(&collection).await?;
+            check_reusable(&eng.label, held, inputs.docs.len())?;
+        } else {
+            scratch.own(eng, &collection);
+            let params = a.text.params();
+            load_text_collection(eng, &collection, &a.field, params, &inputs.docs, 900).await?;
+        }
+    }
+    let differ = TextDiffer {
+        run: a,
+        collection: &collection,
+        engines,
+        inputs,
+    };
+    let mut tiers = vec![differ.refusal_statuses().await?];
+    let mut scored = differ.score_and_rank().await?;
+    tiers.append(&mut scored.tiers);
+    tiers.extend(differ.metamorphic().await?);
+    tiers.extend(differ.delete_then_compare().await?);
+    Ok(ScoredRun { tiers, ..scored })
+}
+
 /// The oracle's ranking of each query under `rule`.
 fn oracle_rankings(
     index: &text::Bm25Index,
@@ -406,24 +444,11 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         None => None,
     };
     let engines = connect_both(&a.strawmann, &a.qdrant).await?;
-    for eng in &engines {
-        if a.skip_upload {
-            let held = eng.count(&a.collection).await?;
-            check_reusable(&eng.label, held, inputs.docs.len())?;
-        } else {
-            load_text_collection(eng, &a.collection, &a.field, params, &inputs.docs, 900).await?;
-        }
-    }
-    let differ = TextDiffer {
-        run: &a,
-        engines: &engines,
-        inputs: &inputs,
-    };
-    let mut tiers = vec![differ.refusal_statuses().await?];
-    let scored = differ.score_and_rank().await?;
-    tiers.extend(scored.tiers);
-    tiers.extend(differ.metamorphic().await?);
-    tiers.extend(differ.delete_then_compare().await?);
+    let mut scratch = Scratch::new(&engines);
+    let ran = run_text_tiers(&mut scratch, &a, &inputs).await;
+    scratch.cleanup().await;
+    let scored = ran?;
+    let tiers = &scored.tiers;
     let same_order = scored.results[0]
         .iter()
         .zip(&scored.results[1])
@@ -440,8 +465,8 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         }
     }
 
-    let licenses = text_licenses(&tiers);
-    for t in &tiers {
+    let licenses = text_licenses(tiers);
+    for t in tiers {
         println!("{}", text_tier_line(t));
     }
     println!(
@@ -469,7 +494,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         isa_build: &build.isa_build,
         corpus_checksum: inputs.corpus_checksum,
         query_checksum: inputs.query_checksum,
-        tiers: &tiers,
+        tiers,
     };
     for line in text_verdict_lines(&conf) {
         println!("{line}");
@@ -502,16 +527,18 @@ mod tests {
     use super::*;
 
     /// `TextDifferRun` as the command line would give it.
-    fn differ_run(extra: &[&str]) -> TextDifferRun {
+    fn try_differ_run(extra: &[&str]) -> Result<TextDifferRun, clap::Error> {
         #[derive(clap::Parser)]
         struct Cli {
             #[command(flatten)]
             run: TextDifferRun,
         }
         let argv = ["t", "--corpus", "c", "--queries", "q", "--dataset", "d"];
-        <Cli as clap::Parser>::try_parse_from(argv.iter().chain(extra))
-            .unwrap()
-            .run
+        <Cli as clap::Parser>::try_parse_from(argv.iter().chain(extra)).map(|c| c.run)
+    }
+
+    fn differ_run(extra: &[&str]) -> TextDifferRun {
+        try_differ_run(extra).unwrap()
     }
 
     #[test]
@@ -544,6 +571,17 @@ mod tests {
             }],
         );
         assert!(c.holds(1e-5) && c.nothing_note().is_empty(), "{c:?}");
+    }
+
+    #[test]
+    fn a_run_names_a_collection_only_to_reuse_it() {
+        // Anything else is the run's own, under `run_name`, and is removed.
+        assert_eq!(differ_run(&[]).collection, None);
+        let kept = differ_run(&["--skip-upload", "--collection", "bench15"]);
+        assert_eq!(kept.collection.as_deref(), Some("bench15"));
+        for alone in [&["--skip-upload"][..], &["--collection", "bench15"]] {
+            assert!(try_differ_run(alone).is_err(), "{alone:?}");
+        }
     }
 
     #[test]
