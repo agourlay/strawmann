@@ -410,9 +410,9 @@ class ReportHostTests(ReportCase):
         with tempfile.TemporaryDirectory() as tmp:
             report, runs, df = self._pair(Path(tmp), rows, rows)
             rt = importlib.import_module("report_cells")
-            for html in (report.throughput_table(runs, df), report.workload_sections(runs, df)):
-                self.assertEqual(html.count(rt.W16_CAVEAT), 1)
-                self.assertIn("caveat as W16-ef64", html)
+            for page in (report.throughput_table(runs, df), report.workload_sections(runs, df)):
+                self.assertEqual(page.count(rt.W16_CAVEAT), 1)
+                self.assertIn("caveat as W16-ef64", page)
 
     def test_only_the_open_loop_rows_carry_a_pill(self):
         """"closed loop" was a pill on forty rows of one table."""
