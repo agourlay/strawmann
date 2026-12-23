@@ -172,6 +172,8 @@ def main(args_in: list[str]) -> int:
     datasets = args.datasets or list(W16_DATASETS if args.workload == "W16" else DATASETS)
     if args.workload == "W16" and (bad := sorted(set(datasets) - set(W16_DATASETS))):
         ap.error(f"no filtered tests, so no W16, on {', '.join(bad)}")
+    if args.workload == "W12" and (bad := sorted(set(datasets) - set(DATASETS))):
+        ap.error(f"W12's fit has no width for {', '.join(bad)}; run it with --workload W16")
     if args.plans and (bad := sorted(set(args.plans) - set(WORKLOADS[args.workload][2]))):
         ap.error(f"{args.workload} has no plan {', '.join(bad)}")
     commit = args.commit or head_commit()

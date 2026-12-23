@@ -234,8 +234,30 @@ class FullrunSigtermTests(FullrunCase):
         self.assertEqual((p.returncode, out), (143, "stopped\n"))
 
     #: Drivers that reach `engines` and start none in their own process.
-    #: `nightrun` runs `fullrun.py`, which installs its own handler.
-    START_NO_ENGINE = frozenset({"compare", "results", "nightrun"})
+    START_NO_ENGINE = frozenset({"compare", "results"})
+
+    def test_a_driver_sent_sigterm_lets_its_child_driver_clean_up(self):
+        """`nightrun` and `planner_calibration` run a driver as a child.
+        `subprocess.run` left on a SIGTERM by SIGKILL, and the child's engine
+        outlived both."""
+        child = ("import engines, time\n"
+                 "engines.install_sigterm_handler()\n"
+                 "try:\n"
+                 "    print('up', flush=True)\n"
+                 "    time.sleep(60)\n"
+                 "finally:\n"
+                 "    print('engine stopped', flush=True)\n")
+        prog = ("import sys, engines\n"
+                "engines.install_sigterm_handler()\n"
+                f"engines.run_child([sys.executable, '-c', {child!r}])\n")
+        p = subprocess.Popen([sys.executable, "-c", prog], stdout=subprocess.PIPE, text=True,
+                             cwd=Path(__file__).parent)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline(), "up\n")
+        p.terminate()
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual((p.returncode, out), (143, "engine stopped\n"))
+        self.assertEqual(self.f.engines.run_child([sys.executable, "-c", "raise SystemExit(3)"]), 3)
 
     def test_every_driver_that_can_start_an_engine_installs_the_handler(self):
         """Found by import, so a new driver is on the list by existing."""
@@ -261,7 +283,8 @@ class FullrunSigtermTests(FullrunCase):
                  if isinstance(node, ast.If) and "'__main__'" in ast.unparse(node.test)}
         drivers = {n for n in mains if reaches_engines(n)} - self.START_NO_ENGINE
         self.assertLessEqual({"fullrun", "commit_ab", "w9_ab", "planner_ab", "reclaim_ab",
-                              "qdrant_build_ab", "qdrant_ab", "isa_sweep"}, drivers)
+                              "qdrant_build_ab", "qdrant_ab", "isa_sweep", "nightrun",
+                              "planner_calibration"}, drivers)
         self.assertEqual([n for n in sorted(drivers) if ast.unparse(mains[n].body[0])
                           != "engines.install_sigterm_handler()"], [])
 

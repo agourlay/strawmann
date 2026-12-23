@@ -397,6 +397,25 @@ def install_sigterm_handler() -> None:
     signal.signal(signal.SIGTERM, on_sigterm)
 
 
+def run_child(cmd: list[str], **popen) -> int:
+    """A child driver's exit code, stopping the child when this one is stopped.
+
+    `subprocess.run` kills its child with SIGKILL on the way out, which leaves
+    the engines the child started running. After Ctrl-C the terminal has
+    signalled the child already, so it is only waited for.
+    """
+    with subprocess.Popen(cmd, **popen) as p:
+        try:
+            return p.wait()
+        except KeyboardInterrupt:
+            p.wait()
+            raise
+        except SystemExit:
+            p.terminate()
+            p.wait()
+            raise
+
+
 # -------------------------------------------------------------------------
 # strawmANN
 # -------------------------------------------------------------------------

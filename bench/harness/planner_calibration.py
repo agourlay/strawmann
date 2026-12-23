@@ -26,6 +26,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import engines  # noqa: E402
 import paths  # noqa: E402
 
 RESULTS = HERE.parent / "results"
@@ -70,8 +71,8 @@ def run(binary: Path, server_cpus: str, client_cpus: str) -> int:
                "--dataset", r["dataset"], "--upload", "W12-upload", "--rows", *rows(),
                "--reps", "1", "--tag", r["tag"], "--settle-timeout", "20"]
         with log.open("w") as fh:
-            code = subprocess.run(cmd, env={**os.environ, **r["env"]}, stdout=fh,
-                                  stderr=subprocess.STDOUT, cwd=HERE).returncode
+            code = engines.run_child(cmd, env={**os.environ, **r["env"]}, stdout=fh,
+                                     stderr=subprocess.STDOUT, cwd=HERE)
         print(f"{r['dataset']} k={r['keywords']} any={r['match_any']} {r['arm']}: rc={code}",
               flush=True)
         rc |= code
@@ -145,4 +146,5 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    engines.install_sigterm_handler()
     sys.exit(main(sys.argv))

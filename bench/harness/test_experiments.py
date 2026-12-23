@@ -518,6 +518,14 @@ class PlannerAbTests(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.pa.main(["planner_ab.py", "--workload", "W16", "--datasets", "sift1m"])
 
+    def test_w12_refuses_a_corpus_its_fit_has_no_width_for(self):
+        """The industrial corpus was measured for W12 and never reported."""
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err, \
+                mock.patch.object(self.pa.commit_ab, "main",
+                                  side_effect=AssertionError("measured")):
+            self.pa.main(["planner_ab.py", "--datasets", "industrial-title-granite-768"])
+        self.assertIn("--workload W16", err.getvalue())
+
     def test_the_model_break_even_is_where_filtered_plan_flips(self):
         # src/api/plan.zig's points at the sizes a query selects, m0=32: laion
         # (10,000 or 9,000 at d=512, ten or nine distinct keywords) walks
@@ -809,8 +817,8 @@ class PlannerCalibrationTests(unittest.TestCase):
         seen = []
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(self.c, "RESULTS", Path(tmp)), \
-                mock.patch.object(self.c.subprocess, "run",
-                                  lambda cmd, **k: seen.append(cmd) or mock.Mock(returncode=0)), \
+                mock.patch.object(self.c.engines, "run_child",
+                                  lambda cmd, **k: seen.append(cmd) or 0), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.c.run(Path("/x/qdrant"), "4-11", "0-3"), 0)
         cmd = seen[0]

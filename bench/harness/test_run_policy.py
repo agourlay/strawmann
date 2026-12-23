@@ -547,6 +547,13 @@ class NightrunTests(unittest.TestCase):
         (self.root / "bench/results").mkdir(parents=True)
         import nightrun
         self.n = importlib.reload(nightrun)
+        # What this host has fetched and built is not what these tests are about.
+        cm = fullrun_patch(unwritable_or_unreadable=lambda *_a: None)
+        cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        cm = workloads_patch(check_bfb_pin=lambda: None)
+        cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -720,19 +727,23 @@ class NightrunTests(unittest.TestCase):
         other = self.n.night_dir(self.root, "2026-09-27", "laion-small-clip")
         self.assertNotEqual(taken, other)
         self.assertEqual(other.name, "night-20260927-laion-small-clip")
-        with mock.patch.dict(os.environ, {"QDRANT_BINARY": str(self.root / "absent")}):
+        with mock.patch.dict(os.environ, {"QDRANT_BINARY": str(self.root / "absent")}), \
+                contextlib.redirect_stderr(io.StringIO()):
             rc = self.n.main(["2026-09-27", "laion-small-clip"], root=self.root)
         # Past the one-run-per-directory check, to the next refusal.
         self.assertEqual(rc, self.n.EXIT_NO_QDRANT)
-        self.assertTrue((other / "night.log").exists())
         self.assertEqual((taken / "night.log").read_text().count("\n"), 1)
 
     def test_no_qdrant_binary_stops_before_anything_runs(self):
-        with mock.patch.dict(os.environ, {"QDRANT_BINARY": str(self.root / "absent")}):
-            rc = self.n.main(["2026-09-23", "sift1m"], root=self.root)
-        self.assertEqual(rc, self.n.EXIT_NO_QDRANT)
-        self.assertIn("EXIT=97", (self.root / "bench/results/night-20260923-sift1m/night.log")
-                      .read_text())
+        """And before the night's directory is taken: the corrected relaunch
+        was refused by the log this one had left."""
+        for _ in range(2):
+            with mock.patch.dict(os.environ, {"QDRANT_BINARY": str(self.root / "absent")}), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = self.n.main(["2026-09-23", "sift1m"], root=self.root)
+            self.assertEqual(rc, self.n.EXIT_NO_QDRANT)
+            self.assertIn("set QDRANT_BINARY", err.getvalue())
+        self.assertEqual(list((self.root / "bench/results").iterdir()), [])
 
     def test_the_run_keeps_a_copy_of_its_report(self):
         """A later re-render of the same pair writes the same file name, and
@@ -843,6 +854,30 @@ class NightrunTests(unittest.TestCase):
                 self.assertEqual(rc, self.n.EXIT_REFUSED)
                 self.assertIn(why, err.getvalue())
             self.assertEqual(list((self.root / "bench/results").iterdir()), [])
+
+    def test_a_night_without_its_corpus_or_its_bfb_leaves_no_directory(self):
+        """`fullrun.py` checks both in a second, after the night had taken its
+        name: the relaunch with the right `$BFB` was refused."""
+        binary = self.root / "qdrant"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        seen = []
+
+        def unreadable(plan, args, dataset, measured):
+            seen.append((dataset, measured))
+            return "/data/base.fbin is missing"
+        for patch, why in ((workloads_patch(check_bfb_pin=lambda: "bfb is off the pin"), "off the pin"),
+                           (fullrun_patch(unwritable_or_unreadable=unreadable), "is missing")):
+            with self.subTest(why=why), patch, \
+                    mock.patch.dict(os.environ, {"QDRANT_BINARY": str(binary)}), \
+                    mock.patch.object(self.n.engines, "run_child",
+                                      side_effect=AssertionError("nothing is run")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = self.n.main(["2026-09-23", "sift1m"], root=self.root)
+                self.assertEqual(rc, self.n.EXIT_REFUSED)
+                self.assertIn(why, err.getvalue())
+            self.assertEqual([p.name for p in (self.root / "bench/results").iterdir()], [])
+        self.assertEqual(seen, [("sift1m", ["strawmann", "qdrant"])])
 
     def test_a_mistyped_corpus_is_refused_and_not_answered_with_no_pair(self):
         for flags in ([], ["--print-prev"], ["--print-ref"]):

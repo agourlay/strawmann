@@ -46,10 +46,11 @@ from pathlib import Path
 
 import results_io
 
+import engines
 import paths
 import provenance
 
-HERE =Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 
 #: Exit codes a caller can tell apart, both before anything runs.
@@ -361,12 +362,15 @@ def refused(args: list[str]) -> str | None:
     try:
         with contextlib.redirect_stderr(said):
             got = fullrun.argument_parser().parse_args(args)
-        fullrun.RunPlan.create(fullrun.RESULTS, got)
+        plan = fullrun.RunPlan.create(fullrun.RESULTS, got)
     except SystemExit:
         return said.getvalue().strip().splitlines()[-1]
     except (ValueError, OSError) as exc:
         return str(exc)
-    return fullrun.features_only_refusal(got.features_only, got.dataset, workloads.FEATURES)
+    measured = [e for e in fullrun.ENGINES if e not in got.skip]
+    return (fullrun.features_only_refusal(got.features_only, got.dataset, workloads.FEATURES)
+            or workloads.check_bfb_pin()
+            or fullrun.unwritable_or_unreadable(plan, got, got.dataset, measured))
 
 
 def measured(results: Path, *labels: str) -> bool:
@@ -479,6 +483,9 @@ def main(argv: list[str], root: Path = ROOT) -> int:
     if why:
         print(f"nightrun: fullrun.py would refuse this night: {why}", file=sys.stderr)
         return EXIT_REFUSED
+    if not os.access(binary, os.X_OK):
+        print(f"nightrun: no Qdrant binary at {binary}; set QDRANT_BINARY", file=sys.stderr)
+        return EXIT_NO_QDRANT
 
     night.mkdir(parents=True, exist_ok=True)
     log = Log(night / "night.log")
@@ -486,9 +493,6 @@ def main(argv: list[str], root: Path = ROOT) -> int:
         f"oversampling {oversampling}")
     log(f"strawmann {provenance.git_head(root, short=True)} "
         f"{dirty_summary(git(['status', '--short', '--untracked-files=all'], root) or '')}")
-    if not os.access(binary, os.X_OK):
-        log(f"EXIT={EXIT_NO_QDRANT} (no Qdrant binary at {binary}; set QDRANT_BINARY)")
-        return EXIT_NO_QDRANT
     log(qdrant_provenance(binary))
     log(rps_reference_line(args.dataset, args.features_only, rps_override, pair))
 
@@ -509,8 +513,8 @@ def main(argv: list[str], root: Path = ROOT) -> int:
     out = night / "fullrun.out"
     start = time.monotonic()
     with out.open("w") as f:
-        rc = subprocess.run(cmd, cwd=root, stdout=f, stderr=subprocess.STDOUT,
-                            env=child_env()).returncode
+        rc = engines.run_child(cmd, cwd=root, stdout=f, stderr=subprocess.STDOUT,
+                               env=child_env())
     log(f"fullrun.py exited {rc} (output in {out})")
     log(f"measurement finished, rc={rc}, {int((time.monotonic() - start) // 60)} min")
     if (built := qdrant_build_recorded(root / "bench/results" / qd / "run.json")):
@@ -526,4 +530,5 @@ def main(argv: list[str], root: Path = ROOT) -> int:
 
 
 if __name__ == "__main__":
+    engines.install_sigterm_handler()
     sys.exit(main(sys.argv[1:]))
