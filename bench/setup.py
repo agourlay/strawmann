@@ -109,7 +109,7 @@ class Env:
             print(f"  {YELLOW}warn{OFF} {msg}", file=sys.stderr)
         else:
             print(f"  {RED}FAIL{OFF} {msg}", file=sys.stderr)
-            self.failures += 1
+        self.failures += 1
         for h in hint:
             print(f"       {h}", file=sys.stderr)
 
@@ -965,6 +965,11 @@ def main() -> int:
     print(f"environment hash: {h}", file=sys.stderr)
     print("(every result row carries this; rows with different hashes never "
           "share a chart, §7.1)", file=sys.stderr)
+
+    if e.failures and args.lax:
+        print(f"\n{e.failures} check(s) failed and --lax let them pass. A run on this host "
+              f"MUST NOT produce published numbers.", file=sys.stderr)
+        return 0
 
     if e.failures:
         print(file=sys.stderr)

@@ -474,6 +474,19 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual((e.failures, e.lines), (0, []))
         self.assertIn(st.check_night_services, st.CHECKS)
 
+    def test_a_lax_check_does_not_vouch_for_a_host_that_failed(self):
+        """It printed the failure as a warning, then "this host is fit to
+        produce published numbers"."""
+        st = self.setup
+        for check, fit in ((lambda e: e.fail("governor=powersave"), False),
+                           (lambda e: e.ok("governor=performance"), True)):
+            with mock.patch.object(st, "CHECKS", [check]), \
+                    mock.patch.object(sys, "argv", ["setup.py", "check", "--lax"]), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(st.main(), 0)
+            self.assertEqual("is fit to produce" in err.getvalue(), fit)
+            self.assertEqual("MUST NOT produce published" in err.getvalue(), not fit)
+
     def test_no_escape_codes_off_a_terminal(self):
         self.assertEqual(self.setup.colours(False), ("", "", "", ""))
         self.assertTrue(all(c.startswith("\033[") for c in self.setup.colours(True)))
