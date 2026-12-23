@@ -118,6 +118,17 @@ pub fn published(coll: *straw.core.Collection, writing: bool) !void {
         }
     };
 
+    // Unlike the main links, a block's may reach a point revived since.
+    const offsets = graph.payload_offsets;
+    if (offsets.len > 0) {
+        if (offsets.len > count + 1 or offsets[0] != 0 or offsets[offsets.len - 1] != graph.payload_links.len) return error.PayloadLinkTable;
+        for (offsets[1..], offsets[0 .. offsets.len - 1]) |next, at| if (next < at) return error.PayloadLinkTable;
+        for (0..offsets.len - 1) |i| for (graph.payloadLinks(@intCast(i))) |to| {
+            if (to >= count) return error.PayloadLinkBeyondGraph;
+            if (to == i) return error.PayloadSelfLink;
+        };
+    }
+
     const quant = index.quant.load(.acquire) orelse return;
     if (quant.store != .scalar) return;
     const scalar = &quant.store.scalar;
