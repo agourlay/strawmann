@@ -142,6 +142,34 @@ class EngineOwnerTests(FullrunCase):
             with mock.patch.object(self.e, "sh", side_effect=[(1, ""), (0, state)]):
                 self.assertEqual(self.e.stop_scope(self.e.QDRANT_SCOPE), expected)
 
+    def test_a_slow_shutdown_that_ends_is_a_stop(self):
+        """`systemctl stop` gave up at its 60 s with the unit `deactivating`;
+        the wait on the process then saw it end, and the stop still read as
+        failed, so the storage stayed and `stop_and_wipe` raised."""
+        e = self.e
+        for engine in (e.StrawmannNative(["x"], 1, Path("log"), wipe=False),
+                       e.QdrantBinary(Path("q"), "0", 1, 2, Path("s"), Path("log"))):
+            for after, stopped in (("inactive", True), ("active", False)):
+                ended = []
+                engine.proc = mock.Mock(wait=lambda e=ended, **_k: e.append(1))
+                if isinstance(engine, e.QdrantBinary):
+                    engine.running = True
+
+                def sh(argv, *_a, ended=ended, after=after, **_k):
+                    if argv[2] == "stop":
+                        return 1, ""
+                    return 0, after if ended else "deactivating"
+
+                with mock.patch.object(e, "sh", sh):
+                    if stopped:
+                        engine.stop()
+                        self.assertFalse(getattr(engine, "running", False))
+                    elif isinstance(engine, e.StrawmannNative):
+                        self.assertRaises(RuntimeError, engine.stop)
+                    else:
+                        engine.stop()
+                        self.assertTrue(engine.running)
+
     def test_a_scope_another_driver_owns_is_not_claimed(self):
         """An A/B started during a night took the night's owner record, and its
         cleanup could then kill the night's engine."""

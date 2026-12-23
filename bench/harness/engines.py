@@ -570,7 +570,8 @@ class StrawmannNative:
         # reliably the same as stopping the engine it placed in a cgroup.
         stopped = not self.scope or stop_scope(self.scope)
         _terminate(p, 30)
-        if not stopped:
+        # Asked again: a shutdown slower than the first ask has ended by now.
+        if not (stopped or stop_scope(self.scope)):
             raise RuntimeError(f"could not confirm shutdown of {self.scope}")
 
 
@@ -790,7 +791,8 @@ class QdrantBinary(ManagedQdrant):
         # placed in a cgroup. `systemctl stop` is.
         stopped = stop_scope(self.scope)
         _terminate(p, 60)
-        self.running = not stopped
+        # Asked again: a shutdown slower than the first ask has ended by now.
+        self.running = not (stopped or stop_scope(self.scope))
 
 
 @dataclasses.dataclass
