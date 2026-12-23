@@ -20,6 +20,9 @@ pub struct TextAgreement {
     /// Returned points holding none of the query's terms: impossible for a
     /// correct engine, whatever its statistics.
     pub non_matching: usize,
+    /// Returned points that hold a query term and are missing from a truth
+    /// that names every point that could match: the filter excludes them.
+    pub excess: usize,
     /// `|engine score - oracle score|` over every returned point.
     pub max_abs_delta: f64,
     pub p99_abs_delta: f64,
@@ -78,6 +81,7 @@ pub fn agreement(
             };
             abs.push((score - oracle).abs());
             oracles.push(oracle);
+            out.excess += usize::from(want.len() < limit && !in_truth.contains(&id));
             // Relative to the k-th: BM25 scores have no fixed scale.
             let hit = in_truth.contains(&id)
                 || kth.is_some_and(|k| {

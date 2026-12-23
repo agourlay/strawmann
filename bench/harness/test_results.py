@@ -107,6 +107,14 @@ class RecallTests(unittest.TestCase):
         self.assertIn("malformed_lists=2", buf.getvalue())
         self.assertFalse(p.exists())
 
+    def test_points_a_condition_excludes_are_not_joined(self):
+        """A filter violation past a truth shorter than the page left recall at
+        1.0. Files from before the counter exist and keep joining."""
+        rc = self.m["recall"]
+        got = rc.corpus_disagreement(
+            {"points": [{"ef": 128, "recall_at_10": 1.0, "excess": 8}]})
+        self.assertIn("excess=8", got or "")
+
     def test_a_clean_sweep_still_joins(self):
         """Zero counters, and counters a older binary never wrote, are clean."""
         rc = self.m["recall"]

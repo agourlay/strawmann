@@ -62,6 +62,14 @@ impl GroundTruth {
             .count()
     }
 
+    /// `query`'s neighbours when they are every point that could match, `None`
+    /// when the truth was cut at `k` and more may follow.
+    pub fn exhaustive(&self, query: usize) -> Option<&[u32]> {
+        let depth = self.depth(query);
+        (depth < self.k || self.n_matching.is_some_and(|n| depth >= n))
+            .then(|| &self.neighbours(query)[..depth])
+    }
+
     /// §4.3's boundary-tie rule, against the **top-`k` prefix** of the truth
     /// rather than the whole cached list.
     ///

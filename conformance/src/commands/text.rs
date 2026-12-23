@@ -356,7 +356,7 @@ pub async fn run_text_relevance(a: TextRelevanceRun) -> anyhow::Result<()> {
             Some(relevance::evaluate_semantic(&qrels, &oracle, queries.len()));
     }
     println!(
-        "[{}] text recall@{} {:.4} | exact order {}/{} | short lists {} | non-matching {} | \
+        "[{}] text recall@{} {:.4} | exact order {}/{} | short lists {} | non-matching {} | excess {} | \
          |Δscore| max {:.3e} p99 {:.3e} (rel max {:.3e} p99 {:.3e}) over {} points",
         a.label,
         a.limit,
@@ -365,6 +365,7 @@ pub async fn run_text_relevance(a: TextRelevanceRun) -> anyhow::Result<()> {
         agreement.queries,
         agreement.short_lists,
         agreement.non_matching,
+        agreement.excess,
         agreement.max_abs_delta,
         agreement.p99_abs_delta,
         agreement.max_rel_delta,

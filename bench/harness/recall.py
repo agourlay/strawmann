@@ -194,6 +194,9 @@ def corpus_disagreement(sweep_json: dict) -> str | None:
     - `malformed_lists`: the answer named a point twice, or its ids and scores
       do not pair up. An engine defect rather than a corpus one, and the same
       verdict: T3 refuses such a list, and a recall over it is not one.
+    - `excess`: a returned point that an exhaustive truth does not list, so the
+      condition excludes it. Recall reads such a truth only to its own depth and
+      never sees it. Files written before 2026-12-23 do not carry the counter.
 
     Returns None when the sweep is clean, which is every sweep that has not
     gone wrong.
@@ -201,12 +204,14 @@ def corpus_disagreement(sweep_json: dict) -> str | None:
     impossible = 0
     unknown = 0
     malformed = 0
+    excess = 0
     for pt in sweep_json.get("points", []):
         if not isinstance(pt, dict):
             continue
         impossible += int(pt.get("impossible_scores") or 0)
         unknown += int(pt.get("unknown_ids") or 0)
         malformed += int(pt.get("malformed_lists") or 0)
+        excess += int(pt.get("excess") or 0)
     parts = []
     if impossible:
         parts.append(f"impossible_scores={impossible} (points the fp64 oracle "
@@ -217,6 +222,9 @@ def corpus_disagreement(sweep_json: dict) -> str | None:
     if malformed:
         parts.append(f"malformed_lists={malformed} (answers with a repeated id, "
                      f"or ids and scores that do not pair up)")
+    if excess:
+        parts.append(f"excess={excess} (returned points the condition excludes, "
+                     f"by an exhaustive truth)")
     return "; ".join(parts) if parts else None
 
 

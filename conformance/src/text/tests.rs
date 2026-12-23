@@ -421,6 +421,34 @@ fn a_filtered_out_point_that_ties_is_no_answer() {
 }
 
 #[test]
+fn a_point_past_a_filters_whole_truth_is_counted() {
+    // Two of four documents pass the filter, so a page of three holds one
+    // that does not, and recall reads 1.
+    let docs = vec![vec!["a".to_string()]; 4];
+    let idx = Bm25Index::build(TextParams::default(), &docs);
+    let even = |p: usize| p.is_multiple_of(2);
+    let settings = Bm25Settings {
+        params: TextParams::default(),
+        k1: DEFAULT_K1,
+        b: DEFAULT_B,
+        limit: 3,
+    };
+    let qs = vec!["a".to_string()];
+    let truth = Bm25Truth::from_index(&idx, settings, 0, &qs, 0, Some(&even));
+    let score = truth.hits[0][0].1;
+    let run = |ids: &[u32]| {
+        let got = crate::score::Returned {
+            ids: ids.to_vec(),
+            scores: vec![score; ids.len()],
+        };
+        let a = agreement(&idx, &truth, &qs, &[got], 3, 1e-6, Some(&even));
+        (a.recall, a.excess)
+    };
+    assert_eq!(run(&[0, 2]), (1.0, 0));
+    assert_eq!(run(&[0, 2, 1]), (1.0, 1));
+}
+
+#[test]
 fn qrels_read_in_row_space_and_a_bad_line_is_named() {
     let dir = std::env::temp_dir().join(format!("bm25-qrels-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

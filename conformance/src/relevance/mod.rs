@@ -84,6 +84,11 @@ pub struct Geometric {
     /// Returned ids outside the base file. Row indices are checked even
     /// when the evaluator has only the ground truth and no base vectors.
     pub unknown_ids: usize,
+    /// Returned base rows that an exhaustive truth does not list. Such a
+    /// truth names every point the condition keeps, so each one failed the
+    /// filter; recall cannot see it, since a short truth is read only to its
+    /// own depth.
+    pub excess: usize,
     /// docs/workloads.md W12 point 4: "The row reports how many points came
     /// back, and how many could have."
     ///
@@ -102,7 +107,10 @@ pub struct Geometric {
 
 impl Geometric {
     pub fn invalid(&self) -> bool {
-        self.malformed_lists != 0 || self.unknown_ids != 0 || self.impossible_scores != 0
+        self.malformed_lists != 0
+            || self.unknown_ids != 0
+            || self.impossible_scores != 0
+            || self.excess != 0
     }
 
     pub fn describe(&self) -> String {
@@ -136,6 +144,9 @@ impl Geometric {
         }
         if self.unknown_ids > 0 {
             s.push_str(&format!(" UNKNOWN_IDS={}", self.unknown_ids));
+        }
+        if self.excess > 0 {
+            s.push_str(&format!(" EXCESS={}", self.excess));
         }
         s
     }
@@ -222,10 +233,9 @@ fn recall_one(
     let tol = eps.absolute_at(kth);
     let mut hits = 0usize;
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(k);
-    // A short filtered truth is exhaustive. Extra results cannot
-    // replace a missing match, even at exactly the boundary score.
-    let depth = gt.depth(qi);
-    let exhaustive = depth < gt.k || gt.n_matching.is_some_and(|n| depth >= n);
+    // Extra results cannot replace a missing match of an exhaustive truth,
+    // even at exactly the boundary score.
+    let exhaustive = gt.exhaustive(qi);
     for i in 0..available.min(returned.ids.len()) {
         let id = returned.ids[i];
         if id as usize >= gt.n_base
@@ -254,7 +264,7 @@ fn recall_one(
         // number.
         match gt.judge_at(qi, available, id, returned.scores[i], oracle_score, tol) {
             Judgement::Correct => {
-                if !exhaustive || gt.neighbours(qi)[..depth].contains(&id) {
+                if exhaustive.is_none_or(|all| all.contains(&id)) {
                     hits += 1;
                 }
             }
@@ -419,6 +429,7 @@ pub fn evaluate(
     let mut asked_total = 0usize;
     let mut short_lists = 0usize;
     let mut malformed_lists = 0;
+    let mut excess = 0usize;
 
     for (qi, r) in results.iter().enumerate().take(n) {
         let mut unique = std::collections::HashSet::with_capacity(r.ids.len());
@@ -428,6 +439,13 @@ pub fn evaluate(
             if id as usize >= gt.n_base {
                 tally.unknown_ids.insert((qi, i));
             }
+        }
+        if let Some(all) = gt.exhaustive(qi) {
+            excess += r
+                .ids
+                .iter()
+                .filter(|&&id| (id as usize) < gt.n_base && !all.contains(&id))
+                .count();
         }
         if r.ids.len() != r.scores.len()
             || r.scores.iter().any(|score| !score.is_finite())
@@ -498,6 +516,7 @@ pub fn evaluate(
         n_matching: gt.n_matching,
         impossible_scores: tally.impossible_scores.len(),
         unknown_ids: tally.unknown_ids.len(),
+        excess,
     }
 }
 
@@ -1041,6 +1060,41 @@ mod recall_depth_tests {
         assert_eq!(out.short_lists, 1);
         assert_eq!(out.returned, 1);
         assert_eq!(out.asked, 2);
+    }
+
+    #[test]
+    fn a_point_outside_an_exhaustive_truth_invalidates_the_run() {
+        // Two points match; the engine returns both and then eight that fail
+        // the filter. Recall reads only the first two.
+        let ids: Vec<u32> = (0..10).collect();
+        let scores: Vec<f64> = (0..10).map(f64::from).collect();
+        let page = ret(&ids, &scores);
+        let e = abs_eps(1e-9);
+        let out = evaluate(&gt_matching(2), std::slice::from_ref(&page), &e, 10, None);
+        assert_eq!((out.recall_at_10, out.excess), (1.0, 8));
+        assert!(out.invalid() && out.describe().contains("EXCESS=8"));
+        // A dataset's own test says it by its NaN pad alone.
+        let own = GroundTruth {
+            n_matching: None,
+            ..gt_matching(2)
+        };
+        assert_eq!(
+            evaluate(&own, std::slice::from_ref(&page), &e, 10, None).excess,
+            8
+        );
+        // A condition nothing matches has no recall to show it at all.
+        let none = evaluate(&gt_matching(0), std::slice::from_ref(&page), &e, 10, None);
+        assert!(none.recall_at_10.is_nan() && none.invalid());
+        // A truth cut at `k` says nothing about the points past it.
+        let deep = ret(&[0, 1, 500], &[0.0, 1.0, 500.0]);
+        let cut = GroundTruth {
+            n_matching: Some(700),
+            ..gt_matching(100)
+        };
+        for gt in [gt100(), cut] {
+            let out = evaluate(&gt, std::slice::from_ref(&deep), &e, 10, None);
+            assert!(out.excess == 0 && !out.invalid());
+        }
     }
 
     #[test]
