@@ -120,7 +120,7 @@ pub const Store = union(enum) {
     };
 
     /// Re-encode one row in place, for a point overwritten after the store
-    /// was built (`Collection.noteOverwrite`).
+    /// was built (`Index.noteOverwrite`).
     ///
     /// The store's parameters (SQ8 bounds, PQ codebook) are not retrained: one
     /// row does not move the quantiles, and retraining would re-encode every

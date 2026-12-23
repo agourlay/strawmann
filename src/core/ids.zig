@@ -17,7 +17,7 @@
 //!   "**`--max-id`** means upserts overwrite existing IDs. The ID map must
 //!    handle update-in-place."
 //!
-//! The second is why `insert` returns whether the ID was new: an upsert of an
+//! The second is why `reserve` returns whether the ID was new: an upsert of an
 //! existing ID must reuse its offset and overwrite the vector in place, not
 //! append a duplicate. Appending would inflate `points_count`, corrupt recall
 //! against ground truth (§4.3 requires point ID to equal base-file row index),
