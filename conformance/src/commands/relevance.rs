@@ -40,7 +40,7 @@ pub struct RelevanceRun {
     /// Required with `--dataset-tests`, whose `tests.jsonl` names none.
     #[arg(long, value_enum)]
     pub metric: Option<oracle::Metric>,
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
     pub limit: u64,
     /// `ef` values to sweep. `0` means "let the server choose".
     #[arg(long, num_args = 1.., default_values_t = [32u64, 64, 128, 256, 512])]
@@ -49,7 +49,7 @@ pub struct RelevanceRun {
     #[arg(long)]
     pub limit_base: Option<usize>,
     /// Cap query count.
-    #[arg(long)]
+    #[arg(long, value_parser = at_least_one)]
     pub limit_queries: Option<usize>,
     /// Skip create+upload; the collection is already loaded.
     #[arg(long, default_value_t = false)]
@@ -70,10 +70,10 @@ pub struct RelevanceRun {
     #[arg(long, default_value_t = false)]
     pub exact: bool,
     /// §6.5 `m`, sent at collection creation.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "skip_upload")]
     pub hnsw_m: Option<u64>,
     /// §6.5 `ef_construct`, sent at collection creation.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "skip_upload")]
     pub hnsw_ef_construct: Option<u64>,
     /// `quantization.oversampling` on every query, as bfb's
     /// `--quantization-oversampling` sends it. W7 searches at 4 with
@@ -125,6 +125,15 @@ pub struct RelevanceRun {
     /// latter only the conditioned queries carry it.
     #[arg(long, default_value_t = false, requires = "filtered")]
     pub acorn: bool,
+}
+
+/// A count of at least 1: `clap`'s ranges do not cover `usize`.
+fn at_least_one(s: &str) -> Result<usize, String> {
+    match s.parse() {
+        Ok(0) => Err("0 measures nothing".to_string()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 impl RelevanceRun {
@@ -677,16 +686,29 @@ fn write_per_query(
 mod tests {
     use super::*;
 
-    fn run(extra: &[&str]) -> RelevanceRun {
+    fn parse(extra: &[&str]) -> Result<RelevanceRun, clap::Error> {
         #[derive(clap::Parser)]
         struct Cli {
             #[command(flatten)]
             run: RelevanceRun,
         }
         let argv = ["t", "--base", "b", "--queries", "q", "--ground-truth", "g"];
-        <Cli as clap::Parser>::try_parse_from(argv.iter().chain(extra))
-            .unwrap()
-            .run
+        <Cli as clap::Parser>::try_parse_from(argv.iter().chain(extra)).map(|c| c.run)
+    }
+
+    fn run(extra: &[&str]) -> RelevanceRun {
+        parse(extra).unwrap()
+    }
+
+    #[test]
+    fn a_flag_that_would_do_nothing_is_refused() {
+        for flag in ["--hnsw-m", "--hnsw-ef-construct"] {
+            assert!(parse(&[flag, "32"]).is_ok());
+            assert!(parse(&[flag, "32", "--skip-upload"]).is_err(), "{flag}");
+        }
+        assert!(parse(&["--limit", "0"]).is_err());
+        assert!(parse(&["--limit-queries", "0"]).is_err());
+        assert_eq!(run(&["--limit-queries", "5"]).limit_queries, Some(5));
     }
 
     #[test]
