@@ -226,6 +226,7 @@ pub fn main(init: std.process.Init) !void {
     const err = &ew.interface;
 
     const opts = (parseOptions(args, w, err) catch |e| exitRefused(e)) orelse return;
+    options.checkDataDir(opts, init.io, err) catch |e| exitRefused(e);
     const gpa = init.gpa;
 
     var engine = api.Engine.init(gpa);

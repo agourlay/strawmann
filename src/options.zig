@@ -182,13 +182,13 @@ pub fn refuse(w: *Io.Writer, comptime fmt: []const u8, args: anytype) !noreturn 
     return error.BadArgument;
 }
 
-/// A flag's value, or an error naming the flag when there is none.
+/// A flag's value, or an error naming the flag when there is none. Another
+/// flag is none: `--data-dir --pin` forgot the path.
 fn flagValue(flag: Flag, value: ?[]const u8, w: *Io.Writer) ![]const u8 {
-    return value orelse {
-        try w.print("error: {s} needs a value\n", .{flag.text()});
-        try w.flush();
-        return error.MissingValue;
-    };
+    if (value) |v| if (Flag.parse(v) == null) return v;
+    try w.print("error: {s} needs a value\n", .{flag.text()});
+    try w.flush();
+    return error.MissingValue;
 }
 
 /// A flag's numeric value, or an error naming the flag and what it was
@@ -586,6 +586,30 @@ test "a command line that cannot be served is refused while parsing, naming the 
         try std.testing.expectEqualStrings(c.says, w.buffered());
         try std.testing.expectEqual(@as(usize, 0), out.buffered().len);
     }
+}
+
+/// Refuse a `--data-dir` no arena file can be made in, before the first
+/// create does.
+pub fn checkDataDir(opts: Options, io: Io, w: *Io.Writer) !void {
+    const path = opts.data_dir orelse return;
+    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch |e| {
+        try refuse(w, "error: --data-dir '{s}' cannot be opened as a directory ({t})\n", .{ path, e });
+    };
+    defer dir.close(io);
+    dir.access(io, ".", .{ .write = true, .execute = true }) catch |e| {
+        try refuse(w, "error: --data-dir '{s}' is not writable ({t})\n", .{ path, e });
+    };
+}
+
+test "--data-dir must be a path, of a directory that exists" {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.MissingValue, parseOptions(&.{ "strawmann", "--data-dir", "--pin" }, &w, &w));
+    try std.testing.expectEqualStrings("error: --data-dir needs a value\n", w.buffered());
+    try std.testing.expectError(error.BadArgument, checkDataDir(.{ .data_dir = "/nonexistent/dir" }, std.testing.io, &w));
+    try std.testing.expectError(error.BadArgument, checkDataDir(.{ .data_dir = "/dev/null" }, std.testing.io, &w));
+    try checkDataDir(.{ .data_dir = "." }, std.testing.io, &w);
+    try checkDataDir(.{}, std.testing.io, &w);
 }
 
 test "--cpus without --pin is refused, since it would pin nothing" {
