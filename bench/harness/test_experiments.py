@@ -49,6 +49,25 @@ class W9AbTests(unittest.TestCase):
             self.assertEqual(seen, [out / "stream7-r2"])
             self.assertTrue((out / "stream7-r2" / "row.json").is_file())
 
+    def test_a_row_that_did_not_measure_fails_the_ab_and_is_named(self):
+        """It exited 0 with every row FAILED and an empty summary."""
+        args = types.SimpleNamespace(reps=1, server_cpus="4-11", queries=10)
+        ran = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(self.ab.engines, "wipe_strawmann_storage", lambda: True), \
+                mock.patch.object(self.ab.ab_common, "session",
+                                  lambda _e, _u, _uri, _r, body: ran.append(1) or body() or 0), \
+                mock.patch.object(self.ab.fullrun, "settle", lambda *_a: None), \
+                mock.patch.object(self.ab, "profile", lambda *_a: None), \
+                mock.patch.object(self.ab, "measure", lambda _w, _uri, _o, arm, _rep:
+                                  {"status": "FAILED" if arm == "batch8" else "ok"}), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = self.ab.run_sessions(args, Path(tmp), [])
+        self.assertEqual((rc, len(ran)), (1, 2))    # the other session still ran
+        self.assertIn("batch8 rep 1 W9: FAILED", err.getvalue())
+        self.assertNotIn("stream", err.getvalue())
+
     def test_each_arm_is_the_tables_w9_with_one_thing_changed(self):
         w9 = {w.id: w for w in workloads.table()}["W9"]
         for arm, batch in (("stream7", 1), ("batch8", 8)):
@@ -544,6 +563,47 @@ class ReclaimAbTests(unittest.TestCase):
             self.assertIn("memory.current unreadable", r.reclaim(cg, 1))
 
 
+    @contextlib.contextmanager
+    def _main(self, status):
+        """`main` on a fake engine: `status(arm, round)` is each row's; yields
+        a function that runs it and returns `(rc, rows measured, stderr)`."""
+        r = importlib.import_module("reclaim_ab")
+        measured = []
+
+        def measure(w, uri, out, arm, rnd):
+            measured.append((arm, rnd))
+            return {"id": w.id, "status": status(arm, rnd)}
+
+        def run():
+            with contextlib.redirect_stderr(io.StringIO()) as err, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = r.main(["reclaim_ab.py", "--server-cpus", "4-11", "--client-cpus", "0-3",
+                             "--rows", "W10-ef32", "--rounds", "2"])
+            return rc, measured, err.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp) / "eng.scope"
+            cg.mkdir()
+            (cg / "memory.reclaim").write_text("")
+            with mock.patch.object(r.fullrun, "RESULTS", Path(tmp)), \
+                    mock.patch.object(r.fullrun, "settle", lambda *_a: None), \
+                    mock.patch.object(r.ab_common, "prepare", lambda *_a: None), \
+                    mock.patch.object(r.ab_common, "session",
+                                      lambda _e, _u, _uri, _r, body, after=None: body() or 0), \
+                    mock.patch.object(r, "engine_cgroup", lambda: cg), \
+                    mock.patch.object(r.commit_ab, "measure", measure):
+                yield run
+
+    def test_a_row_that_did_not_measure_fails_the_ab_and_is_named(self):
+        r = importlib.import_module("reclaim_ab")
+        with self._main(lambda arm, rnd: "FAILED" if (arm, rnd) == ("reread", 2) else "ok") as run, \
+                mock.patch.object(r, "memory_current", mock.Mock(side_effect=[8 << 30, 1 << 30])):
+            rc, measured, err = run()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(measured), 5)
+        self.assertIn("reread 2 W10-ef32: FAILED", err)
+
+
 class QdrantBuildAbTests(unittest.TestCase):
     """The Qdrant side of `commit_ab.py`: arms are binaries the caller built."""
 
@@ -576,6 +636,22 @@ class QdrantBuildAbTests(unittest.TestCase):
             self.assertEqual(self.ab.run_sessions(args, Path(tmp), {"a": Path("/x/qdrant")},
                                                   []), 0)
         self.assertEqual(seen, ["W12-upload"])
+
+    def test_a_row_that_did_not_measure_fails_the_ab_and_is_named(self):
+        args = types.SimpleNamespace(reps=2, rows=["W4"], upload="W2", server_cpus="4-11",
+                                     settle_timeout=1.0)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(self.ab.ab_common, "session",
+                                  lambda _e, _u, _uri, _r, body: body() or 0), \
+                mock.patch.object(self.ab.fullrun, "settle", lambda *_a: None), \
+                mock.patch.object(self.ab.commit_ab, "measure", lambda _w, _uri, _o, _arm, rep:
+                                  {"status": "ok" if rep == 1 else "FAILED"}), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = self.ab.run_sessions(args, Path(tmp), {"a": Path("/x/qdrant")}, [])
+        self.assertEqual(rc, 1)
+        self.assertIn("a rep 2 W4: FAILED", err.getvalue())
+        self.assertNotIn("rep 1", err.getvalue())
 
     def test_a_binary_the_harness_cannot_recognise_is_refused(self):
         """`base` ran as process `base` and was counted as foreign load."""
@@ -684,7 +760,7 @@ class PlannerCalibrationTests(unittest.TestCase):
                 mock.patch.object(ab.fullrun, "settle", lambda _w, t: seen.append(t)), \
                 mock.patch.object(ab.fullrun, "qdrant_engine", lambda *_a: None), \
                 mock.patch.object(ab.fullrun, "say", lambda *_a: None), \
-                mock.patch.object(ab.commit_ab, "measure", lambda *_a: {}), \
+                mock.patch.object(ab.commit_ab, "measure", lambda *_a: {"status": "ok"}), \
                 mock.patch.object(ab.ab_common, "session",
                                   lambda _e, _u, _uri, _r, body: body()):
             self.assertEqual(ab.run_sessions(args, Path(tmp), {"a": Path("/x/qdrant")}, []), 0)

@@ -60,6 +60,7 @@ def unrecognised_engines(arms: dict[str, Path]) -> list[str]:
 def run_sessions(args, out: Path, arms: dict[str, Path], rows: list[dict]) -> int:
     table = workloads.by_id()
     uri = f"http://localhost:{fullrun.QDRANT_GRPC}"
+    failed: list[str] = []
     for rep, arm in commit_ab.plan(list(arms), args.reps):
         fullrun.say(f"{arm} rep {rep}")
         results = out / f"{arm}-r{rep}"
@@ -70,11 +71,14 @@ def run_sessions(args, out: Path, arms: dict[str, Path], rows: list[dict]) -> in
         def body(arm=arm, rep=rep):
             for wid in args.rows:
                 fullrun.settle(f"{arm} rep {rep} {wid}", args.settle_timeout)
-                rows.append(commit_ab.measure(table[wid], uri, out, arm, rep))
+                row = commit_ab.measure(table[wid], uri, out, arm, rep)
+                rows.append(row)
+                failed.extend(ab_common.failure_of(f"{arm} rep {rep} {wid}", row))
 
         if ab_common.session(engine, table[args.upload], uri, results, body):
+            ab_common.exit_code(failed)
             return 1
-    return 0
+    return ab_common.exit_code(failed)
 
 
 def main(argv: list[str]) -> int:

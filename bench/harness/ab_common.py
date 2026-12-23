@@ -160,6 +160,24 @@ def run_row(w: workloads.Workload, uri: str, results: Path, warmup: bool = True,
     return row
 
 
+def failure_of(what: str, row: dict) -> list[str]:
+    """`["<what>: <status>"]` when the row did not measure, else empty.
+
+    The summary's medians are over the rows that measured, so a failed one is
+    missing from it and nothing else names it.
+    """
+    status = row.get("status")
+    return [] if status == workloads.Status.ok else [f"{what}: {status}"]
+
+
+def exit_code(failed: list[str]) -> int:
+    """1 with every failure named on stderr, 0 when there is none."""
+    if failed:
+        print("!! not measured, so not in the summary:\n  " + "\n  ".join(failed),
+              file=sys.stderr)
+    return 1 if failed else 0
+
+
 def write_json(path: Path, doc) -> None:
     path.write_text(json.dumps(doc, indent=2, default=str) + "\n")
 

@@ -268,9 +268,7 @@ def run_sessions(args, out: Path, binaries: dict[str, Path], rows: list[dict]) -
                 row = measure(table[wid], uri, out, commit, rep)
                 row["drain"] = drain_lines(log)[-3:]
                 rows.append(row)
-                if row.get("status") != workloads.Status.ok:
-                    # The summary's medians are over the reps that measured.
-                    failed.append(f"{commit} rep {rep} {wid}: {row.get('status')}")
+                failed.extend(ab_common.failure_of(f"{commit} rep {rep} {wid}", row))
             # After the rows, so the sweep never sits inside a measurement.
             if args.recall_tests and rep == 1:
                 rc = subprocess.run(recall_argv(args.tag, commit, uri), check=False).returncode
@@ -281,10 +279,9 @@ def run_sessions(args, out: Path, binaries: dict[str, Path], rows: list[dict]) -
                     failed.append(f"{commit}: W16 recall sweep")
 
         if ab_common.session(engine, table[args.upload], uri, log.parent, body):
+            ab_common.exit_code(failed)
             return 1
-    if failed:
-        print("!! not measured, so not in the summary:\n  " + "\n  ".join(failed), file=sys.stderr)
-    return 1 if failed else 0
+    return ab_common.exit_code(failed)
 
 
 def write_summary(out: Path, rows: list[dict], commits: list[str],

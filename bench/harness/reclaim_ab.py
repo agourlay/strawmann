@@ -100,6 +100,7 @@ def main(argv: list[str]) -> int:
     workers = fullrun.provenance.workers_for(args.server_cpus)
     uri = f"http://localhost:{PORT}"
     rows: list[dict] = []
+    failed: list[str] = []
 
     engine = engines.StrawmannNative.published(args.server_cpus, PORT, log, workers,
                                                workloads.required_capacity(),
@@ -117,9 +118,10 @@ def main(argv: list[str]) -> int:
             for wid in args.rows:
                 fullrun.settle(f"{arm} {rnd} {wid}")
                 row = commit_ab.measure(table[wid], uri, out, arm, rnd)
+                failed.extend(ab_common.failure_of(f"{arm} {rnd} {wid}", row))
                 if arm != "warm":
                     rows.append(row)
-        return 0
+        return ab_common.exit_code(failed)
 
     return ab_common.session(engine, table["W2"], uri, out, body,
                              after=lambda: commit_ab.write_summary(out, rows,

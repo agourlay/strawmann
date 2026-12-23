@@ -218,6 +218,7 @@ def write_summary(out: Path, rows: list[dict], bus: str, corpus_bytes: int,
 def run_sessions(args, out: Path, rows: list[dict]) -> int:
     batch_of = {arm: batch for arm, _, batch in ARMS}
     uri = f"http://localhost:{PORT}"
+    failed: list[str] = []
     for workers, runs in plan(args.reps):
         print(f"\n=== {workers} workers: {', '.join(f'{a} rep {r}' for a, r in runs)}", flush=True)
         engines.wipe_strawmann_storage()
@@ -231,15 +232,17 @@ def run_sessions(args, out: Path, rows: list[dict]) -> int:
         def body(workers=workers, runs=runs):
             for arm, rep in runs:
                 fullrun.settle(f"{arm} rep {rep}")
-                rows.append(measure(w9_row(arm, batch_of[arm], args.queries), uri,
-                                    out, arm, rep))
+                row = measure(w9_row(arm, batch_of[arm], args.queries), uri, out, arm, rep)
+                rows.append(row)
+                failed.extend(ab_common.failure_of(f"{arm} rep {rep} W9", row))
             if workers == 7:
                 fullrun.settle("the profile")
                 profile(w9_row("profile", 1, args.queries), uri, out / "stream7-profile")
 
         if ab_common.session(engine, workloads.by_id()["W2"], uri, upload_dir, body):
+            ab_common.exit_code(failed)
             return 1
-    return 0
+    return ab_common.exit_code(failed)
 
 
 if __name__ == "__main__":
