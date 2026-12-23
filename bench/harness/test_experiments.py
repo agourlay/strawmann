@@ -553,14 +553,18 @@ class ReclaimAbTests(unittest.TestCase):
             cg.mkdir()
             (cg / "memory.current").write_text(str(8 << 30))
             (cg / "memory.reclaim").write_text("")
-            self.assertIn("eng.scope: ", r.reclaim(cg, 1 << 50))
+            share, said = r.reclaim(cg, 1 << 50)
+            self.assertEqual(share, 0.0)
+            self.assertIn("eng.scope: ", said)
             self.assertEqual((cg / "memory.reclaim").read_text(), str(1 << 50))
             # The kernel's EAGAIN for a partial reclaim is said, not raised.
             (cg / "memory.reclaim").unlink()
             (cg / "memory.reclaim").mkdir()
-            self.assertIn("(Is a directory)", r.reclaim(cg, 1))
+            self.assertIn("(Is a directory)", r.reclaim(cg, 1)[1])
             (cg / "memory.current").unlink()
-            self.assertIn("memory.current unreadable", r.reclaim(cg, 1))
+            share, said = r.reclaim(cg, 1)
+            self.assertIsNone(share)
+            self.assertIn("memory.current unreadable", said)
 
 
     @contextlib.contextmanager
@@ -602,6 +606,18 @@ class ReclaimAbTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(len(measured), 5)
         self.assertIn("reread 2 W10-ef32: FAILED", err)
+
+    def test_a_reclaim_that_did_not_happen_measures_no_reread_round(self):
+        """It measured them on resident pages, labelled them `reread` and
+        exited 0: "no difference" from a run that varied nothing."""
+        r = importlib.import_module("reclaim_ab")
+        for readings in ([8 << 30, 8 << 30], [8 << 30, 7 << 30], [None, None], [8 << 30, None]):
+            with self.subTest(readings), self._main(lambda *_a: "ok") as run, \
+                    mock.patch.object(r, "memory_current", mock.Mock(side_effect=readings)):
+                rc, measured, err = run()
+                self.assertEqual(rc, 1)
+                self.assertEqual(measured, [("resident", 1), ("resident", 2)])
+                self.assertIn("reclaimed", err)
 
 
 class QdrantBuildAbTests(unittest.TestCase):

@@ -34,6 +34,10 @@ import workloads
 
 ROWS = ("W10-ef32", "W10-ef128")
 PORT = commit_ab.PORT
+#: The least share of the cgroup a reclaim must take for the rounds after it
+#: to be about re-read pages. A dbpedia collection is mostly its mapped arenas,
+#: which a reclaim can take; the graph, in anonymous memory, may stay.
+MIN_RECLAIMED = 0.25
 
 
 def phases(rounds: int) -> list[tuple[str, int]]:
@@ -50,8 +54,9 @@ def memory_current(cg: Path) -> int | None:
         return None
 
 
-def reclaim(cg: Path, nbytes: int) -> str:
-    """Ask the kernel to reclaim `nbytes` from cgroup `cg`, and say what it did.
+def reclaim(cg: Path, nbytes: int) -> tuple[float | None, str]:
+    """Ask the kernel to reclaim `nbytes` from cgroup `cg`: the share of its
+    memory that went, None when it cannot be read, and what to say about it.
 
     `memory.reclaim` raises EAGAIN when it reclaims less than asked, which is
     the usual answer for a request sized to everything: what it did reclaim
@@ -65,9 +70,10 @@ def reclaim(cg: Path, nbytes: int) -> str:
         err = f" ({exc.strerror or exc})"
     after = memory_current(cg)
     if before is None or after is None:
-        return f"reclaim {cg.name}: memory.current unreadable{err}"
-    return (f"reclaim {cg.name}: {procstat.human_bytes(before)} -> "
-            f"{procstat.human_bytes(after)}{err}")
+        return None, f"reclaim {cg.name}: memory.current unreadable{err}"
+    share = (before - after) / before if before else 0.0
+    return share, (f"reclaim {cg.name}: {procstat.human_bytes(before)} -> "
+                   f"{procstat.human_bytes(after)} ({share:.0%}){err}")
 
 
 def engine_cgroup() -> Path | None:
@@ -113,7 +119,13 @@ def main(argv: list[str]) -> int:
             return 1
         for arm, rnd in phases(args.rounds):
             if arm == "reclaim":
-                print(f"  {reclaim(cg, 1 << 50)}", flush=True)
+                share, said = reclaim(cg, 1 << 50)
+                print(f"  {said}", flush=True)
+                if share is None or share < MIN_RECLAIMED:
+                    failed.append(f"reread: the kernel is not known to have reclaimed "
+                                  f"{MIN_RECLAIMED:.0%} of the engine's memory, so its "
+                                  f"pages may still be resident")
+                    return ab_common.exit_code(failed)
                 continue
             for wid in args.rows:
                 fullrun.settle(f"{arm} {rnd} {wid}")
