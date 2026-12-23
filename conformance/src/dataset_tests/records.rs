@@ -96,7 +96,9 @@ pub fn read_tests(path: &Path, limit: Option<usize>) -> anyhow::Result<Vec<TestR
 /// than `k` ids: its condition matches fewer points (h-and-m: 676 of 10,000
 /// tests ship 1 to 9). Its row is padded with `NaN` scores and an id no base
 /// row has, and scoring reads it at its own depth (`GroundTruth::depth`).
-/// An unconditioned record shorter than `k` cannot say what its k-th
+/// That reading needs a `k` the file reaches: past its longest list, a list the
+/// file cut and one the condition ended look the same, so such a `k` is
+/// refused. An unconditioned record shorter than `k` cannot say what its k-th
 /// neighbour is and is refused. An id past the corpus is refused too: §4.3
 /// makes ids row indices.
 pub fn truth_from_tests(
@@ -108,6 +110,14 @@ pub fn truth_from_tests(
 ) -> Result<GroundTruth, String> {
     if k == 0 {
         return Err("--limit 0 has no k-th neighbour to score against".into());
+    }
+    let shipped = records.iter().map(|r| r.closest_ids.len()).max();
+    let shipped = shipped.unwrap_or(0);
+    if k > shipped {
+        return Err(format!(
+            "no query read ships more than {shipped} closest_ids and --limit is {k}: \
+             the truth cannot be deeper than the dataset's"
+        ));
     }
     let dim = records.first().map_or(0, |r| r.query.len());
     let mut ids = Vec::with_capacity(records.len() * k);

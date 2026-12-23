@@ -196,6 +196,11 @@ fn a_tests_file_becomes_a_truth_and_refuses_a_shallow_one() {
     assert_eq!((gt.dim, gt.k, gt.n_queries, gt.base_checksum), (2, 2, 2, 7));
     let e = truth_from_tests(&recs, 3, Metric::Cosine, 3, 7).unwrap_err();
     assert!(e.contains("query 1 (line 3) ships 2"), "{e}");
+    // Past the longest list a pad would call every answer below it `excess`.
+    let conditioned = &recs[..1];
+    assert!(truth_from_tests(conditioned, 3, Metric::Cosine, 3, 7).is_ok());
+    let e = truth_from_tests(conditioned, 4, Metric::Cosine, 3, 7).unwrap_err();
+    assert!(e.contains("more than 3 closest_ids"), "{e}");
     let e = truth_from_tests(&recs, 2, Metric::Cosine, 2, 7).unwrap_err();
     assert!(e.contains("past the corpus"), "{e}");
     // Read in full, the refusal names the query that carries it.
@@ -249,7 +254,14 @@ fn a_condition_matching_fewer_than_k_points_is_scored_at_its_own_depth() {
     assert!((g.recall_at_10 - (2.0 / 3.0 + 1.0) / 2.0).abs() < 1e-12);
     assert_eq!(g.short_lists, 1);
     // Unconditioned and short is still a malformed record.
-    let e = truth_from_tests(&[rec(vec![1, 2], None)], 10, Metric::Cosine, 12, 0).unwrap_err();
+    let e = truth_from_tests(
+        &[rec(vec![1, 2], None), recs[1].clone()],
+        10,
+        Metric::Cosine,
+        12,
+        0,
+    )
+    .unwrap_err();
     assert!(e.contains("ships 2"), "{e}");
 }
 
