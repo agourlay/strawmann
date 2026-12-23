@@ -393,15 +393,14 @@ test "a text query keeps an explicit b of zero" {
     try testing.expectEqual(@as(?f32, 0.0), q.text.b);
 }
 
-test "a text query skips the flat k and b, and the BM25 params at field 4" {
+test "a text query skips the flat b and the BM25 params at field 4, and refuses the flat k" {
     // The flat `k = 2` and `b = 3` before qdrant#11012, and its `bm25 = 4`
-    // before qdrant#11112. Qdrant drops all three as unknown or mistyped, so
-    // honouring any here would split the two engines.
+    // before qdrant#11112. Qdrant skips the last two as unknown; field 2 is
+    // the params message now, and prost refuses it as a fixed32.
     var buf: [64]u8 = undefined;
     var w = Writer.init(&buf);
     const n = try w.beginNested(12, 2);
     try w.writeStringField(1, "alpha");
-    try w.writeFloatField(2, 1.5);
     try w.writeFloatField(3, 0.25);
     const p = try w.beginNested(4, 1);
     try w.writeFloatField(1, 0.9);
@@ -411,6 +410,12 @@ test "a text query skips the flat k and b, and the BM25 params at field 4" {
     const q = try Query.decode(&r);
     try testing.expectEqual(@as(?f32, null), q.text.k);
     try testing.expectEqual(@as(?f32, null), q.text.b);
+
+    var flat = Writer.init(&buf);
+    try flat.writeStringField(1, "alpha");
+    try flat.writeFloatField(2, 1.5);
+    var fr = Reader.init(flat.written());
+    try testing.expectError(error.InvalidWireType, messages.TextQuery.decode(&fr));
 }
 
 test "unknown fields are skipped for forward compatibility" {

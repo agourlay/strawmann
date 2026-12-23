@@ -283,9 +283,9 @@ pub const VectorInput = union(enum) {
 /// field the request's `using` names (decisions.md, 2026-10-07). qdrant#11012
 /// nested the scorer's params at field 4 and reserved the flat `k = 2`,
 /// `b = 3`; qdrant#11112 then renumbered the oneof to 2, unreleased either way.
-/// Field 2 is read only as the message it now is: an old client's flat `k`
-/// there is a fixed32 and is skipped, as are `b = 3` and `bm25 = 4`, so a
-/// client on either old proto gets the defaults from both engines alike.
+/// An old client's flat `k` is a fixed32 at field 2, a known field now, and is
+/// refused, as prost refuses it (`check_wire_type`). `b = 3` and `bm25 = 4`
+/// are unknown to both engines and skipped, which leaves the defaults.
 pub const TextQuery = struct {
     query: []const u8 = &.{},
     k: ?f32 = null,
@@ -298,10 +298,6 @@ pub const TextQuery = struct {
             switch (t.field) {
                 1 => out.query = try r.bytes(),
                 2 => {
-                    if (t.wire_type != .length_delimited) {
-                        try r.skip(t.wire_type);
-                        continue;
-                    }
                     // A oneof of one message: the last on the wire wins whole.
                     out.k = null;
                     out.b = null;
