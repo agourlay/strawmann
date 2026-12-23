@@ -242,6 +242,7 @@ fn rescore_dominance(sweep: &[(f64, relevance::Geometric)]) -> metamorphic::Prop
     p
 }
 
+#[derive(Clone, Copy)]
 struct Inputs<'a> {
     base: &'a crate::datasets::Vectors,
     queries: &'a crate::datasets::Vectors,
@@ -250,6 +251,86 @@ struct Inputs<'a> {
     limit: usize,
     max_tier: MaxTier,
     eps: &'a crate::score::tolerance::Epsilon,
+}
+
+/// What the load left, said on stderr and not asserted: how many graphs the
+/// collection searches and how much of the corpus they hold.
+async fn read_back(e: &engine::Engine, collection: &str, points: usize) {
+    // The pin, read back. T3 compares recall at a nominal `ef`, and an
+    // engine searching several graphs at that `ef` reports a higher one
+    // without being more accurate -- which is how the
+    // dbpedia-openai-1m run failed T3 and lost its comparative licence.
+    // Said, not asserted. An empty appendable is a segment and not a
+    // graph, so the populated count decides where telemetry gives one.
+    match e.segments_count(collection).await {
+        Ok(1) => {}
+        Ok(n) => match e.populated_segments(collection).await {
+            Some(p) if p <= 1 => {}
+            Some(p) => eprintln!(
+                "[{}] WARNING: {} segments after load, {} of them populated, not 1; \
+                 T3 compares recall at a nominal ef and more graphs raise it \
+                 without more accuracy.",
+                e.label, n, p
+            ),
+            None => eprintln!(
+                "[{}] WARNING: {} segments after load, not 1; T3 compares recall \
+                 at a nominal ef and more graphs raise it without more accuracy. \
+                 One may be an empty appendable, so this is an upper bound.",
+                e.label, n
+            ),
+        },
+        Err(err) => eprintln!("[{}] could not read segment count back: {err}", e.label),
+    }
+    match e.collection_config(collection).await {
+        Ok(c) => {
+            if let Some(w) = unindexed_warning(c["indexed_vectors_count"].as_u64(), points) {
+                eprintln!("[{}] {w}", e.label);
+            }
+        }
+        Err(err) => eprintln!("[{}] could not read the config back: {err}", e.label),
+    }
+}
+
+/// T3's comparisons: both engines at the ladder's shared first rung, then the
+/// less accurate one raised (`differ::t3_next`). Matched recall, not equal ef
+/// (§8.5).
+async fn t3_steps(
+    engines: &[engine::Engine; 2],
+    collection: &str,
+    inputs: Inputs<'_>,
+    rescorer: &oracle::Rescorer<'_>,
+) -> anyhow::Result<Vec<differ::T3Step>> {
+    let Inputs {
+        queries,
+        gt,
+        limit,
+        eps,
+        ..
+    } = inputs;
+    let ask = async |e: &engine::Engine, ef: u64| -> anyhow::Result<relevance::Geometric> {
+        let opts = SearchOpts::ann(ef);
+        let got = query_first(e, collection, queries, queries.n, limit, opts).await?;
+        Ok(relevance::evaluate(gt, &got, eps, limit, Some(rescorer)))
+    };
+    let first_ef = differ::T3_EF_LADDER[0];
+    let mut steps = vec![differ::T3Step {
+        ef_ours: first_ef,
+        ef_theirs: first_ef,
+        ours: ask(&engines[0], first_ef).await?,
+        theirs: ask(&engines[1], first_ef).await?,
+    }];
+    while let Some((ef_ours, ef_theirs)) = differ::t3_next(&steps) {
+        let mut next = steps.last().expect("T3 steps start with one").clone();
+        if ef_ours != next.ef_ours {
+            next.ours = ask(&engines[0], ef_ours).await?;
+        }
+        if ef_theirs != next.ef_theirs {
+            next.theirs = ask(&engines[1], ef_theirs).await?;
+        }
+        (next.ef_ours, next.ef_theirs) = (ef_ours, ef_theirs);
+        steps.push(next);
+    }
+    Ok(steps)
 }
 
 async fn run_tiers(
@@ -273,39 +354,7 @@ async fn run_tiers(
         eprintln!("[{}] upserting {} points", e.label, base.n);
         let spec = engine::CollectionSpec::new(base.dim as u64, m, base.n as u64);
         scratch.load(e, collection, base, spec, None, 600).await?;
-        // The pin, read back. T3 compares recall at a nominal `ef`, and an
-        // engine searching several graphs at that `ef` reports a higher one
-        // without being more accurate -- which is how the
-        // dbpedia-openai-1m run failed T3 and lost its comparative licence.
-        // Said, not asserted. An empty appendable is a segment and not a
-        // graph, so the populated count decides where telemetry gives one.
-        match e.segments_count(collection).await {
-            Ok(1) => {}
-            Ok(n) => match e.populated_segments(collection).await {
-                Some(p) if p <= 1 => {}
-                Some(p) => eprintln!(
-                    "[{}] WARNING: {} segments after load, {} of them populated, not 1; \
-                     T3 compares recall at a nominal ef and more graphs raise it \
-                     without more accuracy.",
-                    e.label, n, p
-                ),
-                None => eprintln!(
-                    "[{}] WARNING: {} segments after load, not 1; T3 compares recall \
-                     at a nominal ef and more graphs raise it without more accuracy. \
-                     One may be an empty appendable, so this is an upper bound.",
-                    e.label, n
-                ),
-            },
-            Err(err) => eprintln!("[{}] could not read segment count back: {err}", e.label),
-        }
-        match e.collection_config(collection).await {
-            Ok(c) => {
-                if let Some(w) = unindexed_warning(c["indexed_vectors_count"].as_u64(), base.n) {
-                    eprintln!("[{}] {w}", e.label);
-                }
-            }
-            Err(err) => eprintln!("[{}] could not read the config back: {err}", e.label),
-        }
+        read_back(e, collection, base.n).await;
     }
 
     let mut tiers: Vec<differ::TierResult> = Vec::new();
@@ -375,67 +424,7 @@ async fn run_tiers(
 
     if max_tier >= MaxTier::T3 {
         // --- T3: ANN statistical equivalence ---
-        let first_ef = differ::T3_EF_LADDER[0];
-        let ours_ann = query_first(
-            &engines[0],
-            collection,
-            queries,
-            queries.n,
-            limit,
-            SearchOpts::ann(first_ef),
-        )
-        .await?;
-        let theirs_ann = query_first(
-            &engines[1],
-            collection,
-            queries,
-            queries.n,
-            limit,
-            SearchOpts::ann(first_ef),
-        )
-        .await?;
-        // Matched recall, not equal ef (§8.5): start at the ladder's shared
-        // first rung, then raise the less accurate engine (`differ::t3_next`).
-        let eval =
-            |r: &[relevance::Returned]| relevance::evaluate(gt, r, eps, limit, Some(&rescorer));
-        let mut steps = vec![differ::T3Step {
-            ef_ours: first_ef,
-            ef_theirs: first_ef,
-            ours: eval(&ours_ann),
-            theirs: eval(&theirs_ann),
-        }];
-        while let Some((ef_ours, ef_theirs)) = differ::t3_next(&steps) {
-            let last = steps.last().expect("T3 steps start with one");
-            let (mut ours, mut theirs) = (last.ours.clone(), last.theirs.clone());
-            for (i, (ef, prev)) in [(ef_ours, last.ef_ours), (ef_theirs, last.ef_theirs)]
-                .into_iter()
-                .enumerate()
-            {
-                if ef == prev {
-                    continue;
-                }
-                let got = query_first(
-                    &engines[i],
-                    collection,
-                    queries,
-                    queries.n,
-                    limit,
-                    SearchOpts::ann(ef),
-                )
-                .await?;
-                if i == 0 {
-                    ours = eval(&got);
-                } else {
-                    theirs = eval(&got);
-                }
-            }
-            steps.push(differ::T3Step {
-                ef_ours,
-                ef_theirs,
-                ours,
-                theirs,
-            });
-        }
+        let steps = t3_steps(engines, collection, inputs, &rescorer).await?;
         report(&mut tiers, differ::t3_verdict(&steps));
     }
 
