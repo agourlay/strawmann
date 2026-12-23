@@ -38,6 +38,7 @@ const examples = @import("examples.zig");
 const formula_search = @import("formula_search.zig");
 const Mmr = @import("mmr.zig").Mmr;
 const postings_search = @import("postings_search.zig");
+const limits = @import("limits.zig");
 const sample = @import("sample.zig");
 const betweenReads = @import("checkpoint.zig").betweenReads;
 
@@ -52,7 +53,7 @@ pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, 
     const held = ctx.engine.acquire(q.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
-    if (!@import("limits.zig").rate(coll, false, example_inputs.queryCost(coll, q))) return err(req, .resource_exhausted, "read rate limit exceeded");
+    if (!limits.rate(coll, false, example_inputs.queryCost(coll, q))) return err(req, .resource_exhausted, "read rate limit exceeded");
     ctx.workspace.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
         return err(req, .internal, "workspace allocation failed");
     const want = pageWant(q.limit, q.offset) orelse
@@ -145,7 +146,8 @@ noinline fn searchOnce(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints
     // engine has no way to do; ignoring it would return points the client
     // asked not to see. Same rule as `hnsw_config.on_disk`: refused by
     // name rather than silently degraded.
-    if (@import("limits.zig").query(coll, q, &filter_opt)) |reason| return refuse(.invalid_argument, reason);
+    // A stage was checked before it took on the query's filter (`runStage`).
+    if (q.depth == 0) if (limits.query(coll, q, &filter_opt)) |reason| return refuse(.invalid_argument, reason);
     if (q.params.indexed_only) return refuse(.unimplemented, "params.indexed_only");
     _ = output.resolve(coll, q.with_vectors) orelse return refuse(.invalid_argument, "unknown vector name in with_vectors");
 
@@ -275,6 +277,10 @@ fn collectStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Refu
 /// One prefetch stage of `q`, as every query over stages runs it: the root
 /// filter pushed down, the stage's limit bounded by the page.
 fn runStage(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, stage: *msg.QueryPoints) Searched {
+    if (coll.config.strict_enabled == true) {
+        const own = stage.filter() catch |e| return .{ .refused = decodeFailure(e, "malformed filter", "malformed filter") };
+        if (limits.query(coll, stage.*, &own)) |reason| return refuse(.invalid_argument, reason);
+    }
     const original = stage.filter_raw;
     defer stage.filter_raw = original;
     var combined: ?[]u8 = null;

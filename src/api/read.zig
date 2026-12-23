@@ -96,7 +96,7 @@ pub fn handle(kind: Kind, ctx: *Context, req: *const server.Request, body: []con
         };
         if (params.operation == .get) {
             if (limits.exceeds(coll.config.limits.max_timeout, params.timeout orelse 0)) return reply.err(req, .invalid_argument, "max_timeout exceeded");
-        } else if (limits.check(coll, params.timeout, &f, false)) |why| return reply.err(req, .invalid_argument, why);
+        } else if (limits.check(coll, params.timeout, &f, .read)) |why| return reply.err(req, .invalid_argument, why);
         if (params.operation == .count and params.count_exact and coll.config.limits.search_allow_exact == false)
             return reply.err(req, .invalid_argument, "exact count disabled");
         const cost = if (params.operation == .get) limits.repeatedCount(body, 2) else 1 + limits.conditions(&f);

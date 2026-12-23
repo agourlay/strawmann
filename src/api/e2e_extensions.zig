@@ -282,6 +282,79 @@ test "e2e: a filtered MMR search whose candidate loses its vector meanwhile runs
     try testing.expect(try hits.nextHit() == null);
 }
 
+test "e2e: strict mode checks a filter as it was sent, a prefetch's apart from its query's" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 2), .ok);
+    // CreateFieldIndex on `a`, a keyword with is_tenant.
+    try call(&c, "/qdrant.Points/CreateFieldIndex", comptime (bytesField(1, "x") ++ bytesField(3, "a") ++ "\x20\x00" ++ bytesField(5, bytesField(3, "\x08\x01"))), .ok);
+    try call(&c, "/qdrant.Points/Upsert", try helpers.buildUpsertWithPayload(&buf, "x", &.{1}, &.{&.{ 0, 0 }}, &.{"red"}, &.{0}), .ok);
+
+    const grouped = comptime bytesField(2, bytesField(4, Red.filter));
+    const x = comptime bytesField(1, "x");
+    const near = comptime (x ++ bytesField(3, Red.near));
+    // StrictModeConfig fields, the query, and the refusal, null for none.
+    const cases = comptime .{
+        // require_tenant_filter: the query answers for its stage.
+        .{ "\xb8\x01\x01", near, "query is not restricted to tenants" },
+        .{ "\xb8\x01\x01", near ++ bytesField(5, Red.filter), null },
+        .{ "\xb8\x01\x01", near ++ bytesField(5, Red.filter) ++ bytesField(2, Red.stage), null },
+        .{ "\xb8\x01\x01", near ++ bytesField(5, Red.filter) ++ bytesField(2, bytesField(2, Red.near)), null },
+        .{ "\xb8\x01\x01", near ++ bytesField(2, Red.stage), "query is not restricted to tenants" },
+        // filter_max_conditions: 1. Groups are not conditions.
+        .{ "\x70\x01", near ++ bytesField(5, Red.filter) ++ bytesField(2, Red.stage), null },
+        .{ "\x70\x01", near ++ bytesField(5, grouped), null },
+        .{ "\x70\x01", near ++ bytesField(5, Red.filter ++ Red.filter), "filter_max_conditions exceeded" },
+        .{ "\x70\x01", near ++ bytesField(2, bytesField(2, Red.near) ++ bytesField(4, Red.filter ++ Red.filter)), "filter_max_conditions exceeded" },
+        // condition_max_size: 1. Match.keywords = 5 { strings }.
+        .{ "\x78\x01", near ++ bytesField(5, bytesField(2, bytesField(1, bytesField(1, "a") ++ bytesField(2, bytesField(5, bytesField(1, "p")))))), null },
+        .{ "\x78\x01", near ++ bytesField(5, bytesField(2, bytesField(1, bytesField(1, "a") ++ bytesField(2, bytesField(5, bytesField(1, "p") ++ bytesField(1, "q")))))), "condition_max_size exceeded" },
+        // search_max_hnsw_ef: 9, on the query and on a stage.
+        .{ "\x30\x09", near ++ bytesField(6, "\x08\x09"), null },
+        .{ "\x30\x09", near ++ bytesField(6, "\x08\x0a"), "search_max_hnsw_ef exceeded" },
+        .{ "\x30\x09", near ++ bytesField(2, bytesField(2, Red.near) ++ bytesField(5, "\x08\x0a")), "search_max_hnsw_ef exceeded" },
+        // search_max_oversampling: 2, asked for 2 and 4.
+        .{ "\x45\x00\x00\x00\x40", near ++ bytesField(6, bytesField(3, "\x19" ++ "\x00\x00\x00\x00\x00\x00\x00\x40")), null },
+        .{ "\x45\x00\x00\x00\x40", near ++ bytesField(6, bytesField(3, "\x19" ++ "\x00\x00\x00\x00\x00\x00\x10\x40")), "search_max_oversampling exceeded" },
+        // Any strict mode refuses Match.substring = 12.
+        .{ "", near ++ bytesField(5, bytesField(2, bytesField(1, bytesField(1, "a") ++ bytesField(2, bytesField(12, "e"))))), "substring matching is not allowed" },
+        // unindexed_filtering_retrieve: false, on the corpus of SearchParams.idf.
+        .{ "\x20\x00", near ++ bytesField(6, bytesField(6, bytesField(1, bytesField(2, bytesField(1, bytesField(1, "b") ++ bytesField(2, bytesField(1, "red"))))))), "filter requires a compatible payload index" },
+    };
+    inline for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const coll = h.engine.find("x").?;
+        coll.config.limits.deinit(coll.alloc);
+        coll.config.limits = .{};
+        try call(&c, "/qdrant.Collections/Update", comptime (x ++ bytesField(9, "\x08\x01" ++ case[0])), .ok);
+        const resp = try c.call("/qdrant.Points/Query", comptime case[1], &out);
+        if (@as(?[]const u8, case[2])) |why| {
+            try testing.expectEqual(Status.invalid_argument, resp.status);
+            try testing.expectEqualStrings(why, resp.message);
+        } else try testing.expectEqual(Status.ok, resp.status);
+    }
+}
+
+test "e2e: strict mode bounds the points and the payload indexes of a collection" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 1, 2), .ok);
+    // max_points_count 1, max_payload_index_count 1.
+    try call(&c, "/qdrant.Collections/Update", comptime (bytesField(1, "x") ++ bytesField(9, "\x08\x01\x90\x01\x01\x98\x01\x01")), .ok);
+    try call(&c, "/qdrant.Points/Upsert", try client.buildUpsert(&buf, "x", true, &.{1}, &.{&.{1}}), .ok);
+    try call(&c, "/qdrant.Points/Upsert", try client.buildUpsert(&buf, "x", true, &.{2}, &.{&.{1}}), .invalid_argument);
+    try testing.expectEqual(1, h.engine.find("x").?.count());
+    try call(&c, "/qdrant.Points/CreateFieldIndex", try helpers.buildCreateFieldIndex(&buf, "x", "a", 0), .ok);
+    try call(&c, "/qdrant.Points/CreateFieldIndex", try helpers.buildCreateFieldIndex(&buf, "x", "b", 0), .resource_exhausted);
+}
+
 test "e2e: strict budgets charge point counts and reject unindexed filtering after index deletion" {
     var h = try client.Harness.start(testing.allocator);
     defer h.stop();

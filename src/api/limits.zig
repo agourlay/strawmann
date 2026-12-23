@@ -16,6 +16,12 @@ pub fn rate(c: *Collection, write: bool, cost: usize) bool {
     return if (write) c.writes.admit(limits.write_rate_limit, cost) else c.reads.admit(limits.read_rate_limit, cost);
 }
 
+/// What a filter chooses points for: a request that reads them, a prefetch
+/// stage, whose query answers for the tenant, or a write.
+pub const Scope = enum { read, stage, write };
+
+/// `q` and its filter `f` as the client sent them, before a stage takes on
+/// the filter of its query.
 pub fn query(c: *Collection, q: msg.QueryPoints, f: *const ?Filter) ?[]const u8 {
     if (c.config.strict_enabled != true) return null;
     const l = c.config.limits;
@@ -35,7 +41,11 @@ pub fn query(c: *Collection, q: msg.QueryPoints, f: *const ?Filter) ?[]const u8 
         }
     }
     if (l.search_max_oversampling) |max| if ((q.params.quantization.oversampling orelse 1) > max) return "search_max_oversampling exceeded";
-    return check(c, q.timeout, f, false);
+    if (q.params.idf_corpus) |raw| {
+        const corpus: ?Filter = msg.decodeFilter(raw) catch return "invalid IDF corpus";
+        if (check(c, null, &corpus, .stage)) |reason| return reason;
+    }
+    return check(c, q.timeout, f, if (q.depth == 0) .read else .stage);
 }
 
 fn conditionSize(m: core.payload.Match) usize {
@@ -54,13 +64,13 @@ fn conditionSize(m: core.payload.Match) usize {
     return n;
 }
 
-pub fn check(c: *Collection, timeout: ?u64, filter: *const ?Filter, write: bool) ?[]const u8 {
+pub fn check(c: *Collection, timeout: ?u64, filter: *const ?Filter, scope: Scope) ?[]const u8 {
     if (c.config.strict_enabled != true) return null;
     const l = c.config.limits;
     if (exceeds(l.max_timeout, timeout orelse 0)) return "max_timeout exceeded";
-    const indexed = (if (write) l.unindexed_filtering_update else l.unindexed_filtering_retrieve) == false;
+    const indexed = (if (scope == .write) l.unindexed_filtering_update else l.unindexed_filtering_retrieve) == false;
     var tenant = false;
-    if (l.require_tenant_filter == true and !write) {
+    if (l.require_tenant_filter == true and scope == .read) {
         c.payload.lockFields();
         defer c.payload.unlockFields();
         for (c.payload.fields.items) |field| if (field.tenant) {
@@ -87,6 +97,8 @@ pub fn check(c: *Collection, timeout: ?u64, filter: *const ?Filter, write: bool)
     }
     for (f.conditionLists()) |clause| {
         for (clause) |cond| {
+            // As Qdrant: no index bounds it, each distinct value is read.
+            if (cond.match == .substring) return "substring matching is not allowed";
             if (indexed and !cond.indexed) return "filter requires a compatible payload index";
             if (exceeds(l.condition_max_size, conditionSize(cond.match))) return "condition_max_size exceeded";
         }
@@ -150,10 +162,19 @@ pub fn storage(c: *Collection, operation: enum { upsert, payload }) ?[]const u8 
     return null;
 }
 
+/// Qdrant's `total_conditions_count`: a group and a nested filter count as
+/// what they hold.
 pub fn conditions(filter: *const ?Filter) usize {
     const f = if (filter.*) |*f| f else return 0;
     return switch (f.*) {
-        .tree => |*t| t.node_count,
+        .tree => |*t| {
+            var n: usize = 0;
+            for (t.nodes[0..t.node_count]) |node| switch (node.test_value) {
+                .group, .minimum, .nested => {},
+                .field, .ids, .slice, .vector => n += 1,
+            };
+            return n;
+        },
         .flat => |*flat| flat.must_len + flat.must_not_len + flat.should_len,
     };
 }

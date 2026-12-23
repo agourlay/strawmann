@@ -60,7 +60,7 @@ pub fn writePoints(ctx: *Context, req: *const server.Request, coll: *core.Collec
         var condition = if (up.update_filter) |raw| msg.decodeFilter(raw) catch |e| return decodeErr(req, e) else null;
         // An update condition only checks the submitted IDs. Qdrant exempts
         // these from restrictions on collection-wide filter selectors.
-        if (limits.check(coll, up.options.timeout, &null, true)) |reason| return err(req, .invalid_argument, reason);
+        if (limits.check(coll, up.options.timeout, &null, .write)) |reason| return err(req, .invalid_argument, reason);
         if (limits.storage(coll, .upsert)) |reason| return err(req, .invalid_argument, reason);
         if (pass == .apply and up.options.origin == .request and !limits.rate(coll, true, up.point_count)) return err(req, .resource_exhausted, "write rate limit exceeded");
         if (condition) |*f| if (f.needsBinding()) coll.payload.bindIndexes(f);
@@ -368,7 +368,7 @@ fn mutateSelected(req: *const server.Request, out: *server.ResponseBuf, coll: *c
     const selected = selection orelse return err(req, .invalid_argument, "points selector is required");
     if (coll.config.strict_enabled == true) {
         const filter: ?core.payload.Filter = if (selected == .filter) msg.decodeFilter(selected.filter) catch |e| return decodeErr(req, e) else null;
-        if (limits.check(coll, options.timeout, &filter, true)) |reason| return err(req, .invalid_argument, reason);
+        if (limits.check(coll, options.timeout, &filter, .write)) |reason| return err(req, .invalid_argument, reason);
         if (pass == .apply and options.origin == .request and !limits.rate(coll, true, limits.writeCost(coll, selection))) return err(req, .resource_exhausted, "write rate limit exceeded");
     }
     if (pass == .check) {
