@@ -2,6 +2,7 @@
 use super::artifacts::write_manifest;
 use super::divergence::{self, Ledger};
 use super::runner::Target;
+use super::state::Op;
 use super::trace::Trace;
 use super::{Args, coverage, generate, races, reduce, reference, scenarios, simulation};
 use anyhow::{Context, Result, ensure};
@@ -144,10 +145,12 @@ impl Campaign {
 
     async fn run_trace(&self, trace: &Trace) -> Result<()> {
         self.check(trace, &Target::Local(&self.args.binary)).await?;
-        if trace.portable()
-            && let Some(url) = &self.args.qdrant
-        {
-            self.check(trace, &Target::Reference(url)).await?;
+        if let Some(url) = &self.args.qdrant {
+            if trace.portable() {
+                self.check(trace, &Target::Reference(url)).await?;
+            } else {
+                println!("not compared with Qdrant: it answers this history otherwise on purpose");
+            }
         }
         println!(
             "{} seed {} {:?} {:?}: {} operations passed, {:?}",
@@ -232,7 +235,13 @@ pub(super) async fn run(args: Args) -> Result<()> {
     }
     if let Some(file) = &args.replay {
         let trace = Trace::load(file)?;
-        return strict(args).run_trace(&trace).await;
+        let raced = trace.ops.iter().any(|op| matches!(op, Op::Race(_)));
+        let result = strict(args).run_trace(&trace).await;
+        if raced {
+            // Whether the clients collided this time.
+            println!("{}", races::summary());
+        }
+        return result;
     }
     args.seed
         .checked_add(u64::from(args.seeds - 1))
