@@ -68,7 +68,8 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     var buf: [1 << 16]u8 = undefined;
-    var fw: Io.File.Writer = .init(.stdout(), init.io, &buf);
+    // Streaming: a positional write would overwrite a log shared with stderr.
+    var fw: Io.File.Writer = .initStreaming(.stdout(), init.io, &buf);
     const w = &fw.interface;
 
     const usage = "usage: bench-micro [hw] [kernels] [--pin <cpu> | --no-pin] [--quick]\n";

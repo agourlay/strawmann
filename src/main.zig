@@ -47,6 +47,24 @@ test "a taken port is explained, not named by its error" {
     try std.testing.expectEqualStrings("another process already listens there", listenFailure(error.AddressInUse));
 }
 
+test "the server appends to a log that already holds a line" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log = try tmp.dir.createFile(io, "log", .{});
+    defer log.close(io);
+    try log.writeStreamingAll(io, "an earlier line\n");
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ @import("cli_test_options").server, "--help" },
+        .stdout = .{ .file = log },
+        .stderr = .{ .file = log },
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+    var buf: [8192]u8 = undefined;
+    const text = try tmp.dir.readFile(io, "log", &buf);
+    try std.testing.expectStringStartsWith(text, "an earlier line\nstrawmann, ");
+}
+
 /// What this binary was built as, for `--probe` and the startup banner, which
 /// must say the same: `provenance.py` reads either, `--probe` when no server
 /// log survives. Two binaries that differ only in the visited set answer
@@ -197,12 +215,12 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
+    // Both streaming: a harness sends the two to one log, and a positional
+    // write would land on what the other had already written.
     var stdout_buffer: [8192]u8 = undefined;
-    var fw: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
+    var fw: Io.File.Writer = .initStreaming(.stdout(), init.io, &stdout_buffer);
     const w = &fw.interface;
 
-    // Streaming: a harness sends both streams to one log, and a positional
-    // write would land on what the other had already written.
     var stderr_buffer: [1024]u8 = undefined;
     var ew: Io.File.Writer = .initStreaming(.stderr(), init.io, &stderr_buffer);
     const err = &ew.interface;

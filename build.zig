@@ -321,7 +321,12 @@ pub fn build(b: *std.Build) void {
     // `src/main.zig` is a separate root, so `mod_tests` never reached it and
     // the CLI was the one module with no tests at all. It owns the flag table,
     // which is exactly the kind of parallel list that rots quietly.
-    test_step.dependOn(&b.addRunArtifact(roots.tests(b, "src/main.zig")).step);
+    // One of its tests runs the server itself.
+    const cli_tests = roots.tests(b, "src/main.zig");
+    const cli_test_options = b.addOptions();
+    cli_test_options.addOptionPath("server", exe.getEmittedBin());
+    cli_tests.root_module.addOptions("cli_test_options", cli_test_options);
+    test_step.dependOn(&b.addRunArtifact(cli_tests).step);
 
     // `bench/micro/` is a third root. Its hardware, kernel and perf-counter
     // modules carry tests that were unreachable from `zig build test` until
