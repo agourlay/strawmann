@@ -1,5 +1,6 @@
 //! A small, hot ID pool exercises overwrites, deletes and resurrection.
 //! Bias selectors towards live rows without excluding misses.
+use super::fields::{Field, IndexKind};
 use super::generate_fields;
 use super::state::{
     Change, Damage, Direction, Formula, GroupKey, Groups, Id, Input, Layout, Metric, MissingKind,
@@ -541,6 +542,12 @@ pub(super) fn checkpoint(state: &State) -> Op {
             limit: 4,
         });
     }
+    if state.ranks_text() {
+        probes.push(Op::Text {
+            query: "rose".into(),
+            filter: None,
+        });
+    }
     for space in [Space::Main, Space::Sparse, Space::Aux] {
         if let Some(&v) = state.rows.values().find_map(|r| r.vectors.get(&space)) {
             probes.push(Op::Search(Search {
@@ -589,23 +596,29 @@ impl Wal {
     }
 }
 
-/// Every layout and metric meets every storage over 35 consecutive seeds: five
-/// storages against seven profiles, so the default seeds already see each one.
+/// Every layout and metric meets every storage over 70 consecutive seeds. The
+/// storage repeats every ten seeds, in which binary and TurboQuant each have one
+/// and the others two.
 /// Uint8 skips cosine: clamping can leave a zero vector, whose cosine neither
-/// engine defines. The vectorless layout has no main vector to store, and
-/// Strawmann does not quantize multivectors.
+/// engine defines. Strawmann has no TurboQuant for Manhattan. The vectorless
+/// layout has no main vector to store, and Strawmann does not quantize
+/// multivectors.
 pub fn storage(seed: u64, layout: Layout, metric: Metric) -> Storage {
     let storage = match seed % 5 {
         0 => Storage::Float32,
         1 => Storage::Float16,
         2 => Storage::Uint8,
         3 => Storage::Scalar,
+        _ if seed % 10 == 9 => Storage::Turbo,
         _ => Storage::Binary,
     };
     match (layout, metric, storage) {
         (Layout::Vectorless, _, _)
         | (_, Metric::Cosine, Storage::Uint8)
-        | (Layout::Multi, _, Storage::Scalar | Storage::Binary) => Storage::Float32,
+        | (Layout::Multi, _, Storage::Scalar | Storage::Binary | Storage::Turbo) => {
+            Storage::Float32
+        }
+        _ if !storage.supports(metric) => Storage::Float32,
         _ => storage,
     }
 }
@@ -701,12 +714,18 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
             89 if wal.restartable() && matches!(ops.last(), Some(Op::Quantize { .. })) => {
                 Some(Op::Restart)
             }
-            // Rotate float32, scalar, binary: every eligible history switches
+            // Rotate float32, scalar, binary, turbo: every eligible history switches
             // quantization on or changes it, and later removes it.
             24 | 88 => Some(Op::Quantize {
-                storage: state.storage.requantized(),
+                storage: state.storage.requantized(metric),
             })
             .filter(|op| state.valid(op)),
+            // For the text query three steps on: left to `generate_fields::index`,
+            // the index is seldom there.
+            27 if !state.field_indexes.contains_key(&Field::Text) => Some(Op::FieldIndex {
+                field: Field::Text,
+                kind: Some(IndexKind::Ranked),
+            }),
             // Search filters may name a live row, so the collection must not be empty.
             n if (n % 16 == 6 || graph && n % 16 == 13)
                 && (graph || state.storage.quantized())
@@ -728,6 +747,10 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
             n if n % 16 == 3 => reads.typed.as_mut().map(|rng| Op::Select {
                 filter: generate_fields::telling(rng, &state),
                 page: 3,
+            }),
+            n if n % 32 == 30 && !state.rows.is_empty() && state.ranks_text() => Some(Op::Text {
+                query: "red rose".into(),
+                filter: reads.coin().then(|| reads.predicate(&state)),
             }),
             n if n % 16 == 14 => reads.rerank(&state, metric),
             n if n % 16 == 15 => Some(extra.raw()),
@@ -815,6 +838,7 @@ pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
             | Op::Optimize
             | Op::Quantize { .. }
             | Op::Restart
+            | Op::Text { .. }
             | Op::Facet { .. } => None,
         };
         state.apply(&op);

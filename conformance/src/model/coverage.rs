@@ -17,6 +17,7 @@ pub struct Coverage {
     pub rejection_checks: usize,
     pub compound_filters: usize,
     pub nonempty_facets: usize,
+    pub text_hits: usize,
     pub by_id: usize,
     pub batched_queries: usize,
     pub batch_errors: usize,
@@ -155,6 +156,9 @@ pub fn summarize(trace: &Trace) -> Coverage {
                     stats.filter(&state, pred);
                 }
                 stats.nonempty_facets += usize::from(!state.facets(filter.as_ref()).is_empty());
+            }
+            Op::Text { query, filter } => {
+                stats.text_hits += state.holding(query, filter.as_ref()).len();
             }
             Op::Search(search) | Op::Approximate(search) => stats.search(&state, search, trace),
             Op::Groups(groups) => {

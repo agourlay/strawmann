@@ -1,6 +1,7 @@
 //! Independent full scans of the reference rows. No gRPC types or index state.
+use super::fields::{Field, IndexKind, Part};
 use super::state::{Id, Input, Metric, Predicate, Row, Search, Space, State};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl State {
     pub fn selected<'a>(&'a self, pred: Option<&Predicate>) -> Vec<&'a Row> {
@@ -18,6 +19,23 @@ impl State {
             }
         }
         counts
+    }
+
+    /// Whether BM25 queries have the index they need.
+    pub fn ranks_text(&self) -> bool {
+        self.field_indexes.get(&Field::Text) == Some(&IndexKind::Ranked)
+    }
+
+    /// The rows whose text holds a word of `query`.
+    pub fn holding(&self, query: &str, pred: Option<&Predicate>) -> BTreeSet<Id> {
+        let any = Predicate::Field {
+            field: Field::Text,
+            parts: vec![Part::TextAny(query.into())],
+        };
+        let rows = self.selected(pred).into_iter();
+        rows.filter(|row| any.matches(row, &self.field_indexes))
+            .map(|row| row.id)
+            .collect()
     }
 }
 

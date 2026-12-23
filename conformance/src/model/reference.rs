@@ -2,6 +2,7 @@
 //! and restart it. `--qdrant <URL>` still compares against a server someone
 //! else owns; there a restart is a no-op, as it is on Strawmann.
 
+use super::rpc::Collection;
 use anyhow::{Context, Result, bail, ensure};
 use qdrant_client::Qdrant;
 use qdrant_client::config::QdrantConfig;
@@ -134,16 +135,27 @@ impl Reference {
 
     /// Kill the server without warning, as a crash would, and start it again
     /// on the same storage and ports. Acknowledged writes must survive.
-    pub(super) async fn restart(&self) -> Result<()> {
-        {
-            let mut child = self.child.lock().unwrap();
-            if let Some(c) = child.as_mut() {
-                c.kill()?;
-                c.wait()?;
+    pub(super) async fn restart(&self, collection: &Collection<'_>) -> Result<()> {
+        self.kill()?;
+        *self.child.lock().unwrap() = Some(self.spawn()?);
+        self.ready().await?;
+        // The trial's own client must reach the collection again.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while let Err(e) = collection.client.collection_info(collection.name).await {
+            if Instant::now() > deadline {
+                return Err(e).context("collection unreachable 30 s after restart");
             }
-            *child = Some(self.spawn()?);
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.ready().await
+        Ok(())
+    }
+
+    pub(super) fn kill(&self) -> Result<()> {
+        if let Some(c) = self.child.lock().unwrap().as_mut() {
+            c.kill()?;
+            c.wait()?;
+        }
+        Ok(())
     }
 
     /// Before a trial: replace a server that a previous one crashed, or that

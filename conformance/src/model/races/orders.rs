@@ -19,6 +19,9 @@ pub(super) struct Sent<'a> {
     pub ended: Duration,
     /// The gRPC status, `None` for a completed request.
     pub status: Option<i32>,
+    /// The server was killed before it answered: none of the writes may have
+    /// run, or the first few, or all.
+    pub lost: bool,
 }
 
 /// One write of a request, with the request's times.
@@ -42,14 +45,19 @@ impl Call<'_> {
 /// The writes that may have run. Both engines apply a batch one operation at a
 /// time, let other clients in between, and stop at the first one refused
 /// without undoing the rest. The answer does not say which one that was, so
-/// every refused batch gives one list per operation.
+/// every refused batch gives one list per operation. A lost request gives those
+/// and one without any of its writes.
 pub(super) fn readings<'a>(sent: &[Sent<'a>]) -> Vec<Vec<Call<'a>>> {
     let mut lists: Vec<Vec<Call<'a>>> = vec![Vec::new()];
     for (turn, request) in sent.iter().enumerate() {
         let last = request.ops.len() - 1;
-        let first = if request.status.is_some() { 0 } else { last };
+        let partial = request.status.is_some() || request.lost;
+        let first = if partial { 0 } else { last };
         let mut longer = Vec::new();
         for list in &lists {
+            if request.lost {
+                longer.push(list.clone());
+            }
             for stop in first..=last {
                 let ran = request.ops[..=stop].iter().enumerate();
                 let calls = ran.map(|(i, op)| Call {
@@ -106,6 +114,7 @@ pub(super) enum Seen {
 /// points sees all of them at one moment, so each point stands alone.
 #[derive(Debug, Clone)]
 pub(super) struct Read {
+    pub reader: usize,
     pub point: Id,
     pub seen: Seen,
     pub metric: Metric,
@@ -168,12 +177,15 @@ fn read_all(
             .iter()
             .enumerate()
             .any(|(j, call)| pending & (1 << j) != 0 && call.ended < read.began);
-        // One reader, so its reads of a point are in order. Reads of two
-        // points are not: a write changes one point after the other.
-        let behind = reads[..i]
-            .iter()
-            .enumerate()
-            .any(|(j, r)| r.point == read.point && done & (1 << j) == 0);
+        // Reads of a point are in order if one reader sent both, or if one
+        // was answered before the other was sent. `reads` are sorted by when
+        // they were sent. Reads of two points are not in order: a write
+        // changes one point after the other.
+        let behind = reads[..i].iter().enumerate().any(|(j, r)| {
+            r.point == read.point
+                && done & (1 << j) == 0
+                && (r.reader == read.reader || r.ended < read.began)
+        });
         if done & (1 << i) == 0 && !waits && !behind && read.explained_by(state) {
             done |= 1 << i;
         }
@@ -383,6 +395,7 @@ pub(super) mod tests {
             began: Duration::ZERO,
             ended: Duration::from_millis(9),
             status,
+            lost: false,
         };
         let run = |sent: &[Sent<'_>]| explained(&State::default(), &readings(sent), &[]);
         assert_eq!(tags(&run(&[sent(&ops, 0, None)])), [Some("blue")]);
@@ -394,9 +407,37 @@ pub(super) mod tests {
         assert_eq!(readings(&raced).len(), 3);
     }
 
+    #[test]
+    fn a_lost_batch_may_have_run_up_to_any_of_its_writes() {
+        let delete = Op::Modify {
+            target: Target::Id(1),
+            change: Change::Delete,
+        };
+        let ops = [delete, upsert(1, "blue")];
+        let done = [upsert(1, "red")];
+        let sent = |ops, turn, lost| Sent {
+            client: 0,
+            ops,
+            began: Duration::from_millis(turn),
+            ended: Duration::from_millis(turn + 1),
+            status: None,
+            lost,
+        };
+        let sent = [sent(&done, 0, false), sent(&ops, 5, true)];
+        let run = |reads: &[Read]| explained(&State::default(), &readings(&sent), reads);
+        // The answered write is there in any case.
+        assert_eq!(tags(&run(&[])), [None, Some("red"), Some("blue")]);
+        let gone = read(Seen::Row(None), 7, 8);
+        assert_eq!(tags(&run(&[gone])), [None]);
+        // What a reader saw before the kill has to survive it.
+        let seen = read(Seen::Counted("blue", true), 5, 6);
+        assert_eq!(tags(&run(&[seen])), [Some("blue")]);
+    }
+
     fn read(seen: Seen, began: u64, ended: u64) -> Read {
         let [began, ended] = [began, ended].map(Duration::from_millis);
         Read {
+            reader: 0,
             point: 1,
             seen,
             metric: Metric::Dot,
@@ -440,6 +481,21 @@ pub(super) mod tests {
         assert!(run(&[read(Seen::Row(None), 6, 7)]).is_empty());
         assert!(run(&[is("blue", 6)]).is_empty());
         assert_eq!(run(&[read(Seen::Row(None), 0, 1), is("red", 6)]).len(), 1);
+    }
+
+    #[test]
+    fn readers_agree_unless_their_reads_overlap() {
+        let (red, blue) = (upsert(1, "red"), upsert(1, "blue"));
+        let calls = [call(0, &red, 0, 1, None), call(0, &blue, 2, 20, None)];
+        let by = |reader, tag, began, ended| Read {
+            reader,
+            ..read(Seen::Counted(tag, true), began, ended)
+        };
+        let run = |reads: &[Read]| outcomes(&State::default(), &calls, reads);
+        // The second reader still saw the old tag after the first saw the new.
+        assert!(run(&[by(0, "blue", 3, 4), by(1, "red", 5, 6)]).is_empty());
+        assert_eq!(run(&[by(0, "blue", 3, 7), by(1, "red", 5, 6)]).len(), 1);
+        assert!(run(&[by(0, "blue", 3, 7), by(0, "red", 5, 6)]).is_empty());
     }
 
     #[test]
@@ -498,6 +554,7 @@ pub(super) mod tests {
                 clients: vec![vec![a], vec![b]],
                 after: vec![row(1, "red")],
                 batch: 0,
+                kill: 0,
             })
         };
         let filtered = |filter| Op::Modify {

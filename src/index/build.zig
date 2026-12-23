@@ -45,6 +45,7 @@ pub const extendParallel = parallel_build.extendParallel;
 pub const drainLive = parallel_build.drainLive;
 pub const repairUnreachable = repair.repairUnreachable;
 pub const reachability = repair.reachability;
+pub const reached = repair.reached;
 
 test {
     _ = builder;

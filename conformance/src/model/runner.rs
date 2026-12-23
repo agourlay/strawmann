@@ -10,7 +10,8 @@ use std::time::Duration;
 use super::{
     divergence::Ledger,
     failure::{Failure, Phase, Violation, invariant},
-    races::Refused,
+    races::{Deferred, OBSERVERS},
+    reference::Reference,
     rpc::{Collection, Graph},
     state::{Client, Delivery, Dispatch, Op, State},
     trace::Trace,
@@ -48,7 +49,7 @@ fn start(binary: &Path, capacity: usize) -> Result<(Server, String)> {
             "--capacity",
             &capacity.to_string(),
             "--connections",
-            "8",
+            "16",
             "--max-dim",
             "8",
         ])
@@ -130,10 +131,14 @@ impl Session {
     }
 }
 
-/// What has to pass once the collection settled, before a failure at `op` is
-/// excused: its own reads, and each one a race was refused.
-fn repeated<'a>(op: &'a Op, refused: &'a Refused) -> impl Iterator<Item = &'a Op> {
-    std::iter::once(op).chain(&refused.reads)
+impl Deferred {
+    /// The first failure the ledger does not list, or the first of all.
+    fn worst(&self, label: &'static str, at: usize, ledger: &Ledger) -> Option<Failure> {
+        let failures = self.failures.iter();
+        let mut failures = failures.map(|(read, e)| Failure::during_race(label, at, read, e));
+        let unknown = failures.clone().find(|f| ledger.known(f).is_none());
+        unknown.or_else(|| failures.next())
+    }
 }
 
 impl Target<'_> {
@@ -169,23 +174,9 @@ impl Target<'_> {
         })
     }
 
-    /// Only a Qdrant this runner started can be restarted. Afterwards the
-    /// trial's own client must reach the collection again.
-    async fn restart(&self, collection: &Collection<'_>) -> Result<()> {
-        let (Self::Reference(_), Some(server)) = (self, super::reference::Reference::get()) else {
-            return Ok(());
-        };
-        server.restart().await?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            match collection.client.collection_info(collection.name).await {
-                Ok(_) => return Ok(()),
-                Err(e) if std::time::Instant::now() > deadline => {
-                    return Err(e).context("collection unreachable 30 s after restart");
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
+    /// Only a Qdrant this runner started can be killed and restarted.
+    fn reference(&self) -> Option<&'static Reference> {
+        Reference::get().filter(|_| matches!(self, Self::Reference(_)))
     }
 
     pub async fn trial(&self, trace: &Trace, ledger: &Ledger) -> Result<Option<Failure>> {
@@ -223,22 +214,22 @@ impl Target<'_> {
                 failure = Some(Failure::new(self.label(), at, op, &e));
                 break;
             }
-            let mut refused = Refused::default();
+            let mut deferred = Deferred::default();
             let result = if let Op::Race(race) = op {
-                // One more for the reader.
-                while racers.len() <= race.clients.len() {
+                while racers.len() < race.clients.len() + OBSERVERS {
                     racers.push(session.connection()?);
                 }
-                let race = collection.check_race(&racers, &state, race).await;
-                race.map(|reads| refused = reads)
+                let race = collection.check_race(&racers, &state, race, self.reference());
+                let race = race.await;
+                race.map(|reads| deferred = reads)
             } else {
                 Ok(())
             };
             state.apply(op);
             let result = if result.is_err() {
                 result
-            } else if matches!(op, Op::Restart) {
-                self.restart(&collection).await.context(Phase::Restart)
+            } else if let (Op::Restart, Some(server)) = (op, self.reference()) {
+                server.restart(&collection).await.context(Phase::Restart)
             } else {
                 Ok(())
             };
@@ -246,8 +237,9 @@ impl Target<'_> {
                 failure = Some(Failure::new(self.label(), at, op, &e));
                 break;
             }
-            let result = if let Some(first) = refused.first.take() {
-                Err(first)
+            let raced = deferred.worst(self.label(), at, ledger);
+            let result = if raced.is_some() {
+                Ok(())
             } else if let Op::Dispatch(event) = op {
                 session
                     .dispatch(&mut clients, &collection, &state, event)
@@ -257,22 +249,28 @@ impl Target<'_> {
             } else {
                 collection.check(&state, op).await
             };
-            if let Err(e) = result {
-                let found = Failure::new(self.label(), at, op, &e);
+            let failed = result.err();
+            let failed = failed.map(|e| Failure::new(self.label(), at, op, &e));
+            if let Some(found) = raced.or(failed) {
                 // A known Qdrant divergence that clears once the optimizers
                 // are done does not end the history.
                 if let Some(entry) = ledger.known(&found) {
                     let lasting = ledger
                         .lasting(async || {
-                            let read = async {
+                            let own = async {
                                 collection.settle(&state).await?;
-                                for read in repeated(op, &refused) {
-                                    collection.observe(&state, read).await?;
-                                }
-                                Ok(())
+                                collection.observe(&state, op).await
                             };
-                            let e = read.await.err()?;
-                            Some(Failure::new(self.label(), at, op, &e))
+                            if let Err(e) = own.await {
+                                return Some(Failure::new(self.label(), at, op, &e));
+                            }
+                            for read in &deferred.reads {
+                                if let Err(e) = collection.observe(&state, read).await {
+                                    let label = self.label();
+                                    return Some(Failure::during_race(label, at, read, &e));
+                                }
+                            }
+                            None
                         })
                         .await;
                     if lasting.is_some() {
@@ -313,16 +311,25 @@ impl Target<'_> {
 }
 
 #[test]
-fn an_excused_race_repeats_the_reads_it_was_refused() {
-    let refused = Refused {
-        first: None,
-        reads: vec![Op::Facet {
-            filter: None,
-            limit: 4,
-        }],
+fn a_race_reports_the_failure_the_ledger_does_not_list() {
+    let ledger = r##"[{"ops":["race facet"],"violation":"facet length","qdrant":"#1"}]"##;
+    let ledger = Ledger::parse(ledger, &Default::default()).unwrap();
+    let facet = Op::Facet {
+        filter: None,
+        limit: 4,
     };
-    let race = Op::Optimize;
-    assert!(repeated(&race, &refused).eq([&race, &refused.reads[0]]));
+    let e = |name| anyhow::anyhow!("x").context(Violation(name));
+    let mut deferred = Deferred::default();
+    assert!(deferred.worst("qdrant", 0, &ledger).is_none());
+    deferred.failures.push((facet.clone(), e("facet length")));
+    let known = deferred.worst("qdrant", 0, &ledger).unwrap();
+    assert!(ledger.known(&known).is_some());
+    // Not the same read outside a race.
+    let quiet = Failure::new("qdrant", 0, &facet, &e("facet length"));
+    assert!(ledger.known(&quiet).is_none());
+    deferred.failures.push((facet, e("facet count")));
+    let unknown = deferred.worst("qdrant", 0, &ledger).unwrap();
+    assert_eq!(unknown.violation().as_deref(), Some("facet count"));
 }
 
 #[test]

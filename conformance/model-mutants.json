@@ -146,5 +146,12 @@
     "old": "if (whole) .indexes else .payload",
     "new": "if (whole) .indexes else .indexes",
     "bug": "found by the model tester when it first built nested indexes"
+  },
+  {
+    "name": "drained-point-gets-no-link-back",
+    "file": "src/index/builder.zig",
+    "old": "                self.linkBack(other, node, l, m);",
+    "new": "                if (node % 5 != 3) self.linkBack(other, node, l, m);",
+    "bug": "never landed: a build repairs it, a drain does not, and search scans instead"
   }
 ]

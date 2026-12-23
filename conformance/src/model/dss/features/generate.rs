@@ -39,6 +39,7 @@ pub(super) fn label(op: &Op) -> &'static str {
         Op::Recommend(_) => "recommend",
         Op::Raw(_) => "raw",
         Op::Facet { .. } => "facet",
+        Op::Text { .. } => "text",
         Op::Optimize => "optimize",
         Op::Quantize { .. } => "quantize",
         Op::Restart => "restart",

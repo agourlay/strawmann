@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -27,7 +28,16 @@ class ComparisonTests(unittest.TestCase):
             return model.plan(args, 5)
 
         self.assertEqual(plan()[-2:], ["--budget", str(model.BUDGET)])
-        self.assertLess(model.BUDGET + 3 * 60, model.RUNNER_TIMEOUT)
+        self.assertEqual(model.runner_timeout(0), model.BUDGET + model.GRACE)
+        self.assertEqual(model.runner_timeout(3600), 3600 + model.GRACE)
+        self.assertGreater(model.GRACE, 3 * 60)
+        # The job must not cut the nightly off before the script does.
+        job = (model.ROOT / ".github/workflows/model-differential.yml").read_text()
+        budget = int(re.search(r"--budget (\d+)", job)[1])
+        whole, step = (60 * int(n) for n in re.findall(r"timeout-minutes: (\d+)", job))
+        self.assertGreater(step, budget + model.GRACE)
+        # An hour for the builds before it.
+        self.assertGreaterEqual(whole, step + 60 * 60)
         self.assertNotIn("--budget", plan("--budget", "0"))
         self.assertEqual(plan("--scenario", "all"), ["--scenario", "all"])
 

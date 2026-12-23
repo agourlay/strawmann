@@ -68,7 +68,7 @@ impl Ledger {
         Self::parse(&text, corpus).with_context(|| format!("ledger {}", file.display()))
     }
 
-    fn parse(text: &str, corpus: &BTreeSet<String>) -> Result<Self> {
+    pub(super) fn parse(text: &str, corpus: &BTreeSet<String>) -> Result<Self> {
         let entries: Vec<Entry> = serde_json::from_str(text)?;
         let mut ledger = Self::default();
         for entry in entries {

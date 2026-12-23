@@ -177,7 +177,7 @@ async fn reduction_of_a_race_retries_each_candidate() {
 #[tokio::test]
 async fn reduction_drops_the_writes_of_a_race_that_do_not_matter() {
     let mut trace = super::races::trace(0, false);
-    trace.ops.truncate(6);
+    trace.ops.truncate(7);
     let Some(Op::Race(race)) = trace.ops.last() else {
         panic!("{:?}", trace.ops.last())
     };
@@ -432,6 +432,7 @@ fn default_campaign_exercises_each_profile_and_observation() {
     assert!(stats.iter().any(|c| c.peak_rows <= 16));
     assert!(stats.iter().all(|c| c.compound_filters > 0));
     assert!(stats.iter().any(|c| c.nonempty_facets > 0));
+    assert!(stats.iter().any(|c| c.text_hits > 0));
     assert!(stats.iter().any(|c| c.by_id > 0 && c.paged_hits > 0));
     assert!(
         stats
@@ -881,6 +882,7 @@ fn storage_keeps_what_the_datatype_holds_and_scores_it() {
         Storage::Float16,
         Storage::Scalar,
         Storage::Binary,
+        Storage::Turbo,
     ] {
         assert_eq!(storage.kept(v), v);
     }
@@ -909,10 +911,10 @@ fn storage_keeps_what_the_datatype_holds_and_scores_it() {
         Some(0.92708695)
     );
 
-    // Every allowed pairing appears among 35 seeds; none breaks the stated
+    // Every allowed pairing appears among 70 seeds; none breaks the stated
     // exclusions.
     let mut seen = std::collections::BTreeSet::new();
-    for seed in 0..35 {
+    for seed in 0..70 {
         let trace = generate::trace(seed, 1, false);
         let storage = generate::storage(seed, trace.layout, trace.metric);
         assert_eq!(trace.storage, storage);
@@ -921,9 +923,9 @@ fn storage_keeps_what_the_datatype_holds_and_scores_it() {
         assert!(trace.layout != Layout::Multi || !storage.quantized());
         seen.insert(format!("{:?} {:?} {storage:?}", trace.layout, trace.metric));
     }
-    // Four profiles keep all five storages, cosine loses uint8, multivectors
-    // lose both quantizations, and vectorless has only the default.
-    assert_eq!(seen.len(), 4 * 5 + 4 + 3 + 1, "{seen:?}");
+    // Three profiles keep all six storages, Manhattan loses TurboQuant, cosine
+    // uint8, multivectors every quantization, and vectorless has only the default.
+    assert_eq!(seen.len(), 3 * 6 + 5 + 5 + 3 + 1, "{seen:?}");
 }
 
 #[test]
@@ -935,19 +937,33 @@ fn generation_never_samples_an_empty_collection() {
 
 #[test]
 fn quantize_rotates_float32_vectors_and_is_scheduled() {
-    use super::state::{Layout, Op, State, Storage};
+    use super::state::{Layout, Metric, Op, State, Storage};
     let mut state = State {
         layout: Layout::Dense,
         ..State::default()
     };
-    for expected in [Storage::Scalar, Storage::Binary, Storage::Float32] {
+    for expected in [
+        Storage::Scalar,
+        Storage::Binary,
+        Storage::Turbo,
+        Storage::Float32,
+    ] {
         let op = Op::Quantize {
-            storage: state.storage.requantized(),
+            storage: state.storage.requantized(Metric::Dot),
         };
         assert!(state.valid(&op));
         state.apply(&op);
         assert_eq!(state.storage, expected);
     }
+    let turbo = Op::Quantize {
+        storage: Storage::Turbo,
+    };
+    assert!(turbo.unambiguous(&state, Metric::Dot));
+    assert!(!turbo.unambiguous(&state, Metric::Manhattan));
+    assert_eq!(
+        Storage::Binary.requantized(Metric::Manhattan),
+        Storage::Float32
+    );
     let to_scalar = Op::Quantize {
         storage: Storage::Scalar,
     };
@@ -1158,5 +1174,54 @@ fn most_graph_histories_never_hold_a_row_without_a_main_vector() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_text_query_returns_each_matching_row_once_and_best_first() {
+    use super::response::check_words;
+    let hit = |key: u8, score| qdrant_client::qdrant::ScoredPoint {
+        id: Some(super::rpc::id(key)),
+        score,
+        ..Default::default()
+    };
+    let expected = [1, 2].into();
+    let fails = |hits: &[_]| {
+        let e = check_words(&expected, hits).unwrap_err();
+        e.downcast_ref::<super::failure::Violation>().unwrap().0
+    };
+    check_words(&expected, &[hit(2, 1.5), hit(1, 0.5)]).unwrap();
+    assert_eq!(fails(&[hit(2, 1.5)]), "text hits");
+    assert_eq!(fails(&[hit(2, 1.5), hit(3, 0.5)]), "text hits");
+    assert_eq!(fails(&[hit(2, 1.5), hit(2, 0.5)]), "text hits");
+    assert_eq!(fails(&[hit(2, 0.5), hit(1, 1.5)]), "text rank");
+}
+
+#[test]
+fn only_a_ranked_text_index_asks_for_bm25_and_allows_its_queries() {
+    use super::fields::{Field, IndexKind};
+    let requests = super::rpc::Requests {
+        name: "c",
+        metric: super::state::Metric::Dot,
+        layout: super::state::Layout::Dense,
+        storage: super::state::Storage::Float32,
+        graph: None,
+    };
+    let query = Op::Text {
+        query: "rose".into(),
+        filter: None,
+    };
+    for (kind, ranked) in [(IndexKind::Text, false), (IndexKind::Ranked, true)] {
+        let create = Op::FieldIndex {
+            field: Field::Text,
+            kind: Some(kind),
+        };
+        let super::rpc::Mutation::CreateIndex(request) = requests.mutation(&create) else {
+            panic!("not an index");
+        };
+        assert_eq!(request.field_index_params.is_some(), ranked);
+        let mut state = State::default();
+        state.apply(&create);
+        assert_eq!(state.valid(&query), ranked);
     }
 }

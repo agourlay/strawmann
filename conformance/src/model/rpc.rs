@@ -74,7 +74,7 @@ impl IndexKind {
             Self::Integer | Self::Elements => q::FieldType::Integer,
             Self::Float => q::FieldType::Float,
             Self::Keyword => q::FieldType::Keyword,
-            Self::Text => q::FieldType::Text,
+            Self::Text | Self::Ranked => q::FieldType::Text,
             Self::Datetime => q::FieldType::Datetime,
             Self::Geo => q::FieldType::Geo,
             Self::Uuid => q::FieldType::Uuid,
@@ -87,7 +87,7 @@ impl IndexKind {
             Self::Integer | Self::Elements => q::PayloadSchemaType::Integer,
             Self::Float => q::PayloadSchemaType::Float,
             Self::Keyword => q::PayloadSchemaType::Keyword,
-            Self::Text => q::PayloadSchemaType::Text,
+            Self::Text | Self::Ranked => q::PayloadSchemaType::Text,
             Self::Datetime => q::PayloadSchemaType::Datetime,
             Self::Geo => q::PayloadSchemaType::Geo,
             Self::Uuid => q::PayloadSchemaType::Uuid,
@@ -323,6 +323,18 @@ impl Requests<'_> {
         }
     }
 
+    pub fn text(&self, query: &str, pred: Option<&Predicate>) -> q::QueryPoints {
+        let query = q::Query::new_text(q::TextQueryBuilder::new(query));
+        let mut req = q::QueryPointsBuilder::new(self.name)
+            .query(query)
+            .using(Field::Text.path())
+            .limit(u8::MAX.into());
+        if let Some(pred) = pred {
+            req = req.filter(filter(pred));
+        }
+        req.build()
+    }
+
     /// The caller chooses the payload.
     pub fn get(&self, key: Id, missing: Id, space: Space) -> q::GetPointsBuilder {
         q::GetPointsBuilder::new(self.name, [id(missing), id(key)]).with_vectors(
@@ -410,6 +422,7 @@ impl Requests<'_> {
             Storage::Uint8 => main.datatype(q::Datatype::Uint8),
             Storage::Scalar => main.quantization_config(scalar()),
             Storage::Binary => main.quantization_config(q::BinaryQuantizationBuilder::default()),
+            Storage::Turbo => main.quantization_config(q::TurboQuantizationBuilder::default()),
         };
         if self.layout != Layout::Vectorless {
             vectors.add_named_vector_params(Space::Main.name(), main);
@@ -511,6 +524,13 @@ impl Requests<'_> {
         } else {
             ("tag".into(), q::FieldType::Keyword)
         };
+        let ranked = matches!(
+            op,
+            Op::FieldIndex {
+                kind: Some(IndexKind::Ranked),
+                ..
+            }
+        );
         let vector_name = Space::Aux.name().into();
         match op {
             Op::Write { mode, rows } => {
@@ -635,6 +655,7 @@ impl Requests<'_> {
                     wait,
                     field_name,
                     field_type: Some(kind as i32),
+                    field_index_params: ranked.then(text_index),
                     ..Default::default()
                 })
             }
@@ -678,6 +699,7 @@ impl Requests<'_> {
             Op::Order(_)
             | Op::Rerank { .. }
             | Op::Get { .. }
+            | Op::Text { .. }
             | Op::Select { .. }
             | Op::Search(_)
             | Op::Approximate(_)
@@ -790,6 +812,12 @@ impl Collection<'_> {
     }
 }
 
+/// The default text index, with the statistics BM25 needs.
+fn text_index() -> q::PayloadIndexParams {
+    let params = q::TextIndexParamsBuilder::new(q::TokenizerType::Word).bm25_scoring();
+    q::payload_index_params::IndexParams::from(params).into()
+}
+
 fn scalar() -> q::ScalarQuantizationBuilder {
     q::ScalarQuantizationBuilder::default().r#type(q::QuantizationType::Int8.into())
 }
@@ -801,6 +829,7 @@ fn quantization(storage: Storage) -> q::quantization_config_diff::Quantization {
     match storage {
         Storage::Scalar => scalar().into(),
         Storage::Binary => q::BinaryQuantizationBuilder::default().into(),
+        Storage::Turbo => q::TurboQuantizationBuilder::default().into(),
         Storage::Float32 | Storage::Float16 | Storage::Uint8 => {
             Quantization::Disabled(q::Disabled {})
         }

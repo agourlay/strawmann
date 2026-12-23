@@ -2,16 +2,18 @@
 use super::orders::{Done, Read, Seen, Sent, explained, overlap, readings};
 use crate::model::failure::{Phase, Violation, invariant};
 use crate::model::generate;
+use crate::model::reference::Reference;
 use crate::model::response::check_row;
 use crate::model::rpc::{Collection, id};
 use crate::model::state::{
-    Direction, Id, Input, Mode, Op, Order, Predicate, Race, Row, Search, Space, State,
+    Direction, Formula, GroupKey, Groups, Id, Input, Metric, Mode, Op, Order, Predicate, Race, Row,
+    Search, Space, State,
 };
 use anyhow::{Context, Error, Result, ensure};
 use qdrant_client::{Qdrant, QdrantError, qdrant as q};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 /// How many races ran, in how many two clients' requests overlapped, and in
@@ -27,30 +29,53 @@ static NARROWED: AtomicU32 = AtomicU32::new(0);
 /// Batches of several writes, and those one of the writes stopped.
 static BATCHES: AtomicU32 = AtomicU32::new(0);
 static STOPPED: AtomicU32 = AtomicU32::new(0);
+/// Reads of the points no client changes, during races.
+static ASIDE: AtomicU32 = AtomicU32::new(0);
+/// Races that killed the server, and the requests it did not answer.
+static KILLED: AtomicU32 = AtomicU32::new(0);
+static LOST: AtomicU32 = AtomicU32::new(0);
+
+/// Readers of the raced points.
+const READERS: usize = 2;
+/// Connections besides the clients': the readers, the one that rewrites other
+/// points as they are and the one that reads those.
+pub(in crate::model) const OBSERVERS: usize = READERS + 2;
+/// How many points a race rewrites. Each moves once: Qdrant takes a rewritten
+/// point out of an indexed segment, and the next write finds it outside.
+pub(in crate::model) const REWRITTEN: usize = 32;
 
 pub(in crate::model) fn summary() -> String {
     format!(
-        "{} races, {} with overlapping requests, {} whose order changes the result, {} points read meanwhile, which rule out a result in {}, {} batches, {} stopped by a refusal",
+        "{} races, {} with overlapping requests, {} whose order changes the result, {} points read meanwhile, which rule out a result in {}, {} batches, {} stopped by a refusal, {} reads of other points, {} killed the server, {} requests left unanswered",
         RAN.load(Relaxed),
         OVERLAPPED.load(Relaxed),
         CONTESTED.load(Relaxed),
         READS.load(Relaxed),
         NARROWED.load(Relaxed),
         BATCHES.load(Relaxed),
-        STOPPED.load(Relaxed)
+        STOPPED.load(Relaxed),
+        ASIDE.load(Relaxed),
+        KILLED.load(Relaxed),
+        LOST.load(Relaxed)
     )
 }
 
-/// The races of a campaign of whole seeds must have checked something.
-pub(in crate::model) fn check_exercised() -> Result<()> {
+/// The races of a campaign of whole seeds must have checked something. `owned`:
+/// there is a server they could kill.
+pub(in crate::model) fn check_exercised(owned: bool) -> Result<()> {
     for (count, what) in [
         (&OVERLAPPED, "had overlapping requests"),
         (&CONTESTED, "could end in more than one way"),
         (&READS, "was read meanwhile"),
         (&NARROWED, "was narrowed down by its reads"),
+        (&ASIDE, "had its other points read"),
     ] {
         ensure!(count.load(Relaxed) > 0, "no race {what}");
     }
+    ensure!(
+        !owned || KILLED.load(Relaxed) > 0 && LOST.load(Relaxed) > 0,
+        "no race killed the server under a request"
+    );
     Ok(())
 }
 
@@ -82,31 +107,179 @@ fn requests(ops: &[Op], batch: usize) -> impl Iterator<Item = &[Op]> {
         .flat_map(move |run| run.chunks(batch.max(1)))
 }
 
-/// Reads that Qdrant refused, all with one code: it may while it optimizes.
-/// The race goes on, and the ledger judges them once the reads are repeated.
+/// The server to kill during a race.
+struct Crash {
+    server: &'static Reference,
+    after: usize,
+    answered: AtomicUsize,
+    /// Set before the kill, so that no request it breaks is taken for a failure.
+    killed: AtomicBool,
+}
+
+impl Crash {
+    fn answered(&self) -> Result<()> {
+        if self.answered.fetch_add(1, Relaxed) + 1 != self.after {
+            return Ok(());
+        }
+        self.killed.store(true, Relaxed);
+        KILLED.fetch_add(1, Relaxed);
+        self.server.kill()
+    }
+}
+
+/// What every reader of one race knows.
+#[derive(Clone, Copy)]
+struct Round<'a> {
+    race: &'a Race,
+    before: &'a State,
+    start: Instant,
+    /// Set once every writer has stopped.
+    done: &'a AtomicBool,
+    crash: Option<&'a Crash>,
+}
+
+/// Whether the kill is why a request failed. A server that answered before it
+/// died gave one of the other codes.
+fn cut_off(crash: Option<&Crash>, e: &Error) -> bool {
+    use tonic::Code::{Cancelled, DeadlineExceeded, Internal, Unavailable, Unknown};
+    let code = e
+        .downcast_ref::<QdrantError>()
+        .map(crate::engine::grpc_status_code);
+    let broken = [Cancelled, DeadlineExceeded, Internal, Unavailable, Unknown];
+    crash.is_some_and(|c| c.killed.load(Relaxed))
+        && code.is_some_and(|c| c.is_none_or(|c| broken.contains(&c.into())))
+}
+
+/// Reads that failed without ending the race: Qdrant can refuse one while it
+/// optimizes, or answer it wrong while points move between its segments. The
+/// ledger judges each kind of failure once the reads are repeated.
 #[derive(Debug, Default)]
-pub(in crate::model) struct Refused {
-    pub first: Option<Error>,
+pub(in crate::model) struct Deferred {
+    /// One failure of each kind and the read it hit.
+    pub failures: Vec<(Op, Error)>,
     pub reads: Vec<Op>,
 }
 
-impl Refused {
-    /// Any failure but another refusal with the same code ends the race: an
-    /// excuse for the first must not cover it.
-    fn add(&mut self, read: Op, e: Error) -> Result<()> {
-        let code = |e: &Error| {
-            e.downcast_ref::<QdrantError>()
-                .and_then(crate::engine::grpc_status_code)
+impl Deferred {
+    /// A failure that is neither a refusal nor a wrong answer ends the race.
+    fn add(&mut self, read: &Op, e: Error) -> Result<()> {
+        let kind = |read: &Op, e: &Error| {
+            let violation = e.downcast_ref::<Violation>().copied();
+            let code = e
+                .downcast_ref::<QdrantError>()
+                .and_then(crate::engine::grpc_status_code);
+            (std::mem::discriminant(read), violation, code)
         };
-        if code(&e).is_none() || self.first.as_ref().is_some_and(|f| code(f) != code(&e)) {
+        if matches!(kind(read, &e), (_, None, None)) {
             return Err(e);
         }
-        self.first.get_or_insert(e);
-        if !self.reads.contains(&read) {
-            self.reads.push(read);
+        let seen = |(r, f): &(Op, Error)| kind(r, f) == kind(read, &e);
+        if !self.failures.iter().any(seen) {
+            self.failures.push((read.clone(), e));
+        }
+        if !self.reads.contains(read) {
+            self.reads.push(read.clone());
         }
         Ok(())
     }
+
+    fn extend(&mut self, other: Self) -> Result<()> {
+        for (read, e) in other.failures {
+            self.add(&read, e)?;
+        }
+        for read in other.reads {
+            if !self.reads.contains(&read) {
+                self.reads.push(read);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rows a race leaves alone, a different few each time.
+fn rewritten(before: &State, ids: &[Id], turn: usize) -> Vec<Row> {
+    let rest = || before.rows.values().filter(|r| !ids.contains(&r.id));
+    let skip = (turn * REWRITTEN) % rest().count().max(1);
+    let rows = rest()
+        .cycle()
+        .skip(skip)
+        .take(REWRITTEN.min(rest().count()));
+    rows.cloned().collect()
+}
+
+/// Reads of all points but `ids`, whose answers no race changes. `turn` varies
+/// the query vectors.
+fn reads_aside(state: &State, metric: Metric, ids: &[Id], turn: usize) -> Vec<Op> {
+    let filter = || Predicate::Not(Box::new(Predicate::Ids(ids.to_vec())));
+    let mut reads = vec![Op::Select {
+        filter: filter(),
+        page: 40,
+    }];
+    if state.indexed {
+        reads.push(Op::Facet {
+            filter: Some(filter()),
+            limit: 4,
+        });
+    }
+    if state.rank_index {
+        reads.push(Op::Order(Order {
+            direction: Direction::Desc,
+            start: None,
+            filter: Some(filter()),
+            page: 40,
+        }));
+    }
+    if state.ranks_text() {
+        reads.push(Op::Text {
+            query: "rose".into(),
+            filter: Some(filter()),
+        });
+    }
+    for space in [Space::Main, Space::Sparse, Space::Aux] {
+        let vectors: Vec<_> = state
+            .rows
+            .values()
+            .filter_map(|r| r.vectors.get(&space))
+            .collect();
+        let Some(&&vector) = vectors.get(turn % vectors.len().max(1)) else {
+            continue;
+        };
+        let search = Search {
+            space,
+            query: Input::Vector(vector),
+            filter: Some(filter()),
+            limit: 20,
+            offset: 0,
+            threshold: None,
+            with_data: false,
+        };
+        if space == Space::Main && state.storage.quantized() {
+            reads.push(Op::Approximate(search.clone()));
+        }
+        reads.push(Op::Groups(Groups {
+            search: search.clone(),
+            by: GroupKey::Tag,
+            default_limit: false,
+            size: Some(3),
+        }));
+        if let Ok(limit) = search.complete_limit(state, metric).try_into() {
+            reads.push(Op::Formula(Formula {
+                prefetch: Search {
+                    limit,
+                    ..search.clone()
+                },
+                tag: "red".into(),
+                rank: 0,
+                limit: 20,
+            }));
+        }
+        reads.push(Op::Search(Search {
+            with_data: true,
+            ..search
+        }));
+    }
+    reads.retain(|op| state.valid(op) && op.unambiguous(state, metric));
+    reads
 }
 
 impl Collection<'_> {
@@ -116,6 +289,7 @@ impl Collection<'_> {
         client: usize,
         race: &'a Race,
         start: Instant,
+        crash: Option<&Crash>,
     ) -> Result<Vec<Sent<'a>>> {
         let mut sent = Vec::new();
         let (Some(connection), Some(ops)) = (connection, race.clients.get(client)) else {
@@ -133,8 +307,10 @@ impl Collection<'_> {
                 sender.mutate(&ops[0]).await
             };
             let ended = start.elapsed();
+            let lost = result.as_ref().is_err_and(|e| cut_off(crash, e));
             let status = match result {
                 Ok(()) => None,
+                Err(_) if lost => None,
                 Err(e) => {
                     let code = e
                         .downcast_ref::<QdrantError>()
@@ -151,7 +327,15 @@ impl Collection<'_> {
                 began,
                 ended,
                 status,
+                lost,
             });
+            if lost {
+                LOST.fetch_add(1, Relaxed);
+                break;
+            }
+            if let Some(crash) = crash {
+                crash.answered()?;
+            }
         }
         Ok(sent)
     }
@@ -190,6 +374,7 @@ impl Collection<'_> {
             let score = Seen::Found(search.clone(), hit.map(|h| h.score));
             for seen in [Some(score), row].into_iter().flatten() {
                 reads.push(Read {
+                    reader: 0,
                     point: *point,
                     seen,
                     metric: self.metric,
@@ -202,23 +387,83 @@ impl Collection<'_> {
         Ok(reads)
     }
 
+    /// Write each row again as it is. Nothing a read returns may change, while
+    /// the engine moves the point.
+    async fn rewrite(
+        &self,
+        connection: &Qdrant,
+        rows: Vec<Row>,
+        crash: Option<&Crash>,
+    ) -> Result<()> {
+        let sender = Collection {
+            client: connection,
+            ..*self
+        };
+        for row in rows {
+            let write = Op::Write {
+                mode: Mode::Upsert,
+                rows: vec![row],
+            };
+            match sender.mutate(&write).await {
+                Err(e) if cut_off(crash, &e) => break,
+                result => result.context(Phase::Mutation)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the points no client changes until the writers are `done`, the
+    /// ones being rewritten among them. The model has one answer for each read.
+    async fn read_aside(
+        &self,
+        connection: &Qdrant,
+        reads: &[Op],
+        turn: usize,
+        round: Round<'_>,
+    ) -> Result<Deferred> {
+        let reader = Collection {
+            client: connection,
+            ..*self
+        };
+        let mut deferred = Deferred::default();
+        for read in reads.iter().cycle().skip(turn % reads.len()) {
+            if round.done.load(Relaxed) {
+                break;
+            }
+            if let Err(e) = Box::pin(reader.observe(round.before, read)).await {
+                if cut_off(round.crash, &e) {
+                    break;
+                }
+                deferred.add(read, e.context(format!("beside the race: {read:?}")))?;
+            }
+            ASIDE.fetch_add(1, Relaxed);
+        }
+        Ok(deferred)
+    }
+
     /// Read the raced points over and over until the writers are `done`. Also
     /// answers the ordered scrolls that were refused.
     async fn watch(
         &self,
+        reader: usize,
         connection: &Qdrant,
-        race: &Race,
-        before: &State,
-        start: Instant,
-        done: &AtomicBool,
-    ) -> Result<(Vec<Read>, Refused)> {
-        let mut reads: Vec<Read> = Vec::new();
-        let mut refused = Refused::default();
+        round: Round<'_>,
+        reads: &mut Vec<Read>,
+        deferred: &mut Deferred,
+    ) -> Result<()> {
+        let Round {
+            race,
+            before,
+            start,
+            done,
+            crash,
+        } = round;
         let ids: Vec<Id> = race.after.iter().map(|r| r.id).collect();
         let points: Vec<_> = ids.iter().map(|i| id(*i)).collect();
-        for turn in RAN.load(Relaxed) as usize * 5.. {
+        // The readers start half a cycle apart.
+        for turn in RAN.load(Relaxed) as usize * 5 + reader * 3.. {
             // A search with rows gives two reads of each point.
-            if done.load(Relaxed) || reads.len() + 2 * ids.len() > Done::BITS as usize {
+            if done.load(Relaxed) || reads.len() + 2 * ids.len() > Done::BITS as usize / READERS {
                 break;
             }
             let ask = CYCLE[turn % CYCLE.len()];
@@ -227,6 +472,7 @@ impl Collection<'_> {
             let filter = |ids: &[Id]| Predicate::Tag(tag.into()).within(ids.to_vec());
             let began = start.elapsed();
             let read = |point, seen| Read {
+                reader,
                 point,
                 seen,
                 metric: self.metric,
@@ -259,7 +505,8 @@ impl Collection<'_> {
                         with_data: ask == Ask::SearchWithRows,
                     };
                     if search.valid(before) {
-                        reads.extend(self.watch_search(connection, &ids, search, start).await?);
+                        let found = self.watch_search(connection, &ids, search, start).await?;
+                        reads.extend(found.into_iter().map(|r| Read { reader, ..r }));
                     }
                     continue;
                 }
@@ -283,10 +530,11 @@ impl Collection<'_> {
                         page: 10,
                     };
                     let request = self.requests().order_scroll(&order, None, &BTreeSet::new());
-                    match connection.scroll(request).await {
+                    match connection.scroll(request).await.map_err(Error::new) {
                         Ok(page) => page.result,
+                        Err(e) if cut_off(crash, &e) => return Err(e),
                         Err(e) => {
-                            refused.add(Op::Order(order), e.into())?;
+                            deferred.add(&Op::Order(order), e)?;
                             continue;
                         }
                     }
@@ -309,32 +557,86 @@ impl Collection<'_> {
                 reads.push(read(*point, seen));
             }
         }
-        Ok((reads, refused))
+        Ok(())
+    }
+
+    /// `watch` until the writers are done or the server is gone.
+    async fn watched(
+        &self,
+        reader: usize,
+        connection: &Qdrant,
+        round: Round<'_>,
+    ) -> Result<(Vec<Read>, Deferred)> {
+        let (mut reads, mut deferred) = (Vec::new(), Deferred::default());
+        let watch = self.watch(reader, connection, round, &mut reads, &mut deferred);
+        match watch.await {
+            Err(e) if !cut_off(round.crash, &e) => Err(e),
+            _ => Ok((reads, deferred)),
+        }
     }
 
     /// `before` is the state the race starts from. The caller applies the
-    /// operation, which leaves the rows of `after`. Answers the refused reads.
+    /// operation, which leaves the rows of `after`. Answers the reads that
+    /// failed without ending the race.
     pub(in crate::model) async fn check_race(
         &self,
         connections: &[Qdrant],
         before: &State,
         race: &Race,
-    ) -> Result<Refused> {
+        server: Option<&'static Reference>,
+    ) -> Result<Deferred> {
         let start = Instant::now();
-        let client = |i| self.send(connections.get(i), i, race, start);
+        let crash = server.filter(|_| race.kill > 0).map(|server| Crash {
+            server,
+            after: race.kill,
+            answered: AtomicUsize::new(0),
+            killed: AtomicBool::new(false),
+        });
+        let crash = crash.as_ref();
+        let client = |i| self.send(connections.get(i), i, race, start, crash);
         let ids: Vec<Id> = race.after.iter().map(|r| r.id).collect();
         let done = AtomicBool::new(false);
+        let turn = RAN.load(Relaxed) as usize;
+        let observers = connections.get(race.clients.len()..);
+        let Some([first, second, rewriter, bystander, ..]) = observers else {
+            anyhow::bail!("a race needs {OBSERVERS} connections besides the clients'");
+        };
         let writers = async {
-            let ended = tokio::join!(client(0), client(1), client(2));
+            let rewrite = self.rewrite(rewriter, rewritten(before, &ids, turn), crash);
+            let ended = tokio::join!(client(0), client(1), client(2), rewrite);
             done.store(true, Relaxed);
             ended
         };
-        let reader = connections.last().context("a race needs connections")?;
-        let ((a, b, c), reads) =
-            tokio::join!(writers, self.watch(reader, race, before, start, &done));
+        let round = Round {
+            race,
+            before,
+            start,
+            done: &done,
+            crash,
+        };
+        let aside = reads_aside(before, self.metric, &ids, turn);
+        let ((a, b, c, rewrite), reads, more, aside) = tokio::join!(
+            writers,
+            self.watched(0, first, round),
+            self.watched(1, second, round),
+            self.read_aside(bystander, &aside, turn, round)
+        );
         let calls = [a?, b?, c?].concat();
+        rewrite?;
+        // Not before every client stopped: a request sent again after a broken
+        // connection would otherwise run twice.
+        if let Some(crash) = crash.filter(|c| c.killed.load(Relaxed)) {
+            let back = crash.server.restart(self).await;
+            back.context(Phase::Restart)?;
+        }
         let readings = readings(&calls);
-        let (reads, mut refused) = reads?;
+        let (mut reads, mut deferred) = reads?;
+        let (more, others) = more?;
+        reads.extend(more);
+        // Stable: the reads one search makes of a point keep their order.
+        reads.sort_by_key(|r| r.began);
+        deferred.extend(others)?;
+        deferred.extend(aside?)?;
         // No request reaches the other points, so leave them out of the search.
         let mut raced = before.clone();
         raced.rows.retain(|id, _| ids.contains(id));
@@ -356,21 +658,29 @@ impl Collection<'_> {
             !states.is_empty(),
             "no order gives these statuses: {calls:?}"
         );
-        let watched = explained(&raced, &readings, &reads);
-        if watched.is_empty() {
+        let watched = loop {
+            let watched = explained(&raced, &readings, &reads);
+            if !watched.is_empty() {
+                break watched;
+            }
             let fine = |n: &usize| !explained(&raced, &readings, &reads[..*n]).is_empty();
             let n = (0..reads.len()).take_while(fine).last().unwrap_or(0);
-            invariant!(
-                "race read",
-                false,
-                "no order explains {:?} after the {n} reads before it. Same point: {:?}. Writes: {calls:?}",
-                reads[n],
+            let read = reads.remove(n);
+            let e = anyhow::anyhow!(
+                "no order explains {read:?} after the {n} reads before it. Same point: {:?}. Writes: {calls:?}",
                 reads[..n]
                     .iter()
-                    .filter(|r| r.point == reads[n].point)
+                    .filter(|r| r.point == read.point)
                     .collect::<Vec<_>>()
             );
-        }
+            // Named apart, so that the ledger can list one without the other.
+            if let Seen::Found(search, None) = &read.seen {
+                let search = Op::Search(Search::clone(search));
+                deferred.add(&search, e.context(Violation("race missed hit")))?;
+            } else {
+                return Err(e.context(Violation("race read")));
+            }
+        };
         NARROWED.fetch_add(u32::from(watched.len() < states.len()), Relaxed);
         let states = watched;
         let points: Vec<_> = ids.iter().map(|i| id(*i)).collect();
@@ -414,7 +724,12 @@ impl Collection<'_> {
         if let Op::Rebuild { probes } = generate::checkpoint(&state) {
             for probe in &probes {
                 if let Err(e) = self.observe(&state, probe).await {
-                    refused.add(probe.clone(), e)?;
+                    // Every client has stopped, so the ledger's races do not
+                    // excuse a wrong answer here.
+                    if e.is::<Violation>() {
+                        return Err(e);
+                    }
+                    deferred.add(probe, e)?;
                 }
             }
         }
@@ -424,7 +739,7 @@ impl Collection<'_> {
         })
         .await
         .context(Phase::Mutation)?;
-        Ok(refused)
+        Ok(deferred)
     }
 }
 
@@ -446,28 +761,71 @@ fn every_row(state: &State) -> Option<Op> {
 mod tests {
     use super::super::orders::tests::upsert;
     use super::*;
+    use crate::model::fields::{Field, IndexKind};
+    use crate::model::state::{Payload, Vector};
 
     #[test]
-    fn a_refused_read_covers_no_other_failure() {
+    fn each_kind_of_failure_is_kept_for_the_ledger() {
         let refusal = |status| Error::new(QdrantError::ResponseError { status });
         let no_index = || refusal(tonic::Status::invalid_argument("No appropriate index"));
+        let wrong = || Error::msg("x").context(Violation("facet count"));
         let facet = Op::Facet {
             filter: None,
             limit: 4,
         };
-        let mut refused = Refused::default();
-        refused.add(Op::Optimize, no_index()).unwrap();
-        // Each refused read has to be repeated, once.
-        refused.add(facet.clone(), no_index()).unwrap();
-        refused.add(facet.clone(), no_index()).unwrap();
-        assert_eq!(refused.reads, [Op::Optimize, facet.clone()]);
-        let wrong = Error::msg("x").context(Violation("facet count"));
-        for other in [wrong, refusal(tonic::Status::internal("x"))] {
-            assert!(refused.add(facet.clone(), other).is_err());
+        let mut deferred = Deferred::default();
+        deferred.add(&Op::Optimize, no_index()).unwrap();
+        // Each failed read has to be repeated, once.
+        deferred.add(&facet, no_index()).unwrap();
+        deferred.add(&facet, no_index()).unwrap();
+        assert_eq!(deferred.reads, [Op::Optimize, facet.clone()]);
+        assert_eq!(deferred.failures.len(), 2);
+        // An excuse for the first must not cover another.
+        deferred.add(&facet, wrong()).unwrap();
+        let mut other = Deferred::default();
+        other
+            .add(&facet, refusal(tonic::Status::internal("x")))
+            .unwrap();
+        other.add(&facet, wrong()).unwrap();
+        deferred.extend(other).unwrap();
+        assert_eq!(deferred.failures.len(), 4);
+        assert!(deferred.add(&facet, Error::msg("no connection")).is_err());
+    }
+
+    #[test]
+    fn a_race_reads_and_rewrites_other_points() {
+        let mut state = State {
+            indexed: true,
+            rank_index: true,
+            field_indexes: [(Field::Text, IndexKind::Ranked)].into(),
+            ..State::default()
+        };
+        for id in 0..80 {
+            let mut row = Row {
+                id,
+                vectors: Default::default(),
+                payload: Payload {
+                    tag: Some("red".into()),
+                    ..Payload::default()
+                },
+            };
+            row.vectors.insert(Space::Main, Vector::Dense([1, 2, 3]));
+            state.rows.insert(id, row);
         }
-        // Nor does a wrong answer become an excuse of its own.
-        let wrong = Error::msg("x").context(Violation("facet count"));
-        assert!(Refused::default().add(facet, wrong).is_err());
+        let ids = [3, 4];
+        let turns: Vec<Vec<Id>> = (0..3)
+            .map(|turn| rewritten(&state, &ids, turn).iter().map(|r| r.id).collect())
+            .collect();
+        assert!(turns.iter().all(|t| t.len() == REWRITTEN));
+        assert!(turns.iter().flatten().all(|id| !ids.contains(id)));
+        assert_ne!(turns[0], turns[1]);
+        let reads = reads_aside(&state, Metric::Dot, &ids, 7);
+        let tags: Vec<_> = reads.iter().map(std::mem::discriminant).collect();
+        assert_eq!(tags.len(), 7, "{reads:?}");
+        assert!(reads.iter().all(|op| state.valid(op)));
+        // All points raced: nothing to rewrite.
+        let all: Vec<Id> = (0..80).collect();
+        assert!(rewritten(&state, &all, 1).is_empty());
     }
 
     #[test]

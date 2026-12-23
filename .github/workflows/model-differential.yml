@@ -16,7 +16,7 @@ permissions:
 jobs:
   differential:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 135
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -57,11 +57,11 @@ jobs:
           cd conformance
           cargo build --locked
       - name: Compare disposable histories
-        timeout-minutes: 15
+        timeout-minutes: 70
         env:
           FIRST_SEED: ${{ inputs.seed }}
         run: |
-          args=()
+          args=(--budget 3600)
           if [[ -n "$FIRST_SEED" ]]; then args+=(--seed "$FIRST_SEED"); fi
           python3 scripts/model_differential.py --qdrant-binary upstream/target/ci/qdrant "${args[@]}"
 

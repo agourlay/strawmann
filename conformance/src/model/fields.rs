@@ -31,6 +31,8 @@ pub enum IndexKind {
     Float,
     Keyword,
     Text,
+    /// A text index with the statistics that BM25 queries need.
+    Ranked,
     Datetime,
     Geo,
     Uuid,
@@ -81,7 +83,7 @@ impl Field {
         match self {
             Self::Num => &[IndexKind::Integer, IndexKind::Float],
             Self::Word => &[IndexKind::Keyword],
-            Self::Text => &[IndexKind::Text],
+            Self::Text => &[IndexKind::Text, IndexKind::Ranked],
             Self::When => &[IndexKind::Datetime],
             Self::Place => &[IndexKind::Geo],
             Self::Uid => &[IndexKind::Uuid],
@@ -258,7 +260,9 @@ impl Part {
             ),
             IndexKind::Float => matches!(self, Self::Range(_)),
             IndexKind::Bool => matches!(self, Self::IsBool(_)),
-            IndexKind::Text => matches!(self, Self::Text(_) | Self::TextAny(_)),
+            IndexKind::Text | IndexKind::Ranked => {
+                matches!(self, Self::Text(_) | Self::TextAny(_))
+            }
             IndexKind::Datetime => matches!(self, Self::During(_)),
             IndexKind::Geo => matches!(self, Self::Radius { .. } | Self::Box { .. }),
             // One string that is no UUID sends the whole list to the payload.
@@ -334,6 +338,7 @@ impl Part {
             IndexKind::Keyword => v.is_string() && self.holds(v),
             IndexKind::Float
             | IndexKind::Text
+            | IndexKind::Ranked
             | IndexKind::Datetime
             | IndexKind::Geo
             | IndexKind::Bool => self.holds(v),
@@ -436,7 +441,7 @@ pub fn matches(
             return each(&Part::Null(true)) == *want;
         }
         // A text index holds the strings of an array as one document.
-        if let (Part::Text(_), Some(IndexKind::Text)) = (p, kind) {
+        if let (Part::Text(_), Some(IndexKind::Text | IndexKind::Ranked)) = (p, kind) {
             let scalars = found.iter().flat_map(|v| match v.as_array() {
                 Some(list) => list.iter().collect(),
                 None => vec![*v],

@@ -1,5 +1,6 @@
 //! A saved or generated history: its JSON form, and what makes one valid.
 use super::artifacts::read_json;
+use super::races::REWRITTEN;
 use super::state::{Client, Delivery, Dispatch, Layout, Metric, Op, State, Storage};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,10 @@ impl Trace {
                             0
                         }
                     };
-                    race.after.len() + race.clients.iter().flatten().map(written).sum::<usize>()
+                    // As many as a race can rewrite.
+                    REWRITTEN
+                        + race.after.len()
+                        + race.clients.iter().flatten().map(written).sum::<usize>()
                 }
                 Op::Reject { .. }
                 | Op::RejectBatch { .. }
@@ -72,6 +76,7 @@ impl Trace {
                 | Op::Optimize
                 | Op::Quantize { .. }
                 | Op::Restart
+                | Op::Text { .. }
                 | Op::Facet { .. } => 0,
             })
             .sum()

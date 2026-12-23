@@ -47,6 +47,7 @@ pub enum Phase {
     QueryBatch,
     BatchItem(usize),
     Facet,
+    Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +151,19 @@ impl Failure {
             detail: format!("{e:#}"),
             op: tag.unwrap_or_default(),
         }
+    }
+
+    /// `read` failed while a race ran. The ledger names it apart from the same
+    /// read in a quiet collection, as `race facet` does.
+    pub(super) fn during_race(
+        target: &'static str,
+        at: usize,
+        read: &Op,
+        e: &anyhow::Error,
+    ) -> Self {
+        let mut failure = Self::new(target, at, read, e);
+        failure.op.insert_str(0, "race ");
+        failure
     }
 }
 

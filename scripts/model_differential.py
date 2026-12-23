@@ -31,10 +31,16 @@ def interrupted(_signum, _frame):
     raise KeyboardInterrupt
 
 
-# The runner is killed after RUNNER_TIMEOUT. Seeds stop starting at BUDGET,
-# which leaves time for the last seed and the reduction of a mismatch.
-RUNNER_TIMEOUT = 14 * 60
 BUDGET = 9 * 60
+# The runner is killed this long after seeds stop starting, which leaves time
+# for the last seed and the reduction of a mismatch.
+GRACE = 5 * 60
+
+
+def runner_timeout(budget):
+    """The first seven seeds run whatever the budget, so a small one, or 0, must
+    not cut them short."""
+    return max(budget, BUDGET) + GRACE
 
 
 def plan(args, seed):
@@ -118,7 +124,7 @@ def main():
         "MODEL_EXECUTABLES": json.dumps(hashes),
     }
     command = runner_command(runner, server, args.qdrant_binary, campaign)
-    return supervise(command, env, RUNNER_TIMEOUT)
+    return supervise(command, env, runner_timeout(args.budget))
 
 
 if __name__ == "__main__":

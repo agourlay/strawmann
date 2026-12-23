@@ -286,6 +286,16 @@ fn countInDegree(g: *const Graph, from: ?[]const bool, in_deg: []u32) void {
     }
 }
 
+/// Which nodes a search can arrive at, one flag per node. Caller frees.
+pub fn reached(alloc: std.mem.Allocator, g: *const Graph) ![]bool {
+    const seen = try alloc.alloc(bool, g.count);
+    errdefer alloc.free(seen);
+    var queue = std.ArrayList(u32).empty;
+    defer queue.deinit(alloc);
+    try reflood(alloc, g, seen, &queue);
+    return seen;
+}
+
 /// Nodes reachable at level 0, following out-edges, from every node the
 /// descent can land on (`descentSeeds`).
 ///
@@ -299,12 +309,8 @@ pub fn reachability(alloc: std.mem.Allocator, g: *const Graph) !struct {
     unreachable_with_out_edges: usize,
 } {
     const n = g.count;
-    const seen = try alloc.alloc(bool, n);
+    const seen = try reached(alloc, g);
     defer alloc.free(seen);
-
-    var queue = std.ArrayList(u32).empty;
-    defer queue.deinit(alloc);
-    try reflood(alloc, g, seen, &queue);
 
     var reachable: usize = 0;
     for (seen) |s| reachable += @intFromBool(s);

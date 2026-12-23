@@ -96,6 +96,7 @@ pub enum Storage {
     Uint8,
     Scalar,
     Binary,
+    Turbo,
 }
 
 impl Storage {
@@ -106,22 +107,28 @@ impl Storage {
     /// The storages a runtime quantization change moves between: the
     /// datatype is fixed at create, so only float32 vectors qualify.
     pub fn requantizable(self) -> bool {
-        matches!(self, Self::Float32 | Self::Scalar | Self::Binary)
+        self == Self::Float32 || self.quantized()
     }
 
-    /// The next storage in the float32, scalar, binary rotation.
-    pub fn requantized(self) -> Self {
+    /// The next storage in the float32, scalar, binary, turbo rotation.
+    pub fn requantized(self, metric: Metric) -> Self {
         match self {
             Self::Scalar => Self::Binary,
-            Self::Binary => Self::Float32,
+            Self::Binary if Self::Turbo.supports(metric) => Self::Turbo,
+            Self::Binary | Self::Turbo => Self::Float32,
             Self::Float32 | Self::Float16 | Self::Uint8 => Self::Scalar,
         }
+    }
+
+    /// Strawmann does not implement TurboQuant under the Manhattan distance.
+    pub fn supports(self, metric: Metric) -> bool {
+        self != Self::Turbo || metric != Metric::Manhattan
     }
 
     /// Exact search reads the original vectors, so quantization only shows in
     /// approximate searches.
     pub fn quantized(self) -> bool {
-        matches!(self, Self::Scalar | Self::Binary)
+        matches!(self, Self::Scalar | Self::Binary | Self::Turbo)
     }
 
     /// What storage keeps of a main vector: uint8 saturates as Rust's `as u8`
@@ -633,6 +640,11 @@ pub struct Race {
     /// none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub batch: usize,
+    /// Kill Qdrant once this many requests were answered, 0 for never. It is
+    /// started again when every client has noticed. Strawmann keeps nothing
+    /// across a restart, so there the race runs to its end.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kill: usize,
 }
 
 #[expect(
@@ -785,6 +797,12 @@ pub enum Op {
         filter: Option<Predicate>,
         limit: u8,
     },
+    /// Rank by BM25 every row whose text holds a word of `query`. The scores
+    /// are not checked: they depend on every other text of the collection.
+    Text {
+        query: String,
+        filter: Option<Predicate>,
+    },
     /// Ask both engines to compact into one optimized segment and vacuum
     /// deletions, then wait until the collection is green. Rows are
     /// unchanged; later reads must not depend on the segment layout.
@@ -864,6 +882,7 @@ impl Op {
             | Self::Recommend(_)
             | Self::Raw(_)
             | Self::QueryBatch { .. }
+            | Self::Text { .. }
             | Self::Facet { .. } => OpKind::Read,
             Self::Rebuild { .. } => OpKind::Rebuild,
             Self::Restart => OpKind::Restart,
@@ -885,7 +904,8 @@ impl Op {
         }
     }
 
-    // Removing writes during reduction can move a tie across the cutoff.
+    // Removing writes during reduction can move a tie across the cutoff. The
+    // rest is what takes the metric to judge.
     pub fn unambiguous(&self, state: &State, metric: Metric) -> bool {
         if let Op::Rerank { prefetch, .. } = self {
             return prefetch.complete_limit(state, metric) == usize::from(prefetch.limit);
@@ -895,6 +915,9 @@ impl Op {
         }
         if let Op::Recommend(recommend) = self {
             return recommend.valid(state, metric);
+        }
+        if let Op::Quantize { storage } = self {
+            return storage.supports(metric);
         }
         if let Op::Rebuild { probes } = self {
             return probes.iter().all(|op| op.unambiguous(state, metric));
@@ -1026,6 +1049,11 @@ impl State {
             }
             Op::Facet { filter, limit } => {
                 self.indexed && *limit > 0 && filter.as_ref().is_none_or(valid_filter)
+            }
+            Op::Text { query, filter } => {
+                self.ranks_text()
+                    && fields::valid(Field::Text, &[Part::TextAny(query.clone())], false)
+                    && filter.as_ref().is_none_or(valid_filter)
             }
             Op::Search(search) => search.valid(self),
             Op::Approximate(search) => search.offset == 0 && search.valid(self),
@@ -1170,6 +1198,7 @@ impl State {
             | Op::Select { .. }
             | Op::Rebuild { .. }
             | Op::Facet { .. }
+            | Op::Text { .. }
             | Op::QueryBatch { .. }
             | Op::Search(_)
             | Op::Approximate(_)

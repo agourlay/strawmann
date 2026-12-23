@@ -118,6 +118,17 @@ pub fn published(coll: *straw.core.Collection, writing: bool) !void {
         }
     };
 
+    // Search scans when the graph gives it too little, so an unreachable row
+    // shows in no answer. A drain does not repair what its pruning evicts, but
+    // the simulated collections are too small for that to have cut a row off.
+    // Not the engine's allocator, which can be failing.
+    if (graph.params.m0 != 0 and count != 0) {
+        const alloc = std.heap.smp_allocator;
+        const seen = try straw.index.build.reached(alloc, graph);
+        defer alloc.free(seen);
+        for (seen, 0..) |arrived, i| if (!arrived and !index.unlinked.isSet(i)) return error.UnreachableRow;
+    }
+
     // Unlike the main links, a block's may reach a point revived since.
     const offsets = graph.payload_offsets;
     if (offsets.len > 0) {

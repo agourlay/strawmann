@@ -1,5 +1,5 @@
 //! Generate histories of races.
-use crate::model::fields::Field;
+use crate::model::fields::{Field, IndexKind};
 use crate::model::generate::{self, Generator};
 use crate::model::generate_fields;
 use crate::model::state::{
@@ -122,6 +122,7 @@ fn duel(g: &mut Generator, state: &State) -> Race {
         clients: (0..3).map(|_| client(g)).collect(),
         after: vec![g.row(id, state)],
         batch: 0,
+        kill: 0,
     }
 }
 
@@ -139,6 +140,7 @@ fn race(g: &mut Generator, state: &State) -> Race {
             .collect(),
         after: ids.iter().map(|id| g.row(*id, state)).collect(),
         batch: 0,
+        kill: 0,
     }
 }
 
@@ -159,6 +161,11 @@ pub(in crate::model) fn trace(seed: u64, portable: bool) -> Trace {
     let ops = &mut trace.ops;
     push(Op::Aux { enabled: true }, &mut state, ops);
     push(Op::Index { enabled: true }, &mut state, ops);
+    let text = Op::FieldIndex {
+        field: Field::Text,
+        kind: Some(IndexKind::Ranked),
+    };
+    push(text, &mut state, ops);
     let rows = (0..16)
         .chain(100..196)
         .map(|id| g.row(id, &state))
@@ -172,7 +179,7 @@ pub(in crate::model) fn trace(seed: u64, portable: bool) -> Trace {
             }),
             2 | 6 => Some(generate_fields::index(&mut g.rng, &state)),
             4 => Some(Op::Quantize {
-                storage: state.storage.requantized(),
+                storage: state.storage.requantized(trace.metric),
             }),
             5 => Some(Op::Optimize),
             7 => Some(Op::Restart),
@@ -183,6 +190,14 @@ pub(in crate::model) fn trace(seed: u64, portable: bool) -> Trace {
         }
         let race = Race {
             batch: [0, 2, 0, 3][i as usize / 2 % 4],
+            // Early, late, with batches and without. A restart takes a second.
+            kill: match i {
+                3 => 1,
+                8 => 2,
+                19 => 4,
+                24 => 3,
+                _ => 0,
+            },
             ..race(&mut g, &state)
         };
         push(Op::Race(race), &mut state, ops);
@@ -220,6 +235,23 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 3 + 3 + Field::ALL.len() + 6, "{seen:?}");
+    }
+
+    #[test]
+    fn every_history_kills_the_server_in_a_few_races() {
+        for seed in 0..7 {
+            let mut killed = Vec::new();
+            for op in trace(seed, true).ops {
+                let Op::Race(race) = op else { continue };
+                if race.kill > 0 {
+                    killed.push((race.kill, race.batch > 0));
+                }
+                // Someone still has a request to send, or the kill cuts nothing off.
+                let writes: usize = race.clients.iter().map(Vec::len).sum();
+                assert!(race.kill * race.batch.max(1) < writes, "seed {seed}");
+            }
+            assert_eq!(killed, [(1, true), (2, false), (4, true), (3, false)]);
+        }
     }
 
     #[test]

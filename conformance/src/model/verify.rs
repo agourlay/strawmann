@@ -1,6 +1,8 @@
 //! The reads that check one operation on a live collection.
 use super::failure::{Phase, Violation, invariant};
-use super::response::{check_facets, check_graph, check_hits, check_row, check_schema, check_wide};
+use super::response::{
+    check_facets, check_graph, check_hits, check_row, check_schema, check_wide, check_words,
+};
 use super::rpc::{Collection, Graph, id};
 use super::state::{Id, MissingQuery, Op, OpKind, Predicate, Search, Space, State};
 use anyhow::{Context, Result, ensure};
@@ -99,6 +101,12 @@ impl Collection<'_> {
             .await?
             .hits;
         check_facets(state, pred, limit, &hits)
+    }
+
+    async fn text(&self, state: &State, query: &str, pred: Option<&Predicate>) -> Result<()> {
+        let request = self.requests().text(query, pred);
+        let hits = self.client.query(request).await?.result;
+        check_words(&state.holding(query, pred), &hits)
     }
 
     async fn count(&self, state: &State, pred: Option<&Predicate>) -> Result<()> {
@@ -222,6 +230,10 @@ impl Collection<'_> {
                 .facet(state, filter.as_ref(), *limit)
                 .await
                 .context(Phase::Facet),
+            Op::Text { query, filter } => self
+                .text(state, query, filter.as_ref())
+                .await
+                .context(Phase::Text),
             Op::Get {
                 id: key,
                 missing,

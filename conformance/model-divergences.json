@@ -15,9 +15,70 @@
     "ops": [
       "facet",
       "order",
-      "race"
+      "race facet",
+      "race order"
     ],
     "violation": "rpc InvalidArgument",
     "qdrant": "https://github.com/qdrant/qdrant/pull/12291"
+  },
+  {
+    "ops": [
+      "race search",
+      "race approximate",
+      "race formula"
+    ],
+    "violation": "query length",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/12351"
+  },
+  {
+    "ops": [
+      "race search",
+      "race approximate",
+      "race formula"
+    ],
+    "violation": "query rank",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/12351"
+  },
+  {
+    "ops": [
+      "race search"
+    ],
+    "violation": "race missed hit",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/12351"
+  },
+  {
+    "ops": [
+      "race groups"
+    ],
+    "violation": "group count",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/12351"
+  },
+  {
+    "ops": [
+      "race groups"
+    ],
+    "violation": "group rank",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/12351"
+  },
+  {
+    "ops": [
+      "race text"
+    ],
+    "violation": "text hits",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/12351"
+  },
+  {
+    "ops": [
+      "race facet"
+    ],
+    "violation": "facet length",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/12351"
+  },
+  {
+    "ops": [
+      "race facet"
+    ],
+    "violation": "facet count",
+    "qdrant": "https://github.com/qdrant/qdrant/pull/12351"
   }
 ]

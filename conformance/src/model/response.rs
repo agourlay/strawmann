@@ -8,7 +8,7 @@ use super::rpc::{Graph, id};
 use super::state::{Id, Layout, Metric, Predicate, Row, Search, Space, State, Storage, Vector};
 use anyhow::{Context, Result};
 use qdrant_client::qdrant as q;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 // Integer dot products and sparse values are exact. Allow rounding only
 // where the metric requires normalization or a square root.
@@ -257,6 +257,23 @@ fn check_approximate(
     Ok(())
 }
 
+/// Every row that holds a word of the query is a hit, best score first.
+pub(super) fn check_words(expected: &BTreeSet<Id>, hits: &[q::ScoredPoint]) -> Result<()> {
+    let found = |key: &Id| hits.iter().filter(|h| h.id == Some(id(*key))).count();
+    invariant!(
+        "text hits",
+        hits.len() == expected.len() && expected.iter().all(|key| found(key) == 1),
+        "expected {expected:?} once each, got {:?}",
+        hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+    );
+    invariant!(
+        "text rank",
+        hits.is_sorted_by(|a, b| a.score >= b.score),
+        "scores out of order: {hits:?}"
+    );
+    Ok(())
+}
+
 pub(super) fn check_facets(
     state: &State,
     pred: Option<&Predicate>,
@@ -413,6 +430,7 @@ pub(super) fn reports_storage(params: &q::VectorParams, storage: Storage) -> boo
         Storage::Uint8 => datatype == q::Datatype::Uint8 && quantization.is_none(),
         Storage::Scalar => float32 && matches!(quantization, Some(Quantization::Scalar(_))),
         Storage::Binary => float32 && matches!(quantization, Some(Quantization::Binary(_))),
+        Storage::Turbo => float32 && matches!(quantization, Some(Quantization::Turboquant(_))),
     }
 }
 
