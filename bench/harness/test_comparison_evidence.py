@@ -540,6 +540,28 @@ class EnvironmentFloorTests(unittest.TestCase):
         self.assertEqual(self._refusals({"dataset": "sift1m"}, "a", "b"), ["dataset"])
         self.assertEqual(self._refusals({"dataset": "sift1m"}, "a", "c"), [])
 
+    def test_a_floor_over_several_corpora_or_hosts_is_refused(self):
+        """Repetitions of two corpora on two hosts left both stamps None, which
+        the gate reads as "predates the stamp" and lets through."""
+        reg = self.m["regression"]
+        root = self.fx.root / "bench/results"
+        self._label("a", "smt-on")
+        self._label("b", "smt-off")
+        n = reg.measure_noise([root / "a", root / "b"], "x")
+        self.assertEqual((n.dataset, n.env_hash), ("sift1m", "mixed"))
+        self.fx.label("b", [_row("W4", 100.0)], good_stamp(), dataset="dbpedia")
+        n = reg.measure_noise([root / "a", root / "b"], "x")
+        # `b` lost its environment stamp: unknown, which contradicts nothing.
+        self.assertEqual((n.dataset, n.env_hash), ("mixed", None))
+        for label, ds in (("a", "sift1m"), ("b", "dbpedia")):
+            (root / label / "noise.json").write_text(json.dumps(
+                {"rsd": {"W4": 0.01}, "dataset": ds}))
+        floor = reg.floor_for(["a", "b"])
+        self.assertEqual(floor["dataset"], "mixed")
+        self.assertIn("dataset", self._refusals(floor, "a"))
+        self.assertIn("measured on several corpora",
+                      reg.floor_refusal({**floor, "arms": ["a"]}, ["a"]).page)
+
     def test_a_floor_from_another_engine_is_refused(self):
         """A Qdrant-only floor banded strawmANN rows (findings 38)."""
         self._label("a", None)

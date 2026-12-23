@@ -261,7 +261,8 @@ def floor_refusals(floor: dict, labels: list[str]) -> dict[FloorRefusal, FloorWo
         out.append(FloorRefusal.unattributed)
     elif not engines.issubset(arms):
         out.append(FloorRefusal.engine)
-    said = {"floor": floor.get("dataset"), "rows": ", ".join(sorted(rows)),
+    corpus = floor.get("dataset")
+    said = {"floor": "several corpora" if corpus == MIXED_STAMP else corpus, "rows": ", ".join(sorted(rows)),
             "arms": ", ".join(sorted(arms)), "engines": ", ".join(sorted(engines))}
     return {why: FloorWording(*(text.format(**said) for text in FLOOR_WORDS[why]))
             for why in out}
@@ -278,6 +279,18 @@ def stamp_hash_of(d: Path) -> str | None:
     if not stamp:
         return None
     return stamp_hash(stamp)
+
+
+def _agreed(stamps: set[str | None]) -> str | None:
+    """The one corpus or environment these repetitions share.
+
+    `MIXED_STAMP` when they name several: it matches no run's, so it refuses
+    the floor, where None would read as "predates the stamp" and be let
+    through (`floor_refusals`). None when some do not say.
+    """
+    if len(stamps) == 1:
+        return next(iter(stamps))
+    return MIXED_STAMP if len(stamps - {None}) > 1 else None
 
 
 def floor_for(labels: list[str]) -> dict:
@@ -328,14 +341,9 @@ def floor_for(labels: list[str]) -> dict:
         "n_dirs": sum(d.get("n_dirs", 0) for _, d in found),
         "measured_on": max((d.get("measured_on") or "" for _, d in found), default=None)
                        or first.get("measured_on"),
-        "dataset": (datasets.pop() if len(datasets) == 1 else None),
-        #: One machine's spread or none. Arms folded from different environment
-        #: hashes cannot share a floor any more than arms from different
-        #: corpora can. A disagreement is `MIXED_STAMP`, which matches no run's
-        #: hash and so refuses the floor; `None` would read as "predates the
-        #: stamp" and be let through (`floor_refusals`).
-        "env_hash": (envs.pop() if len(envs) == 1
-                     else MIXED_STAMP if len(envs - {None}) > 1 else None),
+        #: One corpus's and one machine's spread, or none.
+        "dataset": _agreed(datasets),
+        "env_hash": _agreed(envs),
         #: Which arms the spread was measured on, as engines rather than
         #: labels: a label is per run (`sm-dbp1m`, `qdrant`) and a spread
         #: belongs to the engine. `measure_noise` records the same thing for
@@ -397,8 +405,7 @@ def measure_noise(dirs: list[Path], source: str) -> Noise:
                     else MIXED_STAMP if len(hashes) > 1 else None)
     return Noise(rsd, reps, source, discarded, harness_hash, n_dirs,
                  max(when) if when else None, sorted(arms),
-                 datasets.pop() if len(datasets) == 1 else None,
-                 envs.pop() if len(envs) == 1 else None)
+                 _agreed(datasets), _agreed(envs))
 
 
 def rep_dirs(base: Path) -> list[Path]:
