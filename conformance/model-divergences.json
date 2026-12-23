@@ -33,7 +33,6 @@
   {
     "ops": [
       "race search",
-      "race approximate",
       "race formula"
     ],
     "violation": "query rank",

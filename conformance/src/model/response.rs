@@ -150,6 +150,47 @@ pub(super) fn check_row(
     Ok(())
 }
 
+/// The rows these hits name, each with the score the model gives it. Whatever a
+/// read missed, it returns no row that is not a candidate, none twice and none
+/// with another score.
+pub(super) fn matched(
+    metric: Metric,
+    scores: &[(Id, f32)],
+    got: &[q::ScoredPoint],
+) -> Result<Vec<(Id, f32)>> {
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::with_capacity(got.len());
+    for (place, hit) in got.iter().enumerate() {
+        let (key, score) = scores
+            .iter()
+            .find(|(k, _)| Some(id(*k)) == hit.id)
+            .with_context(|| format!("hit {place} is {:?}", hit.id))
+            .context(Violation("ineligible hit"))?;
+        invariant!("duplicate hit", seen.insert(*key), "slot {key}");
+        invariant!(
+            "query score",
+            close(metric, *score, hit.score),
+            "slot {key} expected {score}, got {}",
+            hit.score
+        );
+        rows.push((*key, *score));
+    }
+    Ok(rows)
+}
+
+pub(super) fn best_first(metric: Metric, scores: impl IntoIterator<Item = f32>) -> bool {
+    scores.into_iter().is_sorted_by(|a, b| {
+        if metric.higher_is_better() {
+            a >= b
+        } else {
+            a <= b
+        }
+    })
+}
+
+/// A row the answer misses has other names, here and in the checks below, than
+/// one it should not hold or puts in the wrong place. The ledger lists the
+/// misses of Qdrant's races, which must not excuse the rest.
 pub(super) fn check_top(
     metric: Metric,
     mut scores: Vec<(Id, f32)>,
@@ -158,40 +199,41 @@ pub(super) fn check_top(
     got: &[q::ScoredPoint],
 ) -> Result<Vec<Id>> {
     metric.best_first(&mut scores);
+    let rows = matched(metric, &scores, got)?;
     let count = scores.len().saturating_sub(offset).min(limit);
+    invariant!(
+        "query surplus",
+        got.len() <= count,
+        "expected {count}, got {}",
+        got.len()
+    );
+    // Before the length, which may be short as well.
+    let place = |(rank, (_, score)): (usize, &(Id, f32))| {
+        let expected = scores[rank + offset].1;
+        *score == expected || (metric == Metric::Cosine && close(metric, *score, expected))
+    };
+    let misplaced = rows.iter().enumerate().position(|row| !place(row));
+    invariant!(
+        "query order",
+        misplaced.is_none() || best_first(metric, rows.iter().map(|r| r.1)),
+        "scores out of order: {got:?}"
+    );
     invariant!(
         "query length",
         got.len() == count,
         "expected {count}, got {}",
         got.len()
     );
-    let mut seen = std::collections::BTreeSet::new();
-    let mut keys = Vec::with_capacity(count);
-    for (rank, hit) in got.iter().enumerate() {
+    if let Some(rank) = misplaced {
+        let (key, score) = rows[rank];
+        let expected = scores[rank + offset].1;
         let rank = rank + offset;
-        let (key, score) = scores
-            .iter()
-            .find(|(k, _)| Some(id(*k)) == hit.id)
-            .with_context(|| format!("rank {rank} got {:?}", hit.id))
-            .context(Violation("ineligible hit"))?;
-        keys.push(*key);
-        invariant!("duplicate hit", seen.insert(*key), "slot {key}");
-        invariant!(
-            "query rank",
-            *score == scores[rank].1
-                || (metric == Metric::Cosine && close(metric, *score, scores[rank].1)),
-            "rank {rank} expected {}, got slot {key} (model score {score}, returned {})",
-            scores[rank].1,
-            hit.score
-        );
-        invariant!(
-            "query score",
-            close(metric, *score, hit.score),
-            "slot {key} expected {score}, got {}",
-            hit.score
-        );
+        return Err(anyhow::anyhow!(
+            "rank {rank} expected {expected}, got slot {key} with {score}"
+        )
+        .context(Violation("query rank")));
     }
-    Ok(keys)
+    Ok(rows.into_iter().map(|(key, _)| key).collect())
 }
 
 /// An approximate search as wide as the collection. Strawmann's walk meets
@@ -224,52 +266,46 @@ fn check_approximate(
     got: &[q::ScoredPoint],
 ) -> Result<()> {
     let page = scores.len().min(search.limit.into());
+    matched(metric, &scores, got)?;
+    invariant!(
+        "query surplus",
+        got.len() <= page,
+        "expected {page}, got {}",
+        got.len()
+    );
+    invariant!(
+        "query order",
+        best_first(metric, got.iter().map(|h| h.score)),
+        "scores out of order: {got:?}"
+    );
     invariant!(
         "query length",
-        got.len() == page || (search.threshold.is_some() && got.len() < page),
-        "expected {page}, got {} (threshold {:?})",
-        got.len(),
-        search.threshold
+        got.len() == page || search.threshold.is_some(),
+        "expected {page}, got {}",
+        got.len()
     );
-    let mut seen = std::collections::BTreeSet::new();
-    for (rank, hit) in got.iter().enumerate() {
-        let (key, score) = scores
-            .iter()
-            .find(|(k, _)| Some(id(*k)) == hit.id)
-            .with_context(|| format!("rank {rank} got {:?}", hit.id))
-            .context(Violation("ineligible hit"))?;
-        invariant!("duplicate hit", seen.insert(*key), "slot {key}");
-        invariant!(
-            "query score",
-            close(metric, *score, hit.score),
-            "slot {key} expected {score}, got {}",
-            hit.score
-        );
-    }
-    let ordered = got.windows(2).all(|w| {
-        if metric.higher_is_better() {
-            w[0].score >= w[1].score
-        } else {
-            w[0].score <= w[1].score
-        }
-    });
-    invariant!("query rank", ordered, "scores out of order: {got:?}");
     Ok(())
 }
 
 /// Every row that holds a word of the query is a hit, best score first.
 pub(super) fn check_words(expected: &BTreeSet<Id>, hits: &[q::ScoredPoint]) -> Result<()> {
     let found = |key: &Id| hits.iter().filter(|h| h.id == Some(id(*key))).count();
+    let got: Vec<_> = hits.iter().map(|h| &h.id).collect();
+    let once = expected.iter().filter(|key| found(key) == 1).count();
     invariant!(
-        "text hits",
-        hits.len() == expected.len() && expected.iter().all(|key| found(key) == 1),
-        "expected {expected:?} once each, got {:?}",
-        hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+        "text surplus",
+        hits.len() == once,
+        "expected {expected:?} once each, got {got:?}"
     );
     invariant!(
         "text rank",
         hits.is_sorted_by(|a, b| a.score >= b.score),
         "scores out of order: {hits:?}"
+    );
+    invariant!(
+        "text hits",
+        once == expected.len(),
+        "expected {expected:?} once each, got {got:?}"
     );
     Ok(())
 }
@@ -284,12 +320,8 @@ pub(super) fn check_facets(
     let mut counts: Vec<_> = expected.values().copied().collect();
     counts.sort_unstable_by(|a, b| b.cmp(a));
     counts.truncate(limit.into());
-    invariant!(
-        "facet length",
-        hits.len() == counts.len(),
-        "expected {counts:?}, got {hits:?}"
-    );
-    for (hit, count) in hits.iter().zip(counts) {
+    let mut found = Vec::new();
+    for hit in hits {
         let Some(q::facet_value::Variant::StringValue(tag)) =
             hit.value.as_ref().and_then(|v| v.variant.as_ref())
         else {
@@ -297,10 +329,34 @@ pub(super) fn check_facets(
                 anyhow::anyhow!("expected keyword, got {hit:?}").context(Violation("facet type"))
             );
         };
+        let holds = expected.remove(tag.as_str());
+        invariant!(
+            "facet surplus",
+            holds.is_some_and(|n| hit.count <= n),
+            "at most {holds:?} points hold this tag, once: {hits:?}"
+        );
+        found.push(holds);
+    }
+    invariant!(
+        "facet surplus",
+        hits.len() <= counts.len(),
+        "expected {counts:?}, got {hits:?}"
+    );
+    invariant!(
+        "facet order",
+        hits.is_sorted_by(|a, b| a.count >= b.count),
+        "expected {counts:?}, got {hits:?}"
+    );
+    invariant!(
+        "facet length",
+        hits.len() == counts.len(),
+        "expected {counts:?}, got {hits:?}"
+    );
+    for ((hit, holds), count) in hits.iter().zip(found).zip(counts) {
         invariant!(
             "facet count",
-            hit.count == count && expected.remove(tag.as_str()) == Some(count),
-            "expected a distinct tag with {count} points, got {hit:?}"
+            hit.count == count && holds == Some(count),
+            "expected a tag with {count} points, got {hit:?}"
         );
     }
     Ok(())
@@ -561,6 +617,37 @@ mod tests {
         }
     }
 
+    fn broken<T: std::fmt::Debug>(checked: Result<T>) -> &'static str {
+        checked.unwrap_err().downcast_ref::<Violation>().unwrap().0
+    }
+
+    #[test]
+    fn a_missed_row_has_another_name_than_a_surplus_or_misplaced_one() {
+        let scores = || vec![(0, 3.), (1, 2.), (2, 1.)];
+        let top = |got: &[q::ScoredPoint]| broken(check_top(Metric::Dot, scores(), 0, 2, got));
+        let search = Search {
+            space: Space::Main,
+            query: super::super::state::Input::Vector(Vector::Dense([1, 0, 0])),
+            limit: 2,
+            offset: 0,
+            threshold: None,
+            filter: None,
+            with_data: false,
+        };
+        let wide =
+            |got: &[q::ScoredPoint]| broken(check_approximate(Metric::Dot, scores(), &search, got));
+        let [a, b, c, gone] = [hit(0, 3.), hit(1, 2.), hit(2, 1.), hit(9, 3.)];
+        assert_eq!(top(&[a.clone(), c.clone()]), "query rank");
+        for check in [&top as &dyn Fn(&[q::ScoredPoint]) -> &'static str, &wide] {
+            assert_eq!(check(std::slice::from_ref(&a)), "query length");
+            assert_eq!(check(&[a.clone(), b.clone(), c.clone()]), "query surplus");
+            assert_eq!(check(&[b.clone(), a.clone()]), "query order");
+            // A short answer does not hide a row that should not be in it.
+            assert_eq!(check(std::slice::from_ref(&gone)), "ineligible hit");
+            assert_eq!(check(&[a.clone(), a.clone()]), "duplicate hit");
+        }
+    }
+
     #[test]
     fn a_large_graph_history_must_report_a_graph() {
         let mut state = State::default();
@@ -629,6 +716,14 @@ mod tests {
             count,
         };
         let check = |a, b| check_facets(&state, None, 2, &[a, b]);
+        let fails = |limit, got: &[_]| broken(check_facets(&state, None, limit, got));
+        assert_eq!(fails(4, &[facet("a", 2), facet("b", 1)]), "facet length");
+        assert_eq!(fails(2, &[facet("a", 1), facet("b", 1)]), "facet count");
+        assert_eq!(fails(4, &[facet("b", 1), facet("a", 2)]), "facet order");
+        assert_eq!(fails(4, &[facet("a", 3)]), "facet surplus");
+        assert_eq!(fails(4, &[facet("gone", 1)]), "facet surplus");
+        assert_eq!(fails(4, &[facet("a", 1), facet("a", 1)]), "facet surplus");
+        assert_eq!(fails(1, &[facet("a", 2), facet("b", 1)]), "facet surplus");
         assert!(check(facet("a", 2), facet("c", 1)).is_ok());
         assert!(check(facet("b", 2), facet("a", 1)).is_err());
         assert!(check(facet("a", 2), facet("a", 1)).is_err());

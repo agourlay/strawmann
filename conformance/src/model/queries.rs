@@ -1,6 +1,6 @@
 //! Send grouped, formula and recommendation queries and check the replies.
 use super::failure::{Phase, Violation, invariant};
-use super::response::check_top;
+use super::response::{best_first, check_top, matched};
 use super::rpc::{Collection, Requests, id, query_input};
 use super::scores::{GroupValue, Scores};
 use super::state::{Formula, GroupKey, Groups, Input, Metric, Recommend, State, Strategy};
@@ -128,24 +128,42 @@ fn check_groups(
         groups.search.limit
     };
     let count = members.len().min(limit.into());
-    invariant!(
-        "group count",
-        got.len() == count,
-        "expected {count} of {:?}, got {:?}",
-        members.keys(),
-        got.iter().map(|g| &g.id).collect::<Vec<_>>()
-    );
-    let mut best: Scores = members.values().map(|m| m[0]).collect();
-    metric.best_first(&mut best);
     let mut seen = std::collections::BTreeSet::new();
-    let size = groups.size.unwrap_or(DEFAULT_GROUP_SIZE);
-    for (place, group) in got.iter().enumerate() {
+    let mut found = Vec::new();
+    for group in got {
         let (kind, scores) = GroupValue::of(group.id.as_ref())
             .and_then(|kind| members.get_key_value(&kind))
             .with_context(|| format!("group {:?}", group.id))
             .context(Violation("unknown group"))?;
         invariant!("repeated group", seen.insert(kind), "{kind:?}");
+        // The ledger can excuse a group's place, not what a group holds.
+        matched(metric, scores, &group.hits).with_context(|| format!("group {kind:?}"))?;
+        found.push((kind, scores));
+    }
+    invariant!(
+        "group surplus",
+        got.len() <= count,
+        "expected {count} of {:?}, got {seen:?}",
+        members.keys()
+    );
+    invariant!(
+        "group count",
+        got.len() == count,
+        "expected {count} of {:?}, got {seen:?}",
+        members.keys()
+    );
+    let mut best: Scores = members.values().map(|m| m[0]).collect();
+    metric.best_first(&mut best);
+    let size = groups.size.unwrap_or(DEFAULT_GROUP_SIZE);
+    let leads = got.iter().filter_map(|g| g.hits.first()).map(|h| h.score);
+    let ordered = best_first(metric, leads);
+    for (place, (group, (kind, scores))) in got.iter().zip(found).enumerate() {
         let level = (scores[0].1 - best[place].1).abs() <= 1e-6;
+        invariant!(
+            "group order",
+            level || ordered,
+            "groups out of order: {got:?}"
+        );
         invariant!(
             "group rank",
             level,
@@ -234,8 +252,21 @@ mod tests {
         for n in [3, 9, 11] {
             assert!(check(&reply(n)).is_err());
         }
+        let fails = |got: &[_]| {
+            let e = check(got).unwrap_err();
+            e.downcast_ref::<Violation>().unwrap().0
+        };
+        assert_eq!(fails(&reply(9)), "group count");
+        assert_eq!(fails(&reply(11)), "group surplus");
         let mut swapped = reply(10);
         swapped.swap(0, 1);
-        assert!(check(&swapped).is_err());
+        assert_eq!(fails(&swapped), "group order");
+        // The best group missed: every other one moves up.
+        let missed: Vec<_> = reply(11).split_off(1);
+        assert_eq!(fails(&missed), "group rank");
+        let mut doubled = missed;
+        let hit = doubled[0].hits[0].clone();
+        doubled[0].hits.push(hit);
+        assert_eq!(fails(&doubled), "duplicate hit");
     }
 }

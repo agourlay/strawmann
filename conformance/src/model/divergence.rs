@@ -262,6 +262,40 @@ mod tests {
         );
     }
 
+    /// qdrant#12351 makes a race's read miss a point. The checks name an answer
+    /// that holds too much, or in the wrong order, apart: no class may list one.
+    #[test]
+    fn the_checked_in_classes_excuse_a_race_no_surplus() {
+        let ledger = include_str!("../../model-divergences.json");
+        let ledger = Ledger::parse(ledger, &BTreeSet::new()).unwrap();
+        for op in [
+            "search",
+            "approximate",
+            "formula",
+            "groups",
+            "text",
+            "facet",
+        ] {
+            let op = format!("race {op}");
+            for violation in [
+                "query surplus",
+                "query order",
+                "ineligible hit",
+                "duplicate hit",
+                "text surplus",
+                "text rank",
+                "facet surplus",
+                "facet order",
+                "group surplus",
+                "group order",
+            ] {
+                let mut listed = ledger.classes.iter();
+                let listed = listed.any(|e| e.violation == violation && e.ops.contains(&op));
+                assert!(!listed, "{violation} at {op}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn an_excused_failure_must_clear_once_the_collection_settles() {
         let class = r##"[{"ops":["rank_index"],"violation":"index schema","qdrant":"#2"}]"##;

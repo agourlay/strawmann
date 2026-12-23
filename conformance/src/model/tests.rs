@@ -1192,8 +1192,8 @@ fn a_text_query_returns_each_matching_row_once_and_best_first() {
     };
     check_words(&expected, &[hit(2, 1.5), hit(1, 0.5)]).unwrap();
     assert_eq!(fails(&[hit(2, 1.5)]), "text hits");
-    assert_eq!(fails(&[hit(2, 1.5), hit(3, 0.5)]), "text hits");
-    assert_eq!(fails(&[hit(2, 1.5), hit(2, 0.5)]), "text hits");
+    assert_eq!(fails(&[hit(2, 1.5), hit(3, 0.5)]), "text surplus");
+    assert_eq!(fails(&[hit(2, 1.5), hit(2, 0.5)]), "text surplus");
     assert_eq!(fails(&[hit(2, 0.5), hit(1, 1.5)]), "text rank");
 }
 
