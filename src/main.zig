@@ -258,7 +258,7 @@ pub fn main(init: std.process.Init) !void {
     // The buffers outlive the server: `engine.build_cpus` and the threads'
     // pins point into them.
     var cpu_bufs: pinning.Buffers = .{};
-    const cpus: ?pinning.CpuPlan = if (opts.pin) pinning.planCpus(opts, &cpu_bufs, err) catch |e| exitRefused(e) else null;
+    const cpus: ?pinning.CpuPlan = if (opts.pin) pinning.planCpus(opts, init.io, &cpu_bufs, err) catch |e| exitRefused(e) else null;
 
     // §6.5 builds on "all cores", which means the set this server was given,
     // not the single core of whichever worker happened to handle the upsert

@@ -13,6 +13,8 @@ pub const Buffers = struct {
     // SAFETY: `planCpus` hands out only the part it wrote.
     allowed: [strawmann.threads.max_cpus]usize = undefined,
     // SAFETY: as above.
+    online: [strawmann.threads.max_cpus]usize = undefined,
+    // SAFETY: as above.
     listed: [strawmann.threads.max_cpus]usize = undefined,
 };
 
@@ -38,8 +40,8 @@ pub const CpuPlan = struct { pool: []const usize, layout: CpuLayout };
 /// remove. The distinction this draws is between a busy thread and an idle
 /// one. Workers still get a core each and are still refused if they cannot;
 /// the I/O thread, which is measurably not busy, doubles up.
-pub fn planCpus(opts: Options, bufs: *Buffers, w: *Io.Writer) !CpuPlan {
-    const pool = try cpuPool(opts, strawmann.threads.allowedCpus(&bufs.allowed), &bufs.listed, w);
+pub fn planCpus(opts: Options, io: Io, bufs: *Buffers, w: *Io.Writer) !CpuPlan {
+    const pool = try cpuPool(opts, strawmann.threads.allowedCpus(&bufs.allowed), onlineCpus(io, &bufs.online), &bufs.listed, w);
     // Workers first, one core each. I/O threads take whatever is left over,
     // and wrap onto the workers' cores when nothing is: with `--workers 8
     // --io-threads 1` on eight cores the I/O thread shares the first worker's,
@@ -47,11 +49,20 @@ pub fn planCpus(opts: Options, bufs: *Buffers, w: *Io.Writer) !CpuPlan {
     return .{ .pool = pool, .layout = cpuLayout(pool, opts.workers, opts.io_threads) };
 }
 
+/// The CPUs this host has online, or null when the kernel does not say.
+fn onlineCpus(io: Io, out: []usize) ?[]const usize {
+    var buf: [4096]u8 = undefined;
+    const text = Io.Dir.cwd().readFile(io, "/sys/devices/system/cpu/online", &buf) catch return null;
+    const n = parseCpuList(std.mem.trim(u8, text, "\n"), out) catch return null;
+    return out[0..n];
+}
+
 /// The CPUs `--pin` may use: every one `--cpus` lists, or, without it, as many
 /// of `allowed` (the process's own affinity) as there are threads. A worker
 /// without a CPU of its own is refused, since pinning it to a CPU the host
-/// lacks leaves it unpinned under a banner that says otherwise.
-fn cpuPool(opts: Options, allowed: []const usize, out: []usize, w: *Io.Writer) ![]const usize {
+/// lacks leaves it unpinned under a banner that says otherwise. A listed CPU
+/// may be outside `allowed`: an isolated one is.
+fn cpuPool(opts: Options, allowed: []const usize, online: ?[]const usize, out: []usize, w: *Io.Writer) ![]const usize {
     const spec = opts.cpus orelse {
         if (allowed.len < opts.workers) {
             try refuse(w, "error: --pin gives each worker a CPU, but this process may run on {d} and --workers is {d}\n", .{ allowed.len, opts.workers });
@@ -61,9 +72,17 @@ fn cpuPool(opts: Options, allowed: []const usize, out: []usize, w: *Io.Writer) !
     const n = parseCpuList(spec, out) catch {
         try refuse(w, "error: --cpus must be a list like 4-11 or 0,2,4-6, of at most {d} CPUs, got '{s}'\n", .{ out.len, spec });
     };
-    for (out[0..n]) |cpu| if (cpu >= strawmann.threads.max_cpus) {
-        try refuse(w, "error: --cpus names CPU {d}, past the last one a thread can be pinned to ({d})\n", .{ cpu, strawmann.threads.max_cpus - 1 });
-    };
+    for (out[0..n], 0..) |cpu, i| {
+        if (cpu >= strawmann.threads.max_cpus) {
+            try refuse(w, "error: --cpus names CPU {d}, past the last one a thread can be pinned to ({d})\n", .{ cpu, strawmann.threads.max_cpus - 1 });
+        }
+        if (std.mem.indexOfScalar(usize, out[0..i], cpu) != null) {
+            try refuse(w, "error: --cpus names CPU {d} twice\n", .{cpu});
+        }
+        if (online) |have| if (std.mem.indexOfScalar(usize, have, cpu) == null) {
+            try refuse(w, "error: --cpus names CPU {d}, which this host does not have online\n", .{cpu});
+        };
+    }
     if (n < opts.workers) {
         try refuse(w, "error: --cpus lists {d} cpu(s) but --workers {d} needs one each\n", .{ n, opts.workers });
     }
@@ -71,25 +90,32 @@ fn cpuPool(opts: Options, allowed: []const usize, out: []usize, w: *Io.Writer) !
 }
 
 test "cpuPool keeps all of --cpus, and names no CPU the process may not use" {
-    var msg: [512]u8 = undefined;
+    var msg: [1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&msg);
     var out: [16]usize = undefined;
     const allowed = [_]usize{ 0, 2, 3 };
+    const online = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
 
     // More CPUs than threads: the build runs on the rest too.
-    const listed = try cpuPool(.{ .pin = true, .workers = 2, .cpus = "4-11" }, &allowed, &out, &w);
+    const listed = try cpuPool(.{ .pin = true, .workers = 2, .cpus = "4-11" }, &allowed, &online, &out, &w);
     try std.testing.expectEqualSlices(usize, &.{ 4, 5, 6, 7, 8, 9, 10, 11 }, listed);
-    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 2, .cpus = "4" }, &allowed, &out, &w));
-    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 2, .cpus = "0-16" }, &allowed, &out, &w));
-    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 1, .cpus = "5000" }, &allowed, &out, &w));
+    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 2, .cpus = "4" }, &allowed, &online, &out, &w));
+    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 2, .cpus = "0-16" }, &allowed, &online, &out, &w));
+    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 1, .cpus = "5000" }, &allowed, &online, &out, &w));
+    // A CPU twice is one CPU for two threads; one the host lacks pins nothing.
+    for ([_][]const u8{ "3,3", "0-3,2-5", "11,12" }) |cpus| {
+        try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 2, .cpus = cpus }, &allowed, &online, &out, &w));
+    }
+    // Nobody knows which are online: the list stands.
+    try std.testing.expectEqualSlices(usize, &.{ 11, 12 }, try cpuPool(.{ .pin = true, .workers = 2, .cpus = "11,12" }, &allowed, null, &out, &w));
 
     // Without a list: the affinity mask, one per thread, and the I/O thread
     // shares a worker's CPU when none is spare.
-    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, try cpuPool(.{ .pin = true, .workers = 1 }, &allowed, &out, &w));
-    const full = try cpuPool(.{ .pin = true, .workers = 3 }, &allowed, &out, &w);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, try cpuPool(.{ .pin = true, .workers = 1 }, &allowed, &online, &out, &w));
+    const full = try cpuPool(.{ .pin = true, .workers = 3 }, &allowed, &online, &out, &w);
     try std.testing.expectEqualSlices(usize, &allowed, full);
     try std.testing.expect(cpuLayout(full, 3, 1).io_shares);
-    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 4 }, &allowed, &out, &w));
+    try std.testing.expectError(error.BadArgument, cpuPool(.{ .pin = true, .workers = 4 }, &allowed, &online, &out, &w));
 }
 
 pub const CpuLayout = struct { workers: []const usize, io: []const usize, io_shares: bool };
@@ -175,4 +201,13 @@ test "parseCpuList understands the spelling isolcpus uses" {
 
     try std.testing.expectError(error.BadRange, parseCpuList("11-4", &buf));
     try std.testing.expectError(error.InvalidCharacter, parseCpuList("a-b", &buf));
+}
+
+test "onlineCpus lists the CPU this test runs on" {
+    var buf: [strawmann.threads.max_cpus]usize = undefined;
+    var allowed: [strawmann.threads.max_cpus]usize = undefined;
+    const online = onlineCpus(std.testing.io, &buf) orelse return error.SkipZigTest;
+    for (strawmann.threads.allowedCpus(&allowed)) |cpu| {
+        try std.testing.expect(std.mem.indexOfScalar(usize, online, cpu) != null);
+    }
 }
