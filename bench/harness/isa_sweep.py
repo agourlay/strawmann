@@ -365,7 +365,7 @@ def main(argv: list[str]) -> int:
         p = sub.add_parser(name, help=helptext)
         p.add_argument("--arms", nargs="*", help="limit to these arms")
         p.add_argument("--rows", nargs="*", help="limit to these workload rows")
-        p.add_argument("--vs", default="baseline",
+        p.add_argument("--vs", default="baseline", choices=[n for n, _ in ARMS], metavar="ARM",
                        help="arm to compare against")
         p.add_argument("--results", default=None,
                        help="where the arms' results go (default bench/results/isa)")

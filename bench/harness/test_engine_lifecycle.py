@@ -277,6 +277,17 @@ class PerfSetValidationTests(FullrunCase):
             self.assertIn("invalid choice", err.getvalue())
 
 
+class IsaSweepArmNameTests(unittest.TestCase):
+    def test_an_unknown_vs_arm_is_refused_before_the_sweep(self):
+        """`--vs avx3` ran the sweep, then printed the table with no ratios."""
+        isa = importlib.import_module("isa_sweep")
+        with contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(SystemExit) as cm:
+            isa.main(["x", "table", "--vs", "avx3"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("invalid choice: 'avx3'", err.getvalue())
+
+
 class GateTimeoutTests(unittest.TestCase):
     """`run_gate_with_retry` ran `bench/setup.py check` with no timeout."""
 
