@@ -375,6 +375,38 @@ test "e2e: strict mode checks a filter as it was sent, a prefetch's apart from i
     }
 }
 
+test "e2e: an IDF corpus filter weighs a dimension by the points it matches" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    // sparse_vectors_config = 16 { map { "s", { modifier = 2: Idf } } }.
+    const map = comptime bytesField(1, bytesField(1, "s") ++ bytesField(2, "\x10\x01"));
+    try call(&c, "/qdrant.Collections/Create", comptime (bytesField(1, "x") ++ "\x82\x01" ++ [_]u8{map.len} ++ map), .ok);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = @import("../core/payload_testing.zig").Vb{ .a = arena.allocator() };
+    const coll = h.engine.find("x").?;
+    // Dimension 1 is in one of the three red points and two of all four.
+    for ([_]struct { u64, u32, []const u8 }{ .{ 1, 1, "red" }, .{ 2, 1, "blue" }, .{ 3, 2, "red" }, .{ 4, 2, "red" } }) |row| {
+        var absent = [_]f32{0};
+        _ = try coll.put(.{ .num = row[0] }, .{ .absent = &absent }, .{ .indices = &.{row[1]}, .values = &.{1} }, v.payload(&.{.{ "a", v.str(row[2]) }}), 3);
+    }
+    // Query.nearest.sparse { values: [1], indices: [1] }, using "s".
+    const query = comptime (bytesField(1, "x") ++ bytesField(3, bytesField(1, bytesField(3, bytesField(1, "\x00\x00\x80\x3f") ++ bytesField(2, "\x01")))) ++ bytesField(4, "s"));
+    const corpus = comptime bytesField(6, bytesField(6, bytesField(1, Red.filter)));
+    var out: [4096]u8 = undefined;
+    inline for (.{ .{ "", 4.0, 2.0 }, .{ corpus, 3.0, 1.0 } }) |case| {
+        const resp = try c.call("/qdrant.Points/Query", comptime (query ++ case[0]), &out);
+        try testing.expectEqual(Status.ok, resp.status);
+        var hits = client.Points{ .r = wire.Reader.init(resp.body) };
+        const idf = @log((case[1] - case[2] + 0.5) / (case[2] + 0.5) + 1.0);
+        // The corpus weighs dimensions and filters nothing.
+        for (0..2) |_| try testing.expectApproxEqAbs(@as(f32, idf), (try hits.nextHit()).?.score, 1e-6);
+        try testing.expect(try hits.nextHit() == null);
+    }
+}
+
 test "e2e: strict mode bounds the points and the payload indexes of a collection" {
     var h = try client.Harness.start(testing.allocator);
     defer h.stop();
