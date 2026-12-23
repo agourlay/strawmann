@@ -15,6 +15,7 @@ const sparse_mod = @import("sparse.zig");
 const multi_mod = @import("multivector.zig");
 const text_mod = @import("../text/text.zig");
 const vector_space = @import("vector_space.zig");
+const storage = @import("storage.zig");
 const config_mod = @import("config.zig");
 const Index = @import("published_index.zig").Index;
 const Config = config_mod.Config;
@@ -224,6 +225,13 @@ pub const Collection = struct {
     /// for `init` that creates it and `Engine.drop` that removes it.
     pub fn arenaPath(buf: []u8, dir: []const u8, name: []const u8) ?[]const u8 {
         return std.mem.print(buf, "{s}/{s}.vectors.bin", .{ dir, name }) catch null;
+    }
+
+    /// Unlink the file a mapped collection of this name keeps its vectors in.
+    pub fn removeArena(name: []const u8, config: *const Config) void {
+        if (!config.placement.isMapped()) return;
+        var buf: [512]u8 = undefined;
+        storage.removeFile(arenaPath(&buf, config.dir orelse return, name) orelse return);
     }
 
     pub fn init(alloc: std.mem.Allocator, name: []const u8, config: Config) !Collection {

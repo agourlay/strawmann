@@ -183,6 +183,8 @@ pub const Engine = struct {
         defer self.mutex.unlock();
         if (self.findLocked(name)) |existing| return .{ .coll = existing, .created = false };
 
+        // A collection that never entered the registry is never dropped.
+        errdefer core.Collection.removeArena(name, &config);
         const c = try self.alloc.create(core.Collection);
         errdefer self.alloc.destroy(c);
         c.* = try core.Collection.init(self.alloc, name, config);
@@ -308,12 +310,7 @@ pub const Engine = struct {
             c.drop_requested.store(true, .release);
             // The pathname belongs to this generation only while the registry
             // lock is held. Active mappings survive unlink until last release.
-            if (c.config.placement.isMapped()) {
-                if (c.config.dir) |dir| {
-                    var path: [512]u8 = undefined;
-                    if (core.Collection.arenaPath(&path, dir, c.name)) |arena| core.storage.removeFile(arena);
-                }
-            }
+            core.Collection.removeArena(c.name, &c.config);
             self.mutex.unlock();
             (Handle{ .coll = c }).release();
             return true;
@@ -370,6 +367,25 @@ test "dropping a mapped collection removes its arena file" {
     old.release();
     try testing.expectEqual(@as(usize, 0), linux.access(zpath, linux.F_OK));
     try testing.expect(e.drop("dropme"));
+}
+
+test "a create that fails leaves no arena file" {
+    const linux = std.os.linux;
+    const dir = ".zig-cache/tmp";
+    _ = linux.mkdir(dir, 0o755); // EEXIST is fine
+    for (0..64) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var e = Engine.init(failing.allocator());
+        defer e.deinit();
+        const made = e.createOrFind("halfmade", .{ .dim = 4, .metric = .dot, .capacity = 16, .placement = .cached, .dir = dir }, .{});
+        const kept = linux.access(dir ++ "/halfmade.vectors.bin", linux.F_OK) == 0;
+        if (made) |_| {
+            try testing.expect(kept);
+            try testing.expect(e.drop("halfmade"));
+            return;
+        } else |_| try testing.expect(!kept);
+    }
+    return error.NeverCreated;
 }
 
 test "creating an existing collection returns the existing one" {
