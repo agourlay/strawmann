@@ -72,6 +72,7 @@ pub async fn run_scroll_check(
     max_points: usize,
 ) -> anyhow::Result<()> {
     let eng = engine::Engine::connect_quiet("engine", url)?;
+    let count = eng.count(collection).await?;
     let mut seen: usize = 0;
     let mut pages: usize = 0;
     let mut last: Option<u64> = None;
@@ -111,6 +112,34 @@ pub async fn run_scroll_check(
         "scrolled {seen} points in {pages} pages ({page}/page) in {secs:.2}s = {:.0} points/s",
         seen as f64 / secs
     );
+    check_walk(seen, count, stopped)?;
     println!("ids strictly ascending, prost decoded every page");
     Ok(())
+}
+
+/// A walk that was not `stopped` by `--max-points` must hand back every point:
+/// an engine that answers an empty page, or drops `next_page_offset`, ends the
+/// walk early with nothing else wrong.
+fn check_walk(seen: usize, count: u64, stopped: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(seen > 0, "the walk returned no point");
+    anyhow::ensure!(
+        stopped || seen as u64 == count,
+        "the walk returned {seen} points and the collection holds {count}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_walk_that_misses_points_is_not_a_clean_scroll() {
+        assert!(check_walk(1000, 1000, false).is_ok());
+        assert!(check_walk(100, 1000, true).is_ok(), "--max-points");
+        let e = check_walk(256, 1000, false).unwrap_err().to_string();
+        assert!(e.contains("256") && e.contains("1000"), "{e}");
+        assert!(check_walk(0, 0, false).is_err());
+        assert!(check_walk(0, 1000, false).is_err());
+    }
 }
