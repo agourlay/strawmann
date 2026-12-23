@@ -4,13 +4,14 @@
 //! been answered, gives every request the status it got, leaves the rows
 //! read back afterwards, and passes through everything a reader saw meanwhile.
 use super::failure::{Phase, Violation, invariant};
+use super::fields::Field;
 use super::generate::{self, Generator};
 use super::generate_fields;
 use super::response::{check_payload, check_row, close};
 use super::rpc::{Collection, id};
 use super::state::{
-    Change, Direction, Id, Input, Metric, Mode, Op, Order, Payload, Predicate, Race, Row, Search,
-    Space, State, Storage, Target,
+    Change, Direction, Id, Input, Metric, Mode, Offer, Op, Order, Payload, Predicate, Race, Row,
+    Search, Space, State, Storage, Target,
 };
 use super::trace::Trace;
 use anyhow::{Context, Error, Result, ensure};
@@ -664,11 +665,15 @@ const REQUESTS: usize = 5;
 /// More than any client writes in a race, so that `turn` orders its writes.
 const MOST_WRITES: usize = 16;
 
+/// One of the vector names. There always is one: a history of races has `aux`.
+fn space(g: &mut Generator, state: &State) -> Space {
+    let active = [Space::Main, Space::Aux, Space::Sparse].into_iter();
+    let active: Vec<_> = active.filter(|s| state.active(*s)).collect();
+    active[g.rng.random_range(0..active.len())]
+}
+
 fn change(g: &mut Generator, state: &State) -> Change {
-    let space = [Space::Main, Space::Aux]
-        .into_iter()
-        .find(|s| state.active(*s));
-    match g.rng.random_range(0..8) {
+    match g.rng.random_range(0..10) {
         0..=2 => {
             let mut merged = g.payload();
             if state.portable {
@@ -679,7 +684,12 @@ fn change(g: &mut Generator, state: &State) -> Change {
         3 => Change::Replace(g.payload()),
         4 => Change::Clear,
         5 => Change::RemoveTag,
-        6 => space.map_or(Change::Clear, Change::DropVector),
+        6 => Change::DropVector(space(g, state)),
+        7 => Change::RemoveField(Field::ALL[g.rng.random_range(0..Field::ALL.len())]),
+        8 => Change::SetOffers(vec![Offer {
+            shop: "red".into(),
+            price: g.rng.random_range(-3..=4),
+        }]),
         _ => Change::Delete,
     }
 }
@@ -714,11 +724,11 @@ fn request(g: &mut Generator, state: &State, ids: &[u8]) -> Op {
             mode: Mode::UpdateIf(g.leaf(state)),
             rows: rows(g),
         },
-        7..=8 if state.active(Space::Aux) => Op::Vector {
-            id,
-            space: Space::Aux,
-            value: g.vector(state, Space::Aux),
-        },
+        7..=8 => {
+            let space = space(g, state);
+            let value = g.vector(state, space);
+            Op::Vector { id, space, value }
+        }
         9 => Op::Optimize,
         10..=12 => Op::Modify {
             target: Target::Filter(g.leaf(state).within(ids.to_vec())),
@@ -1142,6 +1152,32 @@ mod tests {
         ] {
             assert!(!state.valid(&race([upsert(1, "blue"), stray])));
         }
+    }
+
+    #[test]
+    fn generated_races_hold_every_kind_of_write_on_every_vector() {
+        let mut seen = BTreeSet::new();
+        for op in (0..35).flat_map(|seed| trace(seed, false).ops) {
+            let Op::Race(race) = op else { continue };
+            for op in race.clients.iter().flatten() {
+                if let Op::Vector { space, .. } = op {
+                    seen.insert(format!("write {space:?}"));
+                } else if let Op::Modify { change, .. } = op {
+                    let name = match change {
+                        Change::DropVector(space) => format!("drop {space:?}"),
+                        Change::RemoveField(field) => format!("remove {field:?}"),
+                        Change::SetOffers(_) => "offers".into(),
+                        Change::Merge(_) => "merge".into(),
+                        Change::Replace(_) => "replace".into(),
+                        Change::RemoveTag => "remove tag".into(),
+                        Change::Clear => "clear".into(),
+                        Change::Delete => "delete".into(),
+                    };
+                    seen.insert(name);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 3 + 3 + Field::ALL.len() + 6, "{seen:?}");
     }
 
     #[test]
