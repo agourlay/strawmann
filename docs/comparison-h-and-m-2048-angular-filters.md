@@ -13,11 +13,11 @@ The table below is generated from the last full run that measured this dataset. 
 | W4-sat90 | search, fixed rate at 90% of saturation (open loop) | 4,159 | 4,159 | offered | 1.13 ms / 2.60 ms | 1.40 ms / 2.98 ms | 0.9987 / 0.9965 |  |
 | W5 | search batched (16 distinct dataset queries per request) | 4,634 | 5,917 | 0.78x | 220.20 ms / 225.78 ms | 171.46 ms / 211.73 ms | 0.9987 / 0.9965 | per-batch latency (16 queries/request); queries: dataset, random-sample |
 | W6 | quantized: scalar | 10,705 | 10,328 | 1.04x | 5.95 ms / 6.45 ms | 5.64 ms / 15.61 ms | 0.9985 / 0.9973 |  |
-| W6-ef32 | SQ8 recall control, ef=32 (latency only) | 31,425 | 24,861 | 1.26x | 2.01 ms / 2.20 ms | 2.38 ms / 5.60 ms | 0.9944 / 0.9886 | strawmANN: -n 100000 (2x the table's 50000) |
-| W6-ef64 | SQ8 recall control, ef=64 (latency only) | 18,500 | 17,091 | 1.08x | 3.42 ms / 3.73 ms | 3.52 ms / 7.47 ms | 0.9972 / 0.9949 |  |
-| W6-ef128 | SQ8 recall control, ef=128 (latency only) | 10,706 | 11,045 | 0.97x | 5.95 ms / 6.45 ms | 5.59 ms / 10.23 ms | 0.9985 / 0.9973 |  |
-| W6-ef256 | SQ8 recall control, ef=256 (latency only) | 6,142 | 6,742 | 0.91x | 10.38 ms / 11.27 ms | 9.30 ms / 15.06 ms | 0.9993 / 0.9985 |  |
-| W6-ef512 | SQ8 recall control, ef=512 (latency only) | 3,494 | 4,004 | 0.87x | 18.27 ms / 19.87 ms | 15.91 ms / 18.83 ms | 0.9997 / 0.9992 |  |
+| W6-ef32 | SQ8 recall control, ef=32 | 31,425 | 24,861 | 1.26x | 2.01 ms / 2.20 ms | 2.38 ms / 5.60 ms | 0.9944 / 0.9886 | strawmANN: -n 100000 (2x the table's 50000) |
+| W6-ef64 | SQ8 recall control, ef=64 | 18,500 | 17,091 | 1.08x | 3.42 ms / 3.73 ms | 3.52 ms / 7.47 ms | 0.9972 / 0.9949 |  |
+| W6-ef128 | SQ8 recall control, ef=128 | 10,706 | 11,045 | 0.97x | 5.95 ms / 6.45 ms | 5.59 ms / 10.23 ms | 0.9985 / 0.9973 |  |
+| W6-ef256 | SQ8 recall control, ef=256 | 6,142 | 6,742 | 0.91x | 10.38 ms / 11.27 ms | 9.30 ms / 15.06 ms | 0.9993 / 0.9985 |  |
+| W6-ef512 | SQ8 recall control, ef=512 | 3,494 | 4,004 | 0.87x | 18.27 ms / 19.87 ms | 15.91 ms / 18.83 ms | 0.9997 / 0.9992 |  |
 | W7 | quantized: binary + oversampling | 26,218 | 16,173 | 1.62x | 2.41 ms / 3.12 ms | 3.59 ms / 9.80 ms | 0.9891 / 0.9852 | strawmANN: -n 100000 (2x the table's 50000) |
 | W7-2bit | quantized: binary quantization, 2 bits + oversampling | 21,836 | 14,110 | 1.55x | 2.90 ms / 3.07 ms | 4.11 ms / 11.37 ms | 0.9849 / 0.9830 |  |
 | W7-1p5bit | quantized: binary quantization, 1.5 bits + oversampling | 23,469 | 14,525 | 1.62x | 2.69 ms / 2.86 ms | 4.01 ms / 10.99 ms | 0.9692 / 0.9675 |  |
@@ -27,23 +27,23 @@ The table below is generated from the last full run that measured this dataset. 
 | W14-2bit | quantized: TurboQuant, 2 bits + oversampling | 18,002 | 13,400 | 1.34x | 3.53 ms / 3.77 ms | 4.29 ms / 12.14 ms | 0.9986 / 0.9956 |  |
 | W14-4bit | quantized: TurboQuant, 4 bits + oversampling | 12,611 | 12,170 | 1.04x | 5.05 ms / 5.43 ms | 4.69 ms / 13.77 ms | 0.9987 / 0.9971 |  |
 | W9 | exact / brute force | 71 | 71 | parity | 111.32 ms / 165.00 ms | 113.21 ms / 123.25 ms | - | within the ±7.2% band this dataset's noise floor puts on W9: no measured difference, not a small one |
-| W10-ef32 | recall control, ef=32 (latency only) | 12,047 | 10,390 | - | 655 µs / 973 µs | 716 µs / 1.42 ms | 0.9949 / 0.9843 | recall unequal: 0.9949 vs 0.9843; §7.4 compares at equal recall |
-| W10-ef64 | recall control, ef=64 (latency only) | 7,499 | 7,243 | parity | 1.05 ms / 1.63 ms | 1.02 ms / 1.99 ms | 0.9977 / 0.9925 | 1.04x is 0.84x on work per query (1.19x more work) x 1.20x cores busy during the row (7.07 against 5.88) x 1.00x clock x 1.03x counted on-CPU share: the middle term is occupancy, not search speed; within the ±5.2% band this dataset's noise floor puts on W10-ef64: no measured difference, not a small one |
-| W10-ef128 | recall control, ef=128 (latency only) | 4,645 | 4,782 | parity | 1.69 ms / 2.73 ms | 1.57 ms / 3.03 ms | 0.9987 / 0.9965 | within the ±3.3% band this dataset's noise floor puts on W10-ef128: no measured difference, not a small one |
-| W10-ef256 | recall control, ef=256 (latency only) | 2,849 | 3,115 | 0.91x | 2.75 ms / 4.62 ms | 2.47 ms / 4.52 ms | 0.9994 / 0.9980 |  |
-| W10-ef512 | recall control, ef=512 (latency only) | 1,732 | 1,959 | 0.88x | 4.53 ms / 7.70 ms | 3.99 ms / 6.96 ms | 0.9997 / 0.9989 |  |
+| W10-ef32 | recall control, ef=32 | 12,047 | 10,390 | - | 655 µs / 973 µs | 716 µs / 1.42 ms | 0.9949 / 0.9843 | recall unequal: 0.9949 vs 0.9843; §7.4 compares at equal recall |
+| W10-ef64 | recall control, ef=64 | 7,499 | 7,243 | parity | 1.05 ms / 1.63 ms | 1.02 ms / 1.99 ms | 0.9977 / 0.9925 | 1.04x is 0.84x on work per query (1.19x more work) x 1.20x cores busy during the row (7.07 against 5.88) x 1.00x clock x 1.03x counted on-CPU share: the middle term is occupancy, not search speed; within the ±5.2% band this dataset's noise floor puts on W10-ef64: no measured difference, not a small one |
+| W10-ef128 | recall control, ef=128 | 4,645 | 4,782 | parity | 1.69 ms / 2.73 ms | 1.57 ms / 3.03 ms | 0.9987 / 0.9965 | within the ±3.3% band this dataset's noise floor puts on W10-ef128: no measured difference, not a small one |
+| W10-ef256 | recall control, ef=256 | 2,849 | 3,115 | 0.91x | 2.75 ms / 4.62 ms | 2.47 ms / 4.52 ms | 0.9994 / 0.9980 |  |
+| W10-ef512 | recall control, ef=512 | 1,732 | 1,959 | 0.88x | 4.53 ms / 7.70 ms | 3.99 ms / 6.96 ms | 0.9997 / 0.9989 |  |
 | W12-sel1 | filtered search, one keyword (~1% of the collection) | 5,571 | 5,975 | 0.93x | 11.46 ms / 12.12 ms | 10.48 ms / 16.64 ms | 1.0000 |  |
 | W12-sel10 | filtered search, any of 10 keywords (~10% of the collection) | 3,504 | 2,966 | 1.18x | 18.21 ms / 20.20 ms | 21.53 ms / 24.29 ms | 0.9991 / 0.9959 |  |
-| W12-sel1-ef32 | filtered recall control, one keyword, ef=32 (latency only) | 5,565 | 6,002 | 0.93x | 11.46 ms / 12.09 ms | 10.47 ms / 16.76 ms | 1.0000 |  |
-| W12-sel1-ef64 | filtered recall control, one keyword, ef=64 (latency only) | 5,568 | 6,017 | 0.93x | 11.46 ms / 12.09 ms | 10.45 ms / 16.67 ms | 1.0000 |  |
-| W12-sel1-ef128 | filtered recall control, one keyword, ef=128 (latency only) | 5,576 | 6,001 | 0.93x | 11.44 ms / 12.11 ms | 10.48 ms / 16.84 ms | 1.0000 |  |
-| W12-sel1-ef256 | filtered recall control, one keyword, ef=256 (latency only) | 5,569 | 5,995 | 0.93x | 11.46 ms / 12.08 ms | 10.49 ms / 16.77 ms | 1.0000 |  |
-| W12-sel1-ef512 | filtered recall control, one keyword, ef=512 (latency only) | 5,575 | 6,011 | 0.93x | 11.45 ms / 12.08 ms | 10.47 ms / 16.84 ms | 1.0000 |  |
-| W12-sel10-ef32 | filtered recall control, any of 10 keywords, ef=32 (latency only) | 9,221 | 6,295 | - | 6.90 ms / 7.64 ms | 10.04 ms / 14.75 ms | 0.9927 / 0.9754 | recall unequal: 0.9927 vs 0.9754; §7.4 compares at equal recall |
-| W12-sel10-ef64 | filtered recall control, any of 10 keywords, ef=64 (latency only) | 5,750 | 4,460 | 1.29x | 11.08 ms / 12.31 ms | 14.21 ms / 17.11 ms | 0.9974 / 0.9900 |  |
-| W12-sel10-ef128 | filtered recall control, any of 10 keywords, ef=128 (latency only) | 3,497 | 2,970 | 1.18x | 18.26 ms / 20.21 ms | 21.44 ms / 24.44 ms | 0.9991 / 0.9959 |  |
-| W12-sel10-ef256 | filtered recall control, any of 10 keywords, ef=256 (latency only) | 2,101 | 1,887 | 1.11x | 30.41 ms / 33.40 ms | 33.92 ms / 37.88 ms | 0.9997 / 0.9980 |  |
-| W12-sel10-ef512 | filtered recall control, any of 10 keywords, ef=512 (latency only) | 1,247 | 1,163 | 1.07x | 51.26 ms / 55.64 ms | 55.00 ms / 60.59 ms | 0.9999 / 0.9990 |  |
+| W12-sel1-ef32 | filtered recall control, one keyword, ef=32 | 5,565 | 6,002 | 0.93x | 11.46 ms / 12.09 ms | 10.47 ms / 16.76 ms | 1.0000 |  |
+| W12-sel1-ef64 | filtered recall control, one keyword, ef=64 | 5,568 | 6,017 | 0.93x | 11.46 ms / 12.09 ms | 10.45 ms / 16.67 ms | 1.0000 |  |
+| W12-sel1-ef128 | filtered recall control, one keyword, ef=128 | 5,576 | 6,001 | 0.93x | 11.44 ms / 12.11 ms | 10.48 ms / 16.84 ms | 1.0000 |  |
+| W12-sel1-ef256 | filtered recall control, one keyword, ef=256 | 5,569 | 5,995 | 0.93x | 11.46 ms / 12.08 ms | 10.49 ms / 16.77 ms | 1.0000 |  |
+| W12-sel1-ef512 | filtered recall control, one keyword, ef=512 | 5,575 | 6,011 | 0.93x | 11.45 ms / 12.08 ms | 10.47 ms / 16.84 ms | 1.0000 |  |
+| W12-sel10-ef32 | filtered recall control, any of 10 keywords, ef=32 | 9,221 | 6,295 | - | 6.90 ms / 7.64 ms | 10.04 ms / 14.75 ms | 0.9927 / 0.9754 | recall unequal: 0.9927 vs 0.9754; §7.4 compares at equal recall |
+| W12-sel10-ef64 | filtered recall control, any of 10 keywords, ef=64 | 5,750 | 4,460 | 1.29x | 11.08 ms / 12.31 ms | 14.21 ms / 17.11 ms | 0.9974 / 0.9900 |  |
+| W12-sel10-ef128 | filtered recall control, any of 10 keywords, ef=128 | 3,497 | 2,970 | 1.18x | 18.26 ms / 20.21 ms | 21.44 ms / 24.44 ms | 0.9991 / 0.9959 |  |
+| W12-sel10-ef256 | filtered recall control, any of 10 keywords, ef=256 | 2,101 | 1,887 | 1.11x | 30.41 ms / 33.40 ms | 33.92 ms / 37.88 ms | 0.9997 / 0.9980 |  |
+| W12-sel10-ef512 | filtered recall control, any of 10 keywords, ef=512 | 1,247 | 1,163 | 1.07x | 51.26 ms / 55.64 ms | 55.00 ms / 60.59 ms | 0.9999 / 0.9990 |  |
 | W16-ef32 | filtered search under each test's own condition, ef=32 | 2,149 | 12,259 | - | 25.58 ms / 96.88 ms | 4.83 ms / 12.80 ms | 0.9955 / 0.9813 | queries and their conditions: the dataset's own tests.jsonl; recall unequal: 0.9955 vs 0.9813; §7.4 compares at equal recall |
 | W16-ef64 | filtered search under each test's own condition, ef=64 | 1,751 | 9,578 | 0.18x | 31.60 ms / 119.26 ms | 6.28 ms / 15.58 ms | 0.9980 / 0.9903 | queries and their conditions: the dataset's own tests.jsonl |
 | W16-ef128 | filtered search under each test's own condition, ef=128 | 1,563 | 7,075 | 0.22x | 35.27 ms / 130.36 ms | 8.67 ms / 20.02 ms | 0.9994 / 0.9948 | queries and their conditions: the dataset's own tests.jsonl |
@@ -69,7 +69,7 @@ The table below is generated from the last full run that measured this dataset. 
 | *syscall writes (all fds)* | *6,637,959* | *11,837,725* |
 | measured via | proc+cgroup | proc+cgroup |
 
-Storage and RSS are end states; the rest are totals over every row. The syscall rows count every descriptor, sockets included, so on a search row they measure the network rather than the disk, and no ratio between them and the disk rows means anything. Storage on disk and peak RSS are read before W11-steady, W11, the rows with a concurrent writer: an engine that rewrites segments is caught mid-rewrite there, the same row has read 3.47 and 10.11 GiB of storage on two runs of one binary, and RSS counts a file mapped twice during the rewrite twice.
+Storage is an end state, RSS a peak and the rest are totals over every row. The syscall rows count every descriptor, sockets included, so on a search row they measure the network rather than the disk, and no ratio between them and the disk rows means anything. Storage on disk and peak RSS are read before W11-steady, W11, the rows with a concurrent writer: an engine that rewrites segments is caught mid-rewrite there, the same row has read 3.47 and 10.11 GiB of storage on two runs of one binary, and RSS counts a file mapped twice during the rewrite twice.
 
 qps is wall-clock: queries / bfb's `duration_secs`, not bfb's `Median qps` (kept per row as `qps_bfb_median`), which is a median of a rate series and understates short rows. Latency is client-side round trip. §7.4: a closed-loop p99 is not a latency result, because a stalled server stops receiving requests and the tail it did not serve never appears; the `W4-sat` rows are the open-loop ones, and read `saturated` where a client p50 past one second says the offered rate was not served. A ratio is printed only where both engines' recall@10 at the row's `ef` is known and within 0.01; `-` with `recall unequal` or `recall missing` says which. A `-` under recall means the sweep does not speak for that row's configuration rather than that recall was poor.
 

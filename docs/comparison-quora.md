@@ -36,7 +36,7 @@ The table below is generated from the last full run that measured this dataset. 
 | *syscall writes (all fds)* | *799,971* | *484,350* |
 | measured via | proc+cgroup | proc+cgroup |
 
-Storage and RSS are end states; the rest are totals over every row. The syscall rows count every descriptor, sockets included, so on a search row they measure the network rather than the disk, and no ratio between them and the disk rows means anything.
+Storage is an end state, RSS a peak and the rest are totals over every row. The syscall rows count every descriptor, sockets included, so on a search row they measure the network rather than the disk, and no ratio between them and the disk rows means anything.
 
 qps is wall-clock: queries / bfb's `duration_secs`, not bfb's `Median qps` (kept per row as `qps_bfb_median`), which is a median of a rate series and understates short rows. Latency is client-side round trip. §7.4: a closed-loop p99 is not a latency result, because a stalled server stops receiving requests and the tail it did not serve never appears; the `W4-sat` rows are the open-loop ones, and read `saturated` where a client p50 past one second says the offered rate was not served. A ratio is printed only where both engines' recall@10 at the row's `ef` is known and within 0.01; `-` with `recall unequal` or `recall missing` says which. A `-` under recall means the sweep does not speak for that row's configuration rather than that recall was poor.
 

@@ -123,6 +123,7 @@
   .track { position: relative; width: 64px; height: 8px; border-radius: 4px; background: var(--bar); }
   .track i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--straw); }
   .ratio.lose .track i { background: var(--muted); }
+  .track.cut i::after { content: ""; position: absolute; right: 7px; top: 0; bottom: 0; width: 3px; background: var(--card); }
   .ratio.even b { color: var(--muted); font-weight: 600; }
   /* Not colour alone: a win and a loss also differ in shape. */
   .ratio.win b::before { content: "\25B2\00A0"; font-size: .75em; }
@@ -197,7 +198,7 @@
     <h2><a href="#headline">Headline results</a></h2>
     <p class="section-note">Queries per second, higher is better. A ratio above 1x means strawmANN serves more.
     <span class="legend"><span class="track" aria-hidden="true"><i style="width:40%"></i></span>
-    The bar runs from 0x to 5x and its tick marks 1x.</span> <b>parity</b> is a difference inside the
+    The bar runs from 0x to 5x, its tick marks 1x, and a longer one is broken near its end.</span> <b>parity</b> is a difference inside the
     dataset's noise band; <b>-</b> is a row the comparison refuses, and the full table says why.</p>
 
     <div class="results">
@@ -424,7 +425,7 @@
     oracle). Queries per second, higher is better; nDCG@10 is against each corpus's relevance
     judgements, for the engine on each side.
     <span class="legend"><span class="track" aria-hidden="true"><i style="width:40%"></i></span>
-    The bar runs from 0x to 5x and its tick marks 1x.</span> <b>parity</b> is a difference inside the
+    The bar runs from 0x to 5x, its tick marks 1x, and a longer one is broken near its end.</span> <b>parity</b> is a difference inside the
     corpus's noise band; <b>-</b> is a row the comparison refuses, and the full table says why.</p>
 
     <div class="results">
@@ -491,7 +492,7 @@
       <tr>
         <td class="what">Filtered<small>a keyword filter keeping half the corpus; nDCG@10 0.1616 / 0.1616</small></td>
         <td class="num">67,739</td><td class="num">12,995</td>
-        <td><div class="ratio win" title="strawmANN serves 5.21x Qdrant&#x27;s queries per second"><span class="track" aria-hidden="true"><i style="width:100.0%"></i></span><b>5.21x</b></div></td>
+        <td><div class="ratio win" title="strawmANN serves 5.21x Qdrant&#x27;s queries per second (bar cut at 5x)"><span class="track cut" aria-hidden="true"><i style="width:100.0%"></i></span><b>5.21x</b></div></td>
       </tr>
     </tbody>
   </table>

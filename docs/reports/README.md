@@ -36,6 +36,8 @@ All eight pages were re-rendered in place on 2026-12-08 from the same results, a
 
 They were re-rendered again on 2026-12-22, from the same results: the band each ratio was judged against is printed under it instead of on hover, the tables carry headings a screen reader can use and fit a phone, workloads are described from the table that defines them, and the throughput unit reads "qps" throughout. The BM25 pages' rows take the noise floor of their own workload, so some bands narrowed (scifact 57% to 3%, ArguAna 6% to 2%, the others by a point). No ratio and no verdict changed.
 
+They were re-rendered a third time on 2026-12-23, from the same results. The ingest table gives a load's upload, its wait and their sum; it had printed the wait alone, so quora's strawmANN load read 3.01 s where the chart above it drew 6.55 s. The ef sweeps are no longer described as "latency only", since the table compares their throughput. The BM25 pages' load chart and relevance table fit a phone. No ratio and no verdict changed.
+
 Only gated, licensed runs belong here. A `--lax` run or a smoke test says on its
 own page that it may not be quoted, so archiving one would add a page that
 exists to be disregarded.

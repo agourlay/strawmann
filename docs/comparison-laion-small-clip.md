@@ -13,11 +13,11 @@ The table below is generated from the last full run that measured this dataset. 
 | W4-sat90 | search, fixed rate at 90% of saturation (open loop) | 9,871 | 9,871 | offered | 867 µs / 2.02 ms | 1.35 ms / 5.88 ms | 0.9936 / 0.9907 |  |
 | W5 | search batched (16 distinct dataset queries per request) | 11,330 | 12,860 | 0.88x | 89.83 ms / 92.14 ms | 78.18 ms / 128.84 ms | 0.9936 / 0.9907 | per-batch latency (16 queries/request); queries: dataset, random-sample |
 | W6 | quantized: scalar | 30,799 | 17,920 | 1.72x | 2.03 ms / 2.78 ms | 3.21 ms / 9.20 ms | 0.9937 / 0.9908 | strawmANN: -n 100000 (2x the table's 50000) |
-| W6-ef32 | SQ8 recall control, ef=32 (latency only) | 73,857 | 36,081 | - | 521 µs / 1.33 ms | 1.60 ms / 4.20 ms | 0.9628 / 0.9502 | strawmANN: -n 200000 (4x the table's 50000); Qdrant: -n 100000 (2x the table's 50000); strawmANN: 0.43 ms of the client's 0.52 ms p50 is not server time (6x), so 83% of this row is the load generator and the socket; recall unequal: 0.9628 vs 0.9502; §7.4 compares at equal recall; the rescore pools match, so the encoders differ |
-| W6-ef64 | SQ8 recall control, ef=64 (latency only) | 56,175 | 30,509 | 1.84x | 1.10 ms / 1.56 ms | 1.94 ms / 4.87 ms | 0.9844 / 0.9784 | strawmANN: -n 200000 (4x the table's 50000); Qdrant: -n 100000 (2x the table's 50000); strawmANN pass 3 -11% against two passes that agree: one pass set the spread on this row, so a band built from it is not a noise band; one pass apart, but the ratio clears the ±19.3% band either way: 1.84x on the agreeing passes, 1.65x with the odd one |
-| W6-ef128 | SQ8 recall control, ef=128 (latency only) | 31,096 | 19,602 | 1.59x | 2.04 ms / 2.19 ms | 3.07 ms / 6.60 ms | 0.9937 / 0.9908 | strawmANN: -n 100000 (2x the table's 50000) |
-| W6-ef256 | SQ8 recall control, ef=256 (latency only) | 16,470 | 12,374 | 1.33x | 3.85 ms / 4.11 ms | 4.96 ms / 9.02 ms | 0.9976 / 0.9958 |  |
-| W6-ef512 | SQ8 recall control, ef=512 (latency only) | 8,438 | 7,332 | 1.15x | 7.55 ms / 8.09 ms | 8.62 ms / 12.94 ms | 0.9989 / 0.9978 |  |
+| W6-ef32 | SQ8 recall control, ef=32 | 73,857 | 36,081 | - | 521 µs / 1.33 ms | 1.60 ms / 4.20 ms | 0.9628 / 0.9502 | strawmANN: -n 200000 (4x the table's 50000); Qdrant: -n 100000 (2x the table's 50000); strawmANN: 0.43 ms of the client's 0.52 ms p50 is not server time (6x), so 83% of this row is the load generator and the socket; recall unequal: 0.9628 vs 0.9502; §7.4 compares at equal recall; the rescore pools match, so the encoders differ |
+| W6-ef64 | SQ8 recall control, ef=64 | 56,175 | 30,509 | 1.84x | 1.10 ms / 1.56 ms | 1.94 ms / 4.87 ms | 0.9844 / 0.9784 | strawmANN: -n 200000 (4x the table's 50000); Qdrant: -n 100000 (2x the table's 50000); strawmANN pass 3 -11% against two passes that agree: one pass set the spread on this row, so a band built from it is not a noise band; one pass apart, but the ratio clears the ±19.3% band either way: 1.84x on the agreeing passes, 1.65x with the odd one |
+| W6-ef128 | SQ8 recall control, ef=128 | 31,096 | 19,602 | 1.59x | 2.04 ms / 2.19 ms | 3.07 ms / 6.60 ms | 0.9937 / 0.9908 | strawmANN: -n 100000 (2x the table's 50000) |
+| W6-ef256 | SQ8 recall control, ef=256 | 16,470 | 12,374 | 1.33x | 3.85 ms / 4.11 ms | 4.96 ms / 9.02 ms | 0.9976 / 0.9958 |  |
+| W6-ef512 | SQ8 recall control, ef=512 | 8,438 | 7,332 | 1.15x | 7.55 ms / 8.09 ms | 8.62 ms / 12.94 ms | 0.9989 / 0.9978 |  |
 | W7 | quantized: binary + oversampling | 37,091 | 21,003 | 1.77x | 1.70 ms / 1.87 ms | 2.72 ms / 7.98 ms | 0.9153 / 0.9162 | strawmANN: -n 100000 (2x the table's 50000) |
 | W7-2bit | quantized: binary quantization, 2 bits + oversampling | 35,026 | 20,440 | 1.71x | 1.81 ms / 1.95 ms | 2.81 ms / 8.06 ms | 0.9693 / 0.9679 | strawmANN: -n 100000 (2x the table's 50000) |
 | W7-1p5bit | quantized: binary quantization, 1.5 bits + oversampling | 34,323 | 20,192 | 1.70x | 1.84 ms / 1.98 ms | 2.86 ms / 8.10 ms | 0.9480 / 0.9482 | strawmANN: -n 100000 (2x the table's 50000) |
@@ -27,23 +27,23 @@ The table below is generated from the last full run that measured this dataset. 
 | W14-2bit | quantized: TurboQuant, 2 bits + oversampling | 32,350 | 20,533 | 1.58x | 1.96 ms / 2.11 ms | 2.81 ms / 7.94 ms | 0.9937 / 0.9859 | strawmANN: -n 100000 (2x the table's 50000) |
 | W14-4bit | quantized: TurboQuant, 4 bits + oversampling | 30,706 | 19,007 | 1.62x | 2.06 ms / 2.20 ms | 3.03 ms / 8.57 ms | 0.9939 / 0.9902 | strawmANN: -n 100000 (2x the table's 50000) |
 | W9 | exact / brute force | 321 | 321 | parity | 25.19 ms / 35.15 ms | 25.45 ms / 30.90 ms | - | within the ±8.7% band this dataset's noise floor puts on W9: no measured difference, not a small one |
-| W10-ef32 | recall control, ef=32 (latency only) | 29,281 | 18,081 | - | 267 µs / 382 µs | 411 µs / 807 µs | 0.9623 / 0.9510 | strawmANN: -n 100000 (2x the table's 50000); recall unequal: 0.9623 vs 0.9510; §7.4 compares at equal recall |
-| W10-ef64 | recall control, ef=64 (latency only) | 18,697 | 12,679 | 1.47x | 422 µs / 605 µs | 587 µs / 1.18 ms | 0.9847 / 0.9796 |  |
-| W10-ef128 | recall control, ef=128 (latency only) | 11,189 | 8,374 | 1.34x | 710 µs / 1.06 ms | 878 µs / 1.75 ms | 0.9936 / 0.9907 | 1.34x is 1.07x less work per query x 1.22x cores busy during the row (7.02 against 5.76) x 1.00x clock x 1.03x counted on-CPU share: the middle term is occupancy, not search speed |
-| W10-ef256 | recall control, ef=256 (latency only) | 6,421 | 5,396 | 1.19x | 1.24 ms / 1.88 ms | 1.37 ms / 2.72 ms | 0.9975 / 0.9960 |  |
-| W10-ef512 | recall control, ef=512 (latency only) | 3,605 | 3,346 | 1.08x | 2.21 ms / 3.36 ms | 2.26 ms / 4.23 ms | 0.9988 / 0.9979 |  |
+| W10-ef32 | recall control, ef=32 | 29,281 | 18,081 | - | 267 µs / 382 µs | 411 µs / 807 µs | 0.9623 / 0.9510 | strawmANN: -n 100000 (2x the table's 50000); recall unequal: 0.9623 vs 0.9510; §7.4 compares at equal recall |
+| W10-ef64 | recall control, ef=64 | 18,697 | 12,679 | 1.47x | 422 µs / 605 µs | 587 µs / 1.18 ms | 0.9847 / 0.9796 |  |
+| W10-ef128 | recall control, ef=128 | 11,189 | 8,374 | 1.34x | 710 µs / 1.06 ms | 878 µs / 1.75 ms | 0.9936 / 0.9907 | 1.34x is 1.07x less work per query x 1.22x cores busy during the row (7.02 against 5.76) x 1.00x clock x 1.03x counted on-CPU share: the middle term is occupancy, not search speed |
+| W10-ef256 | recall control, ef=256 | 6,421 | 5,396 | 1.19x | 1.24 ms / 1.88 ms | 1.37 ms / 2.72 ms | 0.9975 / 0.9960 |  |
+| W10-ef512 | recall control, ef=512 | 3,605 | 3,346 | 1.08x | 2.21 ms / 3.36 ms | 2.26 ms / 4.23 ms | 0.9988 / 0.9979 |  |
 | W12-sel1 | filtered search, one keyword (~1% of the collection) | 17,894 | 14,946 | 1.20x | 3.48 ms / 4.45 ms | 3.90 ms / 10.49 ms | 1.0000 |  |
 | W12-sel10 | filtered search, any of 10 keywords (~10% of the collection) | 4,776 | 2,926 | 1.63x | 13.38 ms / 14.34 ms | 21.30 ms / 37.47 ms | 0.9976 / 0.9941 |  |
-| W12-sel1-ef32 | filtered recall control, one keyword, ef=32 (latency only) | 17,955 | 16,562 | 1.08x | 3.53 ms / 3.78 ms | 3.66 ms / 7.55 ms | 1.0000 |  |
-| W12-sel1-ef64 | filtered recall control, one keyword, ef=64 (latency only) | 17,920 | 16,579 | 1.08x | 3.54 ms / 3.81 ms | 3.67 ms / 7.64 ms | 1.0000 |  |
-| W12-sel1-ef128 | filtered recall control, one keyword, ef=128 (latency only) | 17,928 | 16,526 | 1.08x | 3.54 ms / 3.79 ms | 3.67 ms / 7.63 ms | 1.0000 |  |
-| W12-sel1-ef256 | filtered recall control, one keyword, ef=256 (latency only) | 17,892 | 16,527 | 1.08x | 3.55 ms / 3.80 ms | 3.68 ms / 7.63 ms | 1.0000 |  |
-| W12-sel1-ef512 | filtered recall control, one keyword, ef=512 (latency only) | 17,924 | 16,556 | 1.08x | 3.54 ms / 3.79 ms | 3.68 ms / 7.54 ms | 1.0000 |  |
-| W12-sel10-ef32 | filtered recall control, any of 10 keywords, ef=32 (latency only) | 14,703 | 7,292 | - | 4.33 ms / 4.65 ms | 8.68 ms / 12.20 ms | 0.9813 / 0.9654 | recall unequal: 0.9813 vs 0.9654; §7.4 compares at equal recall |
-| W12-sel10-ef64 | filtered recall control, any of 10 keywords, ef=64 (latency only) | 8,511 | 4,820 | 1.77x | 7.49 ms / 8.04 ms | 13.15 ms / 15.48 ms | 0.9934 / 0.9856 |  |
-| W12-sel10-ef128 | filtered recall control, any of 10 keywords, ef=128 (latency only) | 4,757 | 2,997 | 1.59x | 13.41 ms / 14.39 ms | 21.18 ms / 23.86 ms | 0.9976 / 0.9941 |  |
-| W12-sel10-ef256 | filtered recall control, any of 10 keywords, ef=256 (latency only) | 2,672 | 1,808 | 1.48x | 23.93 ms / 25.58 ms | 35.17 ms / 38.87 ms | 0.9987 / 0.9972 |  |
-| W12-sel10-ef512 | filtered recall control, any of 10 keywords, ef=512 (latency only) | 1,854 | 1,089 | 1.70x | 34.62 ms / 36.77 ms | 58.90 ms / 63.08 ms | 1.0000 / 0.9984 |  |
+| W12-sel1-ef32 | filtered recall control, one keyword, ef=32 | 17,955 | 16,562 | 1.08x | 3.53 ms / 3.78 ms | 3.66 ms / 7.55 ms | 1.0000 |  |
+| W12-sel1-ef64 | filtered recall control, one keyword, ef=64 | 17,920 | 16,579 | 1.08x | 3.54 ms / 3.81 ms | 3.67 ms / 7.64 ms | 1.0000 |  |
+| W12-sel1-ef128 | filtered recall control, one keyword, ef=128 | 17,928 | 16,526 | 1.08x | 3.54 ms / 3.79 ms | 3.67 ms / 7.63 ms | 1.0000 |  |
+| W12-sel1-ef256 | filtered recall control, one keyword, ef=256 | 17,892 | 16,527 | 1.08x | 3.55 ms / 3.80 ms | 3.68 ms / 7.63 ms | 1.0000 |  |
+| W12-sel1-ef512 | filtered recall control, one keyword, ef=512 | 17,924 | 16,556 | 1.08x | 3.54 ms / 3.79 ms | 3.68 ms / 7.54 ms | 1.0000 |  |
+| W12-sel10-ef32 | filtered recall control, any of 10 keywords, ef=32 | 14,703 | 7,292 | - | 4.33 ms / 4.65 ms | 8.68 ms / 12.20 ms | 0.9813 / 0.9654 | recall unequal: 0.9813 vs 0.9654; §7.4 compares at equal recall |
+| W12-sel10-ef64 | filtered recall control, any of 10 keywords, ef=64 | 8,511 | 4,820 | 1.77x | 7.49 ms / 8.04 ms | 13.15 ms / 15.48 ms | 0.9934 / 0.9856 |  |
+| W12-sel10-ef128 | filtered recall control, any of 10 keywords, ef=128 | 4,757 | 2,997 | 1.59x | 13.41 ms / 14.39 ms | 21.18 ms / 23.86 ms | 0.9976 / 0.9941 |  |
+| W12-sel10-ef256 | filtered recall control, any of 10 keywords, ef=256 | 2,672 | 1,808 | 1.48x | 23.93 ms / 25.58 ms | 35.17 ms / 38.87 ms | 0.9987 / 0.9972 |  |
+| W12-sel10-ef512 | filtered recall control, any of 10 keywords, ef=512 | 1,854 | 1,089 | 1.70x | 34.62 ms / 36.77 ms | 58.90 ms / 63.08 ms | 1.0000 / 0.9984 |  |
 | W16-ef32 | filtered search under each test's own condition, ef=32 | 12,677 | 13,201 | 0.96x | 4.82 ms / 9.87 ms | 4.32 ms / 12.94 ms | 0.9702 / 0.9730 | queries and their conditions: the dataset's own tests.jsonl |
 | W16-ef64 | filtered search under each test's own condition, ef=64 | 7,858 | 9,637 | 0.82x | 7.78 ms / 15.77 ms | 6.28 ms / 15.59 ms | 0.9889 / 0.9911 | queries and their conditions: the dataset's own tests.jsonl |
 | W16-ef128 | filtered search under each test's own condition, ef=128 | 4,727 | 6,474 | 0.73x | 12.97 ms / 25.22 ms | 9.80 ms / 14.44 ms | 0.9960 / 0.9970 | queries and their conditions: the dataset's own tests.jsonl |
@@ -69,7 +69,7 @@ The table below is generated from the last full run that measured this dataset. 
 | *syscall writes (all fds)* | *9,351,579* | *6,627,659* |
 | measured via | proc+cgroup | proc+cgroup |
 
-Storage and RSS are end states; the rest are totals over every row. The syscall rows count every descriptor, sockets included, so on a search row they measure the network rather than the disk, and no ratio between them and the disk rows means anything. Storage on disk and peak RSS are read before W11-steady, W11, the rows with a concurrent writer: an engine that rewrites segments is caught mid-rewrite there, the same row has read 3.47 and 10.11 GiB of storage on two runs of one binary, and RSS counts a file mapped twice during the rewrite twice.
+Storage is an end state, RSS a peak and the rest are totals over every row. The syscall rows count every descriptor, sockets included, so on a search row they measure the network rather than the disk, and no ratio between them and the disk rows means anything. Storage on disk and peak RSS are read before W11-steady, W11, the rows with a concurrent writer: an engine that rewrites segments is caught mid-rewrite there, the same row has read 3.47 and 10.11 GiB of storage on two runs of one binary, and RSS counts a file mapped twice during the rewrite twice.
 
 qps is wall-clock: queries / bfb's `duration_secs`, not bfb's `Median qps` (kept per row as `qps_bfb_median`), which is a median of a rate series and understates short rows. Latency is client-side round trip. §7.4: a closed-loop p99 is not a latency result, because a stalled server stops receiving requests and the tail it did not serve never appears; the `W4-sat` rows are the open-loop ones, and read `saturated` where a client p50 past one second says the offered rate was not served. A ratio is printed only where both engines' recall@10 at the row's `ef` is known and within 0.01; `-` with `recall unequal` or `recall missing` says which. A `-` under recall means the sweep does not speak for that row's configuration rather than that recall was poor.
 
