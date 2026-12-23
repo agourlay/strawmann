@@ -67,6 +67,8 @@ pub const Collector = struct {
             var b = try build.Builder.init(alloc, &bg, remap.scorer());
             defer b.deinit(alloc);
             try b.buildSerial(points.len, opts);
+            // As `buildParallel` ends: with `m: 0` these links are the only way to a point.
+            _ = try build.repair.repairUnreachable(alloc, &bg, opts);
         } else {
             _ = try build.buildParallel(alloc, &bg, remap.scorer(), points.len, threads, opts);
         }
@@ -233,4 +235,54 @@ test "a two-point block links, however high its points' levels" {
         try c.linkBlock(testing.allocator, scorer, &.{ 3, 9 }, hnsw.Params.fromM(16, 32, seed), 1, null);
     }
     try testing.expectEqual(@as(usize, 64), c.blocks);
+}
+
+test "a walk of a small block of repeated points finds the nearest" {
+    // Repeated points prune each other's links, and with `m: 0` the block's
+    // links are the only edges.
+    const a = testing.allocator;
+    const Flat = @import("flat.zig").Flat;
+    const heap = @import("../heap.zig");
+    const dim = 16;
+    const n = 1000;
+    const distinct = n / 40;
+    var prng = std.Random.DefaultPrng.init(5);
+    const rnd = prng.random();
+    var v: [n * dim]f32 = undefined;
+    for (v[0 .. distinct * dim]) |*x| x.* = rnd.floatNorm(f32);
+    for (v[distinct * dim ..], distinct * dim..) |*x, i| x.* = v[i % (distinct * dim)];
+    var points: [n]u32 = undefined;
+    for (&points, 0..) |*p, i| p.* = @intCast(i);
+
+    const flat = Flat{ .dim = dim, .vectors = &v, .kernel = .euclid };
+    var c: Collector = .{};
+    defer c.deinit(a);
+    try c.linkBlock(a, .{ .ctx = @ptrCast(&flat), .between = Flat.between }, &points, hnsw.Params.fromM(16, 100, 7), 1, null);
+    var g = try hnsw.Graph.init(a, hnsw.Params.fromM(0, 100, 7), n);
+    defer g.deinit();
+    g.count = n;
+    g.entry_point = 0;
+    _ = try c.finish(&g, n);
+    var scratch = try hnsw.Index.Scratch.init(a, n, 128);
+    defer scratch.deinit(a);
+    const All = struct {
+        fn pred(_: *const anyopaque, _: u32) bool {
+            return true;
+        }
+    };
+    var hits: usize = 0;
+    for (0..50) |_| {
+        var q: [dim]f32 = undefined;
+        for (&q) |*x| x.* = rnd.floatNorm(f32);
+        var best: [10]heap.Candidate = undefined;
+        const truth = flat.bruteTop(n, &q, &best);
+        var found: [10]heap.Candidate = undefined;
+        var out = heap.TopK.init(&found, 10);
+        var probe = flat.probe(&q);
+        const idx = hnsw.Index{ .graph = &g, .scorer = .of(&probe) };
+        idx.searchFiltered(32, &scratch, &out, .{ .pred = All.pred, .ctx = @ptrCast(&g) });
+        // By score: any copy of a point is as good as another.
+        for (out.finish()) |hit| hits += @intFromBool(hit.score >= truth[truth.len - 1].score);
+    }
+    try testing.expect(hits >= 450);
 }
