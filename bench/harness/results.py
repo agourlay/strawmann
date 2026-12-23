@@ -33,7 +33,9 @@ import re
 import sqlite3
 import sys
 from contextlib import closing
+from enum import StrEnum
 from pathlib import Path
+from typing import NamedTuple
 
 import perfstat
 
@@ -426,6 +428,111 @@ def compare(db, workload):
         print("as a latency result.' Use --rps rows for latency claims.")
 
 
+class RecallJoin(StrEnum):
+    """Whether a recall sweep can speak for a row, which decides how its
+    refusal is reported."""
+    joinable = "joinable"
+    #: It writes to the collection it searches, so no sweep describes it.
+    mutates = "mutates"
+    #: Its `ratio_policy` says it has none (the feature rows, run without a
+    #: sweep). The 1211 night headlined 15 of them and sent readers after
+    #: sweeps that cannot exist.
+    by_policy = "by_policy"
+
+
+class RefusedRow(NamedTuple):
+    """One row §8 kept out of the sink."""
+    id: str
+    collection: str
+    why: str
+    join: RecallJoin
+    policy: str
+
+    @property
+    def brief(self) -> str:
+        return f"{self.id}: {self.why.split('. ')[0]}"
+
+    @property
+    def place(self) -> str:
+        return f"{self.id} on {self.collection or '?'}"
+
+
+def _refused_row(r: dict, why: str) -> RefusedRow:
+    from compare_recall import recall_key_of
+    collection, _, joinable = recall_key_of(r, r["id"])
+    policy = r.get("ratio_policy") or ""
+    join = (RecallJoin.mutates if not joinable else
+            RecallJoin.by_policy if policy else RecallJoin.joinable)
+    return RefusedRow(r["id"], collection or "", why, join, policy)
+
+
+def _perf_row(r: dict, rec: dict, run: dict, refusal: str) -> dict:
+    """`r` as `insert_perf` takes it: the measured row, its recall, and the
+    columns every row of the run shares."""
+    lat = r.get("latency") or {}
+    return {
+        **run,
+        "workload": r["id"], "refusal": refusal,
+        "session": r.get("session"), "harness_hash": r.get("harness_hash"),
+        "foreign": r.get("foreign"), "gate": r.get("gate"), "status": r.get("status"),
+        "ratio_policy": r.get("ratio_policy"),
+        # The row's own build stamp where it has one; the label-level
+        # value only for rows measured before rows were stamped.
+        "isa_build": r.get("isa_build") or run["isa_build"],
+        "qps": r.get("qps"),
+        "p50_us": lat.get("client_p50_us"), "p95_us": lat.get("client_p95_us"),
+        "p99_us": lat.get("client_p99_us"), "p999_us": lat.get("client_p999_us"),
+        "recall_at_1": rec.get("recall_at_1"),
+        "recall_at_10": rec.get("recall_at_10"),
+        "recall_at_100": rec.get("recall_at_100"),
+        "mrde": rec.get("mean_relative_distance_error"),
+        # Against the corpus's relevance judgements, where it has them:
+        # W15 on a BEIR corpus (`recall.load_text_recall`). A column since
+        # §8.9's schema, empty until now.
+        "ndcg_at_10": rec.get("ndcg_at_10"),
+        # GHz the busy cores ran at. `pct_of_roofline` beside it has no
+        # source: §5.1's roofline is the bandwidth kernel's, not a row's.
+        "effective_freq": perfstat.derive(r).get("ghz"),
+        "load_mode": r.get("load_mode") or LoadMode.unset,
+        "notes": "; ".join(x for x in (r.get("foreign", ""), r.get("notes", "")) if x),
+        "measured_at": r.get("when", ""),
+    }
+
+
+def _report_refused(label: str, refused: list[RefusedRow], licensed: bool) -> None:
+    """Every refused row by name, then what each kind of refusal needs."""
+    for row in refused:
+        print(f"  refused {row.brief}", file=sys.stderr)
+    if not licensed:
+        print(f"  run the differ with --json bench/results/{label}/conformance.json to "
+              "produce the green row these need", file=sys.stderr)
+    without = {join: [row for row in refused if row.join is join and "without recall" in row.why]
+               for join in RecallJoin}
+    # Split by the join: naming a row that mutates its collection among those
+    # whose sweep is "not on disk" sent readers of three nights looking for a
+    # file that exists (bench2's sweep is on disk; W11 wrote over bench2).
+    if mutates := without[RecallJoin.mutates]:
+        print("  refused by design: " + ", ".join(row.place for row in mutates)
+              + (" mutate the collections they search, so no sweep can speak "
+                 "for them." if len(mutates) > 1 else
+                 " mutates the collection it searches, so no sweep can speak for it."),
+              file=sys.stderr)
+    if by_policy := without[RecallJoin.by_policy]:
+        print("  no recall join by design: "
+              + ", ".join(f"{row.place} ({row.policy})" for row in by_policy), file=sys.stderr)
+    if missing := without[RecallJoin.joinable]:
+        # The hint used to send the operator to sweep a collection that
+        # W11 had just mutated, or W12's that nothing swept. `bench12` is
+        # swept per grade since 2026-09-08.
+        print("  a refused search row needs a recall sweep of the collection it "
+              f"searched (bench/harness/recall.py {label}, "
+              "recall.<dataset>.<collection>.json); none is on disk for "
+              + ", ".join(row.place for row in missing)
+              + ". A filtered row needs the sweep of its own grade "
+              "(recall.<dataset>.bench12.<grade>.json), which "
+              "`--filtered-base-n` is required for.", file=sys.stderr)
+
+
 def ingest_run(db, label: str, root: Path) -> int:
     """Record a completed run, from the files the harness already writes.
 
@@ -520,110 +627,42 @@ def ingest_run(db, label: str, root: Path) -> int:
         return compare_recall.recall_point(label, dataset, r, r.get("id", ""))
 
     expected_stamp = stamp_hash(meta["harness"]) if meta.get("harness") else None
-    accepted = rejected = 0
+    run = {
+        "engine": engine, "dataset": dataset, "isa_build": isa, "env_hash": env_hash,
+        "conformance_hash": (conf or {}).get("hash"),
+        "version": sm.get("commit") or qd.get("version"),
+        # As the differ spells them (`fullrun.build_identity`): the short
+        # commit with `-dirty` when the tree was, and Qdrant's version with
+        # its binary's sha256 (`qdrant_identity`).
+        "strawmann_commit": (sm["commit"] + ("-dirty" if sm.get("dirty") else "")
+                             if sm.get("commit") else None),
+        "qdrant_version": qdrant_identity(qd),
+    }
+    accepted = 0
     #: Every refused row, not the first: the sink refused 2 + 3
     #: rows and named one per label, so the other three had to be found by
     #: elimination.
-    refused: list[tuple[str, str, str]] = []
+    refused: list[RefusedRow] = []
     for r in rows:
         if r.get("qps") is None:
             continue
-        lat = r.get("latency") or {}
-        rec = recall_for(r)
-        row = {
-            "workload": r["id"], "engine": engine, "dataset": dataset,
-            "session": r.get("session"), "harness_hash": r.get("harness_hash"),
-            "foreign": r.get("foreign"), "gate": r.get("gate"), "status": r.get("status"),
-            "ratio_policy": r.get("ratio_policy"),
-            "refusal": ("row does not match run metadata"
-                        if r.get("session") != meta.get("session") or r.get("harness_hash") != expected_stamp
-                        else ""),
-            # The row's own build stamp where it has one; the label-level
-            # value only for rows measured before rows were stamped.
-            "isa_build": r.get("isa_build") or isa, "env_hash": env_hash,
-            "conformance_hash": (conf or {}).get("hash"),
-            "qps": r.get("qps"),
-            "p50_us": lat.get("client_p50_us"), "p95_us": lat.get("client_p95_us"),
-            "p99_us": lat.get("client_p99_us"), "p999_us": lat.get("client_p999_us"),
-            "recall_at_1": (rec or {}).get("recall_at_1"),
-            "recall_at_10": (rec or {}).get("recall_at_10"),
-            "recall_at_100": (rec or {}).get("recall_at_100"),
-            "mrde": (rec or {}).get("mean_relative_distance_error"),
-            # Against the corpus's relevance judgements, where it has them:
-            # W15 on a BEIR corpus (`recall.load_text_recall`). A column since
-            # §8.9's schema, empty until now.
-            "ndcg_at_10": (rec or {}).get("ndcg_at_10"),
-            # GHz the busy cores ran at. `pct_of_roofline` beside it has no
-            # source: §5.1's roofline is the bandwidth kernel's, not a row's.
-            "effective_freq": perfstat.derive(r).get("ghz"),
-            "load_mode": r.get("load_mode") or LoadMode.unset,
-            "notes": "; ".join(x for x in (r.get("foreign", ""), r.get("notes", "")) if x),
-            "measured_at": r.get("when", ""),
-            "version": sm.get("commit") or qd.get("version"),
-            # As the differ spells them (`fullrun.build_identity`): the short
-            # commit with `-dirty` when the tree was, and Qdrant's version with
-            # its binary's sha256 (`qdrant_identity`).
-            "strawmann_commit": (sm["commit"] + ("-dirty" if sm.get("dirty") else "")
-                                 if sm.get("commit") else None),
-            "qdrant_version": qdrant_identity(qd),
-        }
+        ours = r.get("session") == meta.get("session") and r.get("harness_hash") == expected_stamp
+        row = _perf_row(r, recall_for(r) or {}, run,
+                        "" if ours else "row does not match run metadata")
         try:
             insert_perf(db, row)
             accepted += 1
         except RejectedRow as e:
-            rejected += 1
-            refused.append((r["id"], compare.recall_key_of(r, r["id"])[0] or "", str(e)))
+            refused.append(_refused_row(r, str(e)))
 
-    mutating = {r["id"] for r in rows if not compare.recall_key_of(r, r["id"])[2]}
-    # A row whose `ratio_policy` says it has no recall join (the feature rows,
-    # run without a sweep by design) is no catch either. The 1211 night
-    # headlined 15 of them and sent readers after sweeps that cannot exist.
-    policy = {r["id"]: r.get("ratio_policy") or "" for r in rows}
-    joinable = {r["id"]: r["id"] not in mutating and not policy[r["id"]] for r in rows}
     # The headline is for a refusal the gate caught, not for rows that can
     # never carry recall and say so below ("refused by design").
-    caught = [(rid, why) for rid, _c, why in refused if joinable.get(rid, True)]
-    if caught:
+    if caught := [row for row in refused if row.join is RecallJoin.joinable]:
         print(f"{label}: REJECTED, and this is the gate working: "
-              + "; ".join(f"{rid}: {why.split('. ')[0]}" for rid, why in caught), file=sys.stderr)
-    print(f"{label}: {accepted} perf row(s) recorded, {rejected} refused by §8")
-    if rejected:
-        for rid, _coll, why in refused:
-            print(f"  refused {rid}: {why.split('. ')[0]}", file=sys.stderr)
-        if not conf:
-            print(f"  run the differ with --json bench/results/{label}/conformance.json to "
-                  "produce the green row these need", file=sys.stderr)
-        without = [(rid, coll) for rid, coll, why in refused if "without recall" in why]
-        # Split by `recall_joinable` (the row's, and §4's): a row that mutates its
-        # collection can never have a sweep, and naming it among the rows whose
-        # sweep is "not on disk" sent readers of three nights looking for a
-        # file that exists (bench2's sweep is on disk; W11 wrote over bench2).
-        by_design = [(rid, coll) for rid, coll in without if rid in mutating]
-        by_policy = [(rid, coll) for rid, coll in without
-                     if rid not in mutating and policy.get(rid)]
-        missing = [(rid, coll) for rid, coll in without if joinable.get(rid, True)]
-        if by_design:
-            print("  refused by design: "
-                  + ", ".join(f"{rid} on {coll or '?'}" for rid, coll in by_design)
-                  + (" mutate the collections they search, so no sweep can speak "
-                     "for them." if len(by_design) > 1 else
-                     " mutates the collection it searches, so no sweep can speak for it."),
-                  file=sys.stderr)
-        if by_policy:
-            print("  no recall join by design: "
-                  + ", ".join(f"{rid} on {coll or '?'} ({policy[rid]})" for rid, coll in by_policy),
-                  file=sys.stderr)
-        if missing:
-            # The hint used to send the operator to sweep a collection that
-            # W11 had just mutated, or W12's that nothing swept. `bench12` is
-            # swept per grade since 2026-09-08.
-            print("  a refused search row needs a recall sweep of the collection it "
-                  f"searched (bench/harness/recall.py {label}, "
-                  "recall.<dataset>.<collection>.json); none is on disk for "
-                  + ", ".join(f"{rid} on {coll or '?'}" for rid, coll in missing)
-                  + ". A filtered row needs the sweep of its own grade "
-                  "(recall.<dataset>.bench12.<grade>.json), which "
-                  "`--filtered-base-n` is required for.", file=sys.stderr)
+              + "; ".join(row.brief for row in caught), file=sys.stderr)
+    print(f"{label}: {accepted} perf row(s) recorded, {len(refused)} refused by §8")
+    if refused:
+        _report_refused(label, refused, licensed=bool(conf))
     return 0 if accepted or not rows else 1
 
 
