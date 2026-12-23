@@ -207,6 +207,9 @@ pub const Collection = struct {
     /// `dropScrollOrder` frees a retired order only when no reader can be
     /// inside one.
     scroll_state: scroll_state.Scroll = .{},
+    /// `storedBytes`, null until a storage limit asks and after a vector
+    /// name came or went. Under write_lock.
+    bytes: ?Bytes = null,
     /// Test hook: called by `buildIndex` after the graph and codes are built
     /// and before either is published, so a test can land an overwrite in
     /// exactly the read-to-publish window without racing a thread.
@@ -527,8 +530,60 @@ pub const Collection = struct {
         };
     }
 
+    /// The bytes strict mode's storage limits compare: live points' vectors
+    /// and payloads.
+    pub const Bytes = struct { vectors: usize = 0, payload: usize = 0 };
+
+    /// What `off` adds to `storedBytes`, nothing unless it is live.
+    pub fn rowBytes(self: *const Collection, off: u32) Bytes {
+        if (off >= self.id_space.count() or self.deleted.isSet(off)) return .{};
+        var n: Bytes = .{ .payload = self.payload.get(off).len };
+        if (self.hasDense(off)) n.vectors += (if (self.multi) |*multi| multi.get(off).len else self.config.dim) * self.config.datatype.elemSize();
+        if (self.hasSparse(off)) n.vectors += self.sparse.?.vectors[off].len * 8;
+        for (self.extra) |*column| if (column.has(off)) {
+            n.vectors += switch (column.rows[off]) {
+                .dense => |v| v.len * column.kind.dense.datatype.elemSize(),
+                .sparse => |v| v.len * 8,
+                .none => 0,
+            };
+        };
+        return n;
+    }
+
+    /// Counted on the first call and kept up to date from there. The caller
+    /// holds write_lock.
+    pub fn storedBytes(self: *Collection) Bytes {
+        if (self.bytes == null) {
+            var sum: Bytes = .{};
+            for (0..self.id_space.count()) |i| {
+                const row = self.rowBytes(@intCast(i));
+                sum.vectors += row.vectors;
+                sum.payload += row.payload;
+            }
+            self.bytes = sum;
+        }
+        return self.bytes.?;
+    }
+
+    /// Around every change to `off`'s row: `uncount` before, `recount` after.
+    fn uncount(self: *Collection, off: u32) void {
+        const sum = if (self.bytes) |*b| b else return;
+        const row = self.rowBytes(off);
+        sum.vectors -= row.vectors;
+        sum.payload -= row.payload;
+    }
+
+    fn recount(self: *Collection, off: u32) void {
+        const sum = if (self.bytes) |*b| b else return;
+        const row = self.rowBytes(off);
+        sum.vectors += row.vectors;
+        sum.payload += row.payload;
+    }
+
     fn commitPoint(self: *Collection, point: PreparedPoint) void {
         const off = point.mutation.offset();
+        self.uncount(off);
+        defer self.recount(off);
         const changes = point.patch orelse columns.Mask.all();
         // Before any change to the point (`Changes`).
         self.markChanged(off);
@@ -637,14 +692,20 @@ pub const Collection = struct {
         return self.deleteLocked(id);
     }
 
-    /// Change the payloads of `offsets`, all or none. The caller holds write_lock.
+    /// Change the payloads of `offsets`, each named once, all or none. The caller holds write_lock.
     pub fn mergePayloads(self: *Collection, offsets: []const u32, patch: @import("payload_merge.zig").Patch) !void {
-        for (offsets) |off| self.index.notePayload(off);
+        for (offsets) |off| {
+            self.index.notePayload(off);
+            self.uncount(off);
+        }
+        defer for (offsets) |off| self.recount(off);
         try self.payload.mergeBatch(self.alloc, offsets, patch);
     }
 
     /// The caller holds write_lock over both selection and mutation.
     pub fn removeVectorsLocked(self: *Collection, off: u32, mask: columns.Mask) void {
+        self.uncount(off);
+        defer self.recount(off);
         self.changes.begin(self.operation_id + 1);
         defer self.changes.end();
         @atomicStore(u64, &self.point_versions[off], self.operation_id + 1, .release);
@@ -668,6 +729,7 @@ pub const Collection = struct {
         const off = self.id_space.lookup(id) orelse return false;
         self.dropScrollOrder();
         if (self.deleted.isSet(off)) return false;
+        self.uncount(off);
         self.deleted.set(off);
         self.deleted.publish(self.id_space.count());
         self.index.noteDelete(off);

@@ -203,6 +203,7 @@ fn changeVector(ctx: *Context, req: *const server.Request, change: Change, out: 
             }
         },
     }
+    c.bytes = null;
     return @import("points.zig").writeOperationResponse(req, out, c.nextOperationId(), change.opts);
 }
 fn addColumn(c: *core.Collection, spec: columns.Spec) !void {

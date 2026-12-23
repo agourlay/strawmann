@@ -1268,3 +1268,80 @@ test "upsert batch rolls back arena and posting reservations, reuses duplicate i
     try testing.expectEqual(0, c.payload.field("other").?.points);
     try testing.expectEqual(n - 1, c.sparse.?.holders);
 }
+
+test "the stored bytes kept up to date agree with a recount through any history of writes" {
+    const columns = @import("columns.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = @import("payload_testing.zig").Vb{ .a = arena.allocator() };
+    for ([_]bool{ false, true }) |multivector| {
+        var c = try Collection.init(testing.allocator, "sizes", .{
+            .dim = 2,
+            .metric = .dot,
+            .capacity = 128,
+            .multivector = multivector,
+            .sparse_name = "s",
+            .extra = &.{
+                .{ .name = "x", .kind = .{ .dense = .{ .dim = 3, .metric = .dot, .datatype = .float16 } } },
+                .{ .name = "y", .kind = .sparse },
+            },
+        });
+        defer c.deinit();
+        var prng = std.Random.DefaultPrng.init(0xB17E5);
+        const rnd = prng.random();
+        try testing.expectEqual(Collection.Bytes{}, c.storedBytes());
+        for (0..2000) |step| {
+            const id: ExternalId = .{ .num = rnd.uintLessThan(u64, 40) };
+            const text = "aaaaaaaaaaaaaaaa"[0..rnd.uintAtMost(usize, 16)];
+            const payload = if (rnd.boolean()) v.payload(&.{.{ "k", v.str(text) }}) else "";
+            switch (rnd.uintLessThan(u8, 8)) {
+                0...3 => {
+                    var points: [2]Collection.PreparedPoint = undefined;
+                    var batch = c.beginWrite(&points);
+                    defer batch.end();
+                    for ([_]ExternalId{ id, .{ .num = 40 + step % 2 } }) |each| {
+                        var flat = [_]f32{ 1, 2, 3, 4 };
+                        const vector: Collection.Vector = if (rnd.uintLessThan(u8, 4) == 0) .{ .absent = flat[0..2] } else if (multivector) .{ .multi = flat[0 .. 2 * rnd.intRangeAtMost(usize, 1, 2)] } else .{ .dense = flat[0..2] };
+                        const n = rnd.uintAtMost(usize, 3);
+                        const indices = [_]u32{ 1, 5, 9 };
+                        const values = [_]f32{ 1, 1, 1 };
+                        const live = c.liveOffset(each) != null;
+                        _ = try batch.stage(each, vector, if (rnd.boolean()) .{ .indices = indices[0..n], .values = values[0..n] } else null, payload, 3);
+                        const staged = &points[batch.len - 1];
+                        if (live and rnd.boolean()) staged.patch = .{ .dense = vector != .absent, .sparse = staged.pairs != null, .extra = rnd.int(u2) };
+                        const extra = try batch.scratch.allocator().alloc(columns.Row, 2);
+                        @memset(extra, .none);
+                        staged.extra = extra;
+                        const changed = if (staged.patch) |p| p.extra else 3;
+                        if (changed & 1 != 0 and rnd.boolean()) extra[0] = .{ .dense = try testing.allocator.dupe(f32, &.{ 1, 2, 3 }) };
+                        if (changed & 2 != 0 and rnd.boolean()) extra[1] = .{ .sparse = try testing.allocator.dupe(columns.SparsePair, &.{.{ .dim = 1, .value = 1 }}) };
+                    }
+                    try batch.commit();
+                },
+                4 => _ = c.delete(id),
+                5 => if (c.liveOffset(id)) |off| {
+                    c.write_lock.lock();
+                    defer c.write_lock.unlock();
+                    c.removeVectorsLocked(off, .{ .dense = rnd.boolean(), .sparse = rnd.boolean(), .extra = rnd.int(u2) });
+                },
+                6 => {
+                    var offsets: [2]u32 = undefined;
+                    var n: usize = 0;
+                    for ([_]ExternalId{ id, .{ .num = 40 } }) |each| if (c.liveOffset(each)) |off| {
+                        offsets[n] = off;
+                        n += 1;
+                    };
+                    c.write_lock.lock();
+                    defer c.write_lock.unlock();
+                    try c.mergePayloads(offsets[0..n], .{ .entries = payload, .mode = if (rnd.boolean()) .merge else .replace });
+                },
+                // A vacuum: a point written again moves to a fresh row.
+                else => if (!multivector and step % 50 == 0 and c.count() > 0) try buildIndex(&c, .serial, 1),
+            }
+            const kept = c.bytes.?;
+            c.bytes = null;
+            try testing.expectEqual(c.storedBytes(), kept);
+        }
+        try testing.expect(c.storedBytes().vectors > 0 and c.storedBytes().payload > 0);
+    }
+}

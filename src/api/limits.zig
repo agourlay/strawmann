@@ -140,25 +140,9 @@ pub fn storage(c: *Collection, operation: enum { upsert, payload }) ?[]const u8 
     }
     if (l.max_points_count) |max| if (c.count() >= max) return "max_points_count reached";
     if (l.max_collection_vector_size_bytes == null and l.max_collection_payload_size_bytes == null) return null;
-    var payload: usize = 0;
-    var vectors: usize = 0;
-    for (0..c.id_space.count()) |i| {
-        const off: u32 = @intCast(i);
-        if (c.deleted.isSet(off)) continue;
-        if (l.max_collection_payload_size_bytes != null) payload += c.payload.get(off).len;
-        if (l.max_collection_vector_size_bytes == null) continue;
-        if (c.hasDense(off)) vectors += (if (c.multi) |*multi| multi.get(off).len else c.config.dim) * c.config.datatype.elemSize();
-        if (c.hasSparse(off)) vectors += c.sparse.?.vectors[i].len * 8;
-        for (c.extra) |*col| if (col.has(off)) {
-            vectors += switch (col.rows[i]) {
-                .dense => |v| v.len * col.kind.dense.datatype.elemSize(),
-                .sparse => |v| v.len * 8,
-                .none => 0,
-            };
-        };
-    }
-    if (l.max_collection_vector_size_bytes) |max| if (vectors >= max) return "max vector storage size reached";
-    if (l.max_collection_payload_size_bytes) |max| if (payload >= max) return "max payload storage size reached";
+    const stored = c.storedBytes();
+    if (l.max_collection_vector_size_bytes) |max| if (stored.vectors >= max) return "max vector storage size reached";
+    if (l.max_collection_payload_size_bytes) |max| if (stored.payload >= max) return "max payload storage size reached";
     return null;
 }
 
