@@ -365,16 +365,23 @@ pub fn quantization_dominance(points: &[(f64, f64)]) -> PropertyResult {
             format!("not measurable: recall is n/a at {ov}x (limit below the recall depth?)"),
         );
     }
-    for w in points.windows(2) {
-        let (ov_a, r_a) = w[0];
-        let (ov_b, r_b) = w[1];
+    // Against the best recall so far, not the step before: a tolerance per
+    // step let a curve fall by as much at every step.
+    let mut best = points[0];
+    for &(ov, r) in &points[1..] {
         // A small tolerance because recall is a sample statistic; a genuine
         // violation shows up as a large drop, not a noisy one.
-        if r_b + 0.01 < r_a {
+        if r + 0.01 < best.1 {
             return fail(
                 "quantization_dominance",
-                format!("recall fell from {r_a:.4} at {ov_a}x to {r_b:.4} at {ov_b}x"),
+                format!(
+                    "recall fell from {:.4} at {}x to {r:.4} at {ov}x",
+                    best.1, best.0
+                ),
             );
+        }
+        if r > best.1 {
+            best = (ov, r);
         }
     }
     ok("quantization_dominance")
@@ -658,6 +665,9 @@ mod tests {
         assert!(quantization_dominance(&[(1.0, 0.50), (4.0, 0.70), (16.0, 0.90)]).held);
         // Sampling noise.
         assert!(quantization_dominance(&[(1.0, 0.500), (4.0, 0.495)]).held);
+        // Steps inside the tolerance that add up to a drop.
+        let slide = [(1.0, 0.950), (2.0, 0.941), (4.0, 0.932), (8.0, 0.923)];
+        assert!(!quantization_dominance(&slide).held);
         // A real violation.
         let res = quantization_dominance(&[(1.0, 0.90), (4.0, 0.50)]);
         assert!(!res.held);
