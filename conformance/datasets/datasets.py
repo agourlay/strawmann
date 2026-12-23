@@ -877,7 +877,9 @@ def cmd_convert_beir(args) -> int:
             absent += 1
             continue
         corpus, texts, ids, qrels = beir_to_text(
-            *(by_role[r].read_text(encoding="utf-8").splitlines() for r in need),
+            # Not `splitlines`: it also cuts at U+2028, U+0085 and others, which
+            # JSON allows inside a string.
+            *(by_role[r].read_text(encoding="utf-8").split("\n") for r in need),
             dangling=frozenset(d.raw.get("qrels_dangling", [])))
         # Counted before anything is written: files left by a refused
         # conversion read as a converted corpus.

@@ -20,7 +20,8 @@ from unittest import mock
 def check_archive_commands(cli) -> None:
     """`fetch`, `verify`, `extract` and `convert-beir` over two small archives
     under a temporary root, with their descriptor in place of ours."""
-    members = {"corpus.jsonl": ('{"_id": "d", "text": "t"}\n', "base"),
+    # U+2028 is legal inside a JSON string and is not the end of a line.
+    members = {"corpus.jsonl": ('{"_id": "d", "text": "t\u2028u"}\n', "base"),
                "queries.jsonl": ('{"_id": "q", "text": "t"}\n', "queries"),
                "qrels.tsv": ("q\td\t1\n", "qrels")}
 
@@ -35,7 +36,7 @@ def check_archive_commands(cli) -> None:
             "files": [{"path": "a.zip", "link": "", "bytes": path.stat().st_size,
                        "sha256": cli.digest(path), "role": "archive"}],
             "extract": {"kind": "zip", "members": [
-                {"path": m, "bytes": len(body), "role": role}
+                {"path": m, "bytes": len(body.encode()), "role": role}
                 for m, (body, role) in members.items()]}})
 
     def run(cmd, *names: str) -> tuple[int, str]:
