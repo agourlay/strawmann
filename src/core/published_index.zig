@@ -564,12 +564,16 @@ pub const Index = struct {
     /// `scanPendingTail` covers exhaustively. So a declined insert costs the tail
     /// scan it already cost and never correctness.
     ///
-    /// Declines when there is no graph to extend, when the graph is already behind
+    /// Declines while a rebuild copies the graph (`writer`, which is taken
+    /// before `write_lock` and so cannot be waited for here), when there is no
+    /// graph to extend, when the graph is already behind
     /// (a tail exists, and filling the frontier out of order would strand the
     /// nodes in between), and when the builder cannot be made or the CSR is full.
     ///
     /// The caller holds `write_lock`.
     pub fn insertLive(self: *Index, alloc: std.mem.Allocator, scorer: build_hnsw.Scorer, offset: u32) void {
+        if (!self.writer.tryLock()) return;
+        defer self.writer.unlock();
         const g = self.published() orelse return;
         if (@atomicLoad(usize, &g.count, .acquire) != offset) return;
         // Never into a quantized collection. §6.7's stage 1 traverses on *codes*,

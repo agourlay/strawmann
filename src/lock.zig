@@ -73,6 +73,11 @@ pub const Mutex = struct {
         }
     }
 
+    /// Take the lock if nobody holds it.
+    pub fn tryLock(self: *Mutex) bool {
+        return self.state.cmpxchgStrong(unlocked, locked, .acquire, .monotonic) == null;
+    }
+
     pub fn unlock(self: *Mutex) void {
         if (self.state.swap(unlocked, .release) == contended) {
             futexWake(&self.state, 1);

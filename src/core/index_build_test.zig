@@ -990,6 +990,25 @@ test "a build outrun by ingest steps aside on its own, per point and not only pe
     try testing.expectEqual(Status.green, c.status());
 }
 
+test "a live insert leaves its point to the tail while a rebuild copies the graph" {
+    if (build_options.live_insert) return error.SkipZigTest;
+    var c = try makeCollection(4, .euclid, 64);
+    defer c.deinit();
+    var prng = std.Random.DefaultPrng.init(7);
+    try tu.upsertRandom(&c, prng.random(), 4, 0, 40);
+    try buildIndex(&c, .serial, 1);
+    try tu.upsertRandom(&c, prng.random(), 4, 40, 1);
+    // `extendPublished` copies under `writer`.
+    c.index.writer.lock();
+    liveInsert(&c, 40);
+    c.index.writer.unlock();
+    try testing.expectEqual(40, c.index.graph.?.count);
+    liveInsert(&c, 40);
+    try testing.expectEqual(41, c.index.graph.?.count);
+    try testing.expect(!c.index.writer.contendedForTest());
+    try testing.expect(c.index.writer.tryLock());
+}
+
 test "live insertion keeps every appended point findable exactly once" {
     // The whole point of the flag, and the two failures it must not have: a
     // point that is in neither region (invisible) or in both (returned twice).
