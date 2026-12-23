@@ -521,6 +521,14 @@ def load_text_recall(label: str, dataset: str, row_id: str) -> dict | None:
         return None
     if pt.get("limit") != 10:
         return None
+    # What `corpus_disagreement` refuses in a vector sweep: a filtered query
+    # with a short truth scores 1.0 whatever else the engine returned. `excess`
+    # is absent from files written before 2026-12-23.
+    if bad := {k: pt[k] for k in ("non_matching", "excess") if pt.get(k)}:
+        print(f"  !! {label} {row_id}: the engine returned points outside the answer "
+              f"({', '.join(f'{k} {n}' for k, n in bad.items())}); its recall is not used",
+              file=sys.stderr)
+        return None
     sem = pt.get("semantic") or {}
     return {"recall_at_10": pt.get("recall"), "ndcg_at_10": sem.get("ndcg_at_10"),
             "mrr_at_10": sem.get("mrr_at_10")}

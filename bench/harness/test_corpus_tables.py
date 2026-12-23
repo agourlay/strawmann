@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -198,6 +200,14 @@ class TextArmTests(FullrunCase):
         import compare
         recall = self._write("lab", "scifact", {"k1.2-b0.75": pt})
         self.assertEqual(compare.recall_at("lab", "scifact", {}, "W15"), 0.98)
+        # Answers outside the truth leave the recall of a short list at 1.0.
+        for field in ("non_matching", "excess"):
+            with self.subTest(field=field), contextlib.redirect_stderr(io.StringIO()) as err:
+                recall = self._write("lab", "scifact", {"k1.2-b0.75": {**pt, "recall": 1.0, field: 7}})
+                self.assertIsNone(recall.load_text_recall("lab", "scifact", "W15"))
+                self.assertIn(f"{field} 7", err.getvalue())
+        recall = self._write("lab", "scifact", {"k1.2-b0.75": {**pt, "non_matching": 0, "excess": 0}})
+        self.assertIsNotNone(recall.load_text_recall("lab", "scifact", "W15"))
 
     def test_the_text_collection_is_not_an_unindexed_remainder(self):
         d = self.f.RESULTS / "lab"
