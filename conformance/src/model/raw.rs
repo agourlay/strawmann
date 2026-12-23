@@ -3,7 +3,7 @@
 use super::batch::connect;
 use super::failure::{Phase, Violation, invariant};
 use super::rpc::{Collection, Requests, filter, id};
-use super::state::{Call, Damage, Id, Predicate, Raw, State};
+use super::state::{Damage, Id, Predicate, Raw, RawCall, State};
 use anyhow::{Context, Result};
 use prost::Message;
 use prost::bytes::{Buf, BufMut};
@@ -21,7 +21,7 @@ impl Raw {
     }
 }
 
-impl Call {
+impl RawCall {
     fn path(self) -> &'static str {
         match self {
             Self::Upsert => "/qdrant.Points/Upsert",
@@ -133,7 +133,7 @@ impl Requests<'_> {
                     ..Default::default()
                 }
                 .encode_to_vec();
-                (Call::Query.path(), body)
+                (RawCall::Query.path(), body)
             }
         }
     }
@@ -212,12 +212,12 @@ mod tests {
     use super::*;
     use crate::model::state::{Layout, Metric, Storage};
 
-    const CALLS: [Call; 5] = [
-        Call::Upsert,
-        Call::Delete,
-        Call::UpdateBatch,
-        Call::Query,
-        Call::Count,
+    const CALLS: [RawCall; 5] = [
+        RawCall::Upsert,
+        RawCall::Delete,
+        RawCall::UpdateBatch,
+        RawCall::Query,
+        RawCall::Count,
     ];
 
     fn requests() -> Requests<'static> {
@@ -230,13 +230,13 @@ mod tests {
         }
     }
 
-    fn decodes(call: Call, bytes: &[u8]) -> bool {
+    fn decodes(call: RawCall, bytes: &[u8]) -> bool {
         match call {
-            Call::Upsert => q::UpsertPoints::decode(bytes).is_ok(),
-            Call::Delete => q::DeletePoints::decode(bytes).is_ok(),
-            Call::UpdateBatch => q::UpdateBatchPoints::decode(bytes).is_ok(),
-            Call::Query => q::QueryPoints::decode(bytes).is_ok(),
-            Call::Count => q::CountPoints::decode(bytes).is_ok(),
+            RawCall::Upsert => q::UpsertPoints::decode(bytes).is_ok(),
+            RawCall::Delete => q::DeletePoints::decode(bytes).is_ok(),
+            RawCall::UpdateBatch => q::UpdateBatchPoints::decode(bytes).is_ok(),
+            RawCall::Query => q::QueryPoints::decode(bytes).is_ok(),
+            RawCall::Count => q::CountPoints::decode(bytes).is_ok(),
         }
     }
 

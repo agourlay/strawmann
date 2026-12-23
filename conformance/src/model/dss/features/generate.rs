@@ -136,10 +136,10 @@ impl Builder<'_> {
         }
         let kind = op.kind();
         self.push(Probe::Live(op));
-        if kind == Kind::Schema {
+        if kind == OpKind::Schema {
             self.push(Probe::Schema);
         }
-        if kind != Kind::Read {
+        if kind != OpKind::Read {
             self.pages(None, 64);
         }
     }

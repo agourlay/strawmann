@@ -1,5 +1,5 @@
 //! Pure reference semantics. Keep this independent of the client and the server.
-use super::fields::{self, Field, Kind as IndexKind, Part};
+use super::fields::{self, Field, IndexKind, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -528,7 +528,7 @@ pub struct Recommend {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Call {
+pub enum RawCall {
     Upsert,
     Delete,
     UpdateBatch,
@@ -559,7 +559,11 @@ pub enum Damage {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Raw {
     /// Must be refused.
-    Broken { call: Call, damage: Damage, id: Id },
+    Broken {
+        call: RawCall,
+        damage: Damage,
+        id: Id,
+    },
     /// A formula that scores the rows of a slice 1 and the others 0. An engine
     /// may answer it or not support it.
     SliceFormula { total: u8, index: u8 },
@@ -808,7 +812,7 @@ pub struct State {
 /// What an operation does to a collection. Lists of operations elsewhere are
 /// written in these terms, so a new operation is placed once, here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
+pub enum OpKind {
     /// Changes rows. Only these can be delivered late, twice or never.
     Rows,
     /// A write the server must refuse, leaving the rows alone.
@@ -829,17 +833,17 @@ pub enum Kind {
 }
 
 impl Op {
-    pub fn kind(&self) -> Kind {
+    pub fn kind(&self) -> OpKind {
         match self {
             Self::Write { .. } | Self::Batch { .. } | Self::Modify { .. } | Self::Vector { .. } => {
-                Kind::Rows
+                OpKind::Rows
             }
-            Self::Reject { .. } | Self::RejectBatch { .. } => Kind::Refused,
+            Self::Reject { .. } | Self::RejectBatch { .. } => OpKind::Refused,
             Self::RankIndex { .. }
             | Self::Index { .. }
             | Self::FieldIndex { .. }
-            | Self::Aux { .. } => Kind::Schema,
-            Self::Optimize | Self::Quantize { .. } => Kind::Segments,
+            | Self::Aux { .. } => OpKind::Schema,
+            Self::Optimize | Self::Quantize { .. } => OpKind::Segments,
             Self::Get { .. }
             | Self::Order(_)
             | Self::Rerank { .. }
@@ -851,17 +855,17 @@ impl Op {
             | Self::Recommend(_)
             | Self::Raw(_)
             | Self::QueryBatch { .. }
-            | Self::Facet { .. } => Kind::Read,
-            Self::Rebuild { .. } => Kind::Rebuild,
-            Self::Restart => Kind::Restart,
-            Self::Dispatch(_) => Kind::Dispatch,
-            Self::Race(_) => Kind::Race,
+            | Self::Facet { .. } => OpKind::Read,
+            Self::Rebuild { .. } => OpKind::Rebuild,
+            Self::Restart => OpKind::Restart,
+            Self::Dispatch(_) => OpKind::Dispatch,
+            Self::Race(_) => OpKind::Race,
         }
     }
 
     /// Whether the operation only observes the collection.
     pub fn observes(&self) -> bool {
-        matches!(self.kind(), Kind::Read | Kind::Rebuild)
+        matches!(self.kind(), OpKind::Read | OpKind::Rebuild)
     }
 
     pub fn delivered(&self) -> Option<&Self> {
@@ -908,7 +912,7 @@ impl State {
         } else {
             None
         };
-        if op.kind() == Kind::Refused {
+        if op.kind() == OpKind::Refused {
             Some(INVALID_ARGUMENT)
         } else {
             edited
@@ -935,7 +939,7 @@ impl State {
         };
         let valid_filter = |f: &Predicate| f.valid(self, 0);
         match op {
-            Op::Dispatch(event) => event.action.kind() == Kind::Rows && self.valid(&event.action),
+            Op::Dispatch(event) => event.action.kind() == OpKind::Rows && self.valid(&event.action),
             Op::Race(race) => race.valid(self),
             Op::Optimize | Op::Restart => true,
             Op::Quantize { storage } => {
@@ -1006,7 +1010,7 @@ impl State {
                 (1..=8).contains(&probes.len())
                     && probes.iter().all(|probe| {
                         // Generated checkpoints hold no approximate search.
-                        probe.kind() == Kind::Read
+                        probe.kind() == OpKind::Read
                             && !matches!(probe, Op::Approximate(_))
                             && self.valid(probe)
                     })

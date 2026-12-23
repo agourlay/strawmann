@@ -54,7 +54,10 @@ impl Coverage {
         } else if let Predicate::Element(_) = filter {
             let hits = state.selected(Some(filter)).len();
             let kind = state.field_indexes.get(&Field::Items);
-            if hits > 0 && hits < state.rows.len() && kind == Some(&super::fields::Kind::Elements) {
+            if hits > 0
+                && hits < state.rows.len()
+                && kind == Some(&super::fields::IndexKind::Elements)
+            {
                 self.element_filters += 1;
             }
         } else if let Predicate::Field { field, parts } = filter {

@@ -1,5 +1,5 @@
 //! One gRPC encoding for both targets. All mutations wait for completion.
-use super::fields::{Bounds, Field, Kind, Part, Point};
+use super::fields::{Bounds, Field, IndexKind, Part, Point};
 use super::state::{
     Change, Direction, Id, Input, Layout, Metric, Mode, Op, Order, Payload, Predicate, Row, Search,
     Space, Storage, Target, Vector,
@@ -124,7 +124,7 @@ pub fn filter(f: &Predicate) -> q::Filter {
     })
 }
 
-impl Kind {
+impl IndexKind {
     fn wire(self) -> q::FieldType {
         match self {
             Self::Integer | Self::Elements => q::FieldType::Integer,
@@ -676,7 +676,7 @@ impl Requests<'_> {
         let (field_name, kind) = if let Op::RankIndex { .. } = op {
             ("rank".into(), q::FieldType::Integer)
         } else if let Op::FieldIndex { field, kind } = op {
-            let kind = kind.map_or(q::FieldType::Keyword, Kind::wire);
+            let kind = kind.map_or(q::FieldType::Keyword, IndexKind::wire);
             (field.path().into(), kind)
         } else {
             ("tag".into(), q::FieldType::Keyword)
@@ -789,7 +789,7 @@ impl Requests<'_> {
                 })
             }
             Op::FieldIndex {
-                kind: Some(Kind::Elements),
+                kind: Some(IndexKind::Elements),
                 ..
             } => Mutation::CreateElementIndex(ElementIndex {
                 collection_name,

@@ -4,7 +4,7 @@ use super::response::{
     check_approximate, check_facets, check_graph, check_hits, check_row, check_schema, check_top,
 };
 use super::rpc::{Collection, Graph, id};
-use super::state::{Id, Kind, MissingQuery, Op, Predicate, Search, Space, State};
+use super::state::{Id, MissingQuery, Op, OpKind, Predicate, Search, Space, State};
 use anyhow::{Context, Result, ensure};
 use qdrant_client::qdrant as q;
 
@@ -169,11 +169,11 @@ impl Collection<'_> {
 
     pub async fn check(&self, state: &State, op: &Op) -> Result<()> {
         match op.kind() {
-            Kind::Rows | Kind::Refused | Kind::Schema | Kind::Segments => {
+            OpKind::Rows | OpKind::Refused | OpKind::Schema | OpKind::Segments => {
                 self.check_mutation(state, op).await?;
             }
-            Kind::Read | Kind::Rebuild | Kind::Restart => {}
-            Kind::Dispatch | Kind::Race => unreachable!("handled by the runner"),
+            OpKind::Read | OpKind::Rebuild | OpKind::Restart => {}
+            OpKind::Dispatch | OpKind::Race => unreachable!("handled by the runner"),
         }
         if matches!(op, Op::Optimize) {
             self.settle(state).await?;

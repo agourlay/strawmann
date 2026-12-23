@@ -1,6 +1,6 @@
 //! Random values and conditions for the typed payload fields. The pools are
 //! small, so conditions hit, and mix in what an index must skip or round.
-use super::fields::{Bounds, Field, INSTANTS, Kind, Part, Point};
+use super::fields::{Bounds, Field, INSTANTS, IndexKind, Part, Point};
 use super::state::{Op, Payload, Predicate, State};
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -315,7 +315,7 @@ pub fn condition(rng: &mut ChaCha8Rng, state: &State) -> Predicate {
 /// A condition that some rows meet and others do not, if a few draws find one.
 /// Half the time on an index of elements when there is one.
 pub fn telling(rng: &mut ChaCha8Rng, state: &State) -> Predicate {
-    let apart = state.field_indexes.get(&Field::Items) == Some(&Kind::Elements);
+    let apart = state.field_indexes.get(&Field::Items) == Some(&IndexKind::Elements);
     let items = apart && rng.random();
     let mut draw = || {
         if items {
@@ -341,14 +341,14 @@ pub fn index(rng: &mut ChaCha8Rng, state: &State) -> Op {
     if !state.field_indexes.contains_key(&Field::Items) && rng.random_ratio(1, 4) {
         return Op::FieldIndex {
             field: Field::Items,
-            kind: Some(Kind::Elements),
+            kind: Some(IndexKind::Elements),
         };
     }
     let mut field = pick(rng, &Field::ALL);
     if state.field_indexes.contains_key(&field) && rng.random() {
         field = pick(rng, &Field::ALL);
     }
-    let kind: Option<Kind> =
+    let kind: Option<IndexKind> =
         (!state.field_indexes.contains_key(&field)).then(|| pick(rng, field.kinds()));
     Op::FieldIndex { field, kind }
 }

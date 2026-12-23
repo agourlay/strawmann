@@ -2,9 +2,9 @@
 //! Bias selectors towards live rows without excluding misses.
 use super::generate_fields;
 use super::state::{
-    Call, Change, Damage, Direction, Formula, GroupKey, Groups, Id, Input, Layout, Metric,
-    MissingKind, MissingQuery, Mode, Offer, Op, Order, Payload, Predicate, Raw, Recommend, Row,
-    Search, Space, State, Storage, Strategy, Target, Vector,
+    Change, Damage, Direction, Formula, GroupKey, Groups, Id, Input, Layout, Metric, MissingKind,
+    MissingQuery, Mode, Offer, Op, Order, Payload, Predicate, Raw, RawCall, Recommend, Row, Search,
+    Space, State, Storage, Strategy, Target, Vector,
 };
 use super::trace::Trace;
 use rand::{RngExt, SeedableRng};
@@ -294,12 +294,12 @@ impl Generator {
     }
 
     fn raw(&mut self) -> Op {
-        const CALLS: [Call; 5] = [
-            Call::Upsert,
-            Call::Delete,
-            Call::UpdateBatch,
-            Call::Query,
-            Call::Count,
+        const CALLS: [RawCall; 5] = [
+            RawCall::Upsert,
+            RawCall::Delete,
+            RawCall::UpdateBatch,
+            RawCall::Query,
+            RawCall::Count,
         ];
         const DAMAGE: [Damage; 6] = [
             Damage::WireType,

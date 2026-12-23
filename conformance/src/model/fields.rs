@@ -23,7 +23,7 @@ pub enum Field {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Kind {
+pub enum IndexKind {
     Integer,
     /// An integer index that keeps each element of the list apart, which the
     /// protocol calls nested.
@@ -77,16 +77,16 @@ impl Field {
         }
     }
 
-    pub fn kinds(self) -> &'static [Kind] {
+    pub fn kinds(self) -> &'static [IndexKind] {
         match self {
-            Self::Num => &[Kind::Integer, Kind::Float],
-            Self::Word => &[Kind::Keyword],
-            Self::Text => &[Kind::Text],
-            Self::When => &[Kind::Datetime],
-            Self::Place => &[Kind::Geo],
-            Self::Uid => &[Kind::Uuid],
-            Self::Flag => &[Kind::Bool],
-            Self::Items => &[Kind::Integer, Kind::Elements],
+            Self::Num => &[IndexKind::Integer, IndexKind::Float],
+            Self::Word => &[IndexKind::Keyword],
+            Self::Text => &[IndexKind::Text],
+            Self::When => &[IndexKind::Datetime],
+            Self::Place => &[IndexKind::Geo],
+            Self::Uid => &[IndexKind::Uuid],
+            Self::Flag => &[IndexKind::Bool],
+            Self::Items => &[IndexKind::Integer, IndexKind::Elements],
         }
     }
 }
@@ -246,23 +246,23 @@ impl Part {
 
     /// Whether an index of this kind answers the part. Any other part of an
     /// indexed field is still read from the payload.
-    fn served(&self, kind: Kind) -> bool {
+    fn served(&self, kind: IndexKind) -> bool {
         match kind {
-            Kind::Keyword => matches!(
+            IndexKind::Keyword => matches!(
                 self,
                 Self::Is(_) | Self::Any(_) | Self::Except(_) | Self::Prefix(_) | Self::Substring(_)
             ),
-            Kind::Integer | Kind::Elements => matches!(
+            IndexKind::Integer | IndexKind::Elements => matches!(
                 self,
                 Self::IsInt(_) | Self::AnyInt(_) | Self::ExceptInt(_) | Self::Range(_)
             ),
-            Kind::Float => matches!(self, Self::Range(_)),
-            Kind::Bool => matches!(self, Self::IsBool(_)),
-            Kind::Text => matches!(self, Self::Text(_) | Self::TextAny(_)),
-            Kind::Datetime => matches!(self, Self::During(_)),
-            Kind::Geo => matches!(self, Self::Radius { .. } | Self::Box { .. }),
+            IndexKind::Float => matches!(self, Self::Range(_)),
+            IndexKind::Bool => matches!(self, Self::IsBool(_)),
+            IndexKind::Text => matches!(self, Self::Text(_) | Self::TextAny(_)),
+            IndexKind::Datetime => matches!(self, Self::During(_)),
+            IndexKind::Geo => matches!(self, Self::Radius { .. } | Self::Box { .. }),
             // One string that is no UUID sends the whole list to the payload.
-            Kind::Uuid => self
+            IndexKind::Uuid => self
                 .strings()
                 .is_some_and(|list| list.iter().all(|s| uuid(s).is_some())),
         }
@@ -317,9 +317,9 @@ impl Part {
 
     /// The part on one value as an index of this kind stores it, false for a
     /// value it does not hold.
-    fn indexed(&self, kind: Kind, v: &Value) -> bool {
+    fn indexed(&self, kind: IndexKind, v: &Value) -> bool {
         match kind {
-            Kind::Integer | Kind::Elements => integer(v).is_some_and(|n| {
+            IndexKind::Integer | IndexKind::Elements => integer(v).is_some_and(|n| {
                 if let Self::Range(b) = self {
                     // Both sides doubled: exact, where an f64 would round.
                     b.each(i128::from).contains(&(2 * i128::from(n)))
@@ -327,17 +327,21 @@ impl Part {
                     self.holds(&n.into())
                 }
             }),
-            Kind::Uuid => v.as_str().and_then(uuid).is_some_and(|own| {
+            IndexKind::Uuid => v.as_str().and_then(uuid).is_some_and(|own| {
                 let listed = self.strings().into_iter().flatten();
                 listed.into_iter().any(|s| uuid(s) == Some(own)) != matches!(self, Self::Except(_))
             }),
-            Kind::Keyword => v.is_string() && self.holds(v),
-            Kind::Float | Kind::Text | Kind::Datetime | Kind::Geo | Kind::Bool => self.holds(v),
+            IndexKind::Keyword => v.is_string() && self.holds(v),
+            IndexKind::Float
+            | IndexKind::Text
+            | IndexKind::Datetime
+            | IndexKind::Geo
+            | IndexKind::Bool => self.holds(v),
         }
     }
 
     /// The part on what one path resolves to, `None` for an absent key.
-    fn on(&self, kind: Option<Kind>, v: Option<&Value>) -> bool {
+    fn on(&self, kind: Option<IndexKind>, v: Option<&Value>) -> bool {
         let list = v.and_then(Value::as_array);
         let null = v.is_none_or(Value::is_null);
         if let Self::Count(b) = self {
@@ -377,20 +381,20 @@ fn elements(value: Option<&Value>) -> impl Iterator<Item = &Value> {
 /// Whether one element of the items meets every part. Only an index that keeps
 /// elements apart can answer, and it counts no values: a count sends every part
 /// beside it to the payload.
-pub fn one_element(kind: Option<Kind>, parts: &[Part], value: Option<&Value>) -> bool {
+pub fn one_element(kind: Option<IndexKind>, parts: &[Part], value: Option<&Value>) -> bool {
     let kind = kind.filter(|k| serves_together(*k, parts));
     elements(value).any(|e| parts.iter().all(|p| p.on(kind, e.get("n"))))
 }
 
-fn serves_together(kind: Kind, parts: &[Part]) -> bool {
-    kind == Kind::Elements && !parts.iter().any(|p| matches!(p, Part::Count(_)))
+fn serves_together(kind: IndexKind, parts: &[Part]) -> bool {
+    kind == IndexKind::Elements && !parts.iter().any(|p| matches!(p, Part::Count(_)))
 }
 
 /// `one_element` takes conditions of one part each. Qdrant can draw the
 /// candidates of a filter from an index that does not serve it whole, and loses
 /// the points it lacks for these three: it answers them, and their negation,
 /// without the same points. `beside` is that index, when Qdrant is compared.
-pub fn valid_together(beside: Option<Kind>, parts: &[Part]) -> bool {
+pub fn valid_together(beside: Option<IndexKind>, parts: &[Part]) -> bool {
     let loses = |p: &Part| matches!(p, Part::Range(_) | Part::Empty(true) | Part::Null(false));
     !parts.is_empty()
         && parts.iter().all(Part::valid)
@@ -398,7 +402,12 @@ pub fn valid_together(beside: Option<Kind>, parts: &[Part]) -> bool {
 }
 
 /// Whether a payload value satisfies the condition, given the field's index.
-pub fn matches(field: Field, kind: Option<Kind>, parts: &[Part], value: Option<&Value>) -> bool {
+pub fn matches(
+    field: Field,
+    kind: Option<IndexKind>,
+    parts: &[Part],
+    value: Option<&Value>,
+) -> bool {
     let found: Vec<&Value> = match field {
         Field::Items => elements(value).filter_map(|v| v.get("n")).collect(),
         Field::Num
@@ -412,7 +421,7 @@ pub fn matches(field: Field, kind: Option<Kind>, parts: &[Part], value: Option<&
     let each = |p: &Part| found.iter().any(|v| p.on(kind, Some(v)));
     parts.iter().any(|p| {
         // Each element has a value or not, a null or not. No element, neither.
-        if let (Part::Empty(_) | Part::Null(_), Some(Kind::Elements)) = (p, kind) {
+        if let (Part::Empty(_) | Part::Null(_), Some(IndexKind::Elements)) = (p, kind) {
             return elements(value).any(|e| p.on(None, e.get("n")));
         }
         if found.is_empty() {
@@ -427,7 +436,7 @@ pub fn matches(field: Field, kind: Option<Kind>, parts: &[Part], value: Option<&
             return each(&Part::Null(true)) == *want;
         }
         // A text index holds the strings of an array as one document.
-        if let (Part::Text(_), Some(Kind::Text)) = (p, kind) {
+        if let (Part::Text(_), Some(IndexKind::Text)) = (p, kind) {
             let scalars = found.iter().flat_map(|v| match v.as_array() {
                 Some(list) => list.iter().collect(),
                 None => vec![*v],
@@ -504,7 +513,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn on(field: Field, kind: Option<Kind>, part: &Part, v: &Value) -> bool {
+    fn on(field: Field, kind: Option<IndexKind>, part: &Part, v: &Value) -> bool {
         matches(field, kind, std::slice::from_ref(part), Some(v))
     }
 
@@ -512,7 +521,12 @@ mod tests {
     fn an_index_answers_only_from_the_values_it_holds() {
         let is = |n| Part::IsInt(n);
         assert!(!on(Field::Num, None, &is(1), &json!(1.0)));
-        assert!(on(Field::Num, Some(Kind::Integer), &is(1), &json!(1.0)));
+        assert!(on(
+            Field::Num,
+            Some(IndexKind::Integer),
+            &is(1),
+            &json!(1.0)
+        ));
         let not_red = Part::Except(vec!["red".into()]);
         for (value, bare, keyword) in [
             (json!(true), true, false),
@@ -522,7 +536,7 @@ mod tests {
             (json!(null), false, false),
         ] {
             assert_eq!(on(Field::Word, None, &not_red, &value), bare, "{value}");
-            let indexed = on(Field::Word, Some(Kind::Keyword), &not_red, &value);
+            let indexed = on(Field::Word, Some(IndexKind::Keyword), &not_red, &value);
             assert_eq!(indexed, keyword, "{value}");
         }
         let past = Part::Range(Bounds {
@@ -531,7 +545,7 @@ mod tests {
         });
         let next = json!((1_i64 << 53) + 1);
         assert!(!on(Field::Num, None, &past, &next));
-        assert!(on(Field::Num, Some(Kind::Integer), &past, &next));
+        assert!(on(Field::Num, Some(IndexKind::Integer), &past, &next));
     }
 
     #[test]
@@ -539,8 +553,13 @@ mod tests {
         let both = json!(["ROSE, blue", "Red rose"]);
         let query = Part::Text("red-blue".into());
         assert!(!on(Field::Text, None, &query, &both));
-        assert!(on(Field::Text, Some(Kind::Text), &query, &both));
-        assert!(!on(Field::Text, Some(Kind::Text), &query, &json!(["red"])));
+        assert!(on(Field::Text, Some(IndexKind::Text), &query, &both));
+        assert!(!on(
+            Field::Text,
+            Some(IndexKind::Text),
+            &query,
+            &json!(["red"])
+        ));
     }
 
     #[test]
@@ -561,7 +580,7 @@ mod tests {
         ] {
             for (i, v) in values.iter().enumerate() {
                 assert_eq!(on(Field::Items, None, &part, v), bare[i], "{part:?} {v}");
-                let got = on(Field::Items, Some(Kind::Integer), &part, v);
+                let got = on(Field::Items, Some(IndexKind::Integer), &part, v);
                 assert_eq!(got, indexed[i], "{part:?} {v} indexed");
             }
         }
@@ -579,7 +598,7 @@ mod tests {
             json!([{}]),
             json!([]),
         ];
-        let kind = Some(Kind::Elements);
+        let kind = Some(IndexKind::Elements);
         for (part, want) in [
             (Part::Empty(true), [true, true, true, false]),
             (Part::Empty(false), [true, true, false, false]),
@@ -606,7 +625,11 @@ mod tests {
         assert!(!together(kind, &[&one, &none], &values[0]));
         assert!(together(kind, &[&one, &filled], &values[1]));
         // Without the index, or beside a count, 1.0 is not the integer 1.
-        assert!(!together(Some(Kind::Integer), &[&one, &filled], &values[1]));
+        assert!(!together(
+            Some(IndexKind::Integer),
+            &[&one, &filled],
+            &values[1]
+        ));
         assert!(!together(kind, &[&one, &few], &values[1]));
     }
 
@@ -621,10 +644,10 @@ mod tests {
             }),
         ];
         assert!(valid_together(None, &counted));
-        assert!(valid_together(Some(Kind::Elements), &missing));
-        assert!(!valid_together(Some(Kind::Elements), &counted));
-        assert!(!valid_together(Some(Kind::Integer), &missing));
-        assert!(valid_together(Some(Kind::Integer), &[Part::IsInt(1)]));
+        assert!(valid_together(Some(IndexKind::Elements), &missing));
+        assert!(!valid_together(Some(IndexKind::Elements), &counted));
+        assert!(!valid_together(Some(IndexKind::Integer), &missing));
+        assert!(valid_together(Some(IndexKind::Integer), &[Part::IsInt(1)]));
     }
 
     #[test]
@@ -653,7 +676,7 @@ mod tests {
     #[test]
     fn a_boolean_matches_in_a_list_but_not_as_a_word() {
         let part = Part::IsBool(true);
-        for kind in [None, Some(Kind::Bool)] {
+        for kind in [None, Some(IndexKind::Bool)] {
             for (value, want) in [
                 (json!(true), true),
                 (json!([false, true]), true),
@@ -672,7 +695,7 @@ mod tests {
         let part = Part::Is("{5C4704CD-9098-4C78-A401-AC7D3F26735F}".into());
         let value = json!("5c4704cd-9098-4c78-a401-ac7d3f26735f");
         assert!(!on(Field::Uid, None, &part, &value));
-        assert!(on(Field::Uid, Some(Kind::Uuid), &part, &value));
+        assert!(on(Field::Uid, Some(IndexKind::Uuid), &part, &value));
         assert_eq!(uuid("red"), None);
     }
 

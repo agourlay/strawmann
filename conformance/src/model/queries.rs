@@ -31,13 +31,13 @@ impl Groups {
             && self.search.valid(state)
     }
 
-    pub(super) fn members(&self, state: &State, metric: Metric) -> BTreeMap<Kind, Scores> {
+    pub(super) fn members(&self, state: &State, metric: Metric) -> BTreeMap<GroupValue, Scores> {
         let mut groups = BTreeMap::<_, Scores>::new();
         for (key, score) in self.search.scores(state, metric) {
             let payload = &state.rows[&key].payload;
             let kind = match self.by {
-                GroupKey::Tag => payload.tag.clone().map(Kind::Tag),
-                GroupKey::Rank => payload.rank.map(Kind::Rank),
+                GroupKey::Tag => payload.tag.clone().map(GroupValue::Tag),
+                GroupKey::Rank => payload.rank.map(GroupValue::Rank),
             };
             if let Some(kind) = kind {
                 groups.entry(kind).or_default().push((key, score));
@@ -51,12 +51,12 @@ impl Groups {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Kind {
+pub(super) enum GroupValue {
     Tag(String),
     Rank(i64),
 }
 
-impl Kind {
+impl GroupValue {
     fn of(id: Option<&q::GroupId>) -> Option<Self> {
         match id?.kind.as_ref()? {
             q::group_id::Kind::StringValue(s) => Some(Self::Tag(s.clone())),
@@ -275,7 +275,7 @@ fn check_groups(
     let mut seen = std::collections::BTreeSet::new();
     let size = groups.size.unwrap_or(DEFAULT_GROUP_SIZE);
     for (place, group) in got.iter().enumerate() {
-        let (kind, scores) = Kind::of(group.id.as_ref())
+        let (kind, scores) = GroupValue::of(group.id.as_ref())
             .and_then(|kind| members.get_key_value(&kind))
             .with_context(|| format!("group {:?}", group.id))
             .context(Violation("unknown group"))?;

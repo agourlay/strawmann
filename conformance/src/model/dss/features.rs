@@ -10,7 +10,7 @@ use crate::model::{
     rpc::Requests,
     scenarios::fusion::Fusion,
     state::{
-        Change, Id, Input, Kind, Layout, Metric, Op, Predicate, Search, Space, State, Target,
+        Change, Id, Input, Layout, Metric, Op, OpKind, Predicate, Search, Space, State, Target,
         Vector,
     },
 };
@@ -111,7 +111,7 @@ impl Models {
             Probe::Live(op) => {
                 main && matches!(
                     op.kind(),
-                    Kind::Rows | Kind::Refused | Kind::Schema | Kind::Read
+                    OpKind::Rows | OpKind::Refused | OpKind::Schema | OpKind::Read
                 ) && !matches!(op, Op::Select { .. } | Op::Approximate(_))
                     && self.main.valid(op)
                     && op.unambiguous(&self.main, Metric::Dot)
