@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import unittest
 
 from harness_fixtures import (
     CONF_T3,
@@ -13,6 +14,35 @@ from harness_fixtures import (
     _sweep,
     good_stamp,
 )
+
+
+class RowLookupTests(unittest.TestCase):
+    """The lookups are kept between calls, and must follow the run context:
+    `--check-published` renders eight pairs in one process."""
+
+    def test_the_table_is_built_once_and_again_for_another_context(self):
+        from harness_fixtures import workloads_patch
+
+        import row_lookup
+        import workloads
+        built = []
+
+        def table(real=workloads.table):
+            built.append(1)
+            return real()
+        with workloads_patch(table=table):
+            sift = row_lookup.collection_of()
+            row_lookup.recall_required_of()
+            row_lookup.ratio_policy_of()
+            self.assertEqual(len(built), 1)
+            self.assertIn("W4", sift)
+            with workloads_patch(DATASET="scifact"):
+                self.assertIn("W15", row_lookup.collection_of())
+                self.assertNotIn("W4", row_lookup.collection_of())
+                self.assertEqual(len(built), 2)
+            with workloads_patch(FEATURES=("sparse",)):
+                self.assertIn("W17", row_lookup.collection_of())
+            self.assertEqual(row_lookup.collection_of(), sift)
 
 
 class ComparisonRowTests(ComparisonCase):

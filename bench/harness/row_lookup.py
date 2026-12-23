@@ -5,9 +5,54 @@ from __future__ import annotations
 
 import contextlib
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
 
+import paths
 import workloads
-from workload_types import DatasetOperation
+from workload_types import DatasetOperation, Workload
+
+
+@dataclass(frozen=True)
+class Lookups:
+    """§4's table by row id, one mapping per question the join asks of it."""
+    recall_required: dict[str, bool]
+    collection: dict[str, str]
+    recall_joinable: dict[str, bool]
+    needs_payload_index: dict[str, bool]
+    payload_index_suppressed: dict[str, bool]
+    ratio_policy: dict[str, str]
+
+
+def _recall_required(w: Workload) -> bool:
+    # W16 searches through bfb's config file, which spells no `--search`.
+    # Filed as "not a search", it skipped the equal-recall rule, and laion
+    # 1112 printed 1.17x at recall 0.9551 against 0.9710.
+    searches = "--search" in w.args or w.dataset_tests == DatasetOperation.search
+    return searches and not (w.id == "W0" or "--search-exact" in w.args or "--scroll" in w.args)
+
+
+@lru_cache(maxsize=8)
+def _lookups_under(table: Callable[[], list[Workload]], context: str) -> Lookups:
+    rows = table()
+    return Lookups(
+        recall_required={w.id: _recall_required(w) for w in rows if not w.upload_only},
+        collection={w.id: c for w in rows if (c := workloads.collection_of(w))},
+        recall_joinable={w.id: w.recall_joinable for w in rows},
+        needs_payload_index={w.id: True for w in rows if w.needs_payload_index},
+        payload_index_suppressed={w.id: True for w in rows if workloads.payload_index_suppressed(w)},
+        ratio_policy={w.id: w.ratio_policy for w in rows if w.ratio_policy})
+
+
+def _lookups() -> Lookups:
+    """The lookups of the table as it stands. The join asks several times per
+    row, and building the table each time was most of `--check-published`.
+
+    Keyed on every value the table is built from, so a rebound context
+    (`use_run_context`, a test's patch) is never answered from another's.
+    """
+    return _lookups_under(workloads.table, repr((paths.DATA, sorted(vars(workloads.CTX).items()))))
 
 
 def recall_required_of() -> dict[str, bool]:
@@ -18,49 +63,33 @@ def recall_required_of() -> dict[str, bool]:
     plumbing floor, no relevance), exact rows (recall 1.0 by construction on
     both sides), scroll (no ranking). A row not in the table is not exempt.
     """
-    out = {}
-    for w in workloads.table():
-        if w.upload_only:
-            continue
-        # W16 searches through bfb's config file, which spells no `--search`.
-        # Filed as "not a search", it skipped the equal-recall rule, and laion
-        # 1112 printed 1.17x at recall 0.9551 against 0.9710.
-        searches = "--search" in w.args or w.dataset_tests == DatasetOperation.search
-        exempt = (w.id == "W0" or "--search-exact" in w.args or "--scroll" in w.args
-                  or not searches)
-        out[w.id] = not exempt
-    return out
+    return _lookups().recall_required
 
 
 def collection_of() -> dict[str, str]:
     """Which collection each row searches, from §4's one definition."""
-    out = {}
-    for w in workloads.table():
-        c = workloads.collection_of(w)
-        if c:
-            out[w.id] = c
-    return out
+    return _lookups().collection
 
 
 def recall_joinable_of() -> dict[str, bool]:
-    return {w.id: w.recall_joinable for w in workloads.table()}
+    return _lookups().recall_joinable
 
 
 def needs_payload_index_of() -> dict[str, bool]:
     """`Workload.needs_payload_index` per row, for rows measured before it was
     recorded, the same fallback `ratio_policy_of` exists for, and for the same
     reason: the check must cover the results already on disk."""
-    return {w.id: w.needs_payload_index for w in workloads.table() if w.needs_payload_index}
+    return _lookups().needs_payload_index
 
 
 def payload_index_suppressed_of() -> dict[str, bool]:
     """`payload_index_suppressed` per row, the same fallback for rows on disk."""
-    return {w.id: True for w in workloads.table() if workloads.payload_index_suppressed(w)}
+    return _lookups().payload_index_suppressed
 
 
 def ratio_policy_of() -> dict[str, str]:
     """`Workload.ratio_policy` per row, for rows measured before it was recorded."""
-    return {w.id: w.ratio_policy for w in workloads.table() if w.ratio_policy}
+    return _lookups().ratio_policy
 
 
 #: A harness collection name (`bench2`, `bench12`, `bench14t1`) in prose.
