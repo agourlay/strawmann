@@ -533,7 +533,10 @@ pub const Collection = struct {
             if (changes.extra & columns.Mask.bit(i) == 0) continue;
             column.replace(self.alloc, off, if (point.extra.len > 0) point.extra[i] else .none);
         }
-        if (point.patch == null) self.payload.commitReplacement(off, point.payload);
+        if (point.patch == null) {
+            self.index.notePayload(off);
+            self.payload.commitReplacement(off, point.payload);
+        }
         const vec = point.vec;
         const slot = point.slot;
         switch (point.preprocessing) {
@@ -624,6 +627,12 @@ pub const Collection = struct {
         self.write_lock.lock();
         defer self.write_lock.unlock();
         return self.deleteLocked(id);
+    }
+
+    /// Change the payloads of `offsets`, all or none. The caller holds write_lock.
+    pub fn mergePayloads(self: *Collection, offsets: []const u32, patch: @import("payload_merge.zig").Patch) !void {
+        for (offsets) |off| self.index.notePayload(off);
+        try self.payload.mergeBatch(self.alloc, offsets, patch);
     }
 
     /// The caller holds write_lock over both selection and mutation.

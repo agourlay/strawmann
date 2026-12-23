@@ -260,7 +260,7 @@ fn payloadLimit(req: *const server.Request, coll: *core.Collection, patch: Patch
 
 fn applyPatch(req: *const server.Request, coll: *core.Collection, offsets: []const u32, patch: Patch) ?server.Completion {
     if (payloadLimit(req, coll, patch)) |failure| return failure;
-    coll.payload.mergeBatch(coll.alloc, offsets, patch) catch |e| return switch (e) {
+    coll.mergePayloads(offsets, patch) catch |e| return switch (e) {
         error.PayloadTooLarge, error.InvalidPayload => err(req, .invalid_argument, "payload rejected: malformed or over 16 MiB"),
         else => err(req, .resource_exhausted, "payload update failed"),
     };

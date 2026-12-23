@@ -152,6 +152,13 @@ pub const Index = struct {
     /// `noteOverwrite` and read/cleared by `buildIndex`, both under
     /// `write_lock`.
     overwrite_log: OverwriteLog,
+    /// One bit per row whose payload was written since the build of the
+    /// published graph began, kept with `m: 0` only and empty otherwise. The
+    /// write may have given the row a value whose block does not link it, so
+    /// a filter that admits one is not walked (`dense_search.inBlock`).
+    rewritten: []std.atomic.Value(u64) = &.{},
+    /// The same since the running build began: `rewritten` once it publishes.
+    rewritten_next: []std.atomic.Value(u64) = &.{},
     /// Held by whatever mutates or copies the published graph: a rebuild for
     /// its whole length (it copies the graph to extend it) and the tail
     /// drainer for each chunk it links. The two never write one graph at
@@ -214,6 +221,10 @@ pub const Index = struct {
         self.retired_graphs = .empty;
         self.retired_quant = .empty;
         self.graph = null;
+        alloc.free(self.rewritten);
+        alloc.free(self.rewritten_next);
+        self.rewritten = &.{};
+        self.rewritten_next = &.{};
         self.quant.store(null, .release);
         self.graph_count.store(0, .release);
         self.state.store(.absent, .release);
@@ -285,6 +296,35 @@ pub const Index = struct {
         if (covered == 0 or covered < config.vacuum_min_vector_number) return false;
         const dead: f64 = @floatFromInt(self.deleted_since_build.load(.acquire));
         return dead > config.deleted_threshold * @as(f64, @floatFromInt(covered));
+    }
+
+    /// An `m: 0` build is about to read which rows hold which value.
+    pub fn beginBlocks(self: *Index, alloc: std.mem.Allocator, capacity: usize) !void {
+        const words = (capacity + 63) / 64;
+        for ([_]*[]std.atomic.Value(u64){ &self.rewritten, &self.rewritten_next }) |bits| {
+            if (bits.len != 0) continue;
+            bits.* = try alloc.alloc(std.atomic.Value(u64), words);
+            for (bits.*) |*w| w.* = .init(0);
+        }
+        for (self.rewritten_next) |*w| w.store(0, .monotonic);
+    }
+
+    /// `offset`'s payload is about to be replaced. Before it is, so that a
+    /// reader whose filter admits the new payload finds the bit.
+    pub fn notePayload(self: *Index, offset: u32) void {
+        if (self.rewritten_next.len == 0) return;
+        const bit = @as(u64, 1) << @intCast(offset % 64);
+        for ([_][]std.atomic.Value(u64){ self.rewritten, self.rewritten_next }) |bits| _ = bits[offset / 64].fetchOr(bit, .release);
+    }
+
+    /// Whether a row below `end` whose bit is set in `rows` was rewritten.
+    pub fn anyRewritten(self: *const Index, rows: []const u64, end: usize) bool {
+        for (0..(end + 63) / 64) |i| {
+            var both = rows[i] & self.rewritten[i].load(.acquire);
+            if (i == end / 64) both &= (@as(u64, 1) << @intCast(end % 64)) - 1;
+            if (both != 0) return true;
+        }
+        return false;
     }
 
     /// Record an in-place overwrite, and answer whether the published graph
@@ -383,6 +423,8 @@ pub const Index = struct {
         // (`publishedGraph`). It sees the old one or the new one, each whole, and
         // the old one is retired below rather than freed while it is held.
         @atomicStore(?*hnsw.Graph, &self.graph, graph, .seq_cst);
+        // After the graph: a reader that misses a bit cleared here searches the new one.
+        for (self.rewritten, self.rewritten_next) |*now, *next_bits| now.store(next_bits.load(.monotonic), .release);
         if (self.quant.swap(store, .seq_cst)) |previous| self.retired_quant.appendAssumeCapacity(previous);
         self.graph_count.store(n, .release);
         // Not zero: the rows overwritten after the builder read them are in the

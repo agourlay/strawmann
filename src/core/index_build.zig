@@ -154,6 +154,12 @@ pub fn buildIndex(coll: *Collection, mode: BuildMode, threads: usize) !void {
     const widen = try coll.alloc.alloc(f32, coll.config.dim);
     defer coll.alloc.free(widen);
 
+    if (coll.config.hnsw_m == 0) {
+        coll.write_lock.lock();
+        defer coll.write_lock.unlock();
+        try coll.index.beginBlocks(coll.alloc, coll.config.capacity);
+    }
+
     // From here until publish, every overwrite is logged as well as applied:
     // the builder is about to read rows it will not look at again.
     coll.write_lock.lock();

@@ -193,16 +193,17 @@ pub fn run(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, nearest: m
     return .{ .ok = top.finish() };
 }
 
-/// Whether the published graph has a payload block holding every point the
-/// filter admits: that of a value one of its `must` conditions asks for.
-fn inBlock(coll: *const core.Collection, filter_opt: *const ?core.payload.Filter) bool {
+/// Whether the published graph has a payload block linking every point the
+/// filter admits, `rows` below `bound`: that of a value one of its `must`
+/// conditions asks for, unless a point's payload was written since the build.
+fn inBlock(coll: *const core.Collection, filter_opt: *const ?core.payload.Filter, rows: []const u64, bound: usize) bool {
     const f = if (filter_opt.*) |*f| f else return false;
     if (f.* != .flat) return false;
     const guard = core.collection.SearchGuard.begin(coll);
     defer guard.end();
     const g = core.collection.publishedGraph(coll) orelse return false;
     for (f.flat.musts()) |c| {
-        if (g.payload_blocks.contains(core.payload.blockKey(c) orelse continue)) return true;
+        if (g.payload_blocks.contains(core.payload.blockKey(c) orelse continue)) return !coll.index.anyRewritten(rows, @min(bound, g.count));
     }
     return false;
 }
@@ -220,7 +221,7 @@ fn resolve(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, ef: usize,
             const plan: FilteredPlan = if (exact)
                 .scan
             else if (no_main_graph)
-                (if (n < core.collection.fullScanThresholdPoints(coll) or !inBlock(coll, filter_opt)) .scan else .walk)
+                (if (n < core.collection.fullScanThresholdPoints(coll) or !inBlock(coll, filter_opt, ctx.workspace.filter_bits, prepared.bound)) .scan else .walk)
             else
                 ctx.engine.filtered_plan orelse plan_mod.requestedPlan(n, prepared.bound, ef, m0, coll.config.dim, q.params.acorn_max_selectivity);
             switch (plan) {

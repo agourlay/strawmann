@@ -567,6 +567,68 @@ test "e2e: m 0 answers a filter no payload block holds exactly, quantized or not
     }
 }
 
+test "e2e: m 0 finds a covered point that joined a tenant after the build, or during it" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 16]u8 = undefined;
+    var out: [1 << 16]u8 = undefined;
+    // m 0, full_scan_threshold 1 KB, payload_m 8; size 4, Euclid.
+    const create = "\x0a\x02mt\x22\x06\x08\x00\x18\x01\x30\x08\x52\x06\x0a\x04\x08\x04\x10\x02";
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Collections/Create", create, &out)).status);
+    // Each point at its id on a line, in the four tenants by turns.
+    const tenants = [_][]const u8{ "t0", "t1", "t2", "t3" };
+    for (0..400) |i| {
+        const up = try buildUpsertWithPayload(&req_buf, "mt", &.{i}, &.{&.{ @floatFromInt(i), 0, 0, 0 }}, &.{tenants[i % 4]}, &.{0});
+        try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/Upsert", up, &out)).status);
+    }
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, "mt", "a", 0), &out)).status);
+    const Mover = struct {
+        // The build has read which points are in which tenant.
+        fn duringBuild(coll: *core.Collection) void {
+            coll.build_hook = null;
+            coll.write_lock.lock();
+            defer coll.write_lock.unlock();
+            const t0 = "\x1a\x09\x0a\x01a\x12\x04\x22\x02t0";
+            coll.mergePayloads(&.{coll.liveOffset(.{ .num = 151 }).?}, .{ .entries = t0 }) catch @panic("merge failed");
+        }
+    };
+    const coll = h.engine.find("mt").?;
+    coll.build_hook = Mover.duringBuild;
+    _ = try waitGreen(&c, "mt", &req_buf, &out);
+
+    // Three points of the last tenant, each to a tenant of its own.
+    for ([_]u64{ 151, 155, 159 }, tenants[0..3]) |moved, tenant| {
+        const at: []const f32 = &.{ @floatFromInt(moved), 0, 0, 0 };
+        if (moved == 155) {
+            // SetPayload of `a` = "t1" on one id.
+            var w = wire.Writer.init(&req_buf);
+            try w.writeStringField(1, "mt");
+            try w.raw("\x1a\x09\x0a\x01a\x12\x04\x22\x02t1");
+            const selector = try w.beginNested(5, 2);
+            const list = try w.beginNested(1, 2);
+            try writePointId(&w, moved);
+            try w.endNested(list);
+            try w.endNested(selector);
+            try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/SetPayload", w.written(), &out)).status);
+        }
+        if (moved == 159) {
+            const up = try buildUpsertWithPayload(&req_buf, "mt", &.{moved}, &.{at}, &.{tenant}, &.{0});
+            try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/Upsert", up, &out)).status);
+        }
+        var ids: [10]u64 = undefined;
+        var scores: [10]f32 = undefined;
+        const q = try buildFilteredQuery(&req_buf, "mt", at, .{ .hnsw_ef = 16, .filter = .{ .keyword = tenant } });
+        try testing.expectEqual(@as(usize, 10), try readFirstBatch((try c.call("/qdrant.Points/QueryBatch", q, &out)).body, &ids, &scores));
+        try testing.expectEqual(moved, ids[0]);
+    }
+    // A filter that admits none of the three is still walked.
+    const all: [7]u64 = @splat(std.math.maxInt(u64));
+    try testing.expect(!coll.index.anyRewritten(&all, 151));
+    try testing.expect(coll.index.anyRewritten(&all, 152));
+}
+
 /// A fusion query over a dense stage (`using` "d") and a sparse one ("s"),
 /// each `limit` deep: `Query.fusion = 6` (RRF 0, DBSF 1), or `Query.rrf = 10`
 /// with `k` and weights when `rrf_k` is set.
