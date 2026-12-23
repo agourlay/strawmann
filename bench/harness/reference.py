@@ -125,11 +125,12 @@ def resolve_rps_reference(arg: str | None, labels: list[str],
         return f"perf {perf or 'off'}, segments {policy}, placement {placement}"
 
     # A fresh pair (a night's date-stamped labels) has no W4 of its own to
-    # read, so `auto` reads the previous pair of the same family instead.
-    if not any((ROOT / "bench/results" / x / "rows.json").is_file() for x in labels):
+    # read, so `auto` reads the previous pair of the same family instead. So
+    # does a pair that has rows under one label only, from a run that died.
+    if not all((ROOT / "bench/results" / x / "rows.json").is_file() for x in labels):
         prev = previous_pair(labels)
         if prev is not None:
-            print(f"--rps-reference auto: {', '.join(labels)} have no rows yet; "
+            print(f"--rps-reference auto: {', '.join(labels)} do not both have rows yet; "
                   f"reading the previous pair, {', '.join(prev)}", flush=True)
             labels = prev
     seen, wrong_instrument = {}, {}

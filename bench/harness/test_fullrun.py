@@ -597,6 +597,14 @@ class FullrunRowInvocationTests(FullrunCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(f.resolve_rps_reference(
                 "auto", ["sm-sift-perf-rel-0921", "qd-sift-perf-rel-0921"], cfg), 10_351.0)
+        # Half a pair, from a run that died before the other engine's rows, is
+        # no reference either: it hid the previous pair and `auto` raised.
+        half = f.ROOT / "bench/results/sm-sift-perf-0924"
+        half.mkdir()
+        (half / "rows.json").write_text(json.dumps([{"id": f.workloads.SATURATION_ROW, "qps": 9.0}]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(f.resolve_rps_reference(
+                "auto", ["sm-sift-perf-0924", "qd-sift-perf-0924"], cfg), 10_351.0)
 
     def _admit(self, asks, wait_min=30, lax=False):
         """`wait_until_admitted` over canned answers, on a fake clock.
