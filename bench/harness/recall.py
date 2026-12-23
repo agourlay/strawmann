@@ -749,13 +749,16 @@ def sweep(engine: str, label: str, collection: str, queries: int,
     # both directions, so a mistake here fails loudly rather than producing a
     # recall against the wrong question.
     values: list[str] = []
+    if grade is not None and not base_n:
+        print(f"  !! {collection} {grade}: no --filtered-base-n, so the "
+              f"restricted truth would cover the whole corpus while the "
+              f"collection holds a prefix of it: every neighbour outside "
+              f"that prefix would read as a miss. Skipping.", file=sys.stderr)
+        return 1
+    # A sweep that fails, the restricted truth's build included, must not leave
+    # an earlier curve to join.
+    out.unlink(missing_ok=True)
     if grade is not None:
-        if not base_n:
-            print(f"  !! {collection} {grade}: no --filtered-base-n, so the "
-                  f"restricted truth would cover the whole corpus while the "
-                  f"collection holds a prefix of it: every neighbour outside "
-                  f"that prefix would read as a miss. Skipping.", file=sys.stderr)
-            return 1
         values = FILTER_GRADES[grade]
         built = build_filtered_truth(engine, label, collection, grade, values,
                                      base_n or 0, limit)
@@ -796,7 +799,6 @@ def sweep(engine: str, label: str, collection: str, queries: int,
         what += f", {grade}: {FILTER_FIELD} in {{{','.join(values)}}}"
     print(f"\n=== {collection} ({what})"
           f" oversampling={oversampling} rescore={rescore} ===", flush=True)
-    out.unlink(missing_ok=True)  # a failed sweep must not leave an earlier curve to join
     r = subprocess.run(cmd, cwd=CONF)
     if r.returncode != 0:
         print(f"  !! sweep failed for {collection}; its rows will carry no recall",

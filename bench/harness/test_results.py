@@ -263,6 +263,21 @@ class RecallTests(unittest.TestCase):
             rc.sweep("http://x", "lbl", "bench12", 10, grade="sel10", base_n=100)
         self.assertIn("--acorn", seen[0])
 
+    def test_a_failed_restricted_truth_leaves_no_earlier_curve(self):
+        """On a relaunch the old curve stayed and joined the new W12 rows."""
+        rc = self.m["recall"]
+        out = rc.recall_path("lbl", rc.DATASET, "bench12", rc.DEFAULT_LIMIT, grade="sel10")
+        out.parent.mkdir(parents=True)
+        out.write_text("{}")
+        with mock.patch.object(rc, "build_filtered_truth", lambda *a: None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            # Not asked for properly, so nothing was going to replace it.
+            self.assertEqual(rc.sweep("http://x", "lbl", "bench12", 10, grade="sel10"), 1)
+            self.assertTrue(out.exists())
+            self.assertEqual(rc.sweep("http://x", "lbl", "bench12", 10, grade="sel10",
+                                      base_n=100), 1)
+        self.assertFalse(out.exists())
+
     def test_the_grade_a_row_joins_comes_off_its_id(self):
         rc = self.m["recall"]
         self.assertEqual(rc.grade_of("W12-sel1"), "sel1")
