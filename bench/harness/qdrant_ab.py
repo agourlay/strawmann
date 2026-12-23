@@ -29,6 +29,7 @@ most useful when someone already knows what changed.
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 import sys
@@ -116,6 +117,14 @@ def main(argv: list[str]) -> int:
                              for img in (args.image_a, args.image_b)]
     if labels[0] == labels[1]:
         raise SystemExit(f"both images resolve to the label {labels[0]!r}; pass --labels")
+
+    # `workloads.py` merges into the `rows.json` it finds, and `<label>-rep*`
+    # is globbed for the noise floor, so rows of an earlier A/B would be judged
+    # as this one's. Refused, not removed: `--labels` can name any result set.
+    if old := sorted(d.name for x in labels for d in (ROOT / "bench/results").glob(f"{x}*")
+                     if re.fullmatch(rf"{re.escape(x)}(-rep\d+)?", d.name)):
+        raise SystemExit(f"bench/results already has {', '.join(old)}; move them aside or "
+                         f"pass other --labels")
 
     def as_env(pairs: list[str]) -> dict[str, str]:
         out = {}

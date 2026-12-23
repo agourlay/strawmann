@@ -64,6 +64,21 @@ class QdrantRestPortTests(unittest.TestCase):
             ab.run_rows("a", ["W3"], Path(d), {"K": "V"})
         self.assertEqual(got["env"], {"QDRANT_REST_PORT": str(ab.REST_PORT), "K": "V"})
 
+    def test_qdrant_ab_refuses_a_label_that_has_results(self):
+        """`rows.json` is merged per row, so a second A/B with fewer rows was
+        judged on the first one's too."""
+        ab = importlib.import_module("qdrant_ab")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ab, "ROOT", Path(d)), \
+                mock.patch.object(ab.shutil, "which", return_value="/usr/bin/docker"), \
+                mock.patch.object(ab, "wait_quiet", side_effect=RuntimeError("would measure")):
+            (Path(d) / "bench/results/v2-old").mkdir(parents=True)
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
+                ab.main(["qdrant_ab.py", "q:v1", "q:v2"])
+            (Path(d) / "bench/results/v2-rep3").mkdir()
+            with self.assertRaises(SystemExit) as cm:
+                ab.main(["qdrant_ab.py", "q:v1", "q:v2"])
+            self.assertIn("already has v2-rep3;", str(cm.exception))
+
     def test_provenance_asks_the_exported_port(self):
         import provenance
         asked = []
@@ -233,6 +248,31 @@ class IsaSweepStaleRepsTests(unittest.TestCase):
             isa.clear_reps(["avx2", "baseline"])
             self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["avx2-256-rep2"])
             self.assertEqual(isa.collect(["W3"]), {"avx2-256": {"W3": [1.0]}})
+
+    def test_a_ratio_against_an_earlier_sweeps_baseline_is_said(self):
+        isa = importlib.import_module("isa_sweep")
+        for names, said in ((["avx2"], True), (["avx2", "baseline"], False)):
+            args = types.SimpleNamespace(arms=names, rows=["W3"], reps=1, port=1, vs="baseline",
+                                         server_cpus="4-11", client_cpus="0-3", perf=None)
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(isa, "RESULTS", Path(d)), \
+                    mock.patch.object(isa.Arm, "built", True), \
+                    mock.patch.object(isa.workloads.provenance, "warn_stale_strawmann"), \
+                    mock.patch.object(isa, "wait_quiet", lambda: 0), \
+                    mock.patch.object(isa, "run_arm"), \
+                    mock.patch.object(isa, "cmd_table", lambda _a: 0), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(isa.cmd_run(args), 0)
+            self.assertEqual("baseline was not in this sweep" in out.getvalue(), said, names)
+
+    def test_an_arm_is_not_confirmed_by_a_longer_name(self):
+        """`avx512` was found inside `isa build : avx512-vnni`."""
+        isa = importlib.import_module("isa_sweep")
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "server.log").write_text("  isa build              : avx512-vnni\n")
+            isa.confirm_arm(Path(d), isa.arms(["avx512-vnni"])[0])
+            with self.assertRaises(SystemExit) as cm:
+                isa.confirm_arm(Path(d), isa.arms(["avx512"])[0])
+            self.assertIn("avx512-vnni", str(cm.exception))
 
 
 class StrawmannReadinessTests(unittest.TestCase):

@@ -56,6 +56,7 @@ import results_io
 
 import engines
 import paths
+import provenance
 import workloads
 from host_load import wait_quiet
 
@@ -153,8 +154,7 @@ def confirm_arm(out: Path, arm: Arm) -> None:
     failure that would invalidate every number in the matrix at once.
     """
     banner = (out / "server.log").read_text()
-    want = f"isa build              : {arm.name}"
-    if want not in banner:
+    if provenance.parse_isa_build(banner) != arm.name:
         got = next((ln.strip() for ln in banner.splitlines() if "isa build" in ln),
                    "(no isa build line)")
         raise SystemExit(f"arm {arm.name}: the server on this port reports "
@@ -271,6 +271,9 @@ def cmd_run(args) -> int:
         print(f"  [rep {rep}] {a.name:<16} (quiet after {waited}s)", flush=True)
         run_arm(a, rows, rep, args.port, args.server_cpus, args.client_cpus, args.perf)
     print("\nsweep complete")
+    if args.vs not in by_name:
+        print(f"note: {args.vs} was not in this sweep: any ratio below is against passes an "
+              f"earlier sweep left in {RESULTS}")
     return cmd_table(args)
 
 
