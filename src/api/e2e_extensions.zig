@@ -226,7 +226,7 @@ const Overwriter = struct {
         const time = @import("../sysinfo.zig");
         const now = time.monotonicNs();
         time.VirtualTime.start();
-        time.VirtualTime.advance(now + 2 * std.time.ns_per_s) catch unreachable;
+        time.VirtualTime.advance(now + 2 * std.time.ns_per_s) catch @panic("the virtual clock overflowed");
     }
 };
 
