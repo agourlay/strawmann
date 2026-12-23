@@ -302,6 +302,13 @@ Ranked by what a wrong or missing number costs.
   counter has a cache line of its own), W2 (the build and the drainer share
   one claim loop), W12 with an unindexed filter, W24 and BM25 ingest (the
   tokenizer picks a splitter through a union), W25 (fusion and MMR split).
+- **A/B the 2026-12-23 review with it.** Its engine fixes are unmeasured too.
+  A walk that ends below `ef` now scans (rows with a selective filter that
+  still walks: W12, W16), a query whose prefetch or MMR stage has a filter is
+  run again when a hit was overwritten meanwhile (W25 under writes), and each
+  row commit tests whether stored bytes are counted (W1, W11). The
+  differ and the text differ changed as well, and ran against no live engine:
+  run both once before the next published pair.
 - **Speed-only changes the review left for an A/B.** `flushOut` arming epoll
   when nothing is pending, the queue's pop paths, `Frontier.push` sifting up,
   the unused `turbo.Scalars.xm`, and PQ's two table builders.
