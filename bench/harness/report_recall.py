@@ -30,7 +30,8 @@ def relevance_table(runs: list[Run]) -> str:
             "".join(f'<td class="num">{num(g[s].get("mrr_at_10"), ".4f")}</td>' for s in sides)
         body.append(f'<tr><td class="wid">{html.escape(", ".join(g["rows"]))}</td>'
                     f'<td>{html.escape(compare_markdown.variant_text(g["variant"]))}</td>{cells}</tr>')
-    return (f'<div class="tablewrap"><table><thead><tr><th>rows</th><th>variant</th>{head}</tr></thead>'
+    return (f'<div class="tablewrap"><table class="stack pairs">'
+            f'<thead><tr><th>rows</th><th>variant</th>{head}</tr></thead>'
             f'<tbody>{"".join(body)}</tbody></table></div>')
 
 

@@ -259,7 +259,7 @@
           and its tail looks better than it is. An open loop sends at a fixed
           rate regardless.</dd>
         <dt>noise floor</dt><dd>How much a number moves between identical runs on
-          this machine. A ratio inside it is shown grey with &asymp;: no measured
+          this machine. A ratio inside it reads <b>parity</b> or grey with &asymp;: no measured
           difference. The band is printed under the ratio.</dd>
         {%- if is_text %}
         <dt>conformance tier</dt><dd>What the two engines were shown to agree on
@@ -291,13 +291,13 @@
   <h2 id="throughput">Throughput</h2>
   <p class="lede">Queries per second; higher is better.
   {%- if runs | length > 1 %} The ratio is {{ runs[0].label }}
-  over {{ runs[1].label }}: green is faster, red slower, grey
-  &asymp; inside the noise floor. The band each ratio was judged against is printed under
+  over {{ runs[1].label }}: green is faster, red slower,
+  <b>parity</b> or a grey &asymp; inside the noise floor. The band each ratio was judged against is printed under
   it. A dash means the pair is not compared, and the note says why.{%- endif %} An <code>ef</code> sweep is one row showing its
   range; every measurement is under <a href="#all-throughput">All throughput rows</a>.</p>
   {{ tables.throughput_compact|safe }}
   {%- for c in figures if c.section == 'throughput' %}
-  <figure class="chart">
+  <figure class="chart" style="margin-top:26px">
     <h3>{{ c.title }}</h3>
     {{ c.html|safe }}
     {%- if c.note %}<figcaption class="note">{{ c.note|safe }}</figcaption>{%- endif %}
@@ -351,9 +351,9 @@
   {%- endif %}
 
   <h2 id="ingest">Ingest and index build</h2>
-  <p class="lede">Qdrant indexes while it ingests, so its upload time already contains
-  most of the indexing; strawmANN uploads raw and builds afterwards. Compare the sum,
-  not the upload line.</p>
+  <p class="lede">A load is timed as the upload plus the wait until the engine reports its
+  index built (Green), for every engine. How much of the indexing happens during the
+  upload is the engine's choice, so compare the sum, not the upload line.</p>
   {%- for c in figures if c.section == 'ingest' %}
   <div class="card">
     <h3>{{ c.title }}</h3>

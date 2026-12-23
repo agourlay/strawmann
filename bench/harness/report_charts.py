@@ -40,6 +40,7 @@ from report_data import (
     run_meta_tag,
     segment_note,
 )
+from report_ingest import load_phases
 from report_throughput import chart_row_ids
 from row_lookup import describe
 
@@ -418,12 +419,10 @@ def chart_quantization_recall(runs: list[Run]) -> dict | None:
 def chart_build(runs: list[Run], df: pd.DataFrame) -> dict | None:
     """Upload against index wait, per loading row, per engine.
 
-    This section's own lede says the two engines do not mean the same thing by
-    Time to Green (Qdrant indexes during ingest, strawmANN uploads raw and
-    bulk-builds after), and then asks the reader to "compare the sum, not the
-    upload line" from a table of nine rows and two columns of seconds. The
-    split is the point, so the chart shows it: one bar per engine per row, the
-    solid part the upload, the hatched part the wait for Green.
+    The section's lede asks the reader to compare the sum, not the upload line,
+    from a table of nine rows and two columns of seconds. The chart shows both:
+    one bar per engine per row, the solid part the upload, the hatched part the
+    wait for Green.
 
     Stacked *within* an engine and grouped *across* them, which is what
     `offsetgroup` buys: the sum the lede asks for is the bar's length, and the
@@ -438,11 +437,10 @@ def chart_build(runs: list[Run], df: pd.DataFrame) -> dict | None:
         sub = df[df["engine"] == run.label]
         by = {r["id"]: r for _, r in sub.iterrows()}
         col = run_colour(run, i)
-        for phase, fld, hatch in (("upload", "upload_s", ""),
-                                  ("wait for Green", "index_wait_s", "/")):
-            xs = [(by.get(w, {}).get(fld) if by.get(w) is not None else None)
-                  for w in present]
-            if not any(pd.notna(x) and x for x in xs):
+        phases = [load_phases(by.get(w)) for w in present]
+        for k, (phase, hatch) in enumerate((("upload", ""), ("wait for Green", "/"))):
+            xs = [p[k] for p in phases]
+            if not any(xs):
                 continue
             fig.add_bar(
                 name=f"{run.label} · {phase}", orientation="h",
@@ -461,7 +459,9 @@ def chart_build(runs: list[Run], df: pd.DataFrame) -> dict | None:
                 meta=run_meta_tag(run),
                 hovertemplate="%{y}<br>" + phase + " %{x:,.2f} s<extra>"
                               + run.label + "</extra>")
-    fig.update_layout(**layout(barmode="stack", height=90 + 46 * len(present),
+    # A floor under the height: a BM25 page has one load, and the legend's four
+    # entries need the room its bars do not.
+    fig.update_layout(**layout(barmode="stack", height=max(280, 90 + 46 * len(present)),
                               margin=_label_margin(label),
                               xaxis_title="seconds"))
     fig.update_yaxes(autorange="reversed")
@@ -469,8 +469,9 @@ def chart_build(runs: list[Run], df: pd.DataFrame) -> dict | None:
         section="ingest", title="Where the load time goes",
         html=fig_html(fig),
         note="Solid is upload, hatched is the wait for Green. The bar's whole length "
-             "is the sum this section asks you to compare; the split is why the upload "
-             "line alone is not comparable between these engines.")
+             "is the sum this section asks you to compare; how much of the "
+             "indexing an engine does during the upload is why the upload alone does not "
+             "compare.")
 
 def chart_runqueue(runs: list[Run], df: pd.DataFrame) -> dict | None:
     """Time each row spent waiting for a core, per engine.

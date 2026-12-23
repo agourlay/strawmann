@@ -45,7 +45,7 @@ class TableWrapTests(unittest.TestCase):
     def test_every_table_the_report_builds_scrolls_in_a_tablewrap(self):
         """`relevance_table` was the one built bare, so it overflowed the page."""
         here = Path(__file__).resolve().parent
-        for mod in ("report.py", "report_charts.py", "report_counters.py"):
+        for mod in sorted(p.name for p in here.glob("report*.py")):
             src = (here / mod).read_text()
             for m in re.finditer(r"<table[ >]", src):
                 before = src[max(0, m.start() - 40):m.start()]
@@ -991,6 +991,21 @@ class ReportHostTests(ReportCase):
             self.assertIn("above 1, a finished sooner", html)
             # And it says the ratio has nothing to be judged against.
             self.assertIn("no noise floor", html)
+
+    def test_a_load_with_two_phases_shows_their_sum(self):
+        """quora 1130's page printed 3.01 s and 25.07 s, the waits alone, under
+        a chart whose bars were 6.55 s and 34.46 s long."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(
+                Path(tmp),
+                [_row("W6-upload", None, upload_s=3.55, index_wait_s=3.0, time_to_green_floored=True)],
+                [_row("W6-upload", None, upload_s=9.39, index_wait_s=25.07)])
+            html = report.ingest_table(runs, df)
+            self.assertIn('6.55 s †<span class="sub">3.55 upload + 3.00 wait</span>', html)
+            self.assertIn('34.46 s<span class="sub">9.39 upload + 25.07 wait</span>', html)
+            # One load is two bars tall and the legend has four entries.
+            height = re.search(r'"height":(\d+)', report.chart_build(runs, df)["html"])
+            self.assertGreaterEqual(int(height.group(1)), 280)
 
     def test_an_ingest_total_needs_every_part_measured(self):
         """Without Qdrant's W2 the total compared W1 + W2 with W1 alone and the

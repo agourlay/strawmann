@@ -24,9 +24,11 @@ a{color:var(--link);text-underline-offset:2px}
    the labels line up in a column on a narrow screen instead of wrapping into
    an unreadable ribbon. */
 .glance{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
-gap:1px;background:var(--line);border:1px solid var(--line);border-radius:9px;
+gap:1px;background:var(--card);border:1px solid var(--line);border-radius:9px;
 overflow:hidden;margin:18px 0 6px}
-.glance>div{background:var(--card);padding:11px 14px}
+/* Each cell draws its own rule: a line-coloured grid showed through as a solid
+   block wherever the last row was not full. */
+.glance>div{padding:11px 14px;box-shadow:0 0 0 1px var(--line)}
 .glance dt{font:600 10.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
 letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:0}
 .glance dd{margin:2px 0 0;font-size:14px}
@@ -173,6 +175,8 @@ font-size:12px;white-space:nowrap}
 table.stack,table.stack thead,table.stack tbody{display:block}
 table.stack tr{display:grid;grid-template-columns:repeat(3,1fr);padding:7px 0;
 border-bottom:1px solid var(--line)}
+/* Two measures of two engines: a measure to a line, not three figures and one. */
+table.stack.pairs tr{grid-template-columns:repeat(2,1fr)}
 table.stack tr:last-child{border-bottom:0}
 table.stack th,table.stack td{border:0;padding:2px 13px;min-width:0}
 table.stack td:nth-child(-n+2),table.stack td.notes{grid-column:1/-1}

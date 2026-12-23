@@ -467,7 +467,7 @@ def _quantized_rows() -> list[Workload]:
     # major faults and folded at 0.3% and 0.2% (findings 2, closed).
     for ef in EF_LADDER:
         rows.append(Workload(
-            f"W6-ef{ef}", f"SQ8 recall control, ef={ef} (latency only)",
+            f"W6-ef{ef}", f"SQ8 recall control, ef={ef}",
             flags("--collection-name", f"{C}6", "--skip-setup", "-n", CTX.QUERIES, "--search",
                   "--search-limit", 10, "--search-hnsw-ef", ef,
                   "--quantization-rescore", "true", *CTX.SATURATING_CLIENT), query_collection=f"{C}6"))
@@ -513,11 +513,11 @@ def _quantized_rows() -> list[Workload]:
 
 def _recall_rows() -> list[Workload]:
     rows = []
-    # W10, recall control: latency only. Recall at matched ef comes from
+    # W10, recall control. Recall at matched ef comes from
     # `conformance relevance`, never from bfb (§4.1); the two join on ef.
     for ef in EF_LADDER:
         rows.append(Workload(
-            f"W10-ef{ef}", f"recall control, ef={ef} (latency only)",
+            f"W10-ef{ef}", f"recall control, ef={ef}",
             flags("--collection-name", f"{C}2", "--skip-setup", "-n", CTX.QUERIES, "--search",
                   "--search-limit", 10, "--search-hnsw-ef", ef, "-p", 8), query_collection=f"{C}2"))
     return rows
@@ -605,7 +605,7 @@ def _filter_and_scroll_rows() -> list[Workload]:
         # is the cheap grade, so knowing rather than assuming costs little.
         *[Workload(
             f"W12-sel1-ef{ef}",
-            f"filtered recall control, one keyword, ef={ef} (latency only)",
+            f"filtered recall control, one keyword, ef={ef}",
             flags("--collection-name", f"{C}12", "--skip-setup", "-n", CTX.FILTERED_QUERIES,
                   "--search", "--search-limit", 10, "--search-hnsw-ef", ef,
                   *CTX.SATURATING_CLIENT, *CTX.W12_SEARCH_FLAGS),
@@ -616,7 +616,7 @@ def _filter_and_scroll_rows() -> list[Workload]:
         *[Workload(
             f"W12-sel10-ef{ef}",
             f"filtered recall control, any of {CTX.W12_MATCH_ANY} keywords, "
-            f"ef={ef} (latency only)",
+            f"ef={ef}",
             # Every flag `W12-sel10` sends, with only the width changed. It
             # carried `-p 8` for one measurement, copied from W10's ladder,
             # and the ef=128 rung then came in 3.49x (strawmANN) and 2.31x

@@ -869,7 +869,8 @@ class ReportReadabilityTests(ReportCase):
         import workloads
         Run = self.report.Run
         meta = {"dataset": {"name": "laion-small-clip"}, "reps": 3, "perf_set": "default",
-                "server_cpus_requested": "2-9", "memory_vectors_requested": "cached",
+                "server_cpus_requested": "2-9", "client_cpus_requested": "0-1",
+                "memory_vectors_requested": "cached",
                 "harness": {"oversampling_policy": "pool",
                             "collection": {"segment_policy": "equal-work"}}}
 
@@ -884,6 +885,7 @@ class ReportReadabilityTests(ReportCase):
         self.assertEqual((env, args.dataset, args.reps, args.server_cpus, args.perf,
                           args.oversampling_policy, args.features_only),
                          ("", "laion-small-clip", 3, "2-9", "default", "pool", False))
+        self.assertEqual(args.client_cpus, "0-1")
         self.assertTrue(args.qdrant_binary)
         self.assertNotIn("--segment-policy", got)   # the default is not printed
         env, args, _ = parsed([_row("W20", 1), _row("W24-upload", None)], meta)
@@ -1063,6 +1065,12 @@ class ReportReadabilityTests(ReportCase):
         self.assertNotIn(procstat.human_bytes(259 * G), card)
         # The full table is still the whole run's total.
         self.assertIn(procstat.human_bytes(259 * G), report.storage_table(runs))
+        # With no count on the writer's row it read "unknown" under a tile that
+        # gave the settled figure.
+        uncounted = report.storage_table([report.Run(
+            "qd", [_row("W2", 100, disk_write_bytes=134 * G, io_source="cgroup"),
+                   _row("W11", 100, background_s=26.0, io_source="cgroup")], "", True, "h")])
+        self.assertIn(procstat.human_bytes(134 * G) + '<span class="sub">before the writers', uncounted)
         # No writer rows, nothing more to say.
         quiet = [report.Run(x, [_row("W2", 1, disk_write_bytes=G)], "", True, "h")
                  for x in ("a", "b")]

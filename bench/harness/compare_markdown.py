@@ -376,7 +376,7 @@ def note_text(ta: dict, tb: dict) -> str:
     for x in (ta.get("storage_excludes") or []) + (tb.get("storage_excludes") or []):
         if x not in skipped:
             skipped.append(x)
-    s = ("Storage and RSS are end states; the rest are totals over every row. "
+    s = ("Storage is an end state, RSS a peak and the rest are totals over every row. "
          "The syscall rows count every descriptor, sockets included, so on a "
          "search row they measure the network rather than the disk, and no "
          "ratio between them and the disk rows means anything.")
@@ -658,7 +658,7 @@ def full_block(a_label: str, b_label: str,
     for bnr in banners(a_label, b_label):
         rows += [f"> **{bnr}**", ""]
     # The id and its purpose are separate columns, as they are in the HTML
-    # report: one cell holding "W10-ef32 recall control, ef=32 (latency only)"
+    # report: one cell holding "W10-ef32 recall control, ef=32"
     # is a label, not a table.
     rows += [(f"| id | workload | {a_name} qps | {b_name} qps | ratio "
              f"| {a_name} p50/p99 | {b_name} p50/p99 | recall@10 | notes |"),

@@ -820,9 +820,6 @@ ISA_BUILD_RE = re.compile(r"isa build\s*:\s*(\S+)")
 #: Debug binary is otherwise indistinguishable from a release one in every
 #: record a run keeps: same path, same `isa build: native`, same commit.
 BUILD_MODE_RE = re.compile(r"build mode\s*:\s*(\S+)")
-#: `dispatch tier : avx512`. The arm's *name* is a build label; this is the tier
-#: the kernels actually reached, which `dispatch.active` fixes at comptime.
-DISPATCH_TIER_RE = re.compile(r"dispatch tier\s*:\s*(\S+)")
 #: `vnni (u8xi8) : true` in the banner, `compiled vnni (u8xi8) : true` in
 #: `--probe`; one pattern reads both.
 VNNI_RE = re.compile(r"vnni \(u8xi8\)\s*:\s*(true|false)")
@@ -841,7 +838,7 @@ def parse_isa_build(text: str) -> str | None:
 
 
 def parse_build_flags(text: str) -> dict:
-    """Build mode, dispatch tier and VNNI out of a banner or `--probe`.
+    """Build mode, visited set and VNNI out of a banner or `--probe`.
 
     Absent keys rather than nulls: a binary built before these lines existed
     should read as "this run does not say", which the report renders as a
@@ -849,7 +846,6 @@ def parse_build_flags(text: str) -> dict:
     """
     out: dict = {}
     for key, rx in (("optimize", BUILD_MODE_RE),
-                    ("dispatch_tier", DISPATCH_TIER_RE),
                     ("visited_set", VISITED_SET_RE)):
         m = rx.search(text)
         if m:
@@ -898,7 +894,7 @@ def isa_build(server_log: Path | None = None, binary: Path | None = None) -> str
 
 
 def build_flags(server_log: Path | None = None, binary: Path | None = None) -> dict:
-    """Optimize mode, dispatch tier and VNNI, from the same two sources.
+    """Optimize mode, visited set and VNNI, from the same two sources.
 
     Separate from `isa_build` because the arm name and the build are different
     claims: `isa build: native` was true of a Debug binary that served a whole
@@ -1102,6 +1098,9 @@ def collect(label: str, uri: str, engine_pid: int | None,
     cpus = os.environ.get("BENCH_SERVER_CPUS")
     if cpus:
         out["server_cpus_requested"] = cpus
+    # The load generator's share, for the page's reproduction command.
+    if client := os.environ.get("BENCH_CLIENT_CPUS"):
+        out["client_cpus_requested"] = client
     return out
 
 

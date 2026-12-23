@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -704,15 +705,32 @@ class BandwidthTests(unittest.TestCase):
         self.assertEqual(out["host"]["memory_bandwidth"], first)
         # With no earlier record, the probe is what fills it.
         with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"BENCH_CLIENT_CPUS": "0-1"}), \
                 mock.patch.object(prov, "memory_bandwidth", return_value={"aggregate_gbps": 1.0}), \
                 mock.patch.object(prov, "qdrant_build", return_value={}):
             out = prov.collect("qd-x", "http://localhost:1", None, "qdrant", results=Path(d))
         self.assertEqual(out["host"]["memory_bandwidth"], {"aggregate_gbps": 1.0})
+        self.assertEqual(out["client_cpus_requested"], "0-1")
 
     def test_isa_build_from_banner_then_probe(self):
         prov = _reload(Path(tempfile.gettempdir()))["provenance"]
         self.assertEqual(prov.parse_isa_build("  isa build              : avx512\n"), "avx512")
         self.assertIsNone(prov.parse_isa_build("no such line"))
+
+    def test_the_banner_patterns_match_what_main_zig_prints(self):
+        """A `dispatch tier` pattern outlived the line by months: each side was
+        tested against its own copy of the text."""
+        prov = _reload(Path(tempfile.gettempdir()))["provenance"]
+        src = (Path(__file__).resolve().parents[2] / "src/main.zig").read_text()
+        printed = "\n".join(re.findall(r'w\.print\("(.*?)\\n"', src))
+        printed += "\n" + "\n".join(re.findall(r'printBuildFacts\(w, "[^"]*", "([^"]*)"\)', src))
+        # A `{d:.1}` or `{s}` stands for the value; the label is what is checked.
+        printed = re.sub(r"\{[^}]*\}", "1", printed)
+        printed = printed.replace("(u8xi8)", "(u8xi8) : true")
+        names = [n for n in vars(prov) if n.endswith("_RE")]
+        self.assertGreater(len(names), 5)
+        for name in names:
+            self.assertRegex(printed, getattr(prov, name), name)
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "server.log"
             log.write_text("strawmann 0.1\n  isa build              : avx2\n")

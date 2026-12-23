@@ -231,14 +231,17 @@ def _resident_cell(run: Run, row: StorageRow, compact: bool) -> str:
 
 
 def _total_cell(run: Run, row: StorageRow, compact: bool) -> str:
+    # The summary tile's figure: the writers' bytes are the harness's write
+    # rate, not the engine's ingest.
+    before = (written_before_writers(run)[0] if row.key == "disk_write_bytes" else None)
+    if compact and before is not None:
+        return _storage_num(row.show(before))
     total = procstat.io_total(run.rows, row.key)
+    if total is None and before is not None:
+        return _storage_num(row.show(before), '<span class="sub">before the writers, '
+                                              'whose own count is missing</span>')
     if total is None:
         return _unmeasured_cell(run, row.key)
-    if compact and row.key == "disk_write_bytes":
-        # The summary tile's figure: the writers' bytes are the harness's
-        # write rate, not the engine's ingest.
-        before, _ = written_before_writers(run)
-        total = total if before is None else before
     return _storage_num(row.show(total))
 
 

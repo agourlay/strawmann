@@ -91,9 +91,12 @@ def landing_ratio_cell(ratio: str) -> str:
     shown = round(x, 2)
     cls = "win" if shown > 1 else "lose" if shown < 1 else "even"
     width = min(shown / LANDING_BAR_MAX, 1.0) * 100
-    said = f"strawmANN serves {ratio} Qdrant's queries per second"
+    cut = shown > LANDING_BAR_MAX
+    said = (f"strawmANN serves {ratio} Qdrant's queries per second"
+            + (f" (bar cut at {LANDING_BAR_MAX:g}x)" if cut else ""))
     return (f'<td><div class="ratio {cls}" title="{html.escape(said)}">'
-            f'<span class="track" aria-hidden="true"><i style="width:{width:.1f}%"></i></span>'
+            f'<span class="track{" cut" if cut else ""}" aria-hidden="true">'
+            f'<i style="width:{width:.1f}%"></i></span>'
             f'<b>{html.escape(ratio)}</b></div></td>')
 
 

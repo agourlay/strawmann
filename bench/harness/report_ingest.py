@@ -17,14 +17,32 @@ from row_schema import Status
 WAIT_INDEX_FLOOR_S = 3.0
 
 
+def _seconds(row, key: str) -> float | None:
+    v = row.get(key) if hasattr(row, "get") else None
+    return float(v) if isinstance(v, (int, float)) and pd.notna(v) else None
+
+
+def _floored(row) -> bool:
+    """Whether the wait sits on bfb's polling floor. A row without the field
+    beside one with it reads NaN from the frame, and `bool(nan)` is True."""
+    v = row.get("time_to_green_floored") if hasattr(row, "get") else None
+    return bool(pd.notna(v) and v)
+
+
+def load_phases(row) -> tuple[float | None, float | None]:
+    """A load's upload and its wait for Green, in seconds: the table's cell and
+    the chart's bar read the same two fields through here."""
+    return _seconds(row, "upload_s"), _seconds(row, "index_wait_s")
+
+
 def _duration_cell(row) -> tuple[str, bool]:
     """The best duration a row can offer, and whether it sits on the floor.
 
-    Three sources in descending order of what they actually measure: bfb's
-    Time-to-Green, bfb's upload phase, and the harness's wall clock around the
-    whole invocation. The last includes process startup and collection
-    creation, so a row reported from it is labelled `wall` rather than passed
-    off as a phase timing.
+    bfb's two phases and their sum where the row has both, else the one it
+    has, else the harness's wall clock around the whole invocation. A BM25
+    page printed the 3.01 s wait of a 6.55 s load as the load. The wall clock
+    includes process startup and collection creation, so a row reported from it
+    is labelled `wall` rather than passed off as a phase timing.
 
     A row that did not measure shows its status: W20's declined upload read
     "1.0 s wall" beside the 120 s the other engine took to do it.
@@ -34,20 +52,20 @@ def _duration_cell(row) -> tuple[str, bool]:
         klass = "na" if status == Status.not_applicable else "bad"
         return f'<span class="{klass}">{status}</span>', False
 
-    def num(k):
-        v = row.get(k) if hasattr(row, "get") else None
-        return float(v) if isinstance(v, (int, float)) and pd.notna(v) else None
-
-    green, upload = num("index_wait_s"), num("upload_s")
-    floored = bool(row.get("time_to_green_floored")) if hasattr(row, "get") else False
+    upload, green = load_phases(row)
+    floored = _floored(row)
+    mark = " †" if floored else ""
+    if green is not None and upload is not None:
+        parts = f'<span class="sub">{upload:,.2f} upload + {green:,.2f} wait</span>'
+        return f"{upload + green:,.2f} s{mark}{parts}", floored
     if green is not None:
-        return f"{green:,.2f} s{' †' if floored else ''}", floored
+        return f"{green:,.2f} s{mark}", floored
     if upload is not None:
         return f"{upload:,.2f} s", False
-    wall = num("wall_s")
+    wall = _seconds(row, "wall_s")
     if wall is not None:
         return f'{wall:,.1f} s <span class="muted">wall</span>', False
-    secs = num("seconds")
+    secs = _seconds(row, "seconds")
     if secs is None:
         return '<span class="muted">-</span>', False
     return f'{secs:,.0f} s <span class="muted">wall</span>', False
@@ -62,9 +80,8 @@ INGEST_SUM = ("W1", "W2")
 def _seconds_of(row) -> float | None:
     """The duration a row contributes to the ingest total, in seconds."""
     for k in ("index_wait_s", "upload_s", "wall_s", "seconds"):
-        v = row.get(k) if hasattr(row, "get") else None
-        if isinstance(v, (int, float)) and pd.notna(v):
-            return float(v)
+        if (v := _seconds(row, k)) is not None:
+            return v
     return None
 
 
@@ -76,7 +93,7 @@ def _ingest_totals(runs: list[Run]) -> tuple[list[float | None], bool]:
     for run in runs:
         rows = [measured_row(run, w) for w in INGEST_SUM]
         parts = [_seconds_of(r) for r in rows]
-        floored |= any(bool(r.get("time_to_green_floored")) for r in rows)
+        floored |= any(_floored(r) for r in rows)
         totals.append(sum(parts) if all(p is not None for p in parts) else None)
     return totals, floored
 
@@ -106,7 +123,7 @@ def _ingest_total_row(runs: list[Run], df: pd.DataFrame) -> str:
     tail = (f'<td class="num">{compare_ratio.fmt_ratio(ratio)}</td>'
             if ratio else "<td></td>")
     return (f'<tr><td class="wid">{" + ".join(INGEST_SUM)}</td>'
-            f'<td class="desc"><b>upload and index, together</b></td>{cells}{tail}</tr>')
+            f'<td class="desc"><b>upload of W1 and wait of W2, together</b></td>{cells}{tail}</tr>')
 
 
 def ingest_table(runs: list[Run], df: pd.DataFrame) -> str:

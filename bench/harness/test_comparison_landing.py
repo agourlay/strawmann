@@ -396,6 +396,10 @@ class LandingBlockTests(unittest.TestCase):
 
     def test_a_ratio_cell_says_what_it_means(self):
         cell = self.m["compare"].landing_ratio_cell
+        # 5.21x filled the bar exactly as 5.00x would.
+        self.assertIn('class="track cut"', cell("5.21x"))
+        self.assertIn("(bar cut at 5x)", cell("5.21x"))
+        self.assertIn('class="track"', cell("5.00x"))
         got = cell("1.64x")
         self.assertIn('title="strawmANN serves 1.64x Qdrant&#x27;s queries per second"', got)
         self.assertIn('class="track" aria-hidden="true"', got)
@@ -408,7 +412,7 @@ class LandingBlockTests(unittest.TestCase):
         # fallback, and a ratio with a thousands separator is still a ratio.
         for word, why in self.m["compare"].LANDING_REFUSALS.items():
             self.assertIn(html.escape(why), cell(word))
-        self.assertIn('class="track"', cell("1,234.50x"))
+        self.assertIn('class="track cut"', cell("1,234.50x"))
 
     def test_a_text_panel_names_the_engine_not_the_run(self):
         """`landing_text_note` rewrites `text_segment_note`'s wording; this pins

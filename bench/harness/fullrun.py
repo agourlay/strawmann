@@ -603,6 +603,7 @@ def main(argv: list[str]) -> int:
     # for it: strawmANN pins its workers and leaves the main thread free, so
     # the observed mask and the requested set legitimately differ.
     os.environ["BENCH_SERVER_CPUS"] = args.server_cpus
+    os.environ["BENCH_CLIENT_CPUS"] = args.client_cpus
     # Vector-table preamble only where the table has those rows: a BEIR run
     # has no W11 to search and no open-loop arm to pin.
     text_run = paths.is_text(dataset)

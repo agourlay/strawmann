@@ -61,7 +61,7 @@ def repro_command(runs: list[Run]) -> str:
     features = [] if is_text_pair(runs) else [
         name for name, table in workloads.FEATURE_TABLES.items() if ids & {w.id for w in table()}]
     flags = [("--server-cpus", recorded("server_cpus_requested") or "4-11"),
-             ("--client-cpus", "0-3"),
+             ("--client-cpus", recorded("client_cpus_requested") or "0-3"),
              ("--dataset", next((d["name"] for m in metas if (d := m.get("dataset") or {}).get("name")),
                                 "sift1m")),
              ("--reps", str(recorded("reps") or 1))]
@@ -530,8 +530,7 @@ def _strawmann_ident(r: Run, m: dict) -> str:
     else:
         build = '<span class="pill bad">build mode not recorded</span>'
     isa = m.get("isa_build")
-    tier = sm.get("dispatch_tier")
-    isa_bits = f"{_fmt(isa)} build" + (f", dispatch <code>{tier}</code>" if tier else "")
+    isa_bits = f"{_fmt(isa)} build"
     if sm.get("vnni") is not None:
         isa_bits += f", vnni {'on' if sm['vnni'] else 'off'}"
     commit = f"commit <code>{_fmt(sm.get('commit'))}</code>"
