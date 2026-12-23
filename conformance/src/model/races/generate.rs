@@ -31,7 +31,10 @@ fn change(g: &mut Generator, state: &State) -> Change {
         3 => Change::Replace(g.payload()),
         4 => Change::Clear,
         5 => Change::RemoveTag,
-        6 => Change::DropVector(space(g, state)),
+        6 => {
+            let space = space(g, state);
+            g.drop_vector(space)
+        }
         7 => Change::RemoveField(Field::ALL[g.rng.random_range(0..Field::ALL.len())]),
         8 => Change::SetOffers(vec![Offer {
             shop: "red".into(),
@@ -143,7 +146,7 @@ fn race(g: &mut Generator, state: &State) -> Race {
 /// optimizer or an index build is often still running when a race starts.
 pub(in crate::model) fn trace(seed: u64, portable: bool) -> Trace {
     let mut trace = generate::profile(seed);
-    let mut g = Generator::with_fields(seed ^ 0x9ACE);
+    let mut g = Generator::of(&trace, seed ^ 0x9ACE);
     let mut state = State {
         portable,
         ..trace.initial()

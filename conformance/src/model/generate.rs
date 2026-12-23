@@ -17,6 +17,8 @@ pub(super) struct Generator {
     typed: Option<ChaCha8Rng>,
     /// A bit per `kind` that `next` does not make.
     off: u32,
+    /// Every row has a main vector, see `keeps_main`.
+    keep_main: bool,
 }
 
 impl Generator {
@@ -25,6 +27,7 @@ impl Generator {
             rng: ChaCha8Rng::seed_from_u64(seed),
             typed: None,
             off: 0,
+            keep_main: false,
         }
     }
 
@@ -32,6 +35,14 @@ impl Generator {
         Self {
             typed: Some(ChaCha8Rng::seed_from_u64(seed ^ 0xF1E1D)),
             ..Self::new(seed)
+        }
+    }
+
+    /// The generator of a history's writes.
+    pub(super) fn of(trace: &Trace, seed: u64) -> Self {
+        Self {
+            keep_main: keeps_main(trace),
+            ..Self::with_fields(seed)
         }
     }
 
@@ -88,7 +99,7 @@ impl Generator {
             payload: self.payload(),
             vectors: Default::default(),
         };
-        if state.active(Space::Main) && self.rng.random_ratio(4, 5) {
+        if state.active(Space::Main) && (self.rng.random_ratio(4, 5) || self.keep_main) {
             row.vectors
                 .insert(Space::Main, self.vector(state, Space::Main));
         }
@@ -101,6 +112,13 @@ impl Generator {
                 .insert(Space::Sparse, self.vector(state, Space::Sparse));
         }
         row
+    }
+    pub(super) fn drop_vector(&self, space: Space) -> Change {
+        if space == Space::Main && self.keep_main {
+            Change::RemoveTag
+        } else {
+            Change::DropVector(space)
+        }
     }
     fn live(&mut self, state: &State) -> Id {
         *state
@@ -400,7 +418,10 @@ impl Generator {
                         field.map_or(Change::RemoveTag, Change::RemoveField)
                     }
                     11 => Change::Clear,
-                    12 => Change::DropVector(self.space(state)),
+                    12 => {
+                        let space = self.space(state);
+                        self.drop_vector(space)
+                    }
                     _ => Change::Delete,
                 };
                 Op::Modify { target, change }
@@ -615,11 +636,18 @@ pub(super) fn profile(seed: u64) -> Trace {
     }
 }
 
+/// Strawmann scans a collection for good once one row went without its main
+/// vector, so most graph histories give one to every row, and only their
+/// searches walk the graph. The others keep that switch to scans covered.
+pub(super) fn keeps_main(trace: &Trace) -> bool {
+    trace.graph && trace.seed % 4 != 1
+}
+
 /// `portable` keeps to what the pinned Qdrant answers as Strawmann does.
 pub fn trace(seed: u64, steps: u32, portable: bool) -> Trace {
     let mut trace = profile(seed);
     let (metric, graph) = (trace.metric, trace.graph);
-    let mut g = Generator::with_fields(seed);
+    let mut g = Generator::of(&trace, seed);
     // Independent draws keep extra observations from perturbing later mutations.
     let mut reads = Generator::with_fields(!seed);
     let mut extra = Generator::with_fields(seed ^ 0xE57A);

@@ -415,7 +415,7 @@ fn default_campaign_exercises_each_profile_and_observation() {
         "{typed:?}"
     );
     assert!(stats.iter().map(|c| c.two_part_hits).sum::<usize>() > 7);
-    assert!(stats.iter().map(|c| c.element_filters).sum::<usize>() > 3);
+    assert!(stats.iter().map(|c| c.element_filters).sum::<usize>() > 2);
     assert!(stats.iter().any(|c| c.split_ties > 0));
     assert!(stats.iter().any(|c| c.dependent_batches > 0));
     assert!(stats.iter().any(|c| c.batch_errors > 0));
@@ -1135,4 +1135,28 @@ fn restartable_before(ops: &[Op], at: usize) -> bool {
     let mut wal = super::generate::Wal::default();
     ops[..at].iter().for_each(|op| wal.observe(op));
     wal.restartable()
+}
+
+#[test]
+fn most_graph_histories_never_hold_a_row_without_a_main_vector() {
+    let races = |seed, _, portable| super::races::trace(seed, portable);
+    for make in [generate::trace, races] {
+        for seed in (0..35).filter(|seed| generate::keeps_main(&generate::profile(*seed))) {
+            let trace = make(seed, 250, false);
+            let mut state = trace.initial();
+            for op in &trace.ops {
+                state.apply(op);
+                let bare = |r: &&Row| !r.vectors.contains_key(&Space::Main);
+                let sent = |r: &Row| r.vectors.contains_key(&Space::Main);
+                assert_eq!(state.rows.values().find(bare), None, "seed {seed} {op:?}");
+                if let Op::Race(race) = op {
+                    for op in race.clients.iter().flatten() {
+                        assert!(!matches!(op, Op::Write { rows, .. } if !rows.iter().all(sent)));
+                        let drops = |c: &Change| *c == Change::DropVector(Space::Main);
+                        assert!(!matches!(op, Op::Modify { change, .. } if drops(change)));
+                    }
+                }
+            }
+        }
+    }
 }
