@@ -5,12 +5,13 @@
         | zig fmt --stdin > src/text/stem_english.zig
 
 strawmANN has to stem token for token as Qdrant's text index does, and Qdrant
-links `qdrant-rust-stemmers` 1.2.2, whose algorithms the Snowball compiler
-generated as Rust (decisions.md, 2026-10-07). Generated code is regular: a
-closed set of line shapes (labeled loops, cursor saves, among searches, slice
-edits). Translating those shapes mechanically keeps the port a function of the
-crate's source, which a hand port of 1,249 lines would not be, and a line in a
-shape not listed here stops the translation instead of being guessed at.
+links `qdrant-rust-stemmers` (`conformance/Cargo.toml` pins the version),
+whose algorithms the Snowball compiler generated as Rust (decisions.md,
+2026-10-07). Generated code is regular: a closed set of line shapes (labeled
+loops, cursor saves, among searches, slice edits). Translating those shapes
+mechanically keeps the port a function of the crate's source, which a hand
+port of 1,249 lines would not be, and a line in a shape not listed here stops
+the translation instead of being guessed at.
 
 The runtime it targets is `src/text/snowball.zig`. The translation is checked
 end to end against the crate: `conformance stem-vocabulary` writes each word's
@@ -182,8 +183,9 @@ def translate(src: list[str], where: str) -> str:
 
     out = [
         "//! The English (Porter2) Snowball stemmer, translated mechanically from",
-        "//! `qdrant-rust-stemmers` 1.2.2's generated `src/snowball/algorithms/english.rs`",
-        "//! by `scripts/snowball_rs_to_zig.py` (then `zig fmt`). Do not edit: regenerate.",
+        "//! `qdrant-rust-stemmers`'s generated `src/snowball/algorithms/english.rs` (the",
+        "//! version `conformance/Cargo.toml` pins) by `scripts/snowball_rs_to_zig.py`",
+        "//! (then `zig fmt`). Do not edit: regenerate.",
         "",
         'const snowball = @import("snowball.zig");',
         "const Env = snowball.Env;",

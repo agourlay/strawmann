@@ -13,7 +13,7 @@ name: CI
 # not: `readme-table-current` verifies the generated blocks in README.md and
 # `docs/comparison-<dataset>.md`, so a commit touching only those files is
 # exactly the commit that can break the check guarding published numbers. On
-# `pull_request` it is worse than a gap — a skipped run reports no status at
+# `pull_request` it is worse than a gap: a skipped run reports no status at
 # all, so those checks can never be made required.
 on:
   push:
@@ -95,9 +95,8 @@ jobs:
       - name: Lint
         run: scripts/check.py --only '^zlint$'
 
-      # zlint.json is an allowlist: naming any rule disables every rule not
-      # named. A clean lint run is only evidence if a deliberate violation
-      # would break it.
+      # A clean lint run is only evidence if a deliberate violation would
+      # break it.
       # gate: zlint-not-vacuous
       - name: Lint config is not vacuous
         run: scripts/check.py --only 'zlint-not-vacuous'
@@ -118,7 +117,7 @@ jobs:
 
   # The Python side of the gate: the refusals, the joins, the counter parsers
   # and the results sink. These are tests, and they take about as long as a Zig
-  # compile, which is why they are not in `lint` — the job that used to hold all
+  # compile, which is why they are not in `lint`: the job that used to hold all
   # of them called itself "fast, test-free" while running 320 of them.
   #
   # No Zig or Rust: every step here is Python, and `check.py` reaches for uv
@@ -271,7 +270,7 @@ jobs:
             conformance/target/model-failures/*/*.json
             conformance/target/model-failures/*/error.txt
 
-      # The fp64 oracle, the T0–T4 differ tiers, ε calibration and the relevance
+      # The fp64 oracle, the T0 to T4 differ tiers, ε calibration and the relevance
       # metrics. These are the checks that decide whether a performance number
       # is allowed to exist at all (§8), so they are not optional.
       # gate: rust-test
@@ -280,7 +279,7 @@ jobs:
 
       # The lint set is in `conformance/Cargo.toml`; this is what makes it
       # binding. `cargo clippy` exits 0 while printing warnings, so the step
-      # denies them — without that it would report success on a tree carrying
+      # denies them: without that it would report success on a tree carrying
       # any number of them.
       # gate: rust-clippy
       - name: Conformance lints
@@ -292,7 +291,7 @@ jobs:
 
   # Deliberately absent: the §4 workload table.
   #
-  # W0–W13 need a built bfb, a multi-gigabyte dataset, a live engine and, per
+  # W0 to W13 need a built bfb, a multi-gigabyte dataset, a live engine and, per
   # §7.1, a quiescent host with a fixed governor and no boost. A GitHub runner
   # is none of those things, and `bench/setup.py check` would correctly fail on
   # one. Running the workloads here would produce numbers that look real and are

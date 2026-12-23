@@ -52,6 +52,8 @@ STEM = [
 class TranslateTests(unittest.TestCase):
     def test_tables_groupings_and_functions_translate(self):
         out = s.translate(TABLE + GROUPING + FN + STEM, "english.rs")
+        # The source is whatever path was given: no version is claimed for it.
+        self.assertNotRegex(out.partition("const")[0], r"\d+\.\d+\.\d+")
         self.assertIn('.{ .s = "ies", .substring_i = -1, .result = 1 },', out)
         self.assertIn("const G_v = [_]u8{ 17, 65, 16, 1 };", out)
         self.assertIn("fn r_shortv(env: *Env, ctx: *Context) bool {", out)
