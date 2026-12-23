@@ -98,6 +98,7 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     let base = read_vectors(base_path, None)?;
     let queries = read_vectors(query_path, None)?;
     let gt = oracle::load(gt_path)?;
+    check_truth_depth(&gt, limit)?;
     let m = resolve_metric(metric, gt.metric)?;
 
     // §4.3: a stale ground truth is caught here, before it can quietly
@@ -183,6 +184,19 @@ fn check_limit(limit: usize, max_tier: MaxTier) -> anyhow::Result<()> {
         limit >= 10 || max_tier < MaxTier::T3,
         "--limit {limit} cannot measure recall@10, which T3 and T4 compare; \
          use --limit 10 or more, or --max-tier T2"
+    );
+    Ok(())
+}
+
+/// The truth must reach as deep as the lists T1 judges: past its last rank the
+/// oracle has no verdict, and T1 accepted any score there.
+fn check_truth_depth(gt: &oracle::GroundTruth, limit: usize) -> anyhow::Result<()> {
+    let need = limit.min(gt.n_base);
+    anyhow::ensure!(
+        gt.k >= need,
+        "the ground truth holds {} neighbours per query and --limit {limit} compares {need}; \
+         rebuild it with `oracle --k {need}`, or lower --limit",
+        gt.k
     );
     Ok(())
 }
@@ -529,6 +543,26 @@ mod tests {
             let e = check_limit(9, t).unwrap_err().to_string();
             assert!(e.contains("--max-tier T2"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_truth_shallower_than_the_lists_is_refused_before_the_run() {
+        let truth = |n_base| {
+            gt(
+                oracle::Metric::Euclid,
+                n_base,
+                2,
+                vec![0, 1],
+                vec![0.0, 1.0],
+            )
+        };
+        assert!(check_truth_depth(&truth(100), 2).is_ok());
+        let e = check_truth_depth(&truth(100), 4).unwrap_err().to_string();
+        assert!(e.contains("holds 2") && e.contains("oracle --k 4"), "{e}");
+        assert!(
+            check_truth_depth(&truth(2), 4).is_ok(),
+            "a corpus of 2 has no deeper truth"
+        );
     }
 
     #[test]

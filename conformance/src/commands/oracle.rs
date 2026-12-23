@@ -93,6 +93,12 @@ pub struct FilteredTruthRun {
 // either; a truth is over the query file, and how many of it a sweep reads is
 // the sweep's business.
 
+/// A truth of no neighbours judges nothing, and T1 read it as agreement.
+fn check_k(k: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(k > 0, "--k 0 is a ground truth with no neighbours");
+    Ok(())
+}
+
 /// §8.2 tier 1 / M-1: fp64 ground truth for one corpus, cached.
 pub fn run_oracle(a: OracleRun) -> anyhow::Result<()> {
     let OracleRun {
@@ -105,6 +111,7 @@ pub fn run_oracle(a: OracleRun) -> anyhow::Result<()> {
         dataset,
     } = a;
 
+    check_k(k)?;
     let m = metric_for_dataset(metric, &dataset)?;
     let (b, q) = read_pair(&base, limit, &queries, None)?;
 
@@ -194,6 +201,7 @@ fn payload_matches(
 #[tokio::main(flavor = "multi_thread")]
 pub async fn run_filtered_truth(a: FilteredTruthRun) -> anyhow::Result<()> {
     anyhow::ensure!(!a.values.is_empty(), "--values needs at least one value");
+    check_k(a.k)?;
     let m = a.metric;
     let wanted: std::collections::HashSet<String> = a.values.iter().cloned().collect();
     let condition = oracle::condition_in(&a.field, &a.values);
@@ -309,4 +317,25 @@ pub async fn run_filtered_truth(a: FilteredTruthRun) -> anyhow::Result<()> {
         gt.query_checksum
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_truth_of_no_neighbours_is_refused_before_the_files_are_read() {
+        let e = run_oracle(OracleRun {
+            base: "absent.fbin".into(),
+            queries: "absent.fbin".into(),
+            metric: Some(oracle::Metric::Dot),
+            k: 0,
+            limit: None,
+            out: "absent.json".into(),
+            dataset: String::new(),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("--k 0"), "{e}");
+    }
 }
