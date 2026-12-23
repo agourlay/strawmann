@@ -785,6 +785,23 @@ class ReportValidationTests(ReportCase):
             self.assertNotIn("pinned by commit", html)
             self.assertNotIn("commit <code>2874d0f1dbfa</code>", html)
 
+    def test_an_older_strawmann_binary_gets_the_same_pill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, _df = self._pair(Path(tmp), [_row("W3", 4000)], [_row("W3", 2000)])
+            sm = {"commit": "cebb7c7a41c1", "dirty": False, "binary_sha256": "36ab295b7cec9ba4",
+                  "optimize": "ReleaseFast"}
+            runs[0].meta["strawmann"] = {**sm, "binary_predates_commit": True}
+            html = report.build(runs, "t")
+            self.assertIn("binary predates its checkout", html)
+            self.assertIn("predates checkout <code>cebb7c7a41c1</code>", html)
+            self.assertNotIn("commit <code>cebb7c7a41c1</code>", html)
+            # Older runs have no key, and None is timestamps that could not be read.
+            for known in ({}, {"binary_predates_commit": None}, {"binary_predates_commit": False}):
+                runs[0].meta["strawmann"] = {**sm, **known}
+                html = report.build(runs, "t")
+                self.assertNotIn("predates its checkout", html)
+                self.assertIn("commit <code>cebb7c7a41c1</code>", html)
+
     def test_a_binary_outside_a_checkout_is_not_pinned_by_commit(self):
         """0927 ran a copy under ~/.cache with no .git around it, and the page
         printed "commit unknown" beside "pinned by commit"."""

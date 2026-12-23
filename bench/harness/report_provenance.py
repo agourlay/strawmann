@@ -445,6 +445,18 @@ def _affinity_cell(run: Run) -> str:
     return "<br>".join(lines)
 
 
+def _older_binary(build: dict) -> tuple[str, str] | None:
+    """The commit and the pill for a binary older than its checkout, either
+    engine's: it was not built from that tree, so the commit is only where the
+    tree stood when the run began. None when the run did not find it so."""
+    if not build.get("binary_predates_commit"):
+        return None
+    code = f"<code>{_fmt(build.get('commit'))}{'-dirty' if build.get('dirty') else ''}</code>"
+    pill = ('<span class="pill warn">binary predates its checkout: '
+            'sha256 is the identity (§8.9)</span>')
+    return f"commit unknown (the binary predates checkout {code})", pill
+
+
 def _qdrant_ident(q: dict) -> str:
     """Qdrant's identity: a native binary by commit and sha256, else an image by digest."""
     if q.get("binary"):
@@ -465,12 +477,8 @@ def _qdrant_ident(q: dict) -> str:
                 'not by image digest (§8.9)</span>')
         outside = ('<span class="pill warn">native binary outside a checkout: '
                    'sha256 is the identity (§8.9)</span>')
-        # A binary older than its checkout was not built from it, so
-        # the commit is only where the tree stood when the run began.
-        if q.get("binary_predates_commit"):
-            commit = f"commit unknown (the binary predates checkout {code})"
-            pill = ('<span class="pill warn">binary predates its checkout: '
-                    'sha256 is the identity (§8.9)</span>')
+        if older := _older_binary(q):
+            commit, pill = older
         # A copy outside any checkout has no commit to pin by. 0927 ran
         # one and printed "commit unknown" beside "pinned by commit".
         # The server's own banner may still name the build it was.
@@ -510,7 +518,6 @@ def _strawmann_ident(r: Run, m: dict) -> str:
         note = m.get("note")
         return (f'<span class="muted">{note}</span>' if note else
                 '<span class="muted">unknown, this run predates run.json</span>')
-    dirty = sm.get("dirty")
     # §9 quotes numbers from ReleaseFast only, so anything else is called
     # out rather than printed as a neutral fact. A run that predates the
     # recording says "not recorded" and gets the same warning: unknown and
@@ -527,9 +534,12 @@ def _strawmann_ident(r: Run, m: dict) -> str:
     isa_bits = f"{_fmt(isa)} build" + (f", dispatch <code>{tier}</code>" if tier else "")
     if sm.get("vnni") is not None:
         isa_bits += f", vnni {'on' if sm['vnni'] else 'off'}"
-    bits = [f"commit <code>{_fmt(sm.get('commit'))}</code>"
-            + ("" if dirty is False else
-               ' <span class="pill bad">tree dirty</span>' if dirty else ""),
+    commit = f"commit <code>{_fmt(sm.get('commit'))}</code>"
+    if older := _older_binary(sm):
+        commit = " ".join(older)
+    elif sm.get("dirty"):
+        commit += ' <span class="pill bad">tree dirty</span>'
+    bits = [commit,
             f"{build}, {isa_bits}",
             f"binary sha256 <code>{_fmt(sm.get('binary_sha256'))}</code>",
             f"built {_fmt(sm.get('binary_mtime'))} with zig {_fmt(sm.get('zig'))}"]
