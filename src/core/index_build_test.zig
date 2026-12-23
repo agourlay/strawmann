@@ -1417,6 +1417,18 @@ test "a graph with every point left out is neither drained into nor extended" {
     };
 }
 
+test "a rebuild over a graph of m 0 covers what was appended" {
+    var c = try makeCollection(4, .euclid, 1024);
+    defer c.deinit();
+    c.config.hnsw_m = 0;
+    var prng = std.Random.DefaultPrng.init(3);
+    try tu.upsertRandom(&c, prng.random(), 4, 0, 20);
+    try buildIndex(&c, .parallel, 2);
+    try tu.upsertRandom(&c, prng.random(), 4, 20, 5);
+    try buildIndex(&c, .parallel, 2);
+    try testing.expectEqual(@as(usize, 25), c.index.graph_count.load(.acquire));
+}
+
 /// The index's two counters against a recount, and one live row an id.
 fn checkCounters(c: *Collection) !void {
     var dead: usize = 0;

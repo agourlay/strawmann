@@ -290,9 +290,9 @@ fn extendPublished(coll: *Collection, g: *hnsw.Graph, mode: BuildMode, n: usize)
 
 /// Whether the graph's way in is a point its build left out, which only a
 /// build that left every point out has: what links from there links live
-/// points to a dead one.
+/// points to a dead one. A graph of `m: 0` links nothing at all.
 fn entryLeftOut(g: *const hnsw.Graph) bool {
-    return g.count > 1 and g.level0Slice(g.loadEntry().entry_point)[0] == hnsw.empty_neighbour;
+    return g.count > 1 and g.params.m0 != 0 and g.level0Slice(g.loadEntry().entry_point)[0] == hnsw.empty_neighbour;
 }
 
 /// Link the points `[extend_from, n)` into `g`.
