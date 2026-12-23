@@ -1,5 +1,14 @@
 use super::*;
 
+/// The codes the client puts on a channel that failed (its `channel_pool`
+/// drops the channel on these); a refused connection is `Internal`.
+const CHANNEL_FAULTS: [i32; 4] = [
+    tonic::Code::Cancelled as i32,
+    tonic::Code::Unknown as i32,
+    tonic::Code::Internal as i32,
+    tonic::Code::Unavailable as i32,
+];
+
 impl Engine {
     /// A collection for the `text` query: a 4-dimension placeholder vector the
     /// query never reads (see `TEXT_PLACEHOLDER`), and `field` indexed as text
@@ -121,8 +130,14 @@ impl Engine {
 
     /// The gRPC status code of one `text` query (0 when it is answered), for
     /// T0's refusal agreement: `using` absent, or naming a field with no
-    /// scoring text index.
-    pub async fn text_query_status(&self, name: &str, using: Option<&str>, query: &str) -> i32 {
+    /// scoring text index. A server that cannot be reached refused nothing:
+    /// that is an error, since the same on both sides would pass T0.
+    pub async fn text_query_status(
+        &self,
+        name: &str,
+        using: Option<&str>,
+        query: &str,
+    ) -> anyhow::Result<i32> {
         use qdrant_client::qdrant::{Query, TextQueryBuilder};
         let mut qb = QueryPointsBuilder::new(name)
             .query(Query::new_text(TextQueryBuilder::new(query)))
@@ -135,8 +150,23 @@ impl Engine {
             .query_batch(QueryBatchPointsBuilder::new(name, vec![qb.build()]))
             .await
         {
-            Ok(_) => 0,
-            Err(e) => grpc_status_code(&e).unwrap_or(-1),
+            Ok(_) => Ok(GRPC_OK),
+            Err(e) => match grpc_status_code(&e) {
+                Some(code) if !CHANNEL_FAULTS.contains(&code) => Ok(code),
+                _ => Err(e.into()),
+            },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreachable_engine_is_not_a_refusal() {
+        let eng = Engine::connect_quiet("gone", "http://127.0.0.1:1").unwrap();
+        let got = eng.text_query_status("c", None, "alpha").await;
+        assert!(got.is_err(), "{got:?}");
     }
 }

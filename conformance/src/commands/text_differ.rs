@@ -196,18 +196,18 @@ impl TextDiffer<'_> {
     }
 
     /// T0: the two refusals a text query has, answered with the same status.
-    async fn refusal_statuses(&self) -> TierOutcome {
+    async fn refusal_statuses(&self) -> anyhow::Result<TierOutcome> {
         let probe = self.inputs.queries.first().map_or("alpha", String::as_str);
         let collection = &self.run.collection;
         let mut statuses = Vec::new();
         for eng in self.engines {
             statuses.push((
-                eng.text_query_status(collection, None, probe).await,
+                eng.text_query_status(collection, None, probe).await?,
                 eng.text_query_status(collection, Some("no_such_field"), probe)
-                    .await,
+                    .await?,
             ));
         }
-        TierOutcome {
+        Ok(TierOutcome {
             tier: TextTier::RefusalStatuses,
             engine: TierEngine::Both,
             outcome: Outcome::of(
@@ -217,7 +217,7 @@ impl TextDiffer<'_> {
                 "no `using`: strawmann {} qdrant {}; field without a text index: strawmann {} qdrant {}",
                 statuses[0].0, statuses[1].0, statuses[0].1, statuses[1].1
             ),
-        }
+        })
     }
 
     /// T1 and T2 over the whole query set.
@@ -419,7 +419,7 @@ pub async fn run_text_differ(a: TextDifferRun) -> anyhow::Result<()> {
         engines: &engines,
         inputs: &inputs,
     };
-    let mut tiers = vec![differ.refusal_statuses().await];
+    let mut tiers = vec![differ.refusal_statuses().await?];
     let scored = differ.score_and_rank().await?;
     tiers.extend(scored.tiers);
     tiers.extend(differ.metamorphic().await?);
