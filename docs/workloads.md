@@ -1,4 +1,4 @@
-# W0-W13, re-derived against bfb `dev`
+# W0-W28, derived against the pinned bfb
 
 §4's table is abridged. This is the derivation: what each row runs, what changed
 from the pre-`dev` version, and why.
@@ -14,10 +14,20 @@ manifest and digest work in Python.
 Pinned reference, per §8.9 and §4.1:
 
 ```
-qdrant/bfb  branch dev  HEAD 1498125  "Send dataset string match conditions as keyword matches (#193)"  2026-11-13
+qdrant/bfb#198 @ 4a5ae54  (draft: mmr and formula on dense requests, stacked on #197's --delete, off dev 8cbc479)
 ```
 
-Advanced from `96fd5f0` on 2026-10-13. #189 only moves `Cargo.lock`'s
+Advanced from `1498125` on 2026-12-12, so W23 and W25 can run before the two
+drafts merge. The base is three `dev` commits further (#194's text prefetch
+stages, #195's dataset text pairing, #196's nDCG); `Cargo.lock` is unchanged
+and none of the five touches a request an older row sends. A draft's head is on
+no branch, so fetch it with `pull/198/head` (`bfb_pin.BFB_REF`).
+
+`1498125` had advanced from `d2a6b6c` on 2026-11-13. #193 sends a dataset
+condition's `match` string as a keyword match, which puts h-and-m's W16 rows in
+its table; #190 adds an example.
+
+`d2a6b6c` had advanced from `96fd5f0` on 2026-10-13. #189 only moves `Cargo.lock`'s
 `qdrant-client` to rust-client `0309260` (#302): qdrant#11112 renumbered
 `TextQuery`'s `scoring` oneof from 4 to 2. A Qdrant before 1cb0f1800 reserves
 field 2 and drops it, so the BM25 Qdrant pin moves with it, or W15's ladder
@@ -123,21 +133,34 @@ Not repeated per row in §4's table:
 `--jsonl-*` per-request logs are not requested: nothing in the harness reads
 them.)
 
-Every collection-creating row also passes, explicitly, `--distance Euclid
---segments 1 --indexing-threshold 1 --full-scan-threshold 10
---on-disk-payload false` (`workloads.CREATE`; kilobytes, as Qdrant's API takes
-them; `false` is what spec §2 lists under the documented semantic gaps, and the
-harness passed `true` against it until this was checked). Qdrant's own defaults are `default_segment_number: 0` (auto, up to the
-CPU count) and 10,000 KB for both thresholds, under which W0's 1M x d=4 = 16 MB
-collection, split over eight segments, never reached the indexing threshold:
-Qdrant answered W0 from a plain scan while strawmANN answered from its graph,
-and the row's ratio measured that. The thresholds are 1 KB and Qdrant's minimum
-of 10 KB ("index everything, scan nothing") rather than a size chosen to
-clear one tier's collections: 1000 KB cleared the 1M tier and the same bug
-returned underneath it at 100k, where the d=4 collection is 1.6 MB and its
-segments fall under 1000 KB again. An absolute size cannot express the intent
-when the collection it governs scales with the dataset. strawmANN accepts the
-same flags (inert for the thresholds: it always builds the graph).
+Every collection-creating row also passes, explicitly, the metric, `--segments
+1`, `--max-segment-size`, `--indexing-threshold`, `--full-scan-threshold 10`
+and `--on-disk-payload false` (`qdrant_config.py`; thresholds in KB, as
+Qdrant's API takes them). Under the `equal-work` segment policy, the default:
+
+- **One graph.** `--segments 1` is a target the optimizer cannot reach while
+  the merged segment would exceed its ceiling, so `--max-segment-size` is four
+  times the largest collection's raw vectors.
+- **Index everything, once.** The rows upload under an `--indexing-threshold`
+  of twice that ceiling, so nothing is indexed while it loads, and the harness
+  then lowers it to 1 KB (`finish_qdrant_index`) and adds the build to the
+  row's index wait. Indexing during the load left two segments about one time
+  in three since qdrant#11587. W1 skips the wait and is never lowered: nothing
+  searches its collection.
+- **Scan nothing.** The full-scan threshold is Qdrant's minimum, 10 KB, except
+  on the collections whose searches are filtered (W12, W16, W18, W21, W24,
+  W27), which take Qdrant's shipped 10,000 KB: at 10 KB Qdrant walked the graph
+  for a filter it would have scanned.
+
+`--segment-policy as-deployed` leaves Qdrant's own segment count and ceiling,
+and uploads under the 1 KB threshold.
+
+The final thresholds are absolute minimums rather than sizes chosen to clear
+one tier's collections, because the collection they govern scales with the
+dataset: at Qdrant's defaults W0's 16 MB collection was never indexed and
+Qdrant answered it from a scan, and at 1,000 KB the same happened at 100k
+points. strawmANN accepts the same flags; the thresholds are inert there, since
+it always builds the graph and plans filters by cost.
 
 **`--retry 0` is deliberate.** The default is already 0, but it is pinned
 explicitly because a retried request is a request whose latency was measured
@@ -382,7 +405,7 @@ there is no graph in the path. Still the most SIMD-revealing full-stack row per
 ### W10, recall control, **changed**
 
 ```
---search-hnsw-ef ∈ {32,64,128,256,512}, -p 8, latency only
+--search-hnsw-ef ∈ {32,64,128,256,512}, -p 8
 ```
 
 Concurrent, not W3's single-client basis: the sweep measures throughput at
@@ -400,8 +423,8 @@ in §4.1, it is a strict id-set intersection with no ε-tie handling, it has no
 ground truth for the parquet tier, and it would score against a third party's
 ground truth rather than our fp64 one.
 
-So W10 splits: **bfb sweeps `ef` and reports latency; `conformance/relevance`
-reports recall at the same `ef` values.** The two series are joined on `ef` to
+So W10 splits: **bfb sweeps `ef` and reports throughput and latency;
+`conformance/relevance` reports recall at the same `ef` values.** The two series are joined on `ef` to
 produce the recall-vs-latency frontier. Neither tool reports the other's axis -
 which is §4.1's rule, made operational.
 
@@ -599,9 +622,13 @@ bfb search --file W16-ef<ef>.search.yaml -n 50k --search-limit 10 --search-hnsw-
 
 Findings 55. W12 filters bfb's synthetic keywords over `bench12`; laion-small-clip
 and h-and-m-2048-angular-filters ship real filtered queries, and W16 runs them.
+industrial-title-granite-768 joined them on 2026-12-23: its keyword conditions
+are correlated with the query to different degrees (`docs/datasets.md`), and no
+run has measured it yet.
 `W16-upload` loads the vector-db-benchmark bundle (`vectors.npy`, the whole
 `payloads.jsonl`) into `bench16` and indexes the fields the tests filter on:
-`similarity` as a float on laion, the ten `filters.json` keyword fields on h-and-m.
+`similarity` as a float on laion, the ten `filters.json` keyword fields on
+h-and-m, and `category_1`, `category_2`, `material` and `color` on industrial.
 The ladder `W16-ef32` to `W16-ef512` searches it with a `type: dataset` source,
 so every query of `tests.jsonl` goes out with the condition it ships (laion: a
 `range {gt}` on `similarity`, on 2,530 of 5,000; h-and-m: one keyword `match`, on
@@ -620,8 +647,7 @@ sweeps are. bfb's own precision@10 is on each row as `bfb_precision`, a sanity
 check: it counts no ties. Both phases run in `fullrun`'s isolated stage, rows then
 sweep then drop, like the W7 and W14 encodings.
 
-**h-and-m runs W16 since the pin moved past qdrant/bfb#193** (1498125,
-2026-11-13). Before it, bfb sent a `match` value with whitespace ("Light
+**h-and-m runs W16 since the pin moved past qdrant/bfb#193** (2026-11-13). Before it, bfb sent a `match` value with whitespace ("Light
 Orange", 4,255 of h-and-m's tests) as a full-text match, which strawmANN
 refuses and Qdrant answers as a substring match; `paths.BFB_SENDS_KEYWORD_MATCH`
 records that the pin no longer does. Every other corpus's table is unchanged by
@@ -663,16 +689,9 @@ that fix every concurrent walker re-read page one, which measured cache
 residency rather than traversal. **A W13 run against a bfb older than #153 is
 measuring something else**, which is a concrete reason the pin in §4.1 matters.
 
-**Two arms, like W12:**
-
-- **unfiltered** (`filters: []`), a genuine two-engine comparison. Scroll
-  without a filter needs no payload storage: it is id-ordered pagination, which
-  strawmann can implement within §1's non-goals.
-- **filtered** (keyword/integer conditions), Qdrant-only, and recorded as such.
-  Payload filtering is phase 3 (§2) and M7 (§10, optional), not a §1 non-goal;
-  strawmann answers
-  `UNIMPLEMENTED`. `sample` mode likewise is a Qdrant sampling feature we do not
-  implement.
+**W13 is the unfiltered arm**, a scroll by id with no payload in the path.
+Filtered and sampled scrolls are W26 and scrolls by a payload field's values
+are W28 (§4); strawmANN answers all of them.
 
 **Status against strawmann: implemented.** `/qdrant.Points/Scroll` decodes
 `ScrollPoints`, pages in point-id order and returns `ScrollResponse` with a
@@ -687,10 +706,6 @@ sequentially, which is exactly what bfb's default upload does, so the bug would
 pass every test we would naturally write and then hand back silently wrong pages
 to anyone using UUIDs or a sparse id space. The id order is therefore
 materialised (sorted offsets, cached per collection, dropped on any mutation).
-
-The filtered and `sample` arms remain Qdrant-only: payload filtering is phase 3
-and `order_by` needs payload storage, so both return `UNIMPLEMENTED` naming the
-construct rather than quietly returning an unfiltered page.
 
 Implementing it turned up two bugs, both of the kind that survive because the
 output still looks like a valid response.
@@ -728,6 +743,64 @@ message strawmann sends therefore travels as `%C2%A7…`. That is correct on the
 wire and real clients decode it, but the e2e client did not, so any test
 asserting on message text was asserting on the encoded form. `grpc.percentDecode`
 now exists and the test client uses it.
+
+### W15, BM25 over a text index, **added 2026-10-07**
+
+```
+W15-upload:            -n <corpus> -b 100 -t 8 -p 8
+W15:                   -n 50k --search-limit 10 -p 1
+W15-sat, -filtered:    -n 50k --search-limit 10 -p 64 -t 16 -c 2
+W15-k0.9-b0.4, W15-b0: W15-sat at another k1 and b
+```
+
+The whole table of a text corpus: `fullrun.py --dataset scifact` (or fiqa,
+arguana, quora) runs these rows and nothing else, through bfb's `kind: text`
+request. `W15-filtered` keeps half the points by an indexed keyword. The ladder
+runs the `k1`/`b` pairs `(0.9, 0.4)` and `(1.2, 0)` beside the default
+`(1.2, 0.75)`.
+
+Both engines score exactly, so recall is a check rather than an operating
+point. `conformance text-relevance` scores each variant against its own BM25
+oracle into `text_recall.json`, with nDCG@10 against the corpus's qrels, and a
+row carries a ratio only if its own variant was scored. A result set holding a
+document that does not match, or more documents than the truth has, is refused.
+
+The collection takes the harness's indexing threshold. At Qdrant's default its
+16-byte placeholder vectors never cross it, and Qdrant then serves BM25 from
+its write-path index (`docs/decisions.md`, 2026-10-09).
+
+## 4. The feature rows, W17 to W28
+
+Qdrant features outside §4's table, each its own table in
+`bench/harness/tables_features.py`, which carries the reasoning per row. They
+run only when `$FEATURES` names them (comma-separated), in a phase of their own
+after the main table, or alone under `nightrun.py --features-only`. Each builds
+its own collection of `FEATURE_N` points (100,000, or the corpus if smaller).
+"One client" is `-p 1`; "saturating" is W4's client, `-p 64 -t 16 -c 2`.
+
+| rows | `FEATURES` | what is searched | rows' load |
+|---|---|---|---|
+| W17 | `sparse` | zipf sparse vectors, 100 terms a document and 10 a query over 30,000, by exact dot product | one client, saturating, saturating with one keyword in ten |
+| W18 | `tenants` | the corpus split over 100 tenants, each query filtered to one: per-tenant graphs only (`m: 0`, `payload_m: 16`), and `W18-global` with a global graph beside them | one client and saturating, for each |
+| W19 | `hybrid` | a dense and a sparse prefetch of 100 each, fused | RRF at one client and saturating, DBSF saturating |
+| W20 | `multivector` | MaxSim of 4 query sub-vectors against 8 a point, 128-d cosine, random | one client, saturating |
+| W21 | `range` | a range over an indexed number: integer `gte` a random value (uniform selectivity), float `gte 0` (half) | integer at one client and saturating, float saturating |
+| W22 | `disk` | cold vectors, graph and SQ8 codes. The pages an upload wrote are still cached, so this is the mapped path warm, not a disk read | one client, saturating |
+| W23 | `deletes` | the corpus after 30% of it is deleted by id; `W23-delete` times the delete and the wait for green, the vacuum | one client, saturating |
+| W24 | `text` | a full-text match filter: one word of 1,024 (about 1.6% of points), two words of 16 (about 41%) | narrow at one client and saturating, wide saturating |
+| W25 | `rerank` | 10 of the 100 nearest, by MMR at diversity 0.5 or by a formula of score, price, decay and color | one client and saturating, for each |
+| W26 | `sample` | random points, random points of one color, and sequential pages of one color from a sampled start | saturating |
+| W27 | `groups` | `QueryGroups`: 10 groups of 3 by a key of 1,000, 5 groups of 10 by a key of 10 | the first at one client and saturating, the second saturating |
+| W28 | `order` | scroll by `order_by`: the 10 lowest prices, the 10 highest of one color | saturating |
+
+**Only W17 can carry a ratio.** It is exact on both engines, so its recall is
+1.0 by construction. No ground truth describes the others' answers (bfb's
+random payloads, a corpus subset, a fused or re-ranked list), so each names
+that as its `ratio_policy` and prints both throughputs without a ratio.
+
+**W27 and W28 do not run on the pinned bfb.** It has no `group_by`
+(qdrant/bfb#199) and no scroll `order_by` (qdrant/bfb#201), so naming `groups`
+or `order` is refused before anything starts (`BFB_LACKS`).
 
 ## 5. Not added, but noted
 
@@ -779,6 +852,11 @@ invalidates, so every query becomes a brute-force scan of 1.2M vectors, 200k of
 them ran 25 minutes without finishing. Qdrant indexes incrementally and does not
 degrade this way. §4 designed W11 to expose exactly this, and it did; the query
 count simply has to be survivable for the row to report it.
+
+Since then an upsert keeps the published graph, and the appended tail is
+scanned until a background drainer links it. The row now measures search beside
+that drain, and a rebuild only where the writer outruns the drainer
+(dbpedia-openai-1m).
 
 ## 5b-ii. What a row has to carry, and what it used to
 
@@ -868,10 +946,10 @@ fixes. Also via `procstat.py`, differenced across the same bracket:
 |---|---|
 | `cpu_user_s` / `cpu_system_s` | CPU the thread group consumed |
 | `minor_faults` / `major_faults` | pages touched, and pages fetched from a device |
-| `runqueue_wait_s` | runnable and **not scheduled** (starved of a core, not slow |
+| `runqueue_wait_s` | runnable and **not scheduled**: starved of a core, not slow |
 | `blkio_delay_s` | **not runnable at all**, blocked in the block layer |
 | `ctx_switches_voluntary` / `_involuntary` | chose to sleep / was preempted |
-| `migrations` | moved between cores) the pinning claim, checked |
+| `migrations` | moved between cores: the pinning claim, checked |
 | `psi_*_some_s` / `psi_*_full_s` | cgroup stall time for cpu, io and memory |
 | `rss_anon_bytes` / `rss_file_bytes` | resident bytes the engine allocated / mapped |
 | `threads`, `sched_coverage` | how much of the row the surviving threads account for |
@@ -944,7 +1022,8 @@ of what one might guess and the reason to measure rather than assume.
 
 **W11 appends.** It used to overwrite, because bfb assigns ids from `--offset`
 (0 by default) and W11 uploads into a collection W2 already filled. There was
-no pending tail and no rebuild, see `comparison-sift1m.md` §4f's correction. It now
+no pending tail and no rebuild, so the row timed a graph that no longer
+described its collection. It now
 passes `--offset UPLOAD_N + W11_STEADY_N` (W11-steady appends first, at
 `UPLOAD_N`), so the collection reaches `UPLOAD_N + W11_STEADY_N + W11_N` points
 and the server needs `--capacity` for all three; `required_capacity()` takes
@@ -980,13 +1059,13 @@ from its counterpart's, and says `re-run under a different harness`.
 
 **The open-loop rows are faithful only at low rates.** Measured at three
 offered rates on one collection: 1.4x client/server p50 at 100/s, 40.1x at
-500/s, 28.8x at 2000/s. `backlog.md` §15 has the table and what it implies.
+500/s, 28.8x at 2000/s.
 Both timings are recorded per row so the server-side half stays usable.
 
 ## 6. Status
 
-W0-W13 have been run against both engines under `fullrun.py`; the joined
-table is `comparison-sift1m.md`. What this document fixed originally is that the
-*previous* invocations were derived from a branch we are not comparing
-against. `Scroll` is implemented and W13 has both arms (unfiltered, `--scroll`
-flag path).
+Every row of W0 to W16 has been run against both engines under `fullrun.py`,
+and the tables are `docs/comparison-*.md`. W17 to W26 have been run on both
+engines (2026-12-14) but are in no published page, and W20 has no strawmANN
+half: that build refused the placement the harness asked for, which is since
+accepted. W27 and W28 wait for bfb.

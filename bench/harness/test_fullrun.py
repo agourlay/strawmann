@@ -10,6 +10,7 @@ import io
 import itertools
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -48,6 +49,16 @@ def init_test_repo(repo):
 
 
 class BfbPinTests(unittest.TestCase):
+    def test_the_documents_name_the_pinned_bfb(self):
+        """docs/workloads.md and docs/spec.md named 1498125 for ten days after
+        the pin had moved to 4a5ae54."""
+        for doc, says in (("docs/workloads.md", r"^qdrant/bfb\S* @ (\w+)"),
+                          ("docs/spec.md", r"refuses a run whose checkout is not on it: currently `(\w+)`"),
+                          ("README.md", r"bfb - pinned @ (\w+)")):
+            with self.subTest(doc=doc):
+                named = re.findall(says, (Path(__file__).resolve().parents[2] / doc).read_text(), re.MULTILINE)
+                self.assertEqual(named, [workloads.BFB_COMMIT])
+
     """§9 pins the toolchain because "a benchmark that silently changes its load
     generator is not a benchmark", and nothing enforced it for the one tool that
     generates every number."""

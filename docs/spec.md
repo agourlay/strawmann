@@ -127,7 +127,7 @@ Deliberately minimal.
 - **Point**: external ID (u64 or u128 UUID) → internal `u32` offset, assigned densely and monotonically. Internal offsets are the currency of the entire engine; nothing below the API layer sees external IDs.
 - **Vector storage**: one contiguous, aligned array per space.
 - **Payload**: opaque, append-only blob per point, phase 2. *As built:* the map entries as they arrived on the wire, framed, in a chunk arena that never moves; a `u64` slot per point; overwrites append and repoint, so "no compaction" applies to payloads too. The keyword/integer index is a posting list per value whose entries are hints re-checked against the blob, never truth (`core/payload.zig`). Values held by at least `full_scan_threshold` points also get Qdrant's payload-block links (`index/payload_links.zig`, `payload_m`, decisions.md 2026-12-11).
-- **Deletes**: tombstone bitmap only, no compaction.
+- **Deletes**: tombstone bitmap. Past `deleted_threshold` a rebuild leaves the deleted points out of the graph (decisions.md, 2026-12-12); vector and payload space is not reclaimed.
 
 Capacity is preallocated: the collection is created with a max point count derived from the first upsert rate or a config knob, `fallocate`d, and never grown mid-run. Growth policy is a benchmark artefact we choose not to pay for.
 
@@ -137,24 +137,28 @@ Capacity is preallocated: the collection is created with a max point count deriv
 
 Every entry runs against both engines on the same host, same pinning, in the same session. Invocations are re-derived against bfb `dev` at the pin recorded in §4.1; `docs/workloads.md` carries the full derivation and the per-flag reasoning.
 
-**Flags common to every row**, and not repeated below: `--json results/WNN.json` (the unified results document of #150, parse this, never stdout), `--jsonl-searches` for per-request timings, `--retry 0` so transport errors surface instead of being retried into the average, `--timeout 30`, `--p9 3`. Every row also records `--datatype`, the `--memory-*` placements, and `--hnsw-inline-storage`, because each changes what Qdrant is doing and therefore what the comparison means.
+**Flags common to every row**, and not repeated below: `--json results/WNN.json` (the unified results document of #150, parse this, never stdout), `--retry 0` so transport errors surface instead of being retried into the average, `--timeout 60`, `--p9 3`. Every row also records `--datatype`, the `--memory-*` placements, and `--hnsw-inline-storage`, because each changes what Qdrant is doing and therefore what the comparison means.
 
 | ID | Purpose | bfb invocation (abridged) |
 |---|---|---|
-| W0 | d=4 floor | `-n 1M -d 4 --skip-wait-index --search -p 1`, tiny vectors take the distance out; what is left is graph traversal, not RPC overhead (findings 28) |
+| W0 | d=4 floor | `-n 1M -d 4`, wait for green, then `--skip-setup --search -p 1`: tiny vectors take the distance out; what is left is graph traversal, not RPC overhead (findings 28) |
 | W1 | ingest throughput | `--fbin base.fbin -n 1M -d 768 -b 100 -t 8 -p 8` |
 | W2 | index build time | W1 without `--skip-wait-index`; time-to-Green is the measurement |
 | W3 | search, fp32, single query | `--skip-setup --search --search-limit 10 --search-hnsw-ef 128 -p 1` |
-| W4 | search, fp32, saturating | W3 with `-p 64 -t 16 -c 8`; **plus a fixed-rate arm** `--rps R` at R ∈ {0.5, 0.7, 0.9} × measured saturation |
+| W4 | search, fp32, saturating | W3 with `-p 64 -t 16 -c 2`; **plus a fixed-rate arm** `--rps R` at R ∈ {0.5, 0.7, 0.9} × measured saturation |
 | W5 | search batched | W3 with `--search-batch-size 16` |
 | W6 | quantized: scalar | W3 with `--quantization scalar --quantization-rescore true` |
 | W7 | quantized: binary + oversampling | W3 with `--quantization binary --quantization-oversampling 4 --quantization-rescore true` |
 | W8 | quantized: PQ | W3 with `--quantization product-x16` |
 | W9 | exact / brute force | W3 with `--search-exact` |
-| W10 | recall control | `--search-hnsw-ef` ∈ {32,64,128,256,512}, **latency only**; recall at the same `ef` comes from `conformance/relevance` (§4.1) |
+| W10 | recall control | `--search-hnsw-ef` ∈ {32,64,128,256,512}, throughput and latency; recall at the same `ef` comes from `conformance/relevance` (§4.1) |
 | W11 | mixed read/write | upload and search concurrently: W1 and W3 as two processes against one collection |
 | W12 | filtered search (phase 3) | `-k 100` at upload; `W12-sel1` and `W12-sel10` search it |
-| W13 | scroll / pagination | `bfb scroll --file scroll.yaml -n 50k -p 8 --search-limit 10`, at `mode` ∈ {`scroll`, `sequential`, `sample`}; unfiltered arm is a two-engine comparison, filtered arm is Qdrant-only |
+| W13 | scroll / pagination | `--skip-setup --scroll -n 50k -p 8 --search-limit 10`, unfiltered |
+| W14 | quantized: TurboQuant | W7 with `--quantization turbo1bit`, `turbo1p5bit`, `turbo2bit` and `turbo4bit` |
+| W15 | BM25 over a text index | `kind: text` requests, on the text corpora only |
+| W16 | the dataset's own filters | the queries and conditions of the corpus's `tests.jsonl`, `ef` swept as in W10 |
+| W17 to W28 | features outside this table, when `$FEATURES` names them | `docs/workloads.md` §4 |
 
 **Four changes from the pre-`dev` table**, each explained in `docs/workloads.md`:
 
@@ -167,7 +171,7 @@ Every entry runs against both engines on the same host, same pinning, in the sam
 
 ### 4.1 bfb can measure relevance, and we still don't let it
 
-**The reference branch is `dev`, not `master`**, pinned per §8.9 alongside the Qdrant version. The pin is `workloads.BFB_PIN`, and `check_bfb_pin` refuses a run whose checkout is not on it: currently `qdrant/bfb` `dev` at `1498125` (#193), which replaced `d2a6b6c` (#189) on 2026-11-13 (dataset `match` strings sent as keyword matches, which puts h-and-m's W16 rows in its table; `Cargo.lock` unchanged), which replaced `96fd5f0` (#188) on 2026-10-13 (a client lock move for qdrant#11112's renumbered BM25 oneof; it needs a BM25 Qdrant at or after 1cb0f1800), which replaced `22e5481` (#186) on 2026-10-12 (#187's dependency update: the client and its codec keep their locked versions, the transport crates move), which replaced `caaeeef` (#185) the same day (a client lock move for qdrant#11012's nested BM25 `k` and `b`, no request code changed), which replaced `29240511` (#183) on 2026-10-07 (the `kind: text` request W15 needs), which replaced `fc6632e5` (#176) on 2026-10-02 (the seven intervening commits add multivector and hybrid queries and `--acorn`, and leave the requests §4's rows send unchanged), which had replaced `0c1aafee` (#172, the `--rps` reaping fix of findings 32) on 2026-09-08 (additively, in that the three intervening commits add a serverless mode in new files and leave the single-collection path unchanged) which had itself replaced `8b6dec0a` ("Fix jsonl read bottleneck", 2026-08-13) on 2026-08-27. Earlier drafts of this section were written against `master` and asserted that bfb could not measure relevance at all. That is no longer true, and the reasoning below replaces it.
+**The reference branch is `dev`, not `master`**, pinned per §8.9 alongside the Qdrant version. The pin is `workloads.BFB_PIN`, and `check_bfb_pin` refuses a run whose checkout is not on it: currently `4a5ae54`, the head of draft qdrant/bfb#198 (`mmr` and `formula`) stacked on #197 (`--delete`), off `dev` 8cbc479, which replaced `1498125` (#193) on 2026-12-12 so that W23 and W25 can run before the drafts merge; `1498125` had replaced `d2a6b6c` (#189) on 2026-11-13 (dataset `match` strings sent as keyword matches, which puts h-and-m's W16 rows in its table; `Cargo.lock` unchanged), which replaced `96fd5f0` (#188) on 2026-10-13 (a client lock move for qdrant#11112's renumbered BM25 oneof; it needs a BM25 Qdrant at or after 1cb0f1800), which replaced `22e5481` (#186) on 2026-10-12 (#187's dependency update: the client and its codec keep their locked versions, the transport crates move), which replaced `caaeeef` (#185) the same day (a client lock move for qdrant#11012's nested BM25 `k` and `b`, no request code changed), which replaced `29240511` (#183) on 2026-10-07 (the `kind: text` request W15 needs), which replaced `fc6632e5` (#176) on 2026-10-02 (the seven intervening commits add multivector and hybrid queries and `--acorn`, and leave the requests §4's rows send unchanged), which had replaced `0c1aafee` (#172, the `--rps` reaping fix of findings 32) on 2026-09-08 (additively, in that the three intervening commits add a serverless mode in new files and leave the single-collection path unchanged) which had itself replaced `8b6dec0a` ("Fix jsonl read bottleneck", 2026-08-13) on 2026-08-27. Earlier drafts of this section were written against `master` and asserted that bfb could not measure relevance at all. That is no longer true, and the reasoning below replaces it.
 
 What `dev` provides, from `feat: measure search accuracy against reference dataset query sets` (#147, 2026-07-08):
 
@@ -188,7 +192,7 @@ Consequences for this project:
 - **Ingest bfb's results through the unified JSON document** (`feat: Unified --json results document`, #150), not by scraping stdout.
 - Random vectors remain acceptable for W0-W2 (plumbing and ingest) and nothing else. Uniform high-dimensional noise has no cluster structure, so graph shape, recall curves, and cache behaviour are all unrepresentative. Note this is still bfb's default when no dataset source is configured.
 
-W0-W13 have been re-derived against this branch and the derivation is `docs/workloads.md`, which also tracks the other `dev` changes touching the compatibility surface. Notably `--shard-key` on search (#159), which is sharding and a §1 non-goal, and the `scroll` sub-command (#151), which reaches `/qdrant.Points/Scroll`. Scroll **is** in §2's table, deferred to phase 2, and now has a workload of its own (W13).
+The rows are derived against this branch and the derivation is `docs/workloads.md`, which also tracks the other `dev` changes touching the compatibility surface. Notably `--shard-key` on search (#159), which is sharding and a §1 non-goal, and the `scroll` sub-command (#151), which reaches `/qdrant.Points/Scroll`. Scroll **is** in §2's table, deferred to phase 2, and now has a workload of its own (W13).
 
 ### 4.2 The dataset set
 

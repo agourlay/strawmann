@@ -273,7 +273,7 @@ nothing beside it to say so. The flag is gone; `compare.py` still reads the inde
 state back off the engine (`collection-info`'s `payload_indexes`) and refuses the
 row when there is none, or when nobody looked. What W12 has to become before it
 is a filtered-search measurement is spelled out in
-[workloads.md](workloads.md#w12-filtered-search-phase-3).
+[workloads.md](workloads.md#w12-filtered-search-keyword-index).
 
 **The re-run happened on 2026-08-26** (`--reps 3 --perf`, native Qdrant, six
 arms and 192 rows over nine and a half hours) and cleared four of the six:
