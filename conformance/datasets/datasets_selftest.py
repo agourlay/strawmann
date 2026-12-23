@@ -56,7 +56,10 @@ def check_archive_commands(cli) -> None:
             assert run(cli.cmd_convert_beir)[0] == 0, "a sweep skips what nobody fetched"
             rc, said = run(cli.cmd_verify)
             assert rc == 1 and said.count("incomplete") == 2, "an unpacked archive is part of ok"
+            unpacked = lambda: [not r["not_extracted"] for r in cli.inventory(ds, root)]
+            assert unpacked() == [False] * 2, "an archive alone is not a usable dataset"
             rc, _ = run(cli.cmd_fetch)
+            assert unpacked() == [True] * 2
             assert rc == 0 and (root / "one/corpus.jsonl").exists(), \
                 "archives already present are still extracted"
             assert run(cli.cmd_convert_beir, "one")[0] == 0

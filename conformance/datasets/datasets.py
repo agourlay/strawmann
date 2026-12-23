@@ -227,6 +227,13 @@ class Dataset:
         return root / self.raw.get("extract", {}).get("dir", self.name)
 
 
+def unextracted(d: Dataset, root: Path) -> list[dict]:
+    """The archive members that are not on disk at their size."""
+    where = d.extract_dir(root)
+    return [m for m in d.extract_members
+            if not ((p := where / m["path"]).exists() and p.stat().st_size == m["bytes"])]
+
+
 def load(names: list[str] | None = None) -> list[Dataset]:
     if not DESCRIPTOR.exists():
         raise SystemExit(f"no descriptor at {DESCRIPTOR}")
@@ -368,7 +375,7 @@ def inventory(ds: list[Dataset], root: Path, check_digest: bool = True) -> list[
                "vector_size": d.dim, "distance": d.distance,
                "declared_bytes": 0, "on_disk_bytes": on_disk(d, root),
                "files_present": 0, "files_total": 0, "state": "declared",
-               "stale_links": len(stale_links(d, root))}
+               "stale_links": len(stale_links(d, root)), "not_extracted": 0}
         if d.status != "declared":
             st = survey(d, root, check_digest=check_digest)
             bad = sum(1 for x in st if x.wrong_digest)
@@ -379,6 +386,10 @@ def inventory(ds: list[Dataset], root: Path, check_digest: bool = True) -> list[
                             else "complete" if row["files_present"] == len(st)
                             else "partial" if row["files_present"]
                             else "not fetched")
+            # Beside `state`, which is about the downloads: this one is not
+            # mended by fetching them again.
+            if row["state"] == "complete":
+                row["not_extracted"] = len(unextracted(d, root))
         rows.append(row)
     return rows
 
@@ -407,6 +418,9 @@ def cmd_list(args) -> int:
         state = paint.get(r["state"], f"{RED}{r['state'].upper()}{OFF}")
         if r["state"] == "complete":
             state += f" ({r['files_present']} files)"
+            if r["not_extracted"]:
+                state += (f", {YELLOW}{r['not_extracted']} member(s) not extracted{OFF}"
+                          f" (datasets.py extract)")
         elif r["state"] == "partial":
             state += f" {r['files_present']}/{r['files_total']}"
         print(f"  {r['name']:<{w}} {r['status']:<10} {r['format']:<8} "
@@ -500,12 +514,10 @@ def cmd_verify(args) -> int:
                 bad += 1
             elif not s.present:
                 missing += 1
-        for m in d.extract_members:
-            p = d.extract_dir(DATA_ROOT) / m["path"]
-            if not (p.exists() and p.stat().st_size == m["bytes"]):
-                print(f"  {YELLOW}..{OFF} {d.name}/{m['path']} not extracted "
-                      f"(run `datasets.py extract {d.name}`)")
-                missing += 1
+        for m in unextracted(d, DATA_ROOT):
+            print(f"  {YELLOW}..{OFF} {d.name}/{m['path']} not extracted "
+                  f"(run `datasets.py extract {d.name}`)")
+            missing += 1
         n_ok = sum(1 for s in st if s.present)
         mark = RED + "incomplete" + OFF if bad + missing > before else GREEN + "ok" + OFF
         print(f"  {d.name:<{w}} {n_ok}/{len(st)} files  {mark}")
@@ -582,8 +594,7 @@ def cmd_extract(args) -> int:
             continue
         members = d.extract_members
         root = d.extract_dir(DATA_ROOT)
-        if all((root / m["path"]).exists()
-               and (root / m["path"]).stat().st_size == m["bytes"] for m in members):
+        if not unextracted(d, DATA_ROOT):
             continue
         archive = next((f for f in d.files if f.role == "archive"), None)
         if archive is None or not archive.local(DATA_ROOT).exists():
