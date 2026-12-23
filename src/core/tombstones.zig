@@ -16,10 +16,12 @@ pub fn isSet(self: *const Tombstones, i: usize) bool {
     return word & (@as(usize, 1) << @intCast(i % width)) != 0;
 }
 
+/// Counted before the bit is set, and uncounted after it is cleared: a reader
+/// that finds a count of zero has no tombstone to look for.
 pub fn set(self: *Tombstones, i: usize) void {
     std.debug.assert(!self.isSet(i));
-    _ = @atomicRmw(usize, &self.bits.masks[i / width], .Or, @as(usize, 1) << @intCast(i % width), .release);
     _ = self.removed.fetchAdd(1, .release);
+    _ = @atomicRmw(usize, &self.bits.masks[i / width], .Or, @as(usize, 1) << @intCast(i % width), .release);
 }
 
 pub fn unset(self: *Tombstones, i: usize) void {
@@ -43,4 +45,17 @@ pub fn snapshot(self: *const Tombstones, bound: usize, out: []u64) ?[]const u64 
 
 pub fn publish(self: *Tombstones, total: usize) void {
     self.live.store(total - self.count(), .release);
+}
+
+test "a snapshot holds the tombstones below its bound, as they were" {
+    const testing = std.testing;
+    var t: Tombstones = .{ .bits = try Bits.initEmpty(testing.allocator, 200) };
+    defer t.bits.deinit(testing.allocator);
+    var out: [4]u64 = undefined;
+    try testing.expect(t.snapshot(200, &out) == null);
+    for ([_]usize{ 3, 70, 199 }) |i| t.set(i);
+    const held = t.snapshot(100, &out).?;
+    try testing.expectEqualSlices(u64, &.{ 1 << 3, 1 << 6 }, held);
+    t.unset(3);
+    try testing.expectEqual(@as(u64, 1 << 3), held[0]);
 }

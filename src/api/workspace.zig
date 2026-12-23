@@ -31,7 +31,8 @@ pub const Workspace = struct {
     /// One bit per point: the set a payload filter admits, built per query
     /// by `payload.select` from the index (§6.3: preallocated, sized
     /// with the HNSW scratch to the largest collection this worker served).
-    /// Two words per 64 points: the second half is `select`'s scratch.
+    /// Three words per 64 points: the second third is `select`'s scratch, the
+    /// last `dead_bits`.
     filter_bits: []u64 = &.{},
     /// The rows that were deleted when a filter's preparation began, a part
     /// of `filter_bits`' allocation.

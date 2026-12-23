@@ -41,9 +41,9 @@ pub const Candidate = struct {
     /// around it can come out of order. The API refuses non-finite vectors,
     /// which leaves finite ones whose products overflow (components near 1e19
     /// and up, near 1e18 as int8 codes, or past 65504 stored as float16). Not
-    /// checked for: a test here
-    /// is paid by every point scored. Qdrant has no one rule either, its scan
-    /// drops a NaN and its graph search ranks it first.
+    /// checked for: a test here is paid by every point scored. Qdrant has no
+    /// one rule either, its scan drops a NaN and its graph search ranks it
+    /// first.
     pub fn better(a: Candidate, b: Candidate) bool {
         if (a.score != b.score) return a.score > b.score;
         return a.id < b.id;
@@ -201,13 +201,13 @@ pub const Frontier = struct {
     /// the eviction scan covers the heap's leaf half, which is where a
     /// max-heap's minimum must be.
     pub fn push(self: *Frontier, c: Candidate) void {
+        if (self.items.len == 0) return;
         if (self.len == self.items.len and self.when_full == .drop_eighth) {
             // Best first is a valid max-heap.
             std.sort.pdq(Candidate, self.items, {}, betterFirst);
             self.len -= @max(1, self.len / 8);
         }
         if (self.len == self.items.len) {
-            if (self.len == 0) return;
             var worst: usize = self.len / 2;
             var i: usize = worst + 1;
             while (i < self.len) : (i += 1) {
@@ -507,4 +507,9 @@ test "a full frontier that drops an eighth loses its worst and pops best first" 
     while (want > 2) : (want -= 1) try testing.expectEqual(want, f.pop().?.score);
     try testing.expectEqual(@as(f32, 0.5), f.pop().?.score);
     try testing.expect(f.pop() == null);
+    // With no storage at all, a push is dropped.
+    var none = Frontier.init(&.{});
+    none.when_full = .drop_eighth;
+    none.push(.{ .id = 1, .score = 1 });
+    try testing.expect(none.pop() == null);
 }
