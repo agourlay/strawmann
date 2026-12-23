@@ -20,7 +20,7 @@ from pathlib import Path
 import perfstat
 import results_io
 from bfb_pin import BFB_CLIENT, BFB_COMMIT, BFB_PIN, BFB_REF, HARNESS_CLIENT, check_bfb_pin
-from commands import SATURATION_ROW, resolve_rps, saturation_qps, with_placement
+from commands import GENERATOR_CEILING_QPS, SATURATION_ROW, resolve_rps, saturation_qps, with_placement
 from context import CTX, corpus_rows, upload_n, w12_n
 from qdrant_config import (
     collection_settings,
@@ -852,7 +852,10 @@ def offered_load(w: Workload, own: float | None,
     # W4-sat90 offered 3,136/s against a 2,564/s saturation
     # and returned 7.5 s. Said when the arm resolves and the run could
     # still be stopped, not only in the row's note afterwards.
+    # Capped here as `resolve_rps` caps it, so that what is said and recorded
+    # is what the rate is a fraction of.
     if reference is not None:
+        reference = min(reference, GENERATOR_CEILING_QPS)
         rate = w.rps_fraction * reference
         if own and reference > own and rate > own:
             print(f"    !! offering {rate:,.0f}/s ({w.rps_fraction:.0%} of the "
@@ -860,7 +863,7 @@ def offered_load(w: Workload, own: float | None,
                   f"{own:,.0f}/s at {SATURATION_ROW}: this arm will queue, and "
                   f"its percentiles will be the queue's rather than the "
                   f"engine's", flush=True)
-    saturation = reference or own
+    saturation = reference or (own and min(own, GENERATOR_CEILING_QPS))
     w, rate = resolve_rps(w, saturation)
     if rate is None:
         return w, None

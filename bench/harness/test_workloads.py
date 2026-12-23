@@ -265,6 +265,23 @@ class WorkloadTests(WorkloadCase):
         # A row with no fraction passes through untouched.
         self.assertEqual(self.w.resolve_rps(t["W4"], 22840), (t["W4"], None))
 
+    def test_the_load_is_said_and_recorded_as_the_capped_reference(self):
+        """A 60,000 reference read "15,000/s = 50% of 60,000 qps", and warned
+        of a queue at a rate the engine was never offered."""
+        import cli
+        ceiling = self.w.GENERATOR_CEILING_QPS
+        w = {x.id: x for x in self.w.table()}["W4-sat90"]
+        for own, reference, source in ((40000.0, ceiling * 2, "pinned"),
+                                       (ceiling * 2, None, "own")):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                _, load = cli.offered_load(w, own, reference)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual((load.rate, load.saturation, load.source.name),
+                             (int(ceiling * 0.9), ceiling, source))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.offered_load(w, 20000.0, ceiling * 2)
+        self.assertIn("offering 27,000/s (90% of the pinned 30,000)", out.getvalue())
+
     def test_saturation_comes_from_this_run_then_the_last(self):
         import dataclasses
         d = Path(self.tmp.name) / "sat"
