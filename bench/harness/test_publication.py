@@ -157,11 +157,12 @@ class PublicationTests(ComparisonCase):
         (d / "rows.json").write_text(json.dumps(
             [_row("W3", 1, gate="pass", reps=3), _row("W4", 2, gate="pass", reps=3)]))
         self.assertEqual(list(fr.publish_refusals("smoke-sm")), [])
-        # A row folded from two passes is still not three, and `_rsd` gives no
-        # floor below three -- but interleaving did happen, so this is the
-        # boundary the message names rather than a second refusal.
+        # Two passes are not §7.4's three, and fold no noise floor: refused as
+        # what was asked for, like one.
         (d / "rows.json").write_text(json.dumps([_row("W3", 1, gate="pass", reps=2)]))
-        self.assertEqual(list(fr.publish_refusals("smoke-sm")), [])
+        why = list(fr.publish_refusals("smoke-sm"))
+        self.assertTrue(any("2 passes" in r and "--reps 3" in r for r in why), why)
+        self.assertFalse(any(fr.is_defect(r) for r in why), why)
 
     def test_a_folded_row_cannot_license_a_single_pass_beside_it(self):
         import publish

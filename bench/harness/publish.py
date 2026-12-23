@@ -106,8 +106,8 @@ def publish_refusals(label: str, results: Path | None = None) -> list[str]:
                    + "; ".join(f"{wid}: {why}" for wid, why in list(gone.items())[:6])
                    + f"{'; …' if len(gone) > 6 else ''}): the tables would drop them unsaid")
 
-    # A single pass gives neither §7.2(5)'s alternation nor §7.4's three
-    # repetitions, and folds no noise floor, so no ratio is banded. The report
+    # Fewer than three passes are not §7.4's three repetitions (one is not even
+    # §7.2(5)'s alternation), and fold no noise floor, so no ratio is banded. The report
     # banners that; README.md is keyed by corpus, not by label, so a clean
     # smoke run would otherwise have replaced the headline table with unbanded
     # numbers and exited 0. `reps` is stamped by `aggregate.fold`, so its
@@ -120,8 +120,9 @@ def publish_refusals(label: str, results: Path | None = None) -> list[str]:
         out.append(f"{label} has an invalid repetition count")
     elif len(set(counts)) > 1:
         out.append(f"{label} mixes different repetition counts in rows.json")
-    elif counts and counts[0] == 1:
-        out.append(Refusal(f"{label} is a single pass: §7.2(5) wants the arms alternated "
+    elif counts and counts[0] < 3:
+        passes = "a single pass" if counts[0] == 1 else f"{counts[0]} passes"
+        out.append(Refusal(f"{label} is {passes}: §7.2(5) wants the arms alternated "
                            f"and §7.4 three repetitions, and no per-corpus noise floor is "
                            f"folded below three, so no ratio here is banded (--reps 3)",
                            by_design=True))

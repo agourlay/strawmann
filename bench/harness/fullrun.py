@@ -338,16 +338,18 @@ def measure_passes(plan: RunPlan, cfg: RunConfig, workers: int, capacity: int) -
     # `noise.json`, which `regression.floor_for` prefers over the global file,
     # so a repeated run measures this corpus's spread on both engines instead of
     # borrowing sift1m's, which the report refuses.
-    if count < 2 and labels:
-        print("\n!! --reps 1: this run will not satisfy §7.2(5) or §7.4, and its "
-              "report will say so twice.", flush=True)
-        print("   - the arms are measured A-then-B, so anything that drifts on this "
-              "machine between them is confounded with the engine, in the same "
-              "direction for every row.", flush=True)
+    if count < 3 and labels:
+        print(f"\n!! --reps {count}: this run will not satisfy "
+              f"{'§7.2(5) or §7.4' if count < 2 else '§7.4'}, and cannot replace the "
+              f"published tables.", flush=True)
+        if count < 2:
+            print("   - the arms are measured A-then-B, so anything that drifts on this "
+                  "machine between them is confounded with the engine, in the same "
+                  "direction for every row.", flush=True)
         print("   - no per-label noise floor is folded, so ratios fall back to the "
               "global floor and are refused when it names another corpus.", flush=True)
-        print("   `--reps 3` is what §7.4 asks for; it removes both banners and "
-              "roughly triples the wall clock.", flush=True)
+        print("   `--reps 3` is what §7.4 asks for, at the wall clock of three "
+              "passes.", flush=True)
 
     if "build" not in plan.skip and not build_strawmann():
         return None
