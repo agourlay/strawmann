@@ -175,6 +175,28 @@ async fn reduction_of_a_race_retries_each_candidate() {
 }
 
 #[tokio::test]
+async fn reduction_drops_the_writes_of_a_race_that_do_not_matter() {
+    let mut trace = super::races::trace(0, false);
+    trace.ops.truncate(6);
+    let Some(Op::Race(race)) = trace.ops.last() else {
+        panic!("{:?}", trace.ops.last())
+    };
+    let cause = race.clients[1][3].clone();
+    let keeps = |trial: &Trace| matches!(trial.ops.last(), Some(Op::Race(race)) if race.clients[1].contains(&cause));
+    let reduced = reduce::shrink(&trace, 64, async |trial: &Trace| {
+        assert!(trial.valid());
+        Ok(keeps(trial))
+    })
+    .await
+    .unwrap();
+    let Some(Op::Race(race)) = reduced.ops.last() else {
+        panic!()
+    };
+    assert!(keeps(&reduced));
+    assert!(race.clients.iter().all(|c| c.len() == 1), "{race:?}");
+}
+
+#[tokio::test]
 async fn reduction_respects_budget_and_refuses_a_flaky_failure() {
     let trace = corpus("rejected-write.json");
     let mut runs = 0;

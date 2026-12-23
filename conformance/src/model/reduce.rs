@@ -1,12 +1,15 @@
 use super::{state::Op, trace::Trace};
 use anyhow::Result;
 
-// The triggering operation is immutable. Use the same chunk search first
-// on its prefix and then on individual writes that survived that search.
+// The triggering operation keeps its place, and only a race may lose parts of
+// it. Use the same chunk search first on its prefix, then on the rows of the
+// writes and the clients of the races that survived that search.
 #[derive(Clone, Copy)]
 enum Region {
     Prefix,
     Rows(usize),
+    /// The writes of one client of a race.
+    Client(usize, usize),
 }
 
 impl Region {
@@ -18,6 +21,12 @@ impl Region {
                     unreachable!()
                 };
                 rows.len()
+            }
+            Self::Client(i, client) => {
+                let Op::Race(race) = &trace.ops[i] else {
+                    unreachable!()
+                };
+                race.clients[client].len()
             }
         }
     }
@@ -33,6 +42,12 @@ impl Region {
                 };
                 rows.drain(range);
             }
+            Self::Client(i, client) => {
+                let Op::Race(race) = &mut trace.ops[i] else {
+                    unreachable!()
+                };
+                race.clients[client].drain(range);
+            }
         }
     }
 
@@ -42,7 +57,7 @@ impl Region {
         budget: &mut u32,
         reproduces: &mut impl AsyncFnMut(&Trace) -> Result<bool>,
     ) -> Result<()> {
-        let minimum = usize::from(matches!(self, Self::Rows(_)));
+        let minimum = usize::from(!matches!(self, Self::Prefix));
         let mut parts = 1 + minimum;
         'reduce: while self.len(best) > minimum && *budget > 0 {
             let len = self.len(best);
@@ -87,7 +102,7 @@ pub fn retries(hits: u32) -> u32 {
 }
 
 /// Delta debugging over contiguous chunks of history. Keep the final triggering
-/// operation, re-check preconditions, and require the same failure on that step.
+/// operation (a race may lose writes), re-check preconditions, and require the same failure on that step.
 /// A failure that does not repeat every time (a race) is first measured, and
 /// each candidate then gets several trials: one that misses by chance would
 /// otherwise be taken for one that lost the cause. Every trial counts toward
@@ -98,7 +113,8 @@ pub async fn shrink(
     mut reproduces: impl AsyncFnMut(&Trace) -> Result<bool>,
 ) -> Result<Trace> {
     let mut best = original.clone();
-    if budget < ESTIMATE + 1 || best.ops.len() == 1 {
+    let race = matches!(best.ops.last(), Some(Op::Race(_)));
+    if budget < ESTIMATE + 1 || best.ops.len() == 1 && !race {
         return Ok(best);
     }
     let mut hits = 0;
@@ -143,9 +159,16 @@ pub async fn shrink(
     Region::Prefix
         .minimize(&mut best, &mut budget, &mut reproduces)
         .await?;
-    for index in 0..best.ops.len() - 1 {
-        if matches!(best.ops[index], Op::Write { .. }) {
-            Region::Rows(index)
+    let trigger = best.ops.len() - 1;
+    for index in 0..=trigger {
+        let mut regions = Vec::new();
+        if matches!(best.ops[index], Op::Write { .. }) && index != trigger {
+            regions.push(Region::Rows(index));
+        } else if let Op::Race(race) = &best.ops[index] {
+            regions.extend((0..race.clients.len()).map(|client| Region::Client(index, client)));
+        }
+        for region in regions {
+            region
                 .minimize(&mut best, &mut budget, &mut reproduces)
                 .await?;
         }
