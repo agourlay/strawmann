@@ -970,6 +970,33 @@ class ReportHostTests(ReportCase):
             # And it says the ratio has nothing to be judged against.
             self.assertIn("no noise floor", html)
 
+    def test_an_ingest_total_needs_every_part_measured(self):
+        """Without Qdrant's W2 the total compared W1 + W2 with W1 alone and the
+        ratio changed sides; a W2 that failed early counted as a fast one."""
+        w1, w2 = _row("W1", None, upload_s=5.0), _row("W2", None, index_wait_s=20.0)
+        failed = _row("W2", None, wall_s=2.1, status="FAILED")
+        for other in ([w1], [w1, failed]):
+            with tempfile.TemporaryDirectory() as tmp:
+                report, runs, df = self._pair(Path(tmp), [w1, w2], other)
+                self.assertNotIn("W1 + W2", report.ingest_table(runs, df))
+                labels = [k["label"] for k in report.kpis(runs, df, report.summary(runs, df))]
+                self.assertNotIn("upload and index build", labels)
+
+    def test_an_upload_that_did_not_measure_shows_its_status(self):
+        """The 1214 feature page read "1.0 s wall" for the W20 upload strawmANN
+        declined, beside Qdrant's 119.88 s."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, df = self._pair(
+                Path(tmp),
+                [_row("W20-upload", None, wall_s=1.0, status="n/a"),
+                 _row("W2", None, wall_s=2.1, status="FAILED")],
+                [_row("W20-upload", None, upload_s=119.88), _row("W2", None, index_wait_s=20.0)])
+            html = report.ingest_table(runs, df)
+            self.assertIn('<span class="na">n/a</span>', html)
+            self.assertIn('<span class="bad">FAILED</span>', html)
+            self.assertNotIn("wall", html)
+            self.assertIn("119.88 s", html)
+
     def test_a_floored_ingest_total_has_no_ratio_and_no_kpi(self):
         """The footnote says the ratio does not survive bfb's polling floor,
         and the total row and the KPI tile printed one over a floored W2."""

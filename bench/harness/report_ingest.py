@@ -8,8 +8,9 @@ import html
 import pandas as pd
 
 import compare_ratio
-from report_data import Run
+from report_data import Run, measured_row
 from row_lookup import UPLOAD_ROWS, describe
+from row_schema import Status
 
 #: bfb's `wait_index` polling floor, restated here because the report is read
 #: without the harness. See `workloads.WAIT_INDEX_FLOOR_S`.
@@ -24,7 +25,15 @@ def _duration_cell(row) -> tuple[str, bool]:
     whole invocation. The last includes process startup and collection
     creation, so a row reported from it is labelled `wall` rather than passed
     off as a phase timing.
+
+    A row that did not measure shows its status: W20's declined upload read
+    "1.0 s wall" beside the 120 s the other engine took to do it.
     """
+    status = row.get("status") if hasattr(row, "get") else None
+    if status is not None and status != Status.ok:
+        klass = "na" if status == Status.not_applicable else "bad"
+        return f'<span class="{klass}">{status}</span>', False
+
     def num(k):
         v = row.get(k) if hasattr(row, "get") else None
         return float(v) if isinstance(v, (int, float)) and pd.notna(v) else None
@@ -60,15 +69,15 @@ def _seconds_of(row) -> float | None:
 
 
 def _ingest_totals(runs: list[Run]) -> tuple[list[float | None], bool]:
-    """Each run's `INGEST_SUM` total, and whether any part sits on bfb's
+    """Each run's `INGEST_SUM` total, None unless every part of it measured
+    (one engine's W1 is not the other's W1 + W2), and whether any part sits on bfb's
     polling floor (an upper bound, so no ratio or verdict survives it)."""
     totals, floored = [], False
     for run in runs:
-        by = run.by_id()
-        parts = [_seconds_of(by[w]) for w in INGEST_SUM if w in by]
-        floored |= any(bool((by[w] or {}).get("time_to_green_floored"))
-                       for w in INGEST_SUM if w in by)
-        totals.append(sum(parts) if parts and all(p is not None for p in parts) else None)
+        rows = [measured_row(run, w) for w in INGEST_SUM]
+        parts = [_seconds_of(r) for r in rows]
+        floored |= any(bool(r.get("time_to_green_floored")) for r in rows)
+        totals.append(sum(parts) if all(p is not None for p in parts) else None)
     return totals, floored
 
 
