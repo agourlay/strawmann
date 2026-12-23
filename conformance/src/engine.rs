@@ -584,12 +584,14 @@ impl Engine {
     pub async fn wait_green(&self, name: &str, timeout_secs: u64) -> anyhow::Result<()> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         let mut greens = 0;
+        let mut last = "never read";
         while std::time::Instant::now() < deadline {
             let info = self.client.collection_info(name).await?;
-            let green = info
+            let status = info
                 .result
-                .is_some_and(|r| r.status() == CollectionStatus::Green);
-            if green {
+                .map_or(CollectionStatus::UnknownCollectionStatus, |r| r.status());
+            last = introspect::status_name(status);
+            if status == CollectionStatus::Green {
                 greens += 1;
                 if greens >= 3 {
                     return Ok(());
@@ -597,10 +599,11 @@ impl Engine {
             } else {
                 greens = 0;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         anyhow::bail!(
-            "{}: collection {name} did not reach Green three times in a row",
+            "{}: collection {name} did not reach Green three times in a row in {timeout_secs} s \
+             (last status: {last})",
             self.label
         )
     }

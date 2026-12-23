@@ -189,7 +189,7 @@ impl Engine {
     }
 }
 
-fn status_name(status: CollectionStatus) -> &'static str {
+pub(super) fn status_name(status: CollectionStatus) -> &'static str {
     match status {
         CollectionStatus::Green => "green",
         CollectionStatus::Yellow => "yellow",

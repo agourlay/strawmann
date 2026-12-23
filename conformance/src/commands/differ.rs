@@ -204,6 +204,18 @@ fn few_queries_warning(queries: usize, max_tier: MaxTier) -> Option<String> {
     })
 }
 
+/// Green does not say that the graph covers the corpus: an optimizer that has
+/// not started yet is green too, and T3 would then measure a scan.
+fn unindexed_warning(indexed: Option<u64>, points: usize) -> Option<String> {
+    let indexed = indexed.unwrap_or(0);
+    (indexed < points as u64).then(|| {
+        format!(
+            "WARNING: {indexed} of {points} vectors are indexed after load; T3 reads the rest \
+             by a scan, whose recall is not the graph's"
+        )
+    })
+}
+
 /// The truth must reach as deep as the lists T1 judges: past its last rank the
 /// oracle has no verdict, and T1 accepted any score there.
 fn check_truth_depth(gt: &oracle::GroundTruth, limit: usize) -> anyhow::Result<()> {
@@ -285,6 +297,14 @@ async fn run_tiers(
                 ),
             },
             Err(err) => eprintln!("[{}] could not read segment count back: {err}", e.label),
+        }
+        match e.collection_config(collection).await {
+            Ok(c) => {
+                if let Some(w) = unindexed_warning(c["indexed_vectors_count"].as_u64(), base.n) {
+                    eprintln!("[{}] {w}", e.label);
+                }
+            }
+            Err(err) => eprintln!("[{}] could not read the config back: {err}", e.label),
         }
     }
 
@@ -573,6 +593,19 @@ mod tests {
         assert!(few_queries_warning(min - 1, MaxTier::T4).is_some());
         assert_eq!(few_queries_warning(min, MaxTier::T4), None);
         assert_eq!(few_queries_warning(1, MaxTier::T2), None);
+    }
+
+    #[test]
+    fn a_collection_green_before_its_graph_is_announced() {
+        assert_eq!(unindexed_warning(Some(100), 100), None);
+        // Qdrant's count can run ahead of the points while it optimizes.
+        assert_eq!(unindexed_warning(Some(120), 100), None);
+        assert!(
+            unindexed_warning(Some(40), 100)
+                .unwrap()
+                .contains("40 of 100")
+        );
+        assert!(unindexed_warning(None, 100).is_some());
     }
 
     #[test]
