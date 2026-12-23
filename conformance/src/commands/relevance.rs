@@ -218,6 +218,34 @@ struct RecallPoint {
     n_matching: Option<usize>,
 }
 
+impl RecallPoint {
+    fn new(ef: Option<u64>, exact: bool, g: &relevance::Geometric, elapsed: f64) -> Self {
+        RecallPoint {
+            ef: ef.filter(|_| !exact),
+            exact,
+            recall_at_1: g.recall_at_1,
+            recall_at_10: g.recall_at_10,
+            recall_at_100: g.recall_at_100,
+            recall_at_10_ci95_low: g.recall_at_10_ci95.low,
+            recall_at_10_ci95_high: g.recall_at_10_ci95.high,
+            mean_relative_distance_error: g.mean_relative_distance_error,
+            // The count the recalls were averaged over, not the count
+            // asked for: an engine answering 50 of 100 queries had its
+            // recall averaged over 50 while the file said 100.
+            queries: g.queries,
+            short_lists: g.short_lists,
+            impossible_scores: g.impossible_scores,
+            unknown_ids: g.unknown_ids,
+            malformed_lists: g.malformed_lists,
+            excess: g.excess,
+            smoke_qps: g.queries as f64 / elapsed,
+            returned: g.returned,
+            asked: g.asked,
+            n_matching: g.n_matching,
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct RecallSweep {
     label: String,
@@ -284,6 +312,45 @@ fn recall_cells(recall: [f64; 3], mrde: f64, ci: (f64, f64)) -> String {
         fixed_or_na(ci.0, 4),
         fixed_or_na(ci.1, 4),
     )
+}
+
+/// One `ef` of the sweep as printed: the recalls, the smoke rate and a note
+/// for each kind of defect that occurred.
+fn sweep_line(row: &str, g: &relevance::Geometric, limit: u64, qps: f64) -> String {
+    let fewer = format!("fewer than {limit} results; empty slots are misses");
+    let notes = [
+        ("short_lists", g.short_lists, fewer.as_str()),
+        (
+            "IMPOSSIBLE_SCORES",
+            g.impossible_scores,
+            "non-neighbours reported better than the k-th truth",
+        ),
+        (
+            "UNKNOWN_IDS",
+            g.unknown_ids,
+            "ids that are not base rows, §4.3",
+        ),
+        (
+            "MALFORMED_LISTS",
+            g.malformed_lists,
+            "a repeated id, or ids and scores that do not pair up",
+        ),
+        (
+            "EXCESS",
+            g.excess,
+            "points the condition excludes, by an exhaustive truth",
+        ),
+    ];
+    let notes = notes.iter().filter(|(_, n, _)| *n > 0);
+    let notes: String = notes
+        .map(|(name, n, meaning)| format!("  {name}={n} ({meaning})"))
+        .collect();
+    let recalls = recall_cells(
+        [g.recall_at_1, g.recall_at_10, g.recall_at_100],
+        g.mean_relative_distance_error,
+        (g.recall_at_10_ci95.low, g.recall_at_10_ci95.high),
+    );
+    format!("{row:>6}  {recalls}   {qps:.1} q/s{notes}")
 }
 
 /// The `--queries` / `--ground-truth` path: an oracle truth and the query file
@@ -533,83 +600,13 @@ corpus is meaningless, not approximate. Rebuild the ground truth for this size w
             // mixed this run's lines with every earlier run's.
             write_per_query(path, ei == 0, e, &each, &returned)?;
         }
-        println!(
-            "{:>6}  {}   {:.1} q/s{}{}{}{}{}",
-            if r.exact {
-                "exact".to_string()
-            } else {
-                e.to_string()
-            },
-            recall_cells(
-                [g.recall_at_1, g.recall_at_10, g.recall_at_100],
-                g.mean_relative_distance_error,
-                (g.recall_at_10_ci95.low, g.recall_at_10_ci95.high),
-            ),
-            n_q as f64 / elapsed,
-            if g.short_lists > 0 {
-                format!(
-                    "  short_lists={} (fewer than {} results; empty slots are misses)",
-                    g.short_lists, r.limit
-                )
-            } else {
-                String::new()
-            },
-            if g.impossible_scores > 0 {
-                format!(
-                    "  IMPOSSIBLE_SCORES={} (non-neighbours reported better than the k-th truth)",
-                    g.impossible_scores
-                )
-            } else {
-                String::new()
-            },
-            if g.unknown_ids > 0 {
-                format!(
-                    "  UNKNOWN_IDS={} (ids that are not base rows, §4.3)",
-                    g.unknown_ids
-                )
-            } else {
-                String::new()
-            },
-            if g.malformed_lists > 0 {
-                format!(
-                    "  MALFORMED_LISTS={} (a repeated id, or ids and scores that do not pair up)",
-                    g.malformed_lists
-                )
-            } else {
-                String::new()
-            },
-            if g.excess > 0 {
-                format!(
-                    "  EXCESS={} (points the condition excludes, by an exhaustive truth)",
-                    g.excess
-                )
-            } else {
-                String::new()
-            },
-        );
-        points.push(RecallPoint {
-            ef: if r.exact || e == 0 { None } else { Some(e) },
-            exact: r.exact,
-            recall_at_1: g.recall_at_1,
-            recall_at_10: g.recall_at_10,
-            recall_at_100: g.recall_at_100,
-            recall_at_10_ci95_low: g.recall_at_10_ci95.low,
-            recall_at_10_ci95_high: g.recall_at_10_ci95.high,
-            mean_relative_distance_error: g.mean_relative_distance_error,
-            // The count the recalls were averaged over, not the count
-            // asked for: an engine answering 50 of 100 queries had its
-            // recall averaged over 50 while the file said 100.
-            queries: g.queries,
-            short_lists: g.short_lists,
-            impossible_scores: g.impossible_scores,
-            unknown_ids: g.unknown_ids,
-            malformed_lists: g.malformed_lists,
-            excess: g.excess,
-            smoke_qps: g.queries as f64 / elapsed,
-            returned: g.returned,
-            asked: g.asked,
-            n_matching: g.n_matching,
-        });
+        let row = if r.exact {
+            "exact".to_string()
+        } else {
+            e.to_string()
+        };
+        println!("{}", sweep_line(&row, &g, r.limit, n_q as f64 / elapsed));
+        points.push(RecallPoint::new(hnsw_ef, r.exact, &g, elapsed));
     }
 
     if let Some(path) = &r.json {
@@ -723,6 +720,40 @@ mod tests {
         assert_eq!(r.condition().as_deref(), Some("k in {a,b}"));
         let swapped = ["a".to_string(), "b".to_string()];
         assert_eq!(r.condition(), Some(oracle::condition_in("k", &swapped)));
+    }
+
+    #[test]
+    fn a_sweep_line_notes_only_the_defects_that_occurred() {
+        let mut g = relevance::Geometric {
+            recall_at_1: 1.0,
+            recall_at_10: 0.95,
+            recall_at_100: f64::NAN,
+            mean_relative_distance_error: 0.001,
+            ..Default::default()
+        };
+        g.recall_at_10_ci95.low = 0.9;
+        g.recall_at_10_ci95.high = 1.0;
+        let clean =
+            "    64      1.0000      0.9500         n/a     0.00100  [0.9000, 1.0000]   12.5 q/s";
+        assert_eq!(sweep_line("64", &g, 10, 12.5), clean);
+        g.short_lists = 2;
+        g.excess = 3;
+        let noted = format!(
+            "{clean}  short_lists=2 (fewer than 10 results; empty slots are misses)  \
+             EXCESS=3 (points the condition excludes, by an exhaustive truth)"
+        );
+        assert_eq!(sweep_line("64", &g, 10, 12.5), noted);
+        (g.impossible_scores, g.unknown_ids, g.malformed_lists) = (1, 1, 1);
+        let all = sweep_line("64", &g, 10, 12.5);
+        let names = [
+            "short_lists",
+            "IMPOSSIBLE_SCORES",
+            "UNKNOWN_IDS",
+            "MALFORMED_LISTS",
+            "EXCESS",
+        ];
+        let at: Vec<_> = names.iter().map(|n| all.find(n).unwrap()).collect();
+        assert!(at.is_sorted(), "{all}");
     }
 
     #[test]
