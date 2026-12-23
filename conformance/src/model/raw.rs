@@ -1,16 +1,31 @@
 //! Requests an engine may only refuse, most of them no client library builds.
 //! It must answer them, stay up and leave the rows alone.
 use super::failure::{Phase, Violation, invariant};
-use super::raw_client::connect;
 use super::rpc::{Collection, Requests, filter, id};
 use super::state::{Damage, Id, Predicate, Raw, RawCall, State};
 use anyhow::{Context, Result};
 use prost::Message;
 use prost::bytes::{Buf, BufMut};
-use qdrant_client::qdrant as q;
+use qdrant_client::{Qdrant, qdrant as q};
+use std::time::Duration;
 use tonic::Code;
+use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::http::uri::PathAndQuery;
+use tonic::transport::Channel;
+
+/// A connection of its own to the client's server, for requests that the
+/// client cannot build.
+async fn connect(client: &Qdrant) -> Result<Grpc<Channel>> {
+    let channel = tonic::transport::Endpoint::from_shared(client.config.uri.clone())?
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(5))
+        .connect()
+        .await?;
+    let mut rpc = Grpc::new(channel);
+    rpc.ready().await?;
+    Ok(rpc)
+}
 
 impl RawCall {
     fn path(self) -> &'static str {

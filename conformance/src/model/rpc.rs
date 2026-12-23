@@ -3,7 +3,6 @@ mod filter;
 pub use filter::filter;
 
 use super::fields::{Field, IndexKind};
-use super::raw_client::ElementIndex;
 use super::state::{
     Change, Direction, Id, Input, Layout, Metric, Mode, Op, Order, Payload, Predicate, Row, Search,
     Space, Storage, Target, Vector,
@@ -79,6 +78,22 @@ impl IndexKind {
             Self::Geo => q::FieldType::Geo,
             Self::Uuid => q::FieldType::Uuid,
             Self::Bool => q::FieldType::Bool,
+        }
+    }
+
+    /// What the index is asked for besides its type, if anything.
+    fn params(self) -> Option<q::PayloadIndexParams> {
+        match self {
+            Self::Elements => Some(element_index()),
+            Self::Ranked => Some(text_index()),
+            Self::Integer
+            | Self::Float
+            | Self::Keyword
+            | Self::Text
+            | Self::Datetime
+            | Self::Geo
+            | Self::Uuid
+            | Self::Bool => None,
         }
     }
 
@@ -175,7 +190,6 @@ pub(super) enum Mutation {
     Remove(q::DeletePayloadPoints),
     Clear(q::ClearPayloadPoints),
     CreateIndex(q::CreateFieldIndexCollection),
-    CreateElementIndex(ElementIndex),
     DropIndex(q::DeleteFieldIndexCollection),
     CreateVector(q::CreateVectorNameRequest),
     DropVector(q::DeleteVectorNameRequest),
@@ -230,7 +244,6 @@ impl Mutation {
             }),
             Self::Batch(_)
             | Self::CreateIndex(_)
-            | Self::CreateElementIndex(_)
             | Self::DropIndex(_)
             | Self::CreateVector(_)
             | Self::DropVector(_)
@@ -524,13 +537,11 @@ impl Requests<'_> {
         } else {
             ("tag".into(), q::FieldType::Keyword)
         };
-        let ranked = matches!(
-            op,
-            Op::FieldIndex {
-                kind: Some(IndexKind::Ranked),
-                ..
-            }
-        );
+        let params = if let Op::FieldIndex { kind, .. } = op {
+            kind.and_then(IndexKind::params)
+        } else {
+            None
+        };
         let vector_name = Space::Aux.name().into();
         match op {
             Op::Write { mode, rows } => {
@@ -638,15 +649,6 @@ impl Requests<'_> {
                     ..Default::default()
                 })
             }
-            Op::FieldIndex {
-                kind: Some(IndexKind::Elements),
-                ..
-            } => Mutation::CreateElementIndex(ElementIndex::new(
-                collection_name,
-                field_name,
-                kind,
-                Field::Items.name(),
-            )),
             Op::RankIndex { enabled: true }
             | Op::Index { enabled: true }
             | Op::FieldIndex { kind: Some(_), .. } => {
@@ -655,7 +657,7 @@ impl Requests<'_> {
                     wait,
                     field_name,
                     field_type: Some(kind as i32),
-                    field_index_params: ranked.then(text_index),
+                    field_index_params: params,
                     ..Default::default()
                 })
             }
@@ -798,7 +800,6 @@ impl Collection<'_> {
             Mutation::Remove(r) => c.delete_payload(r).await?,
             Mutation::Clear(r) => c.clear_payload(r).await?,
             Mutation::CreateIndex(r) => c.create_field_index(r).await?,
-            Mutation::CreateElementIndex(r) => r.send(c).await?,
             Mutation::DropIndex(r) => c.delete_field_index(r).await?,
             Mutation::CreateVector(r) => c.create_vector_name(r).await?,
             Mutation::DropVector(r) => c.delete_vector_name(r).await?,
@@ -810,6 +811,15 @@ impl Collection<'_> {
         );
         Ok(())
     }
+}
+
+/// An integer index that keeps the elements of the list of objects apart.
+fn element_index() -> q::PayloadIndexParams {
+    let params = q::IntegerIndexParams {
+        nested: Some(Field::Items.name().into()),
+        ..Default::default()
+    };
+    q::payload_index_params::IndexParams::from(params).into()
 }
 
 /// The default text index, with the statistics BM25 needs.

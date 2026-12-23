@@ -5,24 +5,19 @@ fn matches(p: &mut Plan, condition: C, ids: &[u64]) {
     p.members(NAME, F::must([condition]), ids);
 }
 
-// The pinned client predates KeywordIndexParams.nested. Append only the
-// missing part of the index request using protobuf length-delimited fields.
 fn nested_index(p: &mut Plan) {
-    fn field(tag: u32, value: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        prost::encoding::bytes::encode(tag, &value.to_vec(), &mut bytes);
-        bytes
-    }
-    let mut bytes = q::CreateFieldIndexCollection {
+    let params = q::KeywordIndexParamsBuilder::default().nested("offers[]");
+    let index = q::CreateFieldIndexCollection {
         collection_name: NAME.into(),
         field_name: "offers[].shop".into(),
         field_type: Some(q::FieldType::Keyword as i32),
+        field_index_params: Some(q::PayloadIndexParams {
+            index_params: Some(params.into()),
+        }),
         wait: Some(true),
         ..Default::default()
-    }
-    .encode_to_vec();
-    bytes.extend(field(5, &field(3, &field(6, b"offers[]"))));
-    p.add("create_index", bytes, completed);
+    };
+    p.add("create_index", index.encode_to_vec(), completed);
 }
 pub(super) fn arrays(p: &mut Plan) {
     p.plain();

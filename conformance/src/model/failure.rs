@@ -118,9 +118,6 @@ impl Failure {
             Cause::Status(*mismatch)
         } else if let Some(source) = e.downcast_ref::<QdrantError>() {
             Cause::Rpc(crate::engine::grpc_status_code(source))
-        } else if let Some(status) = e.downcast_ref::<tonic::Status>() {
-            // Requests the pinned client cannot build go out on raw tonic.
-            Cause::Rpc(Some(status.code() as i32))
         } else if let Some(violation) = e.downcast_ref::<Violation>() {
             Cause::Invariant(*violation)
         } else {

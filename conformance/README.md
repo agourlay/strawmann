@@ -23,10 +23,9 @@ REJECTED, and this is the gate working: perf row carries no conformance hash.
 ## Why Rust, and why a separate binary
 
 It links the **same `qdrant-client` crate that `bfb` links** (this crate pins
-rust-client commit `0309260` on `dev`, the merge of qdrant/rust-client#302,
-which regenerated the client from Qdrant dev's proto for qdrant#11112's
-renumbered BM25 params; bfb's pinned commit locks the same commit), and talks to both
-engines through it. §8.5:
+the release `=1.21.0`, bfb's pinned commit an earlier commit of the same
+client, `0309260`, with the same field numbers for everything both send), and
+talks to both engines through it. §8.5:
 
 > "`conformance/` is a Rust binary using the same `qdrant-client` crate that
 > bfb uses. This is deliberate: one client, one encoder, one decoder, both

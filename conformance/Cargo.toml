@@ -14,18 +14,12 @@ edition = "2024"
 # the client: a client upgrade can change defaults, wire encodings, and which
 # RPC a high-level call maps to.
 #
-# Pinned to a commit since 2026-10-07, first 71143d8 on the `dev` branch (the
-# merge of qdrant/rust-client#299, BM25's `TextQuery` and
-# `TextIndexParams.scoring`), then on 2026-10-12 637cee6, the merge of
-# qdrant/rust-client#301: qdrant#11012 moved `TextQuery`'s `k` and `b` into
-# `scoring.bm25` and reserved their old fields, which a current Qdrant drops,
-# so against such a Qdrant the 71143d8 differ would run its k/b ladder at the
-# defaults; then on 2026-10-13 0309260 (qdrant/rust-client#302) for
-# qdrant#11112, which renumbered that oneof from 4 to 2. No release has them. It replaced crates.io's
-# `=1.19.0`; the crate still calls itself `1.16.1-dev`, the version string of
-# the line bfb builds.
+# From 2026-10-07 to 2026-12-23 this was a commit of the client's `dev` branch,
+# last 0309260 (qdrant/rust-client#302), because no release had BM25's
+# `TextQuery` with `scoring.bm25`. 1.21.0 has it, under the same field numbers.
+# bfb's pinned commit still builds 0309260, `1.16.1-dev`.
 [dependencies]
-qdrant-client = { git = "https://github.com/qdrant/rust-client", rev = "0309260ed7ba3cf1577d6104ac4308b37bef05a4" }
+qdrant-client = "=1.21.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 anyhow = "1"
 # The fp64 oracle is exhaustive by definition (§8.2 tier 1), so it is the one
@@ -50,11 +44,10 @@ arrow-schema = "60.0.0"
 rand = "0.10.0"
 rand_chacha = "0.10.0"
 
-# The pinned client predates QueryBatch.on_error. Use its same wire
-# dependencies to read the extra per-query status fields.
+# The client's own wire dependencies: the model tester sends requests that no
+# client builds, and the simulator takes and answers encoded messages.
 prost = "0.14"
 tonic = "0.14"
-tonic-prost = "0.14"
 
 [[bin]]
 name = "conformance"

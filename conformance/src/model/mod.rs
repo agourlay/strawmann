@@ -14,7 +14,6 @@ mod order;
 mod queries;
 mod races;
 mod raw;
-mod raw_client;
 mod rebuild;
 mod reduce;
 mod reference;

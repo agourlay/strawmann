@@ -328,10 +328,11 @@ fn reduction_distinguishes_target_operation_phase_and_invariant() {
 }
 
 #[test]
-fn a_raw_tonic_status_is_classified_by_its_code() {
+fn a_refused_request_is_classified_by_its_code() {
     use super::failure::{Failure, Phase};
     let failure = |status| {
-        let e = anyhow::Error::new(status).context(Phase::QueryBatch);
+        let refused = qdrant_client::QdrantError::ResponseError { status };
+        let e = anyhow::Error::new(refused).context(Phase::QueryBatch);
         Failure::new("qdrant", 0, &Op::Optimize, &e)
     };
     let first = failure(tonic::Status::internal("shard 1 of model_ab failed"));
@@ -1195,6 +1196,36 @@ fn a_text_query_returns_each_matching_row_once_and_best_first() {
     assert_eq!(fails(&[hit(2, 1.5), hit(3, 0.5)]), "text surplus");
     assert_eq!(fails(&[hit(2, 1.5), hit(2, 0.5)]), "text surplus");
     assert_eq!(fails(&[hit(2, 0.5), hit(1, 1.5)]), "text rank");
+}
+
+#[test]
+fn only_an_elements_index_asks_to_keep_list_elements_apart() {
+    use super::fields::{Field, IndexKind};
+    use qdrant_client::qdrant::{IntegerIndexParams, payload_index_params::IndexParams};
+    let requests = super::rpc::Requests {
+        name: "c",
+        metric: super::state::Metric::Dot,
+        layout: super::state::Layout::Dense,
+        storage: super::state::Storage::Float32,
+        graph: None,
+    };
+    for (kind, apart) in [(IndexKind::Integer, false), (IndexKind::Elements, true)] {
+        let create = Op::FieldIndex {
+            field: Field::Items,
+            kind: Some(kind),
+        };
+        let super::rpc::Mutation::CreateIndex(request) = requests.mutation(&create) else {
+            panic!("not an index");
+        };
+        let params = request.field_index_params.and_then(|p| p.index_params);
+        let expected = apart.then(|| {
+            IndexParams::IntegerIndexParams(IntegerIndexParams {
+                nested: Some(Field::Items.name().into()),
+                ..Default::default()
+            })
+        });
+        assert_eq!(params, expected);
+    }
 }
 
 #[test]
