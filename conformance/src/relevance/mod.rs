@@ -546,6 +546,9 @@ pub struct Qrel {
     pub grade: u8,
 }
 
+/// One query's judgements: each document's grade.
+type Grades = std::collections::HashMap<u32, u8>;
+
 /// nDCG@k over graded judgements.
 ///
 /// §4.4: "Semantic relevance answers the question Qdrant users actually have,
@@ -554,64 +557,47 @@ pub struct Qrel {
 /// rounding error, or may not. Measuring both on the BEIR slice turns 'binary
 /// quantization is 8× faster at 93% recall' into a statement someone can make
 /// a decision from."
-pub fn ndcg_at_k(qrels: &[Qrel], query: usize, returned: &[u32], k: usize) -> f64 {
-    let grade_of = |doc: u32| -> f64 {
-        qrels
-            .iter()
-            .find(|q| q.query == query && q.doc == doc)
-            .map(|q| f64::from(q.grade))
-            .unwrap_or(0.0)
-    };
-
+fn ndcg_at_k(grades: &Grades, returned: &[u32], k: usize) -> f64 {
+    // Standard graded DCG: (2^g - 1) / log2(i + 2).
+    let gain = |i: usize, g: u8| (2f64.powf(f64::from(g)) - 1.0) / ((i + 2) as f64).log2();
     // A document returned twice is credited once, at its first rank, as in
     // `evaluate`: counted again it could push nDCG above 1.
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(k);
     let mut dcg = 0.0f64;
-    for (i, &doc) in returned.iter().take(k).enumerate() {
-        if !seen.insert(doc) {
-            continue;
-        }
-        let g = grade_of(doc);
-        if g > 0.0 {
-            // Standard graded DCG: (2^g - 1) / log2(i + 2).
-            dcg += (2f64.powf(g) - 1.0) / ((i + 2) as f64).log2();
+    for (i, doc) in returned.iter().take(k).enumerate() {
+        if seen.insert(*doc) {
+            dcg += grades.get(doc).map_or(0.0, |&g| gain(i, g));
         }
     }
 
     // Ideal DCG: the same judgements, best-first.
-    let mut ideal: Vec<f64> = qrels
+    let mut ideal: Vec<u8> = grades.values().copied().collect();
+    ideal.sort_unstable_by(|a, b| b.cmp(a));
+    let idcg: f64 = ideal
         .iter()
-        .filter(|q| q.query == query)
-        .map(|q| f64::from(q.grade))
-        .collect();
-    ideal.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut idcg = 0.0f64;
-    for (i, g) in ideal.iter().take(k).enumerate() {
-        if *g > 0.0 {
-            idcg += (2f64.powf(*g) - 1.0) / ((i + 2) as f64).log2();
-        }
-    }
+        .take(k)
+        .enumerate()
+        .map(|(i, &g)| gain(i, g))
+        .sum();
 
     if idcg == 0.0 { 0.0 } else { dcg / idcg }
 }
 
 /// Mean reciprocal rank of the first relevant result.
-pub fn mrr(qrels: &[Qrel], query: usize, returned: &[u32], k: usize) -> f64 {
-    for (i, &doc) in returned.iter().take(k).enumerate() {
-        let relevant = qrels
-            .iter()
-            .any(|q| q.query == query && q.doc == doc && q.grade > 0);
-        if relevant {
-            return 1.0 / (i + 1) as f64;
-        }
-    }
-    0.0
+fn mrr(grades: &Grades, returned: &[u32], k: usize) -> f64 {
+    returned
+        .iter()
+        .take(k)
+        .position(|doc| grades.get(doc).is_some_and(|&g| g > 0))
+        .map_or(0.0, |i| 1.0 / (i + 1) as f64)
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Semantic {
+    /// Queries the means are over, those nobody judged included: each scores 0.
     pub queries: usize,
+    /// How many of them the qrels judge.
+    pub judged: usize,
     pub ndcg_at_10: f64,
     pub mrr_at_10: f64,
 }
@@ -622,20 +608,26 @@ pub struct Semantic {
 /// both, never substitute one for the other. BEIR's grades are binary, where
 /// this exponential gain and trec_eval's linear one agree.
 pub fn evaluate_semantic(qrels: &[Qrel], results: &[Returned], n_queries: usize) -> Semantic {
-    if n_queries == 0 {
+    let n = n_queries.min(results.len());
+    if n == 0 {
         return Semantic::default();
+    }
+    let mut by_query: Vec<Grades> = vec![Grades::new(); n];
+    for q in qrels.iter().filter(|q| q.query < n) {
+        // The first of two judgements of one document stands.
+        by_query[q.query].entry(q.doc).or_insert(q.grade);
     }
     let mut ndcg = 0.0;
     let mut rr = 0.0;
-    for (qi, r) in results.iter().enumerate().take(n_queries) {
-        ndcg += ndcg_at_k(qrels, qi, &r.ids, 10);
-        rr += mrr(qrels, qi, &r.ids, 10);
+    for (r, grades) in results.iter().zip(&by_query) {
+        ndcg += ndcg_at_k(grades, &r.ids, 10);
+        rr += mrr(grades, &r.ids, 10);
     }
-    let n = n_queries.min(results.len()) as f64;
     Semantic {
-        queries: n as usize,
-        ndcg_at_10: ndcg / n,
-        mrr_at_10: rr / n,
+        queries: n,
+        judged: by_query.iter().filter(|g| !g.is_empty()).count(),
+        ndcg_at_10: ndcg / n as f64,
+        mrr_at_10: rr / n as f64,
     }
 }
 
@@ -908,62 +900,53 @@ mod tests {
 
     #[test]
     fn ndcg_rewards_putting_relevant_documents_first() {
-        let qrels = vec![
-            Qrel {
-                query: 0,
-                doc: 5,
-                grade: 3,
-            },
-            Qrel {
-                query: 0,
-                doc: 6,
-                grade: 1,
-            },
-        ];
-        let best = ndcg_at_k(&qrels, 0, &[5, 6, 7], 10);
-        let worse = ndcg_at_k(&qrels, 0, &[7, 6, 5], 10);
+        let grades = Grades::from([(5, 3), (6, 1)]);
+        let best = ndcg_at_k(&grades, &[5, 6, 7], 10);
+        let worse = ndcg_at_k(&grades, &[7, 6, 5], 10);
         assert!((best - 1.0).abs() < 1e-12);
         assert!(worse < best);
         assert!(worse > 0.0);
+        // The formula, at ranks 2 and 3 against ranks 1 and 2.
+        let want = (1.0 / 3f64.log2() + 7.0 / 2.0) / (7.0 + 1.0 / 3f64.log2());
+        assert!((worse - want).abs() < 1e-12, "{worse} vs {want}");
     }
 
     #[test]
     fn ndcg_credits_a_repeated_document_once() {
-        let qrels = vec![Qrel {
-            query: 0,
-            doc: 5,
-            grade: 1,
-        }];
         // Counted twice, the repeat would score 1 + 1/log2(3), above the ideal.
-        assert_eq!(ndcg_at_k(&qrels, 0, &[5, 5, 5], 10), 1.0);
+        assert_eq!(ndcg_at_k(&Grades::from([(5, 1)]), &[5, 5, 5], 10), 1.0);
     }
 
     #[test]
-    fn ndcg_is_zero_when_nothing_relevant_is_returned() {
-        let qrels = vec![Qrel {
-            query: 0,
-            doc: 5,
-            grade: 3,
-        }];
-        assert_eq!(ndcg_at_k(&qrels, 0, &[1, 2, 3], 10), 0.0);
-    }
-
-    #[test]
-    fn ndcg_is_zero_when_there_are_no_judgements() {
-        // A query with no qrels must not divide by zero.
-        assert_eq!(ndcg_at_k(&[], 0, &[1, 2, 3], 10), 0.0);
+    fn ndcg_is_zero_with_nothing_relevant_returned_or_nothing_judged() {
+        assert_eq!(ndcg_at_k(&Grades::from([(5, 3)]), &[1, 2, 3], 10), 0.0);
+        // A query with no qrels, or none but grade 0, must not divide by zero.
+        assert_eq!(ndcg_at_k(&Grades::new(), &[1, 2, 3], 10), 0.0);
+        assert_eq!(ndcg_at_k(&Grades::from([(1, 0)]), &[1, 2, 3], 10), 0.0);
     }
 
     #[test]
     fn mrr_is_the_reciprocal_of_the_first_relevant_rank() {
-        let qrels = vec![Qrel {
-            query: 0,
-            doc: 9,
+        let grades = Grades::from([(9, 1), (1, 0)]);
+        assert_eq!(mrr(&grades, &[1, 2, 9], 10), 1.0 / 3.0);
+        assert_eq!(mrr(&grades, &[9], 10), 1.0);
+        assert_eq!(mrr(&grades, &[1, 2, 3], 10), 0.0);
+    }
+
+    #[test]
+    fn semantic_relevance_reads_each_query_under_its_own_judgements() {
+        let qrel = |query, doc| Qrel {
+            query,
+            doc,
             grade: 1,
-        }];
-        assert_eq!(mrr(&qrels, 0, &[1, 2, 9], 10), 1.0 / 3.0);
-        assert_eq!(mrr(&qrels, 0, &[9], 10), 1.0);
-        assert_eq!(mrr(&qrels, 0, &[1, 2, 3], 10), 0.0);
+        };
+        let page = |id| ret(&[id, 99], &[2.0, 1.0]);
+        // Query 1's document is no answer to query 0, and nobody judged 2.
+        let s = evaluate_semantic(&[qrel(1, 7), qrel(0, 5)], &[page(7), page(7), page(7)], 3);
+        assert_eq!((s.queries, s.judged), (3, 2));
+        assert!((s.ndcg_at_10 - 1.0 / 3.0).abs() < 1e-12, "{s:?}");
+        assert!((s.mrr_at_10 - 1.0 / 3.0).abs() < 1e-12, "{s:?}");
+        assert_eq!(evaluate_semantic(&[], &[], 3).queries, 0);
     }
 }
 

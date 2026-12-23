@@ -374,8 +374,8 @@ pub async fn run_text_relevance(a: TextRelevanceRun) -> anyhow::Result<()> {
     );
     if let (Some(s), Some(o)) = (&agreement.semantic, &agreement.oracle_semantic) {
         println!(
-            "[{}] nDCG@10 {:.4} MRR@10 {:.4} over {} judged queries (oracle BM25: nDCG@10 {:.4} MRR@10 {:.4})",
-            a.label, s.ndcg_at_10, s.mrr_at_10, s.queries, o.ndcg_at_10, o.mrr_at_10
+            "[{}] nDCG@10 {:.4} MRR@10 {:.4} over {} queries, {} of them judged (oracle BM25: nDCG@10 {:.4} MRR@10 {:.4})",
+            a.label, s.ndcg_at_10, s.mrr_at_10, s.queries, s.judged, o.ndcg_at_10, o.mrr_at_10
         );
     }
     if let Some(path) = &a.json {
