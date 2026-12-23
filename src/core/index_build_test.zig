@@ -1371,3 +1371,141 @@ test "a graph built under each placement is the same graph, and a mapped one liv
     try testing.expectEqual(firsts[0], firsts[1]);
     try testing.expectEqual(firsts[0], firsts[2]);
 }
+
+test "a drain that makes a vacuum due steps aside for it" {
+    if (build_options.live_insert) return error.SkipZigTest;
+    const dim = 4;
+    var c = try makeCollection(dim, .euclid, 2048);
+    defer c.deinit();
+    c.config.vacuum_min_vector_number = 100;
+    var prng = std.Random.DefaultPrng.init(1);
+    try tu.upsertRandom(&c, prng.random(), dim, 0, 1000);
+    try buildIndex(&c, .parallel, 2);
+    for (0..195) |i| _ = c.delete(.{ .num = i });
+    try tu.upsertRandom(&c, prng.random(), dim, 1000, 90);
+    // Deleted in the tail: counted once the drain has linked them.
+    for (1000..1090) |i| _ = c.delete(.{ .num = i });
+    invalidateIndex(&c);
+    try testing.expectEqual(.ready, c.index.state.load(.acquire));
+    drainTail(&c, 1);
+    try testing.expectEqual(.absent, c.index.state.load(.acquire));
+}
+
+test "a graph with every point left out is neither drained into nor extended" {
+    if (build_options.live_insert) return error.SkipZigTest;
+    const dim = 4;
+    const n = 400;
+    var c = try makeCollection(dim, .euclid, 1024);
+    defer c.deinit();
+    c.config.vacuum_min_vector_number = 10;
+    var prng = std.Random.DefaultPrng.init(2);
+    try tu.upsertRandom(&c, prng.random(), dim, 0, n);
+    try buildIndex(&c, .serial, 1);
+    for (0..n) |i| _ = c.delete(.{ .num = i });
+    try buildIndex(&c, .serial, 1);
+    try testing.expect(c.index.unlinked.isSet(0));
+    try tu.upsertRandom(&c, prng.random(), dim, n, 20);
+    // Too few for a rebuild, which would link them all the same.
+    try testing.expect(!needsRebuild(&c));
+    try testing.expect(!drainChunk(&c, 1));
+    try testing.expectEqual(@as(usize, n), c.index.graph_count.load(.acquire));
+    try buildIndex(&c, .parallel, 1);
+    const g = publishedGraph(&c).?;
+    for (n..n + 20) |i| for (g.level0Slice(@intCast(i))) |nb| {
+        if (nb == hnsw.empty_neighbour) break;
+        try testing.expect(!c.deleted.isSet(nb));
+    };
+}
+
+/// The index's two counters against a recount, and one live row an id.
+fn checkCounters(c: *Collection) !void {
+    var dead: usize = 0;
+    var revived: usize = 0;
+    var live: usize = 0;
+    const covered = c.index.graph_count.load(.acquire);
+    for (0..c.id_space.count()) |i| {
+        const deleted = c.deleted.isSet(i);
+        const unlinked = c.index.unlinked.isSet(i);
+        dead += @intFromBool(deleted and i < covered and !unlinked);
+        revived += @intFromBool(!deleted and unlinked);
+        if (deleted) continue;
+        live += 1;
+        try testing.expectEqual(@as(u32, @intCast(i)), c.id_space.lookup(c.id_space.external(@intCast(i))).?);
+    }
+    try testing.expectEqual(live, c.count());
+    if (covered == 0 or c.index.state.load(.acquire) != .ready) return;
+    try testing.expectEqual(dead, c.index.deleted_since_build.load(.acquire));
+    try testing.expectEqual(revived, c.index.revived_unlinked.load(.acquire));
+}
+
+test "random writes, builds, failed builds, drains and reloads keep the index counters" {
+    if (build_options.live_insert) return error.SkipZigTest;
+    const persist = @import("persist.zig");
+    const dim = 4;
+    const cap = 400;
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "index_counters");
+    const Writes = struct {
+        var rnd: std.Random = undefined;
+        fn one(coll: *Collection) void {
+            const id: collection.ExternalId = .{ .num = rnd.uintLessThan(usize, cap) };
+            if (rnd.uintLessThan(u8, 10) < 6) {
+                var v: [dim]f32 = undefined;
+                for (&v) |*x| x.* = rnd.floatNorm(f32);
+                // Refused at full capacity, which changes nothing.
+                _ = coll.upsert(id, &v) catch {};
+            } else _ = coll.delete(id);
+            invalidateIndex(coll);
+        }
+        fn during(coll: *Collection) void {
+            for (0..rnd.uintLessThan(usize, 40)) |_| one(coll);
+        }
+    };
+    for (0..12) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var c = try makeCollection(dim, .euclid, cap);
+        defer c.deinit();
+        if (seed % 3 == 1) c.quant_mode = .scalar;
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        Writes.rnd = rnd;
+        c.build_hook = Writes.during;
+        c.config.vacuum_min_vector_number = 10;
+        for (0..60) |_| {
+            for (0..rnd.uintLessThan(usize, 30)) |_| Writes.one(&c);
+            try checkCounters(&c);
+            const state = c.index.state.load(.acquire);
+            switch (rnd.uintLessThan(u8, 8)) {
+                0, 1 => if (state == .absent) {
+                    c.index.state.store(.building, .release);
+                    try buildIndex(&c, .parallel, 1);
+                },
+                2 => if (state == .absent) {
+                    c.index.state.store(.building, .release);
+                    const real = c.alloc;
+                    var failing = testing.FailingAllocator.init(real, .{ .fail_index = rnd.uintLessThan(usize, 25) });
+                    c.alloc = failing.allocator();
+                    defer c.alloc = real;
+                    buildIndex(&c, .parallel, 1) catch |e| c.index.buildFailed(e);
+                },
+                3, 4 => if (state == .ready) {
+                    drainTail(&c, 1);
+                    try testing.expect(!needsRebuild(&c) or c.index.state.load(.acquire) != .ready);
+                },
+                5, 6 => if (state == .ready and c.quant_mode == .none) {
+                    // A snapshot keeps no vacuum setting under Qdrant's minimum.
+                    c.config.vacuum_min_vector_number = 1000;
+                    try persist.save(&c, dir);
+                    const restored = try persist.load(testing.allocator, "r", dir, .pinned);
+                    c.deinit();
+                    c = restored;
+                    c.config.vacuum_min_vector_number = 10;
+                    c.build_hook = Writes.during;
+                    invalidateIndex(&c);
+                },
+                else => {},
+            }
+            try checkCounters(&c);
+        }
+    }
+}

@@ -515,7 +515,9 @@ pub const Index = struct {
         // Deleted while still in the tail, where `noteDelete` does not count it.
         // The graph links it from here, so the next vacuum has it to drop.
         var linked_dead: usize = 0;
-        for (from..to) |off| linked_dead += @intFromBool(deleted.isSet(off));
+        // One `restoreUnlinked` marked was never counted, and its removal
+        // from `unlinked` is a rebuild's.
+        for (from..to) |off| linked_dead += @intFromBool(deleted.isSet(off) and !self.unlinked.isSet(off));
         _ = self.deleted_since_build.fetchAdd(linked_dead, .release);
     }
 

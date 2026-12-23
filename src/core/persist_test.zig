@@ -1104,3 +1104,50 @@ test "a header naming an unknown datatype is refused, not read as fp32" {
 
     try testing.expectError(error.BadDatatype, load(testing.allocator, "test", dir, .pinned));
 }
+
+test "every kind of payload index and its settings survive a snapshot" {
+    const pt = @import("payload_testing.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    var c = try makeCollection(2, .dot, 64);
+    defer c.deinit();
+    const names = [_][]const u8{ "k", "i", "f", "g", "d", "b", "u", "a[].z" };
+    const kinds = [_]payload_mod.ScalarKind{ .keyword, .integer, .float, .geo, .datetime, .boolean, .uuid, .keyword };
+    for (names, kinds, 0..) |name, kind, i|
+        try c.payload.createScopedIndex(c.alloc, name, .{ .kind = kind, .tenant = i == 0, .nested = i == 7 }, 0, null);
+    try c.createPayloadTextIndex("t", .{ .phrase_matching = true, .custom = "\x0a\x03foo", .min_len = 2, .max_len = 9, .kind = .prefix, .lowercase = false });
+    for (0..10) |i| {
+        var vec = [_]f32{ @floatFromInt(i), 1 };
+        _ = try c.upsertWithPayload(.{ .num = i }, &vec, v.payload(&.{
+            .{ "k", v.str("x") },
+            .{ "i", v.int(@intCast(i)) },
+            .{ "f", v.dbl(1.5) },
+            .{ "g", v.obj(&.{ .{ "lon", v.dbl(1) }, .{ "lat", v.dbl(2) } }) },
+            .{ "d", v.str("2024-01-01T00:00:00Z") },
+            .{ "b", if (i % 2 == 0) "\x28\x00" else "\x28\x01" },
+            .{ "u", v.str("550e8400-e29b-41d4-a716-446655440000") },
+            .{ "a", v.list(&.{v.obj(&.{.{ "z", v.str("q") }})}) },
+            .{ "t", v.str("hello foo world") },
+        }), 3);
+    }
+    _ = c.delete(.{ .num = 4 });
+    var dir_buf: [128]u8 = undefined;
+    const dir = storage.testPath(&dir_buf, "index_kinds");
+    try save(&c, dir);
+    var restored = try load(testing.allocator, "test", dir, .pinned);
+    defer restored.deinit();
+    try testing.expectEqual(names.len + 1, restored.payload.fields.items.len);
+    for (c.payload.fields.items, restored.payload.fields.items) |a, b| {
+        errdefer std.debug.print("{s}\n", .{a.name});
+        try testing.expectEqualStrings(a.name, b.name);
+        try testing.expectEqual(a.kind(), b.kind());
+        try testing.expect(a.points > 0);
+        try testing.expectEqual(a.points, b.points);
+        try testing.expectEqual(a.nested, b.nested);
+        try testing.expectEqual(a.tenant, b.tenant);
+        if (a.index != .text) continue;
+        try testing.expect(a.index.text.opts.eql(b.index.text.opts));
+        try testing.expectEqual(a.index.text.total_tokens, b.index.text.total_tokens);
+    }
+}

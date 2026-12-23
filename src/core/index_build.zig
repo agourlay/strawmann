@@ -281,10 +281,18 @@ fn extendPublished(coll: *Collection, g: *hnsw.Graph, mode: BuildMode, n: usize)
     // Nor would it link a point an earlier vacuum left out.
     if (coll.index.revived_unlinked.load(.acquire) != 0) return 0;
     if (old_g.count == 0 or old_g.count >= n) return 0;
+    if (entryLeftOut(old_g)) return 0;
     if (!std.meta.eql(old_g.params, g.params)) return 0;
     if (old_g.capacity != g.capacity) return 0;
     g.copyFrom(old_g);
     return old_g.count;
+}
+
+/// Whether the graph's way in is a point its build left out, which only a
+/// build that left every point out has: what links from there links live
+/// points to a dead one.
+fn entryLeftOut(g: *const hnsw.Graph) bool {
+    return g.count > 1 and g.level0Slice(g.loadEntry().entry_point)[0] == hnsw.empty_neighbour;
 }
 
 /// Link the points `[extend_from, n)` into `g`.
@@ -636,7 +644,7 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     const g = publishedGraph(coll) orelse return false;
     const from = @atomicLoad(usize, &g.count, .acquire);
     const total = coll.id_space.count();
-    if (from == 0 or from >= total) return false;
+    if (from == 0 or from >= total or entryLeftOut(g)) return false;
     const to = @min(total, from + drain_chunk);
 
     coll.write_lock.lock();
@@ -659,6 +667,9 @@ pub fn drainChunk(coll: *Collection, threads: usize) bool {
     coll.write_lock.lock();
     defer coll.write_lock.unlock();
     coll.index.publishDrained(from, to, &coll.deleted);
+    // The points deleted while in the tail count from here on, and may make a
+    // vacuum due that no later write would ask for.
+    invalidateIndex(coll);
     return true;
 }
 

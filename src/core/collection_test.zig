@@ -1345,3 +1345,107 @@ test "the stored bytes kept up to date agree with a recount through any history 
         try testing.expect(c.storedBytes().vectors > 0 and c.storedBytes().payload > 0);
     }
 }
+
+/// What a caller can read of `c`, and the counters its writes keep.
+fn stateDigest(c: *Collection) u64 {
+    var h = std.hash.Wyhash.init(0);
+    const n = c.id_space.count();
+    h.update(std.mem.asBytes(&n));
+    for (0..n) |i| {
+        const off: u32 = @intCast(i);
+        h.update(c.payload.get(off));
+        h.update(&.{ @intFromBool(c.hasDense(off)), @intFromBool(c.hasSparse(off)), @intFromBool(c.deleted.isSet(i)) });
+        h.update(c.space.rowBytes(off));
+        h.update(std.mem.asBytes(&c.point_versions[off]));
+        for (c.sparse.?.vectors[off]) |pair| h.update(std.mem.asBytes(&pair));
+    }
+    h.update(std.mem.asBytes(&c.sparse.?.holders));
+    h.update(std.mem.asBytes(&c.payload.with_payload));
+    h.update(std.mem.asBytes(&c.operation_id));
+    for (c.payload.fields.items) |*f| {
+        h.update(f.name);
+        h.update(std.mem.asBytes(&f.points));
+        if (f.index == .text) {
+            h.update(std.mem.asBytes(&f.index.text.documents));
+            h.update(std.mem.asBytes(&f.index.text.total_tokens));
+        } else for (0..n) |i| h.update(&.{@intFromBool(f.members.isSet(i))});
+    }
+    return h.final();
+}
+
+test "a write that runs out of memory at any allocation changes nothing" {
+    const pt = @import("payload_testing.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    const blob = struct {
+        fn of(vb: pt.Vb, i: i64) []const u8 {
+            const words = std.fmt.allocPrint(vb.a, "word{d} common tail{d}", .{ i, i * 3 }) catch @panic("oom");
+            return vb.payload(&.{ .{ "k", vb.str(words) }, .{ "t", vb.str(words) }, .{ "i", vb.int(i) }, .{ "f", vb.dbl(@floatFromInt(i)) }, .{ "d", vb.str("2024-01-01T00:00:00Z") } });
+        }
+    }.of;
+    var c = try Collection.init(testing.allocator, "t", .{ .dim = 2, .metric = .dot, .capacity = 64, .sparse_name = "s", .sparse_modifier = .idf });
+    defer c.deinit();
+    for ([_][]const u8{ "k", "i", "f", "d" }, [_]payload_mod.ScalarKind{ .keyword, .integer, .float, .datetime }) |name, kind|
+        try c.createPayloadIndex(name, kind);
+    try c.createPayloadTextIndex("t", .{});
+    for (0..4) |i| {
+        var vec = [_]f32{ @floatFromInt(i), 1 };
+        _ = try c.put(.{ .num = i }, .{ .dense = &vec }, .{ .indices = &.{ 1, @intCast(i + 2) }, .values = &.{ 1, 2 } }, blob(v, @intCast(i)), 3);
+    }
+    _ = c.delete(.{ .num = 3 });
+
+    const Write = enum {
+        batch,
+        merge,
+        index,
+        text_index,
+
+        fn run(w: @This(), coll: *Collection, vb: pt.Vb) !void {
+            switch (w) {
+                .batch => {
+                    // SAFETY: `stage` writes the entries it counts.
+                    var points: [4]Collection.PreparedPoint = undefined;
+                    var batch = coll.beginWrite(&points);
+                    defer batch.end();
+                    // An overwrite, a new point twice, and a deleted one.
+                    for ([_]u64{ 1, 50, 50, 3 }, 0..) |id, j| {
+                        var vec = [_]f32{ 9, @floatFromInt(j) };
+                        _ = try batch.stage(.{ .num = id }, .{ .dense = &vec }, .{ .indices = &.{ 1, @intCast(20 + j) }, .values = &.{ 1, 2 } }, blob(vb, @intCast(70 + j)), 3);
+                    }
+                    try batch.commit();
+                },
+                .merge => {
+                    coll.write_lock.lock();
+                    defer coll.write_lock.unlock();
+                    try coll.mergePayloads(&.{ 0, 1, 2 }, .{ .entries = blob(vb, 200) });
+                },
+                .index => try coll.createPayloadIndex("new", .integer),
+                .text_index => try coll.createPayloadTextIndex("k", .{ .custom = "\x0a\x03foo" }),
+            }
+        }
+
+        fn allocWith(coll: *Collection, alloc: std.mem.Allocator) void {
+            coll.alloc = alloc;
+            coll.sparse.?.alloc = alloc;
+            for (coll.payload.fields.items) |*f| if (f.index == .text) {
+                f.index.text.gpa = alloc;
+            };
+        }
+    };
+    const real = c.alloc;
+    for (std.enums.values(Write)) |write| {
+        var fail: usize = 0;
+        while (true) : (fail += 1) {
+            errdefer std.debug.print("{t}, allocation {d}\n", .{ write, fail });
+            const before = stateDigest(&c);
+            var failing = testing.FailingAllocator.init(real, .{ .fail_index = fail });
+            Write.allocWith(&c, failing.allocator());
+            const result = write.run(&c, v);
+            Write.allocWith(&c, real);
+            if (result) |_| break else |e| try testing.expectEqual(error.OutOfMemory, e);
+            try testing.expectEqual(before, stateDigest(&c));
+        }
+        try testing.expect(fail > 0);
+    }
+}
