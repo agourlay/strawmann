@@ -1,6 +1,7 @@
 //! Send the requests of a race, read meanwhile, and check the outcome.
 use super::orders::{Done, Read, Seen, Sent, explained, overlap, readings};
 use crate::model::failure::{Phase, Violation, invariant};
+use crate::model::fields::{Field, IndexKind};
 use crate::model::generate;
 use crate::model::reference::Reference;
 use crate::model::response::check_row;
@@ -11,9 +12,9 @@ use crate::model::state::{
 };
 use anyhow::{Context, Error, Result, ensure};
 use qdrant_client::{Qdrant, QdrantError, qdrant as q};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// How many races ran, in how many two clients' requests overlapped, and in
@@ -29,8 +30,14 @@ static NARROWED: AtomicU32 = AtomicU32::new(0);
 /// Batches of several writes, and those one of the writes stopped.
 static BATCHES: AtomicU32 = AtomicU32::new(0);
 static STOPPED: AtomicU32 = AtomicU32::new(0);
-/// Reads of the points no client changes, during races.
-static ASIDE: AtomicU32 = AtomicU32::new(0);
+/// Settings changes in a race that were not refused: only those rebuild
+/// anything.
+static OPTIMIZED: AtomicU32 = AtomicU32::new(0);
+/// Payload indexes created and dropped during races.
+static INDEXED: AtomicU32 = AtomicU32::new(0);
+/// Reads of the points no client changes, by kind: in how many races each kind
+/// was due, and how many reads were done.
+static ASIDE: Mutex<BTreeMap<String, (u32, u32)>> = Mutex::new(BTreeMap::new());
 /// Races that killed the server, and the requests it did not answer.
 static KILLED: AtomicU32 = AtomicU32::new(0);
 static LOST: AtomicU32 = AtomicU32::new(0);
@@ -45,8 +52,13 @@ pub(in crate::model) const OBSERVERS: usize = READERS + 2;
 pub(in crate::model) const REWRITTEN: usize = 32;
 
 pub(in crate::model) fn summary() -> String {
+    let aside = ASIDE.lock().unwrap();
+    let aside: Vec<_> = aside
+        .iter()
+        .map(|(op, (_, done))| format!("{done} {op}"))
+        .collect();
     format!(
-        "{} races, {} with overlapping requests, {} whose order changes the result, {} points read meanwhile, which rule out a result in {}, {} batches, {} stopped by a refusal, {} reads of other points, {} killed the server, {} requests left unanswered",
+        "{} races, {} with overlapping requests, {} whose order changes the result, {} points read meanwhile, which rule out a result in {}, {} batches, {} stopped by a refusal, {} optimizations, {} indexes, reads of other points: {}, {} killed the server, {} requests left unanswered",
         RAN.load(Relaxed),
         OVERLAPPED.load(Relaxed),
         CONTESTED.load(Relaxed),
@@ -54,7 +66,13 @@ pub(in crate::model) fn summary() -> String {
         NARROWED.load(Relaxed),
         BATCHES.load(Relaxed),
         STOPPED.load(Relaxed),
-        ASIDE.load(Relaxed),
+        OPTIMIZED.load(Relaxed),
+        INDEXED.load(Relaxed),
+        if aside.is_empty() {
+            "none".into()
+        } else {
+            aside.join(", ")
+        },
         KILLED.load(Relaxed),
         LOST.load(Relaxed)
     )
@@ -68,15 +86,29 @@ pub(in crate::model) fn check_exercised(owned: bool) -> Result<()> {
         (&CONTESTED, "could end in more than one way"),
         (&READS, "was read meanwhile"),
         (&NARROWED, "was narrowed down by its reads"),
-        (&ASIDE, "had its other points read"),
+        (&OPTIMIZED, "had its settings change accepted"),
+        (&INDEXED, "created and dropped an index"),
     ] {
         ensure!(count.load(Relaxed) > 0, "no race {what}");
+    }
+    let aside = ASIDE.lock().unwrap();
+    ensure!(!aside.is_empty(), "no race had its other points read");
+    if let Some(op) = never_read(&aside) {
+        anyhow::bail!("no race read its other points with {op}");
     }
     ensure!(
         !owned || KILLED.load(Relaxed) > 0 && LOST.load(Relaxed) > 0,
         "no race killed the server under a request"
     );
     Ok(())
+}
+
+/// A kind of read that enough races had to do, and none did. A race is over
+/// after a few reads, so a kind only a few races had can be left out by chance.
+fn never_read(aside: &BTreeMap<String, (u32, u32)>) -> Option<&str> {
+    let mut aside = aside.iter();
+    let found = aside.find(|(_, (races, done))| *races >= 8 && *done == 0);
+    found.map(|(op, _)| op.as_str())
 }
 
 /// What the reader asks for, in turn. A race is over after a few reads, so
@@ -194,6 +226,32 @@ impl Deferred {
         }
         Ok(())
     }
+}
+
+/// Varies what a race reads and rewrites besides its writes. It comes from the
+/// race alone, so a replay and a reduction do the same as the first run.
+fn turn(race: &Race) -> usize {
+    let mut hash = crate::hash::Fnv1a::new();
+    hash.write(&serde_json::to_vec(&race.after).unwrap_or_default());
+    // Small enough to multiply.
+    (hash.finish() % (1 << 20)) as usize
+}
+
+/// An index to create and drop while the clients write, on a field that no
+/// condition of the race reads: an index can change what a condition matches.
+fn index_aside(before: &State, race: &Race, turn: usize) -> Option<(Field, IndexKind)> {
+    let mut free = Field::ALL.to_vec();
+    free.retain(|f| !before.field_indexes.contains_key(f) && !race.reads(*f));
+    let field = *free.get(turn % free.len().max(1))?;
+    Some((field, field.kinds()[turn % field.kinds().len()]))
+}
+
+/// The reads sent before the last answer to a client. Only those show that a
+/// read overlapped the race: the readers go on until the rewriter is done.
+fn during(reads: &[Read], calls: &[Sent<'_>]) -> Vec<Read> {
+    let last = calls.iter().map(|c| c.ended).max().unwrap_or_default();
+    let reads = reads.iter().filter(|r| r.began < last);
+    reads.cloned().collect()
 }
 
 /// Rows a race leaves alone, a different few each time.
@@ -388,27 +446,36 @@ impl Collection<'_> {
     }
 
     /// Write each row again as it is. Nothing a read returns may change, while
-    /// the engine moves the point.
+    /// the engine moves the point. The `index` exists for the first half.
     async fn rewrite(
         &self,
         connection: &Qdrant,
         rows: Vec<Row>,
+        index: Option<(Field, IndexKind)>,
         crash: Option<&Crash>,
     ) -> Result<()> {
         let sender = Collection {
             client: connection,
             ..*self
         };
-        for row in rows {
-            let write = Op::Write {
-                mode: Mode::Upsert,
-                rows: vec![row],
-            };
+        let indexing = |field, kind| Op::FieldIndex { field, kind };
+        let half = rows.len() / 2;
+        let writes = rows.into_iter().map(|row| Op::Write {
+            mode: Mode::Upsert,
+            rows: vec![row],
+        });
+        let mut requests: Vec<_> = writes.collect();
+        if let Some((field, kind)) = index {
+            requests.insert(half, indexing(field, None));
+            requests.insert(0, indexing(field, Some(kind)));
+        }
+        for write in requests {
             match sender.mutate(&write).await {
                 Err(e) if cut_off(crash, &e) => break,
                 result => result.context(Phase::Mutation)?,
             }
         }
+        INDEXED.fetch_add(u32::from(index.is_some()), Relaxed);
         Ok(())
     }
 
@@ -426,7 +493,12 @@ impl Collection<'_> {
             ..*self
         };
         let mut deferred = Deferred::default();
-        for read in reads.iter().cycle().skip(turn % reads.len()) {
+        let kinds: Vec<_> = reads.iter().map(Op::tag).collect();
+        for kind in kinds.iter().collect::<BTreeSet<_>>() {
+            ASIDE.lock().unwrap().entry(kind.clone()).or_default().0 += 1;
+        }
+        let reads = reads.iter().zip(&kinds);
+        for (read, kind) in reads.clone().cycle().skip(turn % reads.len()) {
             if round.done.load(Relaxed) {
                 break;
             }
@@ -436,7 +508,7 @@ impl Collection<'_> {
                 }
                 deferred.add(read, e.context(format!("beside the race: {read:?}")))?;
             }
-            ASIDE.fetch_add(1, Relaxed);
+            ASIDE.lock().unwrap().entry(kind.clone()).or_default().1 += 1;
         }
         Ok(deferred)
     }
@@ -461,7 +533,7 @@ impl Collection<'_> {
         let ids: Vec<Id> = race.after.iter().map(|r| r.id).collect();
         let points: Vec<_> = ids.iter().map(|i| id(*i)).collect();
         // The readers start half a cycle apart.
-        for turn in RAN.load(Relaxed) as usize * 5 + reader * 3.. {
+        for turn in self::turn(race) * 5 + reader * 3.. {
             // A search with rows gives two reads of each point.
             if done.load(Relaxed) || reads.len() + 2 * ids.len() > Done::BITS as usize / READERS {
                 break;
@@ -578,12 +650,17 @@ impl Collection<'_> {
     /// `before` is the state the race starts from. The caller applies the
     /// operation, which leaves the rows of `after`. Answers the reads that
     /// failed without ending the race.
+    ///
+    /// `reindex`: also create and drop a payload index meanwhile. Qdrant can
+    /// answer from a dropped index until its optimizer is done, so its
+    /// comparison leaves that out.
     pub(in crate::model) async fn check_race(
         &self,
         connections: &[Qdrant],
         before: &State,
         race: &Race,
         server: Option<&'static Reference>,
+        reindex: bool,
     ) -> Result<Deferred> {
         let start = Instant::now();
         let crash = server.filter(|_| race.kill > 0).map(|server| Crash {
@@ -596,13 +673,14 @@ impl Collection<'_> {
         let client = |i| self.send(connections.get(i), i, race, start, crash);
         let ids: Vec<Id> = race.after.iter().map(|r| r.id).collect();
         let done = AtomicBool::new(false);
-        let turn = RAN.load(Relaxed) as usize;
+        let turn = turn(race);
+        let index = index_aside(before, race, turn).filter(|_| reindex);
         let observers = connections.get(race.clients.len()..);
         let Some([first, second, rewriter, bystander, ..]) = observers else {
             anyhow::bail!("a race needs {OBSERVERS} connections besides the clients'");
         };
         let writers = async {
-            let rewrite = self.rewrite(rewriter, rewritten(before, &ids, turn), crash);
+            let rewrite = self.rewrite(rewriter, rewritten(before, &ids, turn), index, crash);
             let ended = tokio::join!(client(0), client(1), client(2), rewrite);
             done.store(true, Relaxed);
             ended
@@ -651,6 +729,9 @@ impl Collection<'_> {
             batches.filter(|c| c.status.is_some()).count() as u32,
             Relaxed,
         );
+        let settings = calls.iter().filter(|c| matches!(c.ops, [Op::Optimize]));
+        let accepted = settings.filter(|c| c.status.is_none() && !c.lost);
+        OPTIMIZED.fetch_add(accepted.count() as u32, Relaxed);
         OVERLAPPED.fetch_add(u32::from(overlap(&readings[0])), Relaxed);
         CONTESTED.fetch_add(u32::from(states.len() > 1), Relaxed);
         invariant!(
@@ -681,7 +762,9 @@ impl Collection<'_> {
                 return Err(e.context(Violation("race read")));
             }
         };
-        NARROWED.fetch_add(u32::from(watched.len() < states.len()), Relaxed);
+        let narrowed = watched.len() < states.len()
+            && explained(&raced, &readings, &during(&reads, &calls)).len() < states.len();
+        NARROWED.fetch_add(u32::from(narrowed), Relaxed);
         let states = watched;
         let points: Vec<_> = ids.iter().map(|i| id(*i)).collect();
         let request = q::GetPointsBuilder::new(self.name, points)
@@ -761,8 +844,8 @@ fn every_row(state: &State) -> Option<Op> {
 mod tests {
     use super::super::orders::tests::upsert;
     use super::*;
-    use crate::model::fields::{Field, IndexKind};
-    use crate::model::state::{Payload, Vector};
+    use crate::model::state::{Payload, Target, Vector};
+    use std::time::Duration;
 
     #[test]
     fn each_kind_of_failure_is_kept_for_the_ledger() {
@@ -790,6 +873,104 @@ mod tests {
         deferred.extend(other).unwrap();
         assert_eq!(deferred.failures.len(), 4);
         assert!(deferred.add(&facet, Error::msg("no connection")).is_err());
+    }
+
+    #[test]
+    fn only_reads_sent_before_the_last_answer_show_an_overlap() {
+        let (red, ms) = ([upsert(1, "red")], Duration::from_millis);
+        let sent = |ended| Sent {
+            client: 0,
+            ops: &red,
+            began: ms(0),
+            ended: ms(ended),
+            status: None,
+            lost: false,
+        };
+        let read = |began| Read {
+            reader: 0,
+            point: 1,
+            seen: Seen::Counted("red", true),
+            metric: Metric::Dot,
+            storage: crate::model::state::Storage::Float32,
+            began: ms(began),
+            ended: ms(began + 1),
+        };
+        let reads = [read(1), read(8), read(9), read(40)];
+        let early = during(&reads, &[sent(9), sent(5)]);
+        assert_eq!(early.len(), 2);
+        assert!(during(&reads, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_kind_of_read_that_many_races_had_must_have_been_done() {
+        let kinds = |facet: (u32, u32), text: (u32, u32)| {
+            BTreeMap::from([("facet".to_owned(), facet), ("text".to_owned(), text)])
+        };
+        assert_eq!(never_read(&kinds((32, 5), (7, 0))), None);
+        assert_eq!(never_read(&kinds((32, 5), (8, 0))), Some("text"));
+    }
+
+    #[test]
+    fn a_race_varies_by_what_it_is_and_not_by_when_it_runs() {
+        let race = |tag| Race {
+            clients: vec![vec![upsert(1, "red")]; 2],
+            after: vec![Row {
+                id: 1,
+                vectors: Default::default(),
+                payload: Payload {
+                    tag: Some(String::from(tag)),
+                    ..Payload::default()
+                },
+            }],
+            batch: 0,
+            kill: 0,
+        };
+        let mut shorter = race("red");
+        shorter.clients[0].clear();
+        assert_eq!(turn(&race("red")), turn(&shorter));
+        assert_ne!(turn(&race("red")), turn(&race("blue")));
+    }
+
+    #[test]
+    fn the_index_of_a_race_is_on_a_field_its_conditions_do_not_read() {
+        let mut state = State::default();
+        let on = |field| Predicate::Field {
+            field,
+            parts: Vec::new(),
+        };
+        let mut conditions: Vec<_> = Field::ALL.into_iter().map(on).collect();
+        // Items through the other condition that reads them.
+        conditions[7] = Predicate::Element(Vec::new());
+        let race = |read: &[Predicate]| Race {
+            clients: vec![
+                vec![Op::Modify {
+                    target: Target::Filter(
+                        Predicate::Not(Box::new(Predicate::MinShould {
+                            minimum: 1,
+                            conditions: read.to_vec(),
+                        }))
+                        .within(vec![1]),
+                    ),
+                    change: crate::model::state::Change::Clear,
+                }],
+                vec![Op::Write {
+                    mode: Mode::UpdateIf(Predicate::MissingTag),
+                    rows: Vec::new(),
+                }],
+            ],
+            after: Vec::new(),
+            batch: 0,
+            kill: 0,
+        };
+        assert_eq!(index_aside(&state, &race(&conditions), 5), None);
+        for (i, field) in Field::ALL.into_iter().enumerate() {
+            let mut others = conditions.clone();
+            others.remove(i);
+            let found = index_aside(&state, &race(&others), 5);
+            assert_eq!(found.map(|(f, _)| f), Some(field));
+        }
+        state.field_indexes.insert(Field::Num, IndexKind::Integer);
+        assert_eq!(index_aside(&state, &race(&conditions[1..]), 5), None);
     }
 
     #[test]

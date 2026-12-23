@@ -664,6 +664,25 @@ impl Predicate {
         }
     }
 
+    /// Whether the condition reads this typed field.
+    fn reads(&self, field: Field) -> bool {
+        match self {
+            Self::Field { field: read, .. } => *read == field,
+            Self::Element(_) => field == Field::Items,
+            Self::Not(condition) => condition.reads(field),
+            Self::MinShould { conditions, .. } => conditions.iter().any(|c| c.reads(field)),
+            Self::Tag(_)
+            | Self::Except(_)
+            | Self::Ids(_)
+            | Self::Prefix(_)
+            | Self::AtLeast(_)
+            | Self::Has(_)
+            | Self::MissingTag
+            | Self::Both(..)
+            | Self::Offer(..) => false,
+        }
+    }
+
     /// The points `within` limits a filter to, none for any other filter.
     fn confined_to(&self) -> &[Id] {
         if let Self::MinShould {
@@ -680,6 +699,26 @@ impl Predicate {
 }
 
 impl Race {
+    /// Whether a condition of its writes reads this typed field.
+    pub fn reads(&self, field: Field) -> bool {
+        let condition = |op: &Op| {
+            if let Op::Write {
+                mode: Mode::If(f) | Mode::UpdateIf(f),
+                ..
+            }
+            | Op::Modify {
+                target: Target::Filter(f),
+                ..
+            } = op
+            {
+                f.reads(field)
+            } else {
+                false
+            }
+        };
+        self.clients.iter().flatten().any(condition)
+    }
+
     fn valid(&self, state: &State) -> bool {
         let raced = |id: &Id| self.after.iter().any(|r| r.id == *id);
         let contained = |op: &Op| {
@@ -889,6 +928,13 @@ impl Op {
             Self::Dispatch(_) => OpKind::Dispatch,
             Self::Race(_) => OpKind::Race,
         }
+    }
+
+    /// The operation's name in a trace, such as `rank_index`.
+    pub fn tag(&self) -> String {
+        let value = serde_json::to_value(self).ok();
+        let tag = value.and_then(|v| Some(v.get("op")?.as_str()?.to_owned()));
+        tag.unwrap_or_default()
     }
 
     /// Whether the operation only observes the collection.

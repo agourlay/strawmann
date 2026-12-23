@@ -132,10 +132,14 @@ impl Session {
 }
 
 impl Deferred {
+    fn failures(&self, label: &'static str, at: usize) -> impl Iterator<Item = Failure> + Clone {
+        let failures = self.failures.iter();
+        failures.map(move |(read, e)| Failure::during_race(label, at, read, e))
+    }
+
     /// The first failure the ledger does not list, or the first of all.
     fn worst(&self, label: &'static str, at: usize, ledger: &Ledger) -> Option<Failure> {
-        let failures = self.failures.iter();
-        let mut failures = failures.map(|(read, e)| Failure::during_race(label, at, read, e));
+        let mut failures = self.failures(label, at);
         let unknown = failures.clone().find(|f| ledger.known(f).is_none());
         unknown.or_else(|| failures.next())
     }
@@ -219,7 +223,13 @@ impl Target<'_> {
                 while racers.len() < race.clients.len() + OBSERVERS {
                     racers.push(session.connection()?);
                 }
-                let race = collection.check_race(&racers, &state, race, self.reference());
+                let race = collection.check_race(
+                    &racers,
+                    &state,
+                    race,
+                    self.reference(),
+                    matches!(self, Self::Local(_)),
+                );
                 let race = race.await;
                 race.map(|reads| deferred = reads)
             } else {
@@ -254,7 +264,7 @@ impl Target<'_> {
             if let Some(found) = raced.or(failed) {
                 // A known Qdrant divergence that clears once the optimizers
                 // are done does not end the history.
-                if let Some(entry) = ledger.known(&found) {
+                if ledger.known(&found).is_some() {
                     let lasting = ledger
                         .lasting(async || {
                             let own = async {
@@ -277,14 +287,14 @@ impl Target<'_> {
                         failure = lasting;
                         break;
                     }
-                    ledger.excuse();
-                    println!(
-                        "seed {} step {}: known Qdrant divergence ({}): {}",
-                        trace.seed,
-                        at + 1,
-                        entry.qdrant,
-                        found.detail
-                    );
+                    // A race can have several, all known if the worst is.
+                    let mut all: Vec<_> = deferred.failures(self.label(), at).collect();
+                    if all.is_empty() {
+                        all.push(found);
+                    }
+                    for line in ledger.excuse(&all) {
+                        println!("seed {} step {}: {line}", trace.seed, at + 1);
+                    }
                     continue;
                 }
                 failure = Some(found);
@@ -312,7 +322,10 @@ impl Target<'_> {
 
 #[test]
 fn a_race_reports_the_failure_the_ledger_does_not_list() {
-    let ledger = r##"[{"ops":["race facet"],"violation":"facet length","qdrant":"#1"}]"##;
+    let ledger = r##"[
+        {"ops":["race facet"],"violation":"facet length","qdrant":"#1"},
+        {"ops":["race text"],"violation":"text hits","qdrant":"#2"}
+    ]"##;
     let ledger = Ledger::parse(ledger, &Default::default()).unwrap();
     let facet = Op::Facet {
         filter: None,
@@ -327,6 +340,19 @@ fn a_race_reports_the_failure_the_ledger_does_not_list() {
     // Not the same read outside a race.
     let quiet = Failure::new("qdrant", 0, &facet, &e("facet length"));
     assert!(ledger.known(&quiet).is_none());
+    assert_eq!(ledger.excused(), 0);
+    let text = Op::Text {
+        query: "rose".into(),
+        filter: None,
+    };
+    deferred.failures.push((text, e("text hits")));
+    let all: Vec<_> = deferred.failures("qdrant", 0).collect();
+    let lines = ledger.excuse(&all);
+    assert_eq!((lines.len(), ledger.excused()), (2, 2));
+    assert!(
+        lines[1].starts_with("known Qdrant divergence (#2)"),
+        "{lines:?}"
+    );
     deferred.failures.push((facet, e("facet count")));
     let unknown = deferred.worst("qdrant", 0, &ledger).unwrap();
     assert_eq!(unknown.violation().as_deref(), Some("facet count"));

@@ -139,14 +139,11 @@ impl Failure {
             ) => probes.get(slot).unwrap_or(op),
             _ => op,
         };
-        let tag = serde_json::to_value(failing)
-            .ok()
-            .and_then(|v| Some(v.get("op")?.as_str()?.to_owned()));
         Self {
             at,
             class,
             detail: format!("{e:#}"),
-            op: tag.unwrap_or_default(),
+            op: failing.tag(),
         }
     }
 

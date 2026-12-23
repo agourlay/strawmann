@@ -54,9 +54,15 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Counts one failure that was known and cleared, for the summary.
-    pub fn excuse(&self) {
-        self.excused.set(self.excused.get() + 1);
+    /// Counts failures that were known and cleared, for the summary, and
+    /// answers a line on each.
+    pub fn excuse(&self, failures: &[Failure]) -> Vec<String> {
+        let known = failures.iter().filter_map(|f| Some((self.known(f)?, f)));
+        let lines: Vec<_> = known
+            .map(|(entry, f)| format!("known Qdrant divergence ({}): {}", entry.qdrant, f.detail))
+            .collect();
+        self.excused.set(self.excused.get() + lines.len());
+        lines
     }
 
     pub fn excused(&self) -> usize {
