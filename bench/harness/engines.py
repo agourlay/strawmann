@@ -22,6 +22,7 @@ import fcntl
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -376,6 +377,24 @@ def running_engine(engine: Engine, *, keep: bool = False,
     finally:
         if version is not None and not keep:
             stop_and_wipe(engine, after_stop)
+
+
+def on_sigterm(_signum, _frame) -> None:
+    """SIGTERM as an exit, so the `finally` blocks that stop the engines run.
+
+    Python's default for SIGTERM is to die where it stands, and `systemctl
+    --user stop` of a night unit sends exactly that: both engines outlived
+    the run. Further SIGTERMs are ignored so they cannot cut the cleanup
+    short; systemd's SIGKILL after its stop timeout still ends it.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise SystemExit(143)
+
+
+def install_sigterm_handler() -> None:
+    """For the `__main__` of every driver that starts an engine: an engine in a
+    scope of its own outlives a driver that dies without stopping it."""
+    signal.signal(signal.SIGTERM, on_sigterm)
 
 
 # -------------------------------------------------------------------------

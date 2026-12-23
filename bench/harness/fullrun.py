@@ -46,7 +46,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -203,22 +202,6 @@ def build_strawmann() -> bool:
 #: The engines' scope names, from `engines`, where the owner records live.
 QDRANT_SCOPE = engines.QDRANT_SCOPE
 STRAWMANN_SCOPE = engines.STRAWMANN_SCOPE
-
-
-def on_sigterm(_signum, _frame) -> None:
-    """SIGTERM as an exit, so the `finally` blocks that stop the engines run.
-
-    Python's default for SIGTERM is to die where it stands, and `systemctl
-    --user stop` of a night unit sends exactly that: both engines outlived
-    the run. Further SIGTERMs are ignored so they cannot cut the cleanup
-    short; systemd's SIGKILL after its stop timeout still ends it.
-    """
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    raise SystemExit(143)
-
-
-def install_sigterm_handler() -> None:
-    signal.signal(signal.SIGTERM, on_sigterm)
 
 
 def argument_parser() -> argparse.ArgumentParser:
@@ -707,7 +690,7 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    install_sigterm_handler()
+    engines.install_sigterm_handler()
     try:
         sys.exit(main(sys.argv))
     finally:

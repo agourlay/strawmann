@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib
 import importlib.util
@@ -174,9 +175,10 @@ class FullrunSigtermTests(FullrunCase):
 
     def test_sigterm_is_an_exit_that_runs_finally_blocks(self):
         installed = {}
-        with mock.patch.object(self.f.signal, "signal",
+        engines = self.f.engines
+        with mock.patch.object(engines.signal, "signal",
                                installed.__setitem__):
-            self.f.install_sigterm_handler()
+            engines.install_sigterm_handler()
             handler = installed[signal.SIGTERM]
             cleaned = []
             with self.assertRaises(SystemExit) as cm:
@@ -188,6 +190,56 @@ class FullrunSigtermTests(FullrunCase):
         self.assertEqual(cleaned, ["engines stopped"])
         # A second SIGTERM must not cut that cleanup short.
         self.assertIs(installed[signal.SIGTERM], signal.SIG_IGN)
+
+    def test_a_driver_sent_sigterm_stops_its_engine(self):
+        prog = ("import sys, time, types\n"
+                "import engines\n"
+                "engines.install_sigterm_handler()\n"
+                "e = types.SimpleNamespace(name='fake', start=lambda: 'v1',\n"
+                "                          stop=lambda: print('stopped', flush=True),\n"
+                "                          wipe_storage=lambda: True)\n"
+                "with engines.running_engine(e):\n"
+                "    print('up', flush=True)\n"
+                "    time.sleep(60)\n")
+        p = subprocess.Popen([sys.executable, "-c", prog], stdout=subprocess.PIPE, text=True,
+                             cwd=Path(__file__).parent)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline(), "up\n")
+        p.terminate()
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual((p.returncode, out), (143, "stopped\n"))
+
+    #: Drivers that reach `engines` and start none in their own process.
+    #: `nightrun` runs `fullrun.py`, which installs its own handler.
+    START_NO_ENGINE = frozenset({"compare", "results", "nightrun"})
+
+    def test_every_driver_that_can_start_an_engine_installs_the_handler(self):
+        """Found by import, so a new driver is on the list by existing."""
+        here = Path(__file__).parent
+        trees = {p.stem: ast.parse(p.read_text()) for p in here.glob("*.py")
+                 if not p.stem.startswith("test_")}
+
+        def imports(name):
+            nodes = list(ast.walk(trees[name]))
+            return trees.keys() & (
+                {a.name for n in nodes if isinstance(n, ast.Import) for a in n.names}
+                | {n.module for n in nodes if isinstance(n, ast.ImportFrom)})
+
+        def reaches_engines(name):
+            seen, todo = set(), [name]
+            while todo:
+                if (m := todo.pop()) not in seen:
+                    seen.add(m)
+                    todo += imports(m)
+            return "engines" in seen
+
+        mains = {name: node for name, tree in trees.items() for node in tree.body
+                 if isinstance(node, ast.If) and "'__main__'" in ast.unparse(node.test)}
+        drivers = {n for n in mains if reaches_engines(n)} - self.START_NO_ENGINE
+        self.assertLessEqual({"fullrun", "commit_ab", "w9_ab", "planner_ab", "reclaim_ab",
+                              "qdrant_build_ab", "qdrant_ab", "isa_sweep"}, drivers)
+        self.assertEqual([n for n in sorted(drivers) if ast.unparse(mains[n].body[0])
+                          != "engines.install_sigterm_handler()"], [])
 
     def test_leftover_scopes_are_stopped_by_name_before_the_ports_are_asked(self):
         events = []

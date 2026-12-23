@@ -30,6 +30,7 @@ import commit_ab
 import fullrun
 import gate
 
+import engines
 import procstat
 import workloads
 
@@ -118,4 +119,5 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    engines.install_sigterm_handler()
     sys.exit(main(sys.argv))

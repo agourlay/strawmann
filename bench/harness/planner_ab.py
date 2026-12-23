@@ -37,6 +37,7 @@ import commit_ab
 import fullrun
 import planner_calibration
 
+import engines
 import paths
 import workloads
 
@@ -187,4 +188,5 @@ def main(args_in: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    engines.install_sigterm_handler()
     sys.exit(main(sys.argv))

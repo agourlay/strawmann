@@ -246,4 +246,5 @@ def run_sessions(args, out: Path, rows: list[dict]) -> int:
 
 
 if __name__ == "__main__":
+    engines.install_sigterm_handler()
     sys.exit(main(sys.argv))
