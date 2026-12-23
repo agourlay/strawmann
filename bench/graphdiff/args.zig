@@ -176,6 +176,9 @@ pub fn parseArgs(argv: []const []const u8) !Args {
     for (a.ef[0..a.n_ef]) |e| if (a.k > e) return error.KAboveEf;
     // A query's hits are counted in a u8, and this is always ReleaseFast.
     if (a.k == 0 or a.k > std.math.maxInt(u8)) return error.KOutOfRange;
+    // The API's bounds. `selectNeighbours` keeps 1,024 scores on its stack, and
+    // the ground layer selects 2 * m.
+    if (a.m < 4 or a.m > 512) return error.MOutOfRange;
     if (a.per_query and a.queries.len == 0) return error.PerQueryNeedsQueries;
     return a;
 }
@@ -200,6 +203,9 @@ test "the argument parser refuses what it cannot measure" {
     try testing.expectError(error.KAboveEf, parseArgs(&.{ "g", "v.fbin", "--k", "10", "--ef", "4" }));
     try testing.expectError(error.KOutOfRange, parseArgs(&.{ "g", "v.fbin", "--k", "256", "--ef", "512" }));
     try testing.expectError(error.KOutOfRange, parseArgs(&.{ "g", "v.fbin", "--k", "0" }));
+    try testing.expectError(error.MOutOfRange, parseArgs(&.{ "g", "v.fbin", "--m", "513" }));
+    try testing.expectError(error.MOutOfRange, parseArgs(&.{ "g", "v.fbin", "--m", "3" }));
+    try testing.expectEqual(@as(usize, 512), (try parseArgs(&.{ "g", "v.fbin", "--m", "512" })).m);
     try testing.expectEqual(@as(usize, 255), (try parseArgs(&.{ "g", "v.fbin", "--k", "255" })).k);
     try testing.expectError(error.PerQueryNeedsQueries, parseArgs(&.{ "g", "v.fbin", "--per-query" }));
     // A ladder is scored over one set of builds, and the last rung ranks them.
