@@ -95,11 +95,7 @@ fn each_query_agrees(
 
 /// §8.6: "`score(x, x)` is maximal, and exact top-1 for an indexed vector as
 /// query is that vector itself (under ANN this becomes a recall canary rather
-/// than an assertion)."
-///
-/// `exact` selects which reading applies: an assertion for exact search, a rate
-/// for ANN. Conflating them would either produce spurious failures on ANN or
-/// let a genuine exact-search bug through.
+/// than an assertion)." Exact results only: the canary is not implemented.
 ///
 /// `same_vector(a, b)` says whether points `a` and `b` hold identical vectors.
 /// A duplicate of the query is at the same distance as the query itself, and
@@ -108,16 +104,12 @@ fn each_query_agrees(
 pub fn self_retrieval(
     results: &[Returned],
     expected_ids: &[u32],
-    exact: bool,
     same_vector: &dyn Fn(u32, u32) -> bool,
 ) -> PropertyResult {
+    const NAME: &str = "self_retrieval(exact)";
     let n = results.len().min(expected_ids.len());
     if n == 0 {
-        return nothing_to_check(if exact {
-            "self_retrieval(exact)"
-        } else {
-            "self_retrieval(ann canary)"
-        });
+        return nothing_to_check(NAME);
     }
     let mut hits = 0usize;
     let mut first_miss: Option<(usize, u32, Option<u32>)> = None;
@@ -129,26 +121,12 @@ pub fn self_retrieval(
             first_miss = Some((i, expected_ids[i], got));
         }
     }
-    let rate = hits as f64 / n as f64;
-
-    if exact {
-        if hits == n {
-            ok("self_retrieval(exact)")
-        } else {
-            let (i, want, got) = first_miss.unwrap();
-            fail(
-                "self_retrieval(exact)",
-                format!("query {i}: expected top-1 {want}, got {got:?} ({hits}/{n})"),
-            )
-        }
-    } else {
-        // A canary, per §8.6. 0.99 is a threshold on a stochastic structure,
-        // not a correctness bound.
-        PropertyResult {
-            name: "self_retrieval(ann canary)",
-            held: rate >= 0.99,
-            detail: format!("{hits}/{n} = {rate:.4}"),
-        }
+    match first_miss {
+        None => ok(NAME),
+        Some((i, want, got)) => fail(
+            NAME,
+            format!("query {i}: expected top-1 {want}, got {got:?} ({hits}/{n})"),
+        ),
     }
 }
 
@@ -455,22 +433,12 @@ mod tests {
     }
 
     #[test]
-    fn self_retrieval_is_an_assertion_for_exact_and_a_canary_for_ann() {
+    fn one_missed_self_retrieval_is_a_failure() {
         let perfect = vec![r(&[0, 5]), r(&[1, 6])];
-        assert!(self_retrieval(&perfect, &[0, 1], true, &|_, _| false).held);
-
+        assert!(self_retrieval(&perfect, &[0, 1], &|_, _| false).held);
         let one_miss = vec![r(&[0, 5]), r(&[9, 6])];
-        // Exact: a single miss is a failure.
-        assert!(!self_retrieval(&one_miss, &[0, 1], true, &|_, _| false).held);
-        // ANN: 50% is below the canary threshold, so still a failure here...
-        assert!(!self_retrieval(&one_miss, &[0, 1], false, &|_, _| false).held);
-
-        // ...but at scale a single miss is fine under ANN.
-        let mut many: Vec<Returned> = (0..200).map(|i| r(&[i])).collect();
-        let ids: Vec<u32> = (0..200).collect();
-        many[7] = r(&[999]);
-        assert!(!self_retrieval(&many, &ids, true, &|_, _| false).held);
-        assert!(self_retrieval(&many, &ids, false, &|_, _| false).held);
+        let res = self_retrieval(&one_miss, &[0, 1], &|_, _| false);
+        assert!(!res.held && res.detail.contains("(1/2)"), "{}", res.detail);
     }
 
     fn eps() -> Epsilon {
@@ -547,8 +515,7 @@ mod tests {
     fn a_property_with_nothing_to_check_has_not_held() {
         // Every one of these returned `ok` on empty input.
         let e = eps();
-        assert!(!self_retrieval(&[], &[], true, &|_, _| false).held);
-        assert!(!self_retrieval(&[], &[], false, &|_, _| false).held);
+        assert!(!self_retrieval(&[], &[], &|_, _| false).held);
         assert!(!permutation_invariance(&[], &[], &e).held);
         assert!(!query_order_invariance(&[], &[], &e).held);
         assert!(!prefix_property(&[], &[], &e).held);
@@ -606,9 +573,9 @@ mod tests {
     fn self_retrieval_accepts_a_duplicate_of_the_query_at_the_top() {
         let dup = |a: u32, b: u32| (a, b) == (3, 7) || (a, b) == (7, 3);
         let results = vec![r(&[3]), r(&[8])];
-        assert!(self_retrieval(&results, &[7, 8], true, &dup).held);
-        assert!(!self_retrieval(&results, &[7, 9], true, &dup).held);
-        assert!(!self_retrieval(&results, &[7, 8], true, &|_, _| false).held);
+        assert!(self_retrieval(&results, &[7, 8], &dup).held);
+        assert!(!self_retrieval(&results, &[7, 9], &dup).held);
+        assert!(!self_retrieval(&results, &[7, 8], &|_, _| false).held);
     }
 
     #[test]

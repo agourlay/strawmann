@@ -108,7 +108,6 @@ pub async fn run_metamorphic(
             props.push(metamorphic::self_retrieval(
                 &self_q,
                 &expected,
-                true,
                 &same_vector,
             ));
         }

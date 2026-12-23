@@ -144,7 +144,7 @@ Cheap enough to run on every commit, and historically very good at finding real
 bugs:
 
 - `score(x, x)` is maximal; exact top-1 for an indexed vector as query is that
-  vector itself (under ANN this is a recall canary, not an assertion)
+  vector itself (exact search only)
 - **permutation invariance**, insertion order must not change exact results.
   Run for real: a slice of the base is inserted forwards into one scratch
   collection and backwards into another, and the exact results compared up to
