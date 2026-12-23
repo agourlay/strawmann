@@ -225,7 +225,11 @@ pub const StrictMode = struct {
             const t = try r.tag();
             switch (t.field) {
                 1 => self.enabled = try r.boolean(),
-                2 => self.max_query_limit = std.math.cast(u32, try r.varint()) orelse return invalidArgument("max_query_limit exceeds uint32"),
+                2 => {
+                    const limit = std.math.cast(u32, try r.varint()) orelse return invalidArgument("max_query_limit exceeds uint32");
+                    if (limit == 0) return invalidArgument("strict_mode_config.max_query_limit must be at least 1");
+                    self.max_query_limit = limit;
+                },
                 // Accepting an unknown constraint would promise enforcement.
                 else => if (!(try self.limits.read(t.field, r))) return unimplemented("unknown strict_mode_config constraint"),
             }
@@ -238,6 +242,14 @@ pub fn decodeDeletedThreshold(r: *Reader) DecodeError!f64 {
     const threshold = try r.double();
     if (!(threshold >= 0 and threshold <= 1)) return invalidArgument("optimizers_config.deleted_threshold must be in [0, 1]");
     return threshold;
+}
+
+/// `OptimizersConfigDiff.vacuum_min_vector_number`.
+pub fn decodeVacuumMin(r: *Reader) DecodeError!u64 {
+    const n = try r.varint();
+    // The simulator vacuums collections of 64 points.
+    if (n < 100 and !@import("../sysinfo.zig").simulation) return invalidArgument("optimizers_config.vacuum_min_vector_number must be at least 100");
+    return n;
 }
 
 /// A count of shards, replicas or acknowledgements, of which there is one.
@@ -413,7 +425,7 @@ pub const CreateCollection = struct {
             const t = try r.tag();
             switch (t.field) {
                 1 => self.deleted_threshold = try decodeDeletedThreshold(r),
-                2 => self.vacuum_min_vector_number = try r.varint(),
+                2 => self.vacuum_min_vector_number = try decodeVacuumMin(r),
                 else => try r.skip(t.wire_type),
             }
         }

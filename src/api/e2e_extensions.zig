@@ -49,6 +49,42 @@ test "e2e: collection patches merge strict limits and metadata, rejected patches
     try testing.expectEqualStrings("\x0a\x01x", try r.bytes());
 }
 
+test "e2e: settings under Qdrant's minimum are refused by Create and Update" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 3), .ok);
+    // HnswConfigDiff.ef_construct = 2, OptimizersConfigDiff.vacuum_min_vector_number = 2.
+    const Config = struct { hnsw: []const u8 = "", optimizers: []const u8 = "", strict: []const u8 = "", want: Status };
+    const cases = comptime [_]Config{
+        .{ .hnsw = "\x10\x03", .want = .invalid_argument },
+        .{ .hnsw = "\x10\x04", .want = .ok },
+        .{ .optimizers = "\x10\x63", .want = .invalid_argument },
+        .{ .optimizers = "\x10\x64", .want = .ok },
+        // StrictModeConfig: max_query_limit, max_timeout, the two rate
+        // limits, max_points_count, and the per-vector sizes.
+        .{ .strict = "\x10\x00", .want = .invalid_argument },
+        .{ .strict = "\x18\x00", .want = .invalid_argument },
+        .{ .strict = "\x58\x00", .want = .invalid_argument },
+        .{ .strict = "\x60\x00", .want = .invalid_argument },
+        .{ .strict = "\x90\x01\x00", .want = .invalid_argument },
+        .{ .strict = "\x82\x01\x09\x0a\x07\x0a\x01v\x12\x02\x08\x00", .want = .invalid_argument },
+        .{ .strict = "\x8a\x01\x09\x0a\x07\x0a\x01v\x12\x02\x50\x00", .want = .invalid_argument },
+        // filter_max_conditions and max_payload_index_count have none.
+        .{ .strict = "\x70\x00\x98\x01\x00", .want = .ok },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("hnsw {x} optimizers {x} strict {x}\n", .{ case.hnsw, case.optimizers, case.strict });
+        try call(&c, "/qdrant.Collections/Update", comptime (bytesField(1, "x") ++ bytesField(2, case.optimizers) ++ bytesField(5, case.hnsw) ++ bytesField(9, case.strict)), case.want);
+        // VectorParams { size: 2, distance: Dot }, strict_mode_config = 17.
+        try call(&c, "/qdrant.Collections/Create", comptime (bytesField(1, "y") ++ bytesField(4, case.hnsw) ++ bytesField(6, case.optimizers) ++
+            bytesField(10, bytesField(1, "\x08\x02\x10\x03")) ++ "\x8a\x01" ++ [_]u8{case.strict.len} ++ case.strict), case.want);
+        if (case.want == .ok) try call(&c, "/qdrant.Collections/Delete", comptime bytesField(1, "y"), .ok);
+    }
+}
+
 test "e2e: removing the primary vector and reusing its name preserves the other column" {
     var h = try client.Harness.start(testing.allocator);
     defer h.stop();

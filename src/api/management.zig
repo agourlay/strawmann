@@ -245,7 +245,7 @@ const Patch = struct {
                     var opt = try r.nested();
                     while (!opt.atEnd()) switch ((try opt.tag()).field) {
                         1 => self.cfg.deleted_threshold = try config.decodeDeletedThreshold(&opt),
-                        2 => self.cfg.vacuum_min_vector_number = std.math.cast(usize, try opt.varint()) orelse return invalid("vacuum_min_vector_number too large"),
+                        2 => self.cfg.vacuum_min_vector_number = std.math.cast(usize, try config.decodeVacuumMin(&opt)) orelse return invalid("vacuum_min_vector_number too large"),
                         // `default_segment_number = 3` and `indexing_threshold = 6`
                         // tune Qdrant's segment optimiser. Strawmann has one
                         // segment, and neither changes what a read returns, so

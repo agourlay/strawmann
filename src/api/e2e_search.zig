@@ -321,12 +321,12 @@ test "e2e: below full_scan_threshold a query is answered exactly, as Qdrant 1.19
     for (stored) |*x| x.* = rnd.floatNorm(f32);
 
     // Two collections over the same data: Qdrant's default threshold, and
-    // threshold 0. Both get a deliberately poor graph (M=4, ef_construct=1)
+    // threshold 0. Both get a deliberately poor graph (M=4, ef_construct=4)
     // so that "the graph was consulted" is visible as imperfect recall at
     // ef=16 rather than hidden by a graph good enough to be exact anyway.
     const Create = struct {
         fn build(buf: []u8, name: []const u8, threshold: ?u64) ![]const u8 {
-            return buildCreateCollectionWith(buf, name, dim, 3, .{ .m = 4, .ef_construct = 1, .full_scan_threshold = threshold }); // Dot
+            return buildCreateCollectionWith(buf, name, dim, 3, .{ .m = 4, .ef_construct = 4, .full_scan_threshold = threshold }); // Dot
         }
     };
     _ = try c.call("/qdrant.Collections/Create", try Create.build(&req_buf, "small", null), &out);

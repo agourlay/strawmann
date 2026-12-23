@@ -31,7 +31,16 @@ pub const Limits = struct {
         inline for (@typeInfo(Limits).@"struct".field_names, fields) |f, id| {
             if (field == id) {
                 @field(self, f) = switch (@FieldType(Limits, f)) {
-                    ?u64 => try r.varint(),
+                    ?u64 => blk: {
+                        const v = try r.varint();
+                        // Qdrant's `range(min = 1)` fields; 0 is a value of the others.
+                        const positive = switch (id) {
+                            3, 11, 12, 18 => true,
+                            else => false,
+                        };
+                        if (positive and v == 0) return error.InvalidArgument;
+                        break :blk v;
+                    },
                     ?bool => try r.boolean(),
                     ?f32 => blk: {
                         const v = try r.float();
@@ -112,6 +121,7 @@ fn namedLimit(raw: []const u8, name: ?[]const u8, field: u32) !?u64 {
                         const k = try row.tag();
                         if (k.field != field) return error.InvalidArgument;
                         limit = try row.varint();
+                        if (limit == 0) return error.InvalidArgument;
                     }
                 },
                 else => return error.InvalidArgument,

@@ -322,8 +322,8 @@ pub fn validateConfig(req: *const server.Request, cfg: *const core.Config, sent:
             return err(req, .invalid_argument, "hnsw_config.payload_m must be 0 or between 4 and 512");
         }
     }
-    if (cfg.hnsw_ef_construct == 0 or cfg.hnsw_ef_construct > 65536) {
-        return err(req, .invalid_argument, "hnsw_config.ef_construct must be between 1 and 65536");
+    if (cfg.hnsw_ef_construct < 4 or cfg.hnsw_ef_construct > 65536) {
+        return err(req, .invalid_argument, "hnsw_config.ef_construct must be between 4 and 65536");
     }
 
     return null;
