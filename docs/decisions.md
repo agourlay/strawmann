@@ -87,7 +87,7 @@ Newest entries at the bottom of each section.
 - **Zig 0.17.0 to 0.17.1** (2026-11-04). A patch release, but §9 still holds:
   `zig=0.17.1` changes the `env_hash`, so `compare` and the regression floors
   refuse to mix runs from the two, and every published number on 0.17.0 is
-  STALE until re-measured. `bench/setup.py` already accepts any `0.17.x`.
+  STALE until re-measured. `bench/setup.py check` passes only the pinned version (2026-12-23).
 
 ## Architecture
 
