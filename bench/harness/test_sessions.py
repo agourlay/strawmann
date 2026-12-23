@@ -167,6 +167,17 @@ class FullrunNPinResetTests(FullrunCase):
         self.assertEqual(seen, dict.fromkeys(pins, False))
 
 
+class FullrunStaleBinaryTests(FullrunCase):
+    def test_a_run_that_skips_the_build_says_when_the_binary_is_older(self):
+        for stale in (True, False):
+            with mock.patch.object(self.f.provenance, "strawmann_predates_sources",
+                                   lambda _b, stale=stale: stale):
+                armed = []
+                _rc, err = _drive_fullrun_to_first_arm(self.f, at_arm=lambda a=armed: a.append(1))
+            self.assertEqual("built before the sources" in err, stale)
+            self.assertEqual(armed, [1])        # warned about, not refused
+
+
 class FullrunSigtermTests(FullrunCase):
     """`systemctl --user stop` of a night unit sent SIGTERM, Python died where
     it stood, the `finally` blocks that stop the engines never ran, and both

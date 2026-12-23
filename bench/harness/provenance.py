@@ -37,6 +37,7 @@ import platform
 import re
 import stat
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -314,6 +315,38 @@ def tree_dirty() -> bool | None:
     return bool(status) if status is not None else None
 
 
+def strawmann_predates_sources(binary: Path) -> bool | None:
+    """Was this binary certainly not built from the sources checked out here?
+
+    True when it is older than both the last commit to `BUILD_INPUTS` and the
+    newest of those files. Either alone is normal: a binary built and then
+    committed is older than its commit, and a branch switched away and back
+    leaves files newer than a binary that `zig build` then keeps. False means
+    only that the timestamps allow it, and None that they could not be read.
+    """
+    committed = _run(["git", "log", "-1", "--format=%ct", "--", *BUILD_INPUTS], cwd=ROOT)
+    if not committed or not committed.strip().isdigit():
+        return None
+    files = [f for name in BUILD_INPUTS
+             for f in (ROOT / name, *(ROOT / name).rglob("*")) if f.is_file()]
+    try:
+        built = binary.stat().st_mtime
+        newest = max(f.stat().st_mtime for f in files)
+    except (OSError, ValueError):
+        return None
+    return built < int(committed.strip()) and built < newest
+
+
+def warn_stale_strawmann(binary: Path) -> None:
+    """Said, not refused, as for a Qdrant binary: measuring an older build is
+    legitimate, and knowing it is what makes it so. Silent on a binary from
+    another tree, which nobody takes for this one's."""
+    if binary.is_relative_to(ROOT) and strawmann_predates_sources(binary):
+        print(f"!! {binary} was built before the sources now checked out, so the "
+              f"checkout's commit is not what produced it.\n   Its sha256 is the identity "
+              f"that holds; rebuild if you meant to measure the checkout.", file=sys.stderr)
+
+
 def strawmann_build(pid: int | None = None) -> dict:
     """The engine binary that ran, and the source it came from.
 
@@ -349,6 +382,7 @@ def strawmann_build(pid: int | None = None) -> dict:
     return {
         "commit": commit,
         "dirty": status,
+        "binary_predates_commit": strawmann_predates_sources(hash_path),
         "binary": str(binary) if exists else None,
         "binary_source": (f"/proc/{pid}/exe" if running is not None
                           else "zig-out/bin/strawmann (default build path; no engine pid)"),
@@ -1082,5 +1116,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    import sys
     raise SystemExit(main(sys.argv[1:]))

@@ -567,6 +567,9 @@ def main(argv: list[str]) -> int:
         print(f"the load generator is not the pinned one:\n  {why}", file=sys.stderr)
         return 1
 
+    if "build" in args.skip and "strawmann" in measured:
+        provenance.warn_stale_strawmann(ROOT / "zig-out/bin/strawmann")
+
     labels = list(plan.labels)
     # From the parser, not `sys.argv`: `--rps-reference=auto` was invisible to
     # the substring test, so the loud failure the flag promises became the

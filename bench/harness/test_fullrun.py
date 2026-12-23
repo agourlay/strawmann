@@ -991,6 +991,36 @@ class DirtyScopeTests(unittest.TestCase):
             finally:
                 provenance.ROOT = old
 
+    def test_a_binary_older_than_its_sources_is_recorded_and_warned_about(self):
+        """`fullrun --skip build` after a commit recorded HEAD, clean, for a
+        binary built from an older one."""
+        import provenance
+        with tempfile.TemporaryDirectory() as td:
+            r = self._repo(td)
+            exe = r / "zig-out/bin/strawmann"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("engine")
+            now = exe.stat().st_mtime
+
+            def said(built, sources):
+                for f in (r / "src/main.zig", r / "build.zig"):
+                    os.utime(f, (sources, sources))
+                os.utime(exe, (built, built))
+                with mock.patch.object(provenance, "ROOT", r), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    provenance.warn_stale_strawmann(exe)
+                    return provenance.strawmann_build()["binary_predates_commit"], err.getvalue()
+
+            stale, warned = said(now - 500, now - 100)
+            self.assertIs(stale, True)
+            self.assertIn("built before the sources", warned)
+            # Built, then committed; and rebuilt since. Neither is stale.
+            self.assertEqual(said(now - 500, now - 900), (False, ""))
+            self.assertEqual(said(now + 500, now + 100), (False, ""))
+            # No git to ask is no verdict.
+            with mock.patch.object(provenance, "_run", lambda *a, **k: None):
+                self.assertEqual(said(now - 500, now - 100), (None, ""))
+
     def test_a_build_script_change_still_flags(self):
         import provenance
         with tempfile.TemporaryDirectory() as td:

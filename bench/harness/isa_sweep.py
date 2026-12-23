@@ -302,6 +302,8 @@ def cmd_run(args) -> int:
     missing = [a.name for a in todo if not a.built]
     if missing:
         raise SystemExit(f"not built: {', '.join(missing)}\nRun: zig build bench-isa")
+    for a in todo:
+        workloads.provenance.warn_stale_strawmann(a.binary)
     rows = args.rows or DEFAULT_ROWS
     print(f"{len(todo)} arm(s) x {args.reps} rep(s) x {len(rows)} row(s)")
     print(f"rows: {' '.join(rows)}\n")
