@@ -190,11 +190,11 @@ pub const Index = struct {
 
     /// Score every admitted point of the covered prefix, leaving the pending
     /// tail to the caller.
-    fn scoreAdmitted(self: *const Index, filter: Filter, out: *heap.TopK) void {
+    fn scoreAdmitted(self: *const Index, filter: ?Filter, out: *heap.TopK) void {
         const end = @min(self.bound, @atomicLoad(usize, &self.graph.count, .acquire));
         for (0..end) |i| {
             const id: u32 = @intCast(i);
-            if (filter.admits(id)) out.push(.{ .id = id, .score = self.scorer.call(self.scorer.ctx, id) });
+            if (filter == null or filter.?.admits(id)) out.push(.{ .id = id, .score = self.scorer.call(self.scorer.ctx, id) });
         }
     }
 
@@ -256,7 +256,7 @@ pub const Index = struct {
         const entries = [_]Candidate{.{ .id = entry, .score = entry_score }};
         if (self.searchLayer(&entries, 0, ef, scratch, &results, filter) == .scan) {
             // Nothing from the partial walk has reached out.
-            return self.scoreAdmitted(filter.?, out);
+            return self.scoreAdmitted(filter, out);
         }
 
         // Even with bridges and payload links, a two-hop walk can run out
@@ -276,6 +276,14 @@ pub const Index = struct {
             plain.two_hop = false;
             if (self.searchLayer(&entries, 0, ef, scratch, &results, plain) != .complete) unreachable;
         };
+
+        // Fewer than the caller asked for: the rest does not exist, or the
+        // walk cannot reach it. A small graph, or one with many equal scores,
+        // can hold nodes no path leads to from here, and the repair cannot
+        // always link them. Score the points instead. A filter that admits
+        // fewer than were asked for pays this scan every time, after a walk
+        // that had spent the whole graph to find so few.
+        if (results.len < @min(ef, out.k)) return self.scoreAdmitted(filter, out);
 
         // Copy into the caller's heap, which may want fewer than `ef`.
         for (results.items[0..results.len]) |c| out.push(c);
@@ -319,6 +327,48 @@ test "searchLayer at ef = 1 returns the single best neighbour of a tiny graph" {
     const got = out.finish();
     try testing.expectEqual(@as(usize, 1), got.len);
     try testing.expectEqual(@as(u32, 2), got[0].id);
+}
+
+test "a walk that finds fewer points than asked for scores the unreached ones too" {
+    const Ctx = struct {
+        pub fn score(_: *const anyopaque, node: u32) f32 {
+            return @floatFromInt(node);
+        }
+        pub fn live(_: *const anyopaque, node: u32) bool {
+            return node != 3;
+        }
+    };
+    // Nodes 0 and 1 link each other. Nothing leads to 2, 3 and 4.
+    var g = try Graph.init(testing.allocator, Params.fromM(4, 8, 1), 8);
+    defer g.deinit();
+    g.count = 5;
+    g.entry_point = 0;
+    g.level0Slice(0)[0] = 1;
+    g.level0Slice(1)[0] = 0;
+
+    const ctx: u8 = 0;
+    const idx = Index{ .graph = &g, .scorer = .{ .ctx = @ptrCast(&ctx), .call = Ctx.score }, .bound = 4 };
+    var scratch = try Index.Scratch.init(testing.allocator, 8, 8);
+    defer scratch.deinit(testing.allocator);
+    const live: Index.Filter = .{ .ctx = @ptrCast(&ctx), .pred = Ctx.live };
+    const cases = [_]struct { ef: usize, limit: usize, filter: ?Index.Filter, want: []const u32 }{
+        // The walk found enough, and stands.
+        .{ .ef = 8, .limit = 2, .filter = null, .want = &.{ 1, 0 } },
+        // One too few. Node 4 is past the bound, the caller's to scan.
+        .{ .ef = 8, .limit = 3, .filter = null, .want = &.{ 3, 2, 1 } },
+        .{ .ef = 8, .limit = 3, .filter = live, .want = &.{ 2, 1, 0 } },
+        // More asked for than there are, and than the walk is wide.
+        .{ .ef = 8, .limit = 8, .filter = live, .want = &.{ 2, 1, 0 } },
+        .{ .ef = 2, .limit = 8, .filter = null, .want = &.{ 1, 0 } },
+    };
+    for (cases) |case| {
+        var buf: [8]Candidate = undefined;
+        var out = heap.TopK.init(&buf, case.limit);
+        idx.searchFiltered(case.ef, &scratch, &out, case.filter);
+        const got = out.finish();
+        try testing.expectEqual(case.want.len, got.len);
+        for (case.want, got) |want, hit| try testing.expectEqual(want, hit.id);
+    }
 }
 
 test "a graph with no main links answers a filter its blocks do not cover" {
