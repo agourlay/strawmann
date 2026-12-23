@@ -420,7 +420,9 @@ def gate_pass_of(rows: list[dict], env: str) -> bool:
     return compare_licence.gate_of_rows(rows, env) == Gate.passed
 
 
-def load_run(label: str) -> Run:
+def load_run(label: str, detail: bool = True) -> Run:
+    """The run on disk. `detail=False` leaves out bfb's per-request timings,
+    hundreds of megabytes of JSON on a full run, which only the charts read."""
     d = ROOT / "bench/results" / label
     rows_p = d / "rows.json"
     if not rows_p.exists():
@@ -441,13 +443,13 @@ def load_run(label: str) -> Run:
     # reps-3 report lost its W4 latency charts.
     reps = meta.get("rep_labels") or []
     first = ROOT / "bench/results" / reps[0] if reps else None
-    detail, detail_of = {}, None
-    for r in rows:
+    timings, detail_of = {}, None
+    for r in rows if detail else ():
         for src in (d, first):
             p = src / f"{r['id']}.json" if src else None
             if p and p.exists():
                 with contextlib.suppress(json.JSONDecodeError):
-                    detail[r["id"]] = json.loads(p.read_text())
+                    timings[r["id"]] = json.loads(p.read_text())
                     if src is first:
                         detail_of = reps[0]
                 break
@@ -457,7 +459,7 @@ def load_run(label: str) -> Run:
     # inside the file against what is asked for.
     dataset = (meta.get("dataset") or {}).get("name") or "sift1m"
     return Run(label, rows, env, gate_pass_of(rows, env),
-               m.group(1) if m else "unknown", detail,
+               m.group(1) if m else "unknown", timings,
                meta=meta, recall=recall_mod.load_recall_json(label, dataset, "bench2"),
                recall_k100=recall_mod.load_recall_json(label, dataset, "bench2",
                                                        limit=100),

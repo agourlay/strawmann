@@ -209,7 +209,7 @@ def text_index_note(a_label: str, b_label: str) -> str:
     names = [dataset_of(a_label), dataset_of(b_label)]
     if not all(n and paths.is_text(n) for n in names):
         return ""
-    runs = [report_data.load_run(a_label), report_data.load_run(b_label)]
+    runs = [report_data.load_run(a_label, detail=False), report_data.load_run(b_label, detail=False)]
     note = report_data.text_segment_note(runs)
     return f"**Which Qdrant text index.** {note}" if note else ""
 
@@ -514,7 +514,7 @@ def matched_anchors(a_label: str, b_label: str) -> tuple[dict, dict, dict, int] 
     # Anything else is a bug, and catching it silently dropped the
     # equal-recall line from README and the landing panel with nothing said.
     try:
-        a, b = report_data.load_run(a_label), report_data.load_run(b_label)
+        a, b = report_data.load_run(a_label, detail=False), report_data.load_run(b_label, detail=False)
     except (SystemExit, OSError, json.JSONDecodeError):
         return None
     if report_data.matched_recall_refusal([a, b]):

@@ -177,7 +177,7 @@ class MatchedLineTests(unittest.TestCase):
 
         class FakeRD:
             @staticmethod
-            def load_run(label): return label
+            def load_run(label, detail): return label
             @staticmethod
             def frontier_points(run, bfb_only=False): return run
             @staticmethod
@@ -213,7 +213,7 @@ class MatchedLineTests(unittest.TestCase):
 
         class FakeRD:
             @staticmethod
-            def load_run(label): return label
+            def load_run(label, detail): return label
             @staticmethod
             def frontier_points(run, bfb_only=False): return run
             @staticmethod
@@ -277,7 +277,7 @@ class MatchedLineTests(unittest.TestCase):
 
         class Empty:
             @staticmethod
-            def load_run(label): return label
+            def load_run(label, detail): return label
             @staticmethod
             def frontier_points(run, bfb_only=False): return []
             @staticmethod

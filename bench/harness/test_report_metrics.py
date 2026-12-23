@@ -68,6 +68,9 @@ class ReportMetricsTests(ReportCase):
             run = report.load_run("a")
             self.assertEqual(run.timings("W4"), [0.001, 0.002])
             self.assertEqual(run.detail_of, "a-rep1")
+            # The markdown tables read none of it, and it is most of the load.
+            bare = report.load_run("a", detail=False)
+            self.assertEqual((bare.timings("W4"), bare.rows), ([], run.rows))
             chart = report.chart_latency_percentiles([run])
             self.assertIn("pass a-rep1's, one pass, not folded", chart["note"])
             # A label that measured its own detail says nothing of the kind.
