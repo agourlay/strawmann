@@ -68,7 +68,7 @@ jobs:
           version: 0.17.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: bench/uv.lock
@@ -79,8 +79,8 @@ jobs:
       # from a pinned action.
       - name: Install zlint
         env:
-          ZLINT_VERSION: v0.10.0
-          ZLINT_SHA256: 0b331646d5e40bec3cfcb0694c5da0b13b9de8b10af12937a777ab3144b70b65
+          ZLINT_VERSION: v0.11.0
+          ZLINT_SHA256: 50f5c93f4a1e38a38a4d0aa5f86b79cbf092202bd52c5c570d775aa81b66280f
         run: |
           curl -fsSL -o /usr/local/bin/zlint \
             "https://github.com/DonIsaac/zlint/releases/download/${ZLINT_VERSION}/zlint-linux-x86_64"
@@ -130,7 +130,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: bench/uv.lock
@@ -247,7 +247,7 @@ jobs:
           toolchain: ${{ steps.rust.outputs.channel }}
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: conformance
 
