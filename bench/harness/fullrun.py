@@ -424,8 +424,8 @@ def check_conformance(labels: list[str], cfg: RunConfig, workers: int, capacity:
         return run_conformance(cfg.dataset, f"http://localhost:{STRAWMANN_CONF_PORT}",
                               f"http://localhost:{QDRANT_GRPC}",
                               labels, cfg.client_cpus,
-                              build_identity(conformance_qdrant(version,
-                                                                cfg.qdrant_binary)))
+                              build_identity(conformance_qdrant(version, cfg.qdrant_binary),
+                                             log))
     finally:
         finish_conformance(sm, qd if version is not None else None)
 

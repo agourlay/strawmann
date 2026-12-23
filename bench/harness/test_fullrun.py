@@ -1100,6 +1100,30 @@ class ConformanceRowTests(unittest.TestCase):
             self.assertFalse((root / "qd").exists())
 
 
+class ConformanceIsaBuildTests(FullrunCase):
+    def test_the_row_names_the_build_the_server_says_it_is(self):
+        """It said `native` unless `$STRAWMANN_ISA_BUILD` was set, whatever ran."""
+        seen = []
+        log = self.f.RESULTS / "strawmann/server-conformance.log"
+
+        def start():
+            log.parent.mkdir(parents=True)
+            log.write_text("strawmann listening on 127.0.0.1:6344\n"
+                           "  isa build              : avx2\n")
+            return 1
+
+        sm = mock.Mock(start=start)
+        qd = mock.Mock(**{"start.return_value": "1.0"})
+        with fullrun_patch(strawmann_engine=lambda *_a: sm, qdrant_engine=lambda *_a: qd,
+                           run_conformance=lambda *a: seen.append(a[-1]) or 0,
+                           finish_conformance=lambda *_a: None), \
+                mock.patch.dict(os.environ), \
+                contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("STRAWMANN_ISA_BUILD", None)
+            self.f.check_conformance(["strawmann", "qdrant"], self.f.RunConfig(), 2, 1000)
+        self.assertEqual(seen[0]["STRAWMANN_ISA_BUILD"], "avx2")
+
+
 class ArmStartedTests(unittest.TestCase):
     """`started` must be when the arm started, not when its last phase did.
 

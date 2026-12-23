@@ -35,13 +35,14 @@ def qdrant_target(binary: Path | None) -> str:
     return f"{QDRANT_IMAGE} (container, pinned by digest)"
 
 
-def build_identity(qdrant_version: str | None) -> dict:
+def build_identity(qdrant_version: str | None, server_log: Path | None = None) -> dict:
     """What §8 binds a perf row to: "the same build, on the same data".
 
     The differ reads these from the environment and defaults them to
     `"unknown"`/`"unpinned"`. Nothing set them, so every conformance hash
     identified its dataset and its outcomes but not the builds that produced
-    them, which is the first half of §8's sentence.
+    them, which is the first half of §8's sentence. The ISA build is what the
+    server in `server_log` says it is, as for a perf row.
     """
     env = dict(os.environ)
     commit = provenance.git_head(None, short=12, timeout=30) or "unknown"
@@ -54,7 +55,8 @@ def build_identity(qdrant_version: str | None) -> dict:
         # README.md.
         commit = f"{commit}-dirty"
     env["STRAWMANN_COMMIT"] = commit
-    env["STRAWMANN_ISA_BUILD"] = os.environ.get("STRAWMANN_ISA_BUILD", "native")
+    env["STRAWMANN_ISA_BUILD"] = (os.environ.get("STRAWMANN_ISA_BUILD")
+                                  or provenance.isa_build(server_log=server_log) or "native")
     if qdrant_version:
         env["QDRANT_VERSION"] = qdrant_version
     return env
