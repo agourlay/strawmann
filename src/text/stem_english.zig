@@ -1,6 +1,7 @@
 //! The English (Porter2) Snowball stemmer, translated mechanically from
-//! `qdrant-rust-stemmers` 1.2.2's generated `src/snowball/algorithms/english.rs`
-//! by `scripts/snowball_rs_to_zig.py` (then `zig fmt`). Do not edit: regenerate.
+//! `qdrant-rust-stemmers`'s generated `src/snowball/algorithms/english.rs` (the
+//! version `conformance/Cargo.toml` pins) by `scripts/snowball_rs_to_zig.py`
+//! (then `zig fmt`). Do not edit: regenerate.
 
 const snowball = @import("snowball.zig");
 const Env = snowball.Env;

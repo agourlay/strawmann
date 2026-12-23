@@ -1,4 +1,4 @@
-//! The Snowball runtime, ported from `qdrant-rust-stemmers` 1.2.2
+//! The Snowball runtime, ported from `qdrant-rust-stemmers`
 //! (`src/snowball/snowball_env.rs`), the crate Qdrant links for its text
 //! index's stemmer (decisions.md, 2026-10-07: strawmANN must stem token for
 //! token as Qdrant does).
