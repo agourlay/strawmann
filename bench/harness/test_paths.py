@@ -858,6 +858,9 @@ class DoctorDatasetsTests(unittest.TestCase):
         self.assertIn("present", items["sift1m"].detail)
         self.assertNotIn("verified", items["sift1m"].detail)
         self.assertIn("652.6MB", items["total"].detail)
+        # One member is on disk, at its size; the others were never unpacked.
+        self.assertEqual(items["sift1m archive"].status, self.doctor.WARN)
+        self.assertIn("extract sift1m", items["sift1m archive"].hint)
 
 
 class KernelAlignTests(unittest.TestCase):

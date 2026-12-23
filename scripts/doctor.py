@@ -352,6 +352,11 @@ def section_datasets(quick: bool) -> Section:
             s.add(r["name"], BAD, f"{'':>8}  {r['stale_links']} bfb shard link(s) "
                                   f"dangle; the root moved after they were written",
                   f"datasets.py bfb-config {r['name']} --link", kind="links")
+        # Fetched and never unpacked: the size and the digest are right, and a run
+        # finds no vectors.
+        if n := r.get("not_extracted"):
+            s.add(f"{r['name']} archive", WARN, f"{'':>8}  {n} member(s) not extracted",
+                  f"datasets.py extract {r['name']}")
 
     disk = sum(r["on_disk_bytes"] for r in doc["datasets"])
     missing = sum(r["declared_bytes"] for r in doc["datasets"]
