@@ -12,6 +12,8 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
+import results_io
+
 import compare_licence
 import compare_markdown
 import provenance
@@ -42,27 +44,41 @@ def display_names(runs: list[Run]) -> dict[str, str]:
     return {r.label: r.label for r in runs}
 
 
-def repro_paths(runs) -> dict[str, str]:
-    """The files the "Reproducing this" commands name, for the run's own
-    dataset: the section printed sift1m's paths on every dataset's page."""
-    import paths
-    name = next(((r.meta.get("dataset") or {}).get("name") for r in runs
-                 if (r.meta.get("dataset") or {}).get("name")), None) or "sift1m"
-    if paths.is_text(name):
-        tc = paths.text_dataset(name)
-        return {"name": name, "corpus": f"$DATA/{name}/text/{tc.corpus.name}",
-                "queries": f"$DATA/{name}/text/{tc.queries.name}",
-                "qrels": f" --qrels $DATA/{name}/text/{tc.qrels.name}" if tc.qrels else "",
-                "tokenizer": " ".join(paths.text_tokenizer_flags(name)),
-                "collection": workloads.W15_COLLECTION, "field": workloads.TEXT_FIELD}
-    try:
-        c = paths.dataset(name)
-        metric = paths.metric(name)
-    except SystemExit:
-        return {"base": "$DATA/<base>.fbin", "queries": "$DATA/<queries>.fbin",
-                "gt": "$DATA/gt/<ground truth>.json", "metric": "<metric>"}
-    return {"base": f"$DATA/{name}/{c.base.name}", "queries": f"$DATA/{name}/{c.queries.name}",
-            "gt": f"$DATA/{name}/gt/{c.ground_truth.name}", "metric": metric}
+def repro_command(runs: list[Run]) -> str:
+    """The `fullrun.py` invocation that measures this page's pair, from what
+    the runs recorded. A flag left at its default is not printed.
+
+    The section used to spell the steps out, and the copy drifted: its recall
+    sweeps wrote files no reader opens, and nothing measured Qdrant.
+    """
+    metas = [r.meta for r in runs]
+    harness = next((m["harness"] for m in metas if m.get("harness")), {})
+
+    def recorded(key: str) -> str | None:
+        return next((m[key] for m in metas if m.get(key)), None)
+    rows = [r for run in runs for r in run.rows]
+    ids = {r["id"] for r in rows}
+    features = [] if is_text_pair(runs) else [
+        name for name, table in workloads.FEATURE_TABLES.items() if ids & {w.id for w in table()}]
+    flags = [("--server-cpus", recorded("server_cpus_requested") or "4-11"),
+             ("--client-cpus", "0-3"),
+             ("--dataset", next((d["name"] for m in metas if (d := m.get("dataset") or {}).get("name")),
+                                "sift1m")),
+             ("--reps", str(recorded("reps") or 1))]
+    if any((m.get("qdrant") or {}).get("binary") for m in metas):
+        flags.append(("--qdrant-binary", "/path/to/qdrant"))
+    defaults = {"--perf": None, "--placement": workloads.Placement.cached,
+                "--segment-policy": workloads.SegmentPolicy.equal_work,
+                "--oversampling-policy": workloads.OversamplingPolicy.defaults}
+    asked = {"--perf": recorded("perf_set"), "--placement": recorded("memory_vectors_requested"),
+             "--segment-policy": (harness.get("collection") or {}).get("segment_policy"),
+             "--oversampling-policy": harness.get("oversampling_policy")}
+    flags += [(flag, value) for flag, value in asked.items() if value and value != defaults[flag]]
+    if results_io.feature_rows(rows):
+        flags.append(("--features-only", ""))
+    env = f"FEATURES={','.join(features)} " if features else ""
+    return env + " \\\n  ".join(["bench/harness/fullrun.py",
+                                  *(f"{flag} {value}".rstrip() for flag, value in flags)])
 
 
 class GateSplit(NamedTuple):

@@ -858,13 +858,40 @@ class ReportReadabilityTests(ReportCase):
         self.assertEqual(self.report._pct_of_wall(
             {"cpu_user_s": 470.0, "cpu_system_s": 6.4, "wall_s": 31.7, "background_s": 60.0}), "794%")
 
-    def test_the_reproduction_commands_name_the_runs_own_dataset(self):
+    def test_the_reproduction_command_is_the_run_that_made_the_page(self):
+        """The section's own steps swept a collection no reader joins, wrote
+        `text-recall.json` where `text_recall.json` is read, and never ran
+        Qdrant. It now names the driver, whose parser takes the flags."""
+        import shlex
+
+        import fullrun
+
+        import workloads
         Run = self.report.Run
-        got = self.report.repro_paths([Run("sm-laion", [], "", True, "h",
-                                           meta={"dataset": {"name": "laion-small-clip"}})])
-        self.assertEqual(got["base"], "$DATA/laion-small-clip/base.fbin")
-        self.assertEqual(got["metric"], "cosine")
-        self.assertNotIn("sift1m", "".join(got.values()))
+        meta = {"dataset": {"name": "laion-small-clip"}, "reps": 3, "perf_set": "default",
+                "server_cpus_requested": "2-9", "memory_vectors_requested": "cached",
+                "harness": {"oversampling_policy": "pool",
+                            "collection": {"segment_policy": "equal-work"}}}
+
+        def parsed(rows, *metas):
+            got = self.report.repro_command([
+                Run(f"r{i}", rows, "", True, "h", meta=m) for i, m in enumerate(metas)])
+            words = shlex.split(got.replace("\\\n", " "))
+            env = words.pop(0) if "=" in words[0] else ""
+            self.assertEqual(words[0], "bench/harness/fullrun.py")
+            return env, fullrun.argument_parser().parse_args(words[1:]), got
+        env, args, got = parsed([_row("W3", 1)], meta, {**meta, "qdrant": {"binary": "/b/qdrant"}})
+        self.assertEqual((env, args.dataset, args.reps, args.server_cpus, args.perf,
+                          args.oversampling_policy, args.features_only),
+                         ("", "laion-small-clip", 3, "2-9", "default", "pool", False))
+        self.assertTrue(args.qdrant_binary)
+        self.assertNotIn("--segment-policy", got)   # the default is not printed
+        env, args, _ = parsed([_row("W20", 1), _row("W24-upload", None)], meta)
+        self.assertTrue(args.features_only)
+        self.assertEqual(env, "FEATURES=" + ",".join(
+            name for name, table in workloads.FEATURE_TABLES.items()
+            if {"W20", "W24-upload"} & {w.id for w in table()}))
+        self.assertEqual(env.count(","), 1)
 
     def test_engine_names_replace_labels_except_where_the_label_is_the_point(self):
         report = self.report

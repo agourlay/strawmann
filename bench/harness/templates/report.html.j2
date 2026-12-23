@@ -841,38 +841,9 @@
 bench/setup.py check                 # §7.1 host gate: governor, boost, isolation, idle
 conformance/datasets/datasets.py fetch
 
-# one engine at a time, §7.1
-zig build -Doptimize=ReleaseFast
-# --connections matters: W4 opens ~32 sockets (-t 16 -c 2) and a server with
-# fewer closes the excess before the HTTP/2 preface, which the client reports
-# only as "transport error".
-./zig-out/bin/strawmann --port 6334 --connections 64
-bench/harness/workloads.py run http://localhost:6334 strawmann --sink --report
-
-# the other half of every number: recall, and the licence to compare at all
-cd conformance
-{% if is_text %}
-cargo run --release -- text-relevance --engine http://localhost:6334 --label strawmann \
-  --collection {{ repro.collection }} --field {{ repro.field }} \
-  --corpus {{ repro.corpus }} --queries {{ repro.queries }} \
-  {{ repro.tokenizer }}{{ repro.qrels }} --skip-upload \
-  --json ../bench/results/strawmann/text-recall.json
-cargo run --release -- text-differ --strawmann http://localhost:6334 --qdrant http://localhost:6434 \
-  --corpus {{ repro.corpus }} --queries {{ repro.queries }} \
-  {{ repro.tokenizer }}{{ repro.qrels }} --dataset {{ repro.name }} \
-  --json ../bench/results/strawmann/conformance.json
-{% else %}
-cargo run --release -- relevance --engine http://localhost:6334 --label strawmann \
-  --base {{ repro.base }} --queries {{ repro.queries }} \
-  --ground-truth {{ repro.gt }} --metric {{ repro.metric }} \
-  --ef 32 64 128 256 512 --json ../bench/results/strawmann/recall.json
-cargo run --release -- differ --strawmann http://localhost:6334 --qdrant http://localhost:6434 \
-  --base {{ repro.base }} --queries {{ repro.queries }} \
-  --ground-truth {{ repro.gt }} \
-  --json ../bench/results/strawmann/conformance.json
-{% endif %}
-
-uv run --project bench bench/harness/report.py strawmann qdrant</code></pre>
+# bfb and Qdrant are built at the commits this page names. Then the engine
+# build, every row on both engines, the recall sweeps, the §8 differ and this page:
+{{ repro }}</code></pre>
     <p>Disagreements are the point. <code>docs/spec.md</code> is what all of this is
     measured against, and <code>docs/validation.md</code> records what has and has not been checked.</p>
     </div>

@@ -72,7 +72,7 @@ from report_provenance import (
     interleaving,
     profiles_of,
     provenance_table,
-    repro_paths,
+    repro_command,
     same_host,
     segment_policies_of,
     segments_requested,
@@ -295,7 +295,7 @@ class PageContext:
     names.
     """
 
-    repro: dict[str, str]
+    repro: str
     title: str
     glance: list
     is_text: bool
@@ -345,7 +345,7 @@ def page_context(runs: list[Run], title: str) -> PageContext:
     summ = summary(runs, df)
 
     return PageContext(
-        repro=repro_paths(runs),
+        repro=repro_command(runs),
         title=title,
         glance=glance_of(runs),
         is_text=is_text_pair(runs),

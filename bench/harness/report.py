@@ -131,7 +131,7 @@ from report_provenance import (  # noqa: F401  re-exported
     bandwidth_of,
     display_names,
     interleaving,
-    repro_paths,
+    repro_command,
     same_host,
     segment_policies_of,
     segment_policy_of,
