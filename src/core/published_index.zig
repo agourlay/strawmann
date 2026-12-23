@@ -246,6 +246,14 @@ pub const Index = struct {
         self.state.store(.ready, .release);
     }
 
+    /// A rebuild is due: let the next index request start one. An exchange,
+    /// since another writer may have stepped aside after the caller read
+    /// `.ready`, and a build started since: `.absent` over its `.building`
+    /// would let a second build start beside it.
+    pub fn stepAside(self: *Index) void {
+        _ = self.state.cmpxchgStrong(.ready, .absent, .acq_rel, .monotonic);
+    }
+
     /// The graph a search may traverse, or null. Loaded once per query, under
     /// the caller's `SearchGuard`; a rebuild publishes with a release store.
     pub inline fn published(self: *const Index) ?*hnsw.Graph {

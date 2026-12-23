@@ -356,7 +356,9 @@ fn publishBuilt(coll: *Collection, g: *hnsw.Graph, next: ?*QuantizedIndex, n: us
     //
     // Under the lock, so the count `needsRebuild` reads covers every write
     // that observed `.building`; a write that observes `.ready` runs the
-    // same check itself from the API layer. Both downgrades are idempotent.
+    // same check itself from the API layer. Both downgrade from `.ready` only
+    // (`Index.stepAside`), so the later one cannot undo the build that the
+    // earlier one let start.
     coll.index.buildReady();
     const due_again = needsRebuild(coll);
     invalidateIndex(coll);
@@ -564,7 +566,7 @@ pub fn invalidateIndex(coll: *Collection) void {
             // in the same state reported 1,220,500. The rebuild's publish
             // stores the new count.
             if (needsRebuild(coll)) {
-                coll.index.state.store(.absent, .release);
+                coll.index.stepAside();
             }
         },
         // Points that arrive *during* a build are not in the graph it will

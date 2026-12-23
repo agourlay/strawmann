@@ -38,6 +38,17 @@ const testing = std.testing;
 const tu = @import("../testing_util.zig");
 const wire = @import("../wire.zig");
 
+test "stepping aside for a rebuild leaves a build that has started alone" {
+    var idx = try @import("published_index.zig").Index.init(testing.allocator, 1);
+    defer idx.deinit(testing.allocator);
+    idx.state.store(.building, .release);
+    idx.stepAside();
+    try testing.expectEqual(.building, idx.state.load(.acquire));
+    idx.state.store(.ready, .release);
+    idx.stepAside();
+    try testing.expectEqual(.absent, idx.state.load(.acquire));
+}
+
 test "a build links payload blocks for an indexed value past the threshold, unless payload_m is 0" {
     const dim = 8;
     const n = 2000;
