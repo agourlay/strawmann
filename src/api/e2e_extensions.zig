@@ -6,6 +6,7 @@ const client = @import("e2e_client.zig");
 const helpers = @import("e2e.zig");
 const Status = @import("../net/grpc.zig").Status;
 const core = @import("../core/core.zig");
+const checkpoint = @import("checkpoint.zig");
 
 fn call(c: *client.Client, path: []const u8, body: []const u8, status: Status) !void {
     var out: [8192]u8 = undefined;
@@ -163,6 +164,121 @@ test "e2e: nested prefetch looks up a foreign ID before taking the leaf limit" {
     const hit = (try hits.nextHit()).?;
     try testing.expectEqual(1, hit.id);
     try testing.expectEqual(2, hit.score);
+    try testing.expect(try hits.nextHit() == null);
+}
+
+/// What `checkpoint.read_hook` does in the tests below, on the search's worker.
+const Overwriter = struct {
+    const Mode = enum { once, always, past_deadline, remove_vector };
+    var mode: Mode = .once;
+    var calls: usize = 0;
+
+    fn run(coll: *core.Collection) void {
+        calls += 1;
+        if (calls > 1 and mode != .always) return;
+        const id: core.ExternalId = .{ .num = 1 };
+        if (mode == .remove_vector) {
+            coll.write_lock.lock();
+            defer coll.write_lock.unlock();
+            return coll.removeVectorsLocked(coll.liveOffset(id).?, .{ .extra = 1 });
+        }
+        // Onto the query, and no longer red unless the point must stay a hit.
+        const red = "\x1a\x0a\x0a\x01a\x12\x05\x22\x03red";
+        var v = [_]f32{ 0, 0 };
+        _ = coll.upsertWithPayload(id, &v, if (mode == .once) "" else red, 3) catch @panic("upsert failed");
+        if (mode != .past_deadline) return;
+        const time = @import("../sysinfo.zig");
+        const now = time.monotonicNs();
+        time.VirtualTime.start();
+        time.VirtualTime.advance(now + 2 * std.time.ns_per_s) catch unreachable;
+    }
+};
+
+/// A length-delimited field of a message written out at compile time.
+fn bytesField(comptime id: u8, comptime bytes: []const u8) []const u8 {
+    comptime std.debug.assert(id < 16 and bytes.len < 128);
+    return &[_]u8{ id << 3 | 2, bytes.len } ++ bytes;
+}
+
+const zeros: *const [8]u8 = &@splat(0); // two floats
+
+/// Queries of `x` near the origin whose only filter is `a` = "red", with a
+/// timeout of one second.
+const Red = struct {
+    const input = bytesField(2, bytesField(1, zeros)); // VectorInput.dense
+    const near = bytesField(1, input); // Query.nearest
+    const mmr_query = bytesField(3, bytesField(9, bytesField(1, input))); // Query.nearest_with_mmr
+    const filter = bytesField(2, bytesField(1, bytesField(1, "a") ++ bytesField(2, bytesField(1, "red"))));
+    const stage = bytesField(2, near) ++ bytesField(4, filter);
+    const timeout = "\x78\x01";
+
+    const rescored = bytesField(1, "x") ++ bytesField(2, stage) ++ bytesField(3, near) ++ timeout;
+    const nested = bytesField(1, "x") ++ bytesField(2, bytesField(1, stage) ++ bytesField(2, near)) ++ bytesField(3, near) ++ timeout;
+    const mmr = bytesField(1, "x") ++ mmr_query ++ bytesField(5, filter) ++ timeout;
+    const mmr_over_b = bytesField(1, "x") ++ mmr_query ++ bytesField(4, "b") ++ bytesField(5, filter) ++ timeout;
+};
+
+test "e2e: a point overwritten between a filter and the scoring over it is searched again, until the timeout" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    checkpoint.read_hook = Overwriter.run;
+    defer checkpoint.read_hook = null;
+    var buf: [4096]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    const path = "/qdrant.Points/Query";
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 2), .ok);
+    const seed = try helpers.buildUpsertWithPayload(&buf, "x", &.{ 1, 2 }, &.{ &.{ 9, 0 }, &.{ 5, 0 } }, &.{ "red", "red" }, &.{ 0, 0 });
+    Overwriter.mode = .once;
+    // Point 1 was never red at distance 0, so the answer is point 2 alone.
+    for ([_][]const u8{ Red.rescored, Red.nested, Red.mmr }) |query| {
+        try call(&c, "/qdrant.Points/Upsert", seed, .ok);
+        Overwriter.calls = 0;
+        const resp = try c.call(path, query, &out);
+        try testing.expectEqual(Status.ok, resp.status);
+        var hits = client.Points{ .r = wire.Reader.init(resp.body) };
+        try testing.expectEqual(client.Hit{ .id = 2, .score = 5 }, (try hits.nextHit()).?);
+        try testing.expect(try hits.nextHit() == null);
+    }
+    // A point overwritten every time ends the repeats.
+    try call(&c, "/qdrant.Points/Upsert", seed, .ok);
+    Overwriter.mode = .always;
+    Overwriter.calls = 0;
+    try call(&c, path, Red.mmr, .ok);
+    try testing.expectEqual(@import("search.zig").max_repeats + 1, Overwriter.calls);
+    // So does the timeout.
+    Overwriter.mode = .past_deadline;
+    Overwriter.calls = 0;
+    try call(&c, path, Red.rescored, .deadline_exceeded);
+    try testing.expectEqual(1, Overwriter.calls);
+}
+
+test "e2e: a filtered MMR search whose candidate loses its vector meanwhile runs again" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    checkpoint.read_hook = Overwriter.run;
+    defer checkpoint.read_hook = null;
+    // params_map { a, b }, both { size: 2, distance: Euclid }.
+    const space = comptime bytesField(2, "\x08\x02\x10\x02");
+    const map = comptime bytesField(1, bytesField(1, "a") ++ space) ++ bytesField(1, bytesField(1, "b") ++ space);
+    try call(&c, "/qdrant.Collections/Create", comptime (bytesField(1, "x") ++ bytesField(10, bytesField(2, map))), .ok);
+    // Points 1 and 2, red, each vector the origin.
+    const vector = comptime bytesField(2, bytesField(1, zeros));
+    const vectors = comptime bytesField(4, bytesField(2, bytesField(1, bytesField(1, "a") ++ vector) ++ bytesField(1, bytesField(1, "b") ++ vector)));
+    const payload = comptime bytesField(3, bytesField(1, "a") ++ bytesField(2, bytesField(4, "red")));
+    inline for (.{ "\x08\x01", "\x08\x02" }) |id|
+        try call(&c, "/qdrant.Points/Upsert", comptime (bytesField(1, "x") ++ bytesField(3, bytesField(1, id) ++ payload ++ vectors)), .ok);
+    Overwriter.mode = .remove_vector;
+    Overwriter.calls = 0;
+    var out: [4096]u8 = undefined;
+    const resp = try c.call("/qdrant.Points/Query", Red.mmr_over_b, &out);
+    try testing.expectEqual(Status.ok, resp.status);
+    try testing.expectEqual(2, Overwriter.calls);
+    var hits = client.Points{ .r = wire.Reader.init(resp.body) };
+    try testing.expectEqual(2, (try hits.nextHit()).?.id);
     try testing.expect(try hits.nextHit() == null);
 }
 

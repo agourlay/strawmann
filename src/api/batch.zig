@@ -103,7 +103,7 @@ pub fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, o
     while (it.next() catch |e| return decodeErr(req, e)) |q| {
         const want = pageWant(q.limit, q.offset) orelse
             return err(req, .invalid_argument, "limit + offset exceeds this server's maximum of " ++ max_limit_text);
-        const results = switch (searchOne(ctx, coll, q, want)) {
+        const results = switch (searchOne(ctx, req, deadline(q, qb), coll, q, want)) {
             .ok => |hits| hits,
             .refused => |f| {
                 if (qb.on_error == .fail_batch or f.per_query == null) return err(req, f.status, f.message);
@@ -119,6 +119,12 @@ pub fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, o
     // (§2: "measured honestly at the RPC boundary"), so the handler writes
     // nothing here. See `finishCompletion` in server.zig.
     return reply_mod.queryResult(req, out.commit(w.pos), qb.timeout);
+}
+
+/// The earlier of the query's timeout and the batch's.
+fn deadline(q: msg.QueryPoints, qb: msg.QueryBatchPoints) ?u64 {
+    const own = q.timeout orelse return qb.timeout;
+    return @min(own, qb.timeout orelse own);
 }
 
 /// BatchResult.error = 2, QueryBatchError { code = 1, message = 2, point_id = 3 }.
@@ -432,7 +438,7 @@ pub fn runBatchSub(ctx: *Context, req: *const server.Request) void {
             job.fail(.{ .status = .invalid_argument, .message = "malformed protobuf" });
             break :blk;
         };
-        const results = switch (searchOne(ctx, coll, q, slot.want)) {
+        const results = switch (searchOne(ctx, req, deadline(q, qb), coll, q, slot.want)) {
             .ok => |hits| hits,
             .refused => |f| {
                 job.fail(f);

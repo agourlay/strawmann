@@ -39,6 +39,7 @@ const formula_search = @import("formula_search.zig");
 const Mmr = @import("mmr.zig").Mmr;
 const postings_search = @import("postings_search.zig");
 const sample = @import("sample.zig");
+const betweenReads = @import("checkpoint.zig").betweenReads;
 
 /// `Query`: one `QueryPoints`, answered as a `QueryBatch` of one is, its
 /// points straight in `QueryResponse.result = 1` with no `BatchResult`
@@ -56,7 +57,7 @@ pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, 
         return err(req, .internal, "workspace allocation failed");
     const want = pageWant(q.limit, q.offset) orelse
         return err(req, .invalid_argument, "limit + offset exceeds this server's maximum of " ++ max_limit_text);
-    const results = switch (searchOne(ctx, coll, q, want)) {
+    const results = switch (searchOne(ctx, req, q.timeout, coll, q, want)) {
         .ok => |hits| hits,
         .refused => |f| return err(req, f.status, f.message),
     };
@@ -71,29 +72,60 @@ pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, 
 /// query but the response encoding, so a fanned-out batch and the sequential
 /// path answer a query identically.
 ///
-/// A filtered search whose hits were overwritten meanwhile runs again: the
-/// filter may have seen the old payload and the score the new vector.
-pub fn searchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, want: usize) Searched {
-    // Prefetch stages are searches of their own.
-    if (q.filter_raw == null or q.prefetch_len > 0) return searchOnce(ctx, coll, q, want);
+/// An upsert between two reads of a point can make a hit that never was: a
+/// filter saw the old payload, and the score the new vector or, over prefetch
+/// stages, the new payload. The whole query then runs again, its stages with
+/// it, until none of its hits was overwritten meanwhile, `req` has spent
+/// `timeout` or `max_repeats` is reached. SetPayload changes no vector and
+/// repeats nothing. The payload a hit is returned with is read later still
+/// (docs/model-testing.md).
+pub fn searchOne(ctx: *Context, req: *const server.Request, timeout: ?u64, coll: *core.Collection, q: msg.QueryPoints, want: usize) Searched {
+    if (q.filter_raw == null and q.prefetch_len == 0) return searchOnce(ctx, coll, q, want);
+    if (!readsTwice(&q)) return searchOnce(ctx, coll, q, want);
     for (0..max_repeats) |_| {
         const since = coll.changes.mark();
         const found = searchOnce(ctx, coll, q, want);
-        if (!coll.changes.any(since)) return found;
-        const hits = switch (found) {
-            .ok => |hits| hits,
-            .refused => return found,
-        };
-        for (hits) |hit| {
-            if (core.Changes.touched(since, coll.pointVersion(hit.id))) break;
-        } else return found;
+        switch (found) {
+            .ok => |hits| {
+                if (!coll.changes.any(since)) return found;
+                for (hits) |hit| {
+                    if (core.Changes.touched(since, coll.pointVersion(hit.id))) break;
+                } else return found;
+            },
+            // A vector went missing under the search (`Mmr.pick`).
+            .refused => |f| if (f.status != .aborted) return found,
+        }
+        if (reply_mod.expired(req, timeout)) return found;
     }
     return searchOnce(ctx, coll, q, want);
 }
 
+/// Whether the query tests a point's payload and then scores the point.
+fn readsTwice(q: *const msg.QueryPoints) bool {
+    if (q.prefetch_len == 0) switch (q.query orelse return false) {
+        .sample, .order_by => return false,
+        else => {},
+    };
+    return hasFilter(q);
+}
+
+/// Whether the query or a prefetch stage of it, at any depth, has a condition.
+fn hasFilter(q: *const msg.QueryPoints) bool {
+    if (q.filter_raw) |raw| if (raw.len != 0) return true;
+    for (0..q.prefetch_len) |i| {
+        const stage = q.prefetchStage(i) catch {
+            // The search refuses the stage itself.
+            _ = msg.takeInvalidDetail();
+            return false;
+        };
+        if (hasFilter(&stage)) return true;
+    }
+    return false;
+}
+
 /// Clients that overwrite the hits faster than a search takes could repeat it
 /// for ever. The answer after this many attempts stands as it is.
-const max_repeats = 16;
+pub const max_repeats = 16;
 
 /// Aligned because the graph walk is inlined here: see `dot_f32.Dot.call`. Not
 /// inlined itself, or the walk would move into `searchOne`, which is not.
@@ -152,7 +184,7 @@ noinline fn searchOnce(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints
     return dense_search.run(ctx, coll, q, nearest, filter_opt, want);
 }
 
-/// Each prefetch stage searched as a query of its own (`searchOne`), its
+/// Each prefetch stage searched as a query of its own (`searchOnce`), its
 /// ranking kept with the scores its client would see, then fused as Qdrant's
 /// `fusion_rescore`: RRF by rank, DBSF by normalised score, summed per point.
 /// Each level pushes its filter into every child before ranking candidates.
@@ -236,6 +268,7 @@ fn collectStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Refu
         stages.starts[i + 1] = total;
     }
     stages.hits = buf[0..total];
+    betweenReads(coll);
     return .{ .ok = stages };
 }
 
@@ -262,7 +295,7 @@ fn runStage(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, stage: *m
     }
     const stage_want = std.math.cast(usize, stage.limit *| q.prefetch_limit_scale) orelse Workspace.max_limit + 1;
     if (stage_want > Workspace.max_limit) return .{ .refused = .{ .status = .invalid_argument, .message = "prefetch limit past the page bound" } };
-    return searchOne(ctx, coll, stage.*, stage_want);
+    return searchOnce(ctx, coll, stage.*, stage_want);
 }
 
 /// Every point `q`'s prefetch stages return, once each, sorted by id, in
@@ -283,8 +316,11 @@ fn mmrSearchOne(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, m: ms
     var stage = q;
     stage.query = .{ .nearest = m.nearest };
     stage.offset = 0;
-    return switch (searchOne(ctx, coll, stage, mmr.candidates)) {
-        .ok => |hits| mmr.pick(ctx, coll, hits, want),
+    return switch (searchOnce(ctx, coll, stage, mmr.candidates)) {
+        .ok => |hits| {
+            betweenReads(coll);
+            return mmr.pick(ctx, coll, hits, want);
+        },
         .refused => |r| .{ .refused = r },
     };
 }

@@ -82,7 +82,7 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
     defer ws.group_run = null;
     while (run.next() catch return err(req, .internal, "group allocation failed")) {
         if (reply_mod.queryExpired(req, qg.query.timeout)) |failure| return failure;
-        const results = switch (searchOne(ctx, coll, q, per_round)) {
+        const results = switch (searchOne(ctx, req, qg.query.timeout, coll, q, per_round)) {
             .ok => |hits| hits,
             .refused => |f| return err(req, f.status, f.message),
         };
