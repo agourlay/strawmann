@@ -218,7 +218,7 @@ cargo run --locked -- model --races --seeds 20
 
 ## Mutants: measuring the tester
 
-[model-mutants.json](../conformance/model-mutants.json) lists small edits that each put a fixed bug back, plus one control that every campaign must catch and bugs that only a race shows. `scripts/model_mutants.py` applies each to a copy of the source, builds it and runs the simulator and the live campaign on it, after checking that the unchanged source passes. It prints which stage caught each one. An entry with a `missed` field says why the campaigns cannot catch it yet. The script exits with 1 when a mutant was missed without one, or caught despite it.
+[model-mutants.json](../conformance/model-mutants.json) lists small edits that each put a fixed bug back, plus one control that every campaign must catch and bugs that only a race shows. `scripts/model_mutants.py` applies each to a copy of the source, builds it and runs the simulator and the live campaign on it, after checking that the unchanged source passes. It prints which stage caught each one. An entry with a `missed` field says why the campaigns cannot catch it yet. Only a saved failure counts as a catch: a stage that timed out or could not start its server makes the result inconclusive. The script exits with 1 when a mutant was missed without a `missed` field, caught despite it, or inconclusive.
 
 ```sh
 scripts/model_mutants.py --only 'geo|uuid'

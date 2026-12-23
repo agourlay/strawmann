@@ -8,6 +8,9 @@ tree, never to the tree itself, and the copy's server and simulator run the
 campaigns `model-test` runs. The unchanged source runs first: a tester that
 fails on it says nothing about a mutant.
 
+A mutant is caught when a stage saved a failure. A stage that fails without
+one (a timeout, a server that did not start) says nothing about the tester.
+
 An entry with `missed` says why the campaigns cannot catch it yet. The run
 fails when a mutant's result is not the one its entry expects, either way.
 """
@@ -55,20 +58,30 @@ def stages(runner, prefix, artifacts, seeds, steps):
     }
 
 
-def reason(log, artifacts):
-    """What failed, innermost cause last as the runner saves it; without a
-    saved failure (a crash before one, a refused start) the log's last line."""
+def judge(code, log, artifacts):
+    """(whether the stage caught the mutant, why it failed), None if it passed.
+    The runner saves every failure it finds, innermost cause last. Without a
+    saved one the log's last line says what kept the stage from finishing."""
+    if code == 0:
+        return None
     saved = sorted(artifacts.glob("*/error.txt"))
-    text = saved[0].read_text() if saved else log
+    if not saved and code is None:
+        return False, "timed out"
+    return bool(saved), last_line(saved[0].read_text() if saved else log)
+
+
+def last_line(text):
     lines = [x.strip() for x in text.splitlines() if x.strip()]
     return (lines or ["no output"])[-1][:200]
 
 
-def verdict(mutant, caught):
+def verdict(mutant, failed):
     """(what to print, whether it is what the entry expects)."""
     known = mutant.get("missed")
-    if caught:
+    if any(caught for caught, _ in failed.values()):
         return ("CAUGHT, remove its `missed`" if known else "caught"), not known
+    if failed:
+        return "INCONCLUSIVE, a stage failed without a saved failure", False
     return (f"missed, as expected: {known}" if known else "MISSED"), bool(known)
 
 
@@ -87,7 +100,7 @@ def prepare(tree, mutant):
 
 
 def trial(mutant, runner, args):
-    """({stage: reason it failed}, seconds), or None for the first when the
+    """({stage: `judge` of it if it failed}, seconds), or None for the first when the
     mutant did not build: that is a broken entry, not a caught bug."""
     name = mutant["name"] if mutant else "unchanged"
     tree, start = args.work / name, time.monotonic()
@@ -102,20 +115,19 @@ def trial(mutant, runner, args):
     for stage, command in stages(runner, tree / "out", tree / "failures", args.seeds, args.steps).items():
         log = (tree / f"{stage}.log").open("w+")
         running[stage] = (subprocess.Popen(command, cwd=CONF, stdout=log, stderr=subprocess.STDOUT), log)
-    caught = {}
+    failed = {}
     for stage, (process, log) in running.items():
         try:
             code = process.wait(timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             process.terminate()
             process.wait()
-            code = "timeout"
+            code = None
         log.seek(0)
-        if code:
-            caught[stage] = "timed out" if code == "timeout" else reason(
-                log.read(), tree / "failures" / stage)
+        if judged := judge(code, log.read(), tree / "failures" / stage):
+            failed[stage] = judged
         log.close()
-    return caught, time.monotonic() - start
+    return failed, time.monotonic() - start
 
 
 def main():
@@ -138,17 +150,17 @@ def main():
     if broken:
         print(f"the unchanged source fails, so no mutant can be judged: {broken}", file=sys.stderr)
         return 2
-    missed = wrong = 0
+    caught = wrong = 0
     with ThreadPoolExecutor(args.jobs) as pool:
         results = pool.map(lambda m: trial(m, runner, args), mutants)
-        for mutant, (caught, seconds) in zip(mutants, results, strict=True):
-            text, expected = verdict(mutant, caught) if caught is not None else ("BROKEN", False)
-            missed += not caught
+        for mutant, (failed, seconds) in zip(mutants, results, strict=True):
+            text, expected = verdict(mutant, failed) if failed is not None else ("BROKEN", False)
+            caught += any(hit for hit, _ in (failed or {}).values())
             wrong += not expected
             print(f"{mutant['name']}  ({seconds:.0f} s)  {text}", flush=True)
-            for stage, why in (caught or {}).items():
+            for stage, (_, why) in (failed or {}).items():
                 print(f"          {stage}: {why}", flush=True)
-    print(f"\n{len(mutants) - missed} of {len(mutants)} caught, {wrong} not as expected")
+    print(f"\n{caught} of {len(mutants)} caught, {wrong} not as expected")
     return 1 if wrong else 0
 
 

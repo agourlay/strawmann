@@ -26,17 +26,22 @@ class MutantTests(unittest.TestCase):
 
     def test_a_result_is_judged_against_its_entry(self):
         known, plain = {"missed": "no such index"}, {}
-        for mutant, caught, expected in ((plain, {"live": "x"}, True), (plain, {}, False),
-                                         (known, {}, True), (known, {"live": "x"}, False)):
-            with self.subTest(mutant=mutant, caught=caught):
-                self.assertIs(mm.verdict(mutant, caught)[1], expected)
+        hit, other = {"live": (True, "x")}, {"simulator": (False, "timed out")}
+        for mutant, failed, expected in ((plain, hit, True), (plain, {}, False), (plain, hit | other, True),
+                                         (known, {}, True), (known, hit, False),
+                                         (plain, other, False), (known, other, False)):
+            with self.subTest(mutant=mutant, failed=failed):
+                self.assertIs(mm.verdict(mutant, failed)[1], expected)
 
-    def test_the_reason_is_the_saved_cause_or_the_last_line(self):
+    def test_only_a_saved_failure_is_a_catch(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(mm.reason("seed 1 ok\nError: no port\n", Path(d)), "Error: no port")
+            self.assertIsNone(mm.judge(0, "", Path(d)))
+            self.assertEqual(mm.judge(1, "seed 1 ok\nError: no port\n", Path(d)), (False, "Error: no port"))
+            self.assertEqual(mm.judge(None, "noise", Path(d)), (False, "timed out"))
             (Path(d) / "seed-3").mkdir()
             (Path(d) / "seed-3/error.txt").write_text("round 88\n\nCaused by:\n    0: vector value\n")
-            self.assertEqual(mm.reason("noise", Path(d)), "0: vector value")
+            for code in (1, None):
+                self.assertEqual(mm.judge(code, "noise", Path(d)), (True, "0: vector value"))
 
 
 if __name__ == "__main__":
