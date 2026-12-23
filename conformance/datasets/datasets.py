@@ -235,6 +235,14 @@ def unextracted(d: Dataset, root: Path) -> list[dict]:
             if not ((p := where / m["path"]).exists() and p.stat().st_size == m["bytes"])]
 
 
+def unbuilt(d: Dataset, root: Path) -> str:
+    """What builds this dataset's bundle, if the bundle is not there yet.
+
+    bfb opens the bundle, which no download brings."""
+    bundle = d.raw.get("bundle")
+    return d.raw["bundle_builder"] if bundle and not (root / bundle).is_dir() else ""
+
+
 def load(names: list[str] | None = None) -> list[Dataset]:
     if not DESCRIPTOR.exists():
         raise SystemExit(f"no descriptor at {DESCRIPTOR}")
@@ -391,7 +399,8 @@ def inventory(ds: list[Dataset], root: Path, check_digest: bool = True) -> list[
                "vector_size": d.dim, "distance": d.distance,
                "declared_bytes": 0, "on_disk_bytes": on_disk(d, root),
                "files_present": 0, "files_total": 0, "state": "declared",
-               "stale_links": len(stale_links(d, root)), "not_extracted": 0}
+               "stale_links": len(stale_links(d, root)), "not_extracted": 0,
+               "unbuilt": ""}
         if d.status != "declared":
             st = survey(d, root, check_digest=check_digest)
             bad = sum(1 for x in st if x.corrupt)
@@ -406,6 +415,7 @@ def inventory(ds: list[Dataset], root: Path, check_digest: bool = True) -> list[
             # mended by fetching them again.
             if row["state"] == "complete":
                 row["not_extracted"] = len(unextracted(d, root))
+                row["unbuilt"] = unbuilt(d, root)
         rows.append(row)
     return rows
 
@@ -437,6 +447,8 @@ def cmd_list(args) -> int:
             if r["not_extracted"]:
                 state += (f", {YELLOW}{r['not_extracted']} member(s) not extracted{OFF}"
                           f" (datasets.py extract)")
+            if r["unbuilt"]:
+                state += f", {YELLOW}bundle not built{OFF} ({r['unbuilt']})"
         elif r["state"] == "partial":
             state += f" {r['files_present']}/{r['files_total']}"
         print(f"  {r['name']:<{w}} {r['status']:<10} {r['format']:<8} "
@@ -509,6 +521,11 @@ def cmd_info(args) -> int:
               + (f"{GREEN}extracted{OFF}" if ok else f"{DIM}not extracted{OFF}"))
     if d.extract_members:
         print(f"\n  unpacked into {ex_root}")
+    if d.raw.get("bundle"):
+        builder = unbuilt(d, DATA_ROOT)
+        print(f"\n  bundle      {d.raw['bundle']}  "
+              + (f"{YELLOW}not built{OFF} (run `{builder}`)" if builder
+                 else f"{GREEN}built{OFF}"))
     disk = on_disk(d, DATA_ROOT)
     if disk:
         print(f"  {human(disk)} on disk {DIM}(everything under this dataset's "

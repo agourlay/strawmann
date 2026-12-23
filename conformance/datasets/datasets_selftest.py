@@ -159,6 +159,22 @@ def run(cli) -> int:
         "name": "raw", "bundle": "raw/bundle",
         "files": [{"path": "docs.f32", "link": "", "bytes": 1, "sha256": ""}]})) == "raw/bundle", \
         "a converted bundle is what bfb opens, not the file it was made from"
+    assert all(d.raw.get("bundle_builder") for d in cli.load() if d.raw.get("bundle")), \
+        "whoever lacks a bundle is told what makes it"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        raw = cli.Dataset({"name": "raw", "status": "available",
+                           "bundle": "raw/bundle", "bundle_builder": "make.py",
+                           "files": [{"path": "docs.f32", "link": "", "bytes": 1,
+                                      "sha256": ""}]})
+        state = lambda: cli.inventory([raw], root, check_digest=False)[0]
+        assert not state()["unbuilt"], "nothing to build from yet"
+        raw.files[0].local(root).parent.mkdir(parents=True)
+        raw.files[0].local(root).write_bytes(b"x")
+        assert (state()["state"], state()["unbuilt"]) == ("complete", "make.py"), \
+            "downloaded, and nothing bfb can open"
+        (root / "raw" / "bundle").mkdir()
+        assert not state()["unbuilt"]
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

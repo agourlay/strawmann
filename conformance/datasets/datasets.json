@@ -435,6 +435,7 @@
       }
     ],
     "bundle": "industrial-title-granite-768/bundle",
+    "bundle_builder": "bench/harness/industrial.py",
     "payload_schema": {
       "category_1": "keyword",
       "category_2": "keyword",

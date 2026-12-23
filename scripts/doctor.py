@@ -62,7 +62,7 @@ class Item:
     status: str
     detail: str = ""
     hint: str = ""
-    #: Why this item is BAD, for a verdict line that has to name the cause.
+    #: Why this item is not OK, for a verdict line that has to name the cause.
     #: Matching on `detail` text would work until someone rewords it, and the
     #: wrong verdict here is worse than none: "a dataset failed its digest"
     #: printed for an intact dataset sends the reader to re-download 14 GB.
@@ -356,7 +356,10 @@ def section_datasets(quick: bool) -> Section:
         # finds no vectors.
         if n := r.get("not_extracted"):
             s.add(f"{r['name']} archive", WARN, f"{'':>8}  {n} member(s) not extracted",
-                  f"datasets.py extract {r['name']}")
+                  f"datasets.py extract {r['name']}", kind="extract")
+        if builder := r.get("unbuilt"):
+            s.add(f"{r['name']} bundle", WARN, f"{'':>8}  not built; bfb cannot open "
+                                               f"this dataset without it", builder, kind="build")
 
     disk = sum(r["on_disk_bytes"] for r in doc["datasets"])
     missing = sum(r["declared_bytes"] for r in doc["datasets"]
@@ -410,9 +413,12 @@ def verdict(sections: list[Section], host: dict, quick: bool) -> list[str]:
                    "themselves are present and verified, and no other dataset is affected, "
                    "but bfb reads that corpus through the links, so a row that loads it would "
                    "measure an empty collection. Relink before running it.")
-    if not bad and any(i.status == WARN and "declared" not in i.detail
-                       for i in ds.items):
+    todo = [i for i in ds.items if i.status == WARN and "declared" not in i.detail]
+    unready = [i for i in todo if i.kind in ("extract", "build")]
+    if not bad and len(todo) > len(unready):
         out.append("Some datasets are not fetched: conformance/datasets/datasets.py fetch")
+    if not bad and unready:
+        out.append("Some datasets are fetched and not ready: see their warn lines for the command.")
 
     if by["Build artifacts"].worst == WARN:
         out.append("Some optional artifacts are missing; the relevant benchmarks cannot run "
