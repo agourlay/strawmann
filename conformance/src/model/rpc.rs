@@ -887,15 +887,15 @@ impl Collection<'_> {
         );
         Ok(())
     }
+    pub(super) async fn info(&self) -> Result<q::CollectionInfo> {
+        let reply = self.client.collection_info(self.name).await?;
+        reply.result.context("missing collection info")
+    }
+
     /// `None` once the collection is green with an idle, healthy optimizer,
     /// else what it reports instead.
     pub(super) async fn busy(&self) -> Result<Option<String>> {
-        let info = self
-            .client
-            .collection_info(self.name)
-            .await?
-            .result
-            .context("missing collection info")?;
+        let info = self.info().await?;
         let idle = info
             .optimizer_status
             .as_ref()

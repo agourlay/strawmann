@@ -361,6 +361,20 @@ pub(super) fn check_schema(metric: Metric, state: &State, info: q::CollectionInf
     Ok(())
 }
 
+/// Once settled, a graph history has a graph. Without one its searches would
+/// scan, and pass.
+pub(super) fn check_graph(state: &State, info: &q::CollectionInfo) -> Result<()> {
+    let main = |r: &&Row| r.vectors.contains_key(&Space::Main);
+    let rows = state.rows.values().filter(main).count();
+    invariant!(
+        "graph",
+        rows < 100 || info.indexed_vectors_count.is_some_and(|n| n > 0),
+        "{rows} vectors, {:?} in the graph",
+        info.indexed_vectors_count
+    );
+    Ok(())
+}
+
 /// Whether a vector's reported datatype and quantization are `storage`:
 /// float32 may be reported as absent or default, and a runtime `Quantize`
 /// to float32 must remove the quantization config.
@@ -505,6 +519,33 @@ mod tests {
         assert!(!check(None, &[hit(0, 3.), hit(1, 2.), hit(2, 1.)]));
         assert!(check(Some(1), &[]));
         assert!(check(Some(1), &[hit(0, 3.)]));
+    }
+
+    #[test]
+    fn a_large_graph_history_must_report_a_graph() {
+        let mut state = State::default();
+        let check = |state: &State, indexed_vectors_count| {
+            let info = q::CollectionInfo {
+                indexed_vectors_count,
+                ..Default::default()
+            };
+            check_graph(state, &info).is_ok()
+        };
+        assert!(check(&state, None));
+        for id in 0..100 {
+            let vectors = [(Space::Main, Vector::Dense([1, 0, 0]))].into();
+            let payload = Default::default();
+            state.rows.insert(
+                id,
+                Row {
+                    id,
+                    vectors,
+                    payload,
+                },
+            );
+        }
+        assert!(check(&state, Some(1)));
+        assert!(!check(&state, Some(0)) && !check(&state, None));
     }
 
     #[test]

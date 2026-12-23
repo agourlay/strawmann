@@ -1,7 +1,7 @@
 //! The reads that check one operation on a live collection.
 use super::failure::{Phase, Violation, invariant};
 use super::response::{
-    check_approximate, check_facets, check_hits, check_row, check_schema, check_top,
+    check_approximate, check_facets, check_graph, check_hits, check_row, check_schema, check_top,
 };
 use super::rpc::{Collection, Graph, id};
 use super::state::{Id, Kind, MissingQuery, Op, Predicate, Search, Space, State};
@@ -177,6 +177,9 @@ impl Collection<'_> {
         }
         if matches!(op, Op::Optimize) {
             self.settle(state).await?;
+            if matches!(self.graph, Some(Graph::Strawmann)) {
+                check_graph(state, &self.info().await?)?;
+            }
         }
         self.observe(state, op).await
     }
@@ -296,12 +299,6 @@ impl Collection<'_> {
     }
 
     pub async fn schema(&self, state: &State) -> Result<()> {
-        let info = self
-            .client
-            .collection_info(self.name)
-            .await?
-            .result
-            .context("missing collection info")?;
-        check_schema(self.metric, state, info)
+        check_schema(self.metric, state, self.info().await?)
     }
 }
