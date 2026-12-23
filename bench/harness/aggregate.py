@@ -710,6 +710,44 @@ def fold_text_recall(dest: Path, reps: list[str], notes: list[str]) -> None:
     out.write_text(json.dumps({**docs[0], "variants": variants}, indent=2) + "\n")
 
 
+def _fold_point(group: list[dict]) -> dict:
+    """One `ef`'s point over the passes that swept it."""
+    pt = dict(group[0])
+    for key in RECALL_NUMERIC:
+        vals = [g.get(key) for g in group]
+        if any(isinstance(v, (int, float)) for v in vals):
+            pt[key] = _median(vals)
+    for key in RECALL_DEFECTS:
+        vals = [v for g in group if isinstance(v := g.get(key), (int, float))]
+        if vals:
+            pt[key] = max(vals)
+    # The matched-point count differs per build (bfb draws the keyword
+    # payloads unseeded), so a folded sweep carries the range, not pass
+    # 1's count quoted as if it were the three.
+    counts = sorted({g["n_matching"] for g in group
+                     if isinstance(g.get("n_matching"), int)})
+    if len(counts) > 1:
+        pt["n_matching_range"] = [counts[0], counts[-1]]
+    los = [g.get("recall_at_10_ci95_low") for g in group]
+    his = [g.get("recall_at_10_ci95_high") for g in group]
+    los = [v for v in los if isinstance(v, (int, float))]
+    his = [v for v in his if isinstance(v, (int, float))]
+    if los and his:
+        pt["recall_at_10_ci95_low"] = min(los)
+        pt["recall_at_10_ci95_high"] = max(his)
+    r10 = [g.get("recall_at_10") for g in group
+           if isinstance(g.get("recall_at_10"), (int, float))]
+    pt["reps"] = len(group)
+    if len(r10) > 1:
+        #: The build variance itself, not folded away. This is the
+        #: number that says whether a matched-recall ratio at the top
+        #: of the frontier is a property of the engine or of the graph
+        #: that run happened to build.
+        pt["rep_spread"] = max(r10) - min(r10)
+        pt["rep_values"] = r10
+    return pt
+
+
 def fold_recall(dest: Path, reps: list[str], notes: list[str]) -> None:
     """Median the recall sweeps too, and widen their intervals to the spread.
 
@@ -776,45 +814,7 @@ def fold_recall(dest: Path, reps: list[str], notes: list[str]) -> None:
         for d in docs:
             for pt in d.get("points") or []:
                 by_ef.setdefault(pt.get("ef"), []).append(pt)
-        points = []
-        for ef in dict.fromkeys(pt.get("ef") for d in docs
-                                for pt in d.get("points") or []):
-            group = by_ef[ef]
-            pt = dict(group[0])
-            for key in RECALL_NUMERIC:
-                vals = [g.get(key) for g in group]
-                if any(isinstance(v, (int, float)) for v in vals):
-                    pt[key] = _median(vals)
-            for key in RECALL_DEFECTS:
-                vals = [v for g in group if isinstance(v := g.get(key), (int, float))]
-                if vals:
-                    pt[key] = max(vals)
-            # The matched-point count differs per build (bfb draws the keyword
-            # payloads unseeded), so a folded sweep carries the range, not pass
-            # 1's count quoted as if it were the three.
-            counts = sorted({g["n_matching"] for g in group
-                             if isinstance(g.get("n_matching"), int)})
-            if len(counts) > 1:
-                pt["n_matching_range"] = [counts[0], counts[-1]]
-            los = [g.get("recall_at_10_ci95_low") for g in group]
-            his = [g.get("recall_at_10_ci95_high") for g in group]
-            los = [v for v in los if isinstance(v, (int, float))]
-            his = [v for v in his if isinstance(v, (int, float))]
-            if los and his:
-                pt["recall_at_10_ci95_low"] = min(los)
-                pt["recall_at_10_ci95_high"] = max(his)
-            r10 = [g.get("recall_at_10") for g in group
-                   if isinstance(g.get("recall_at_10"), (int, float))]
-            pt["reps"] = len(group)
-            if len(r10) > 1:
-                #: The build variance itself, not folded away. This is the
-                #: number that says whether a matched-recall ratio at the top
-                #: of the frontier is a property of the engine or of the graph
-                #: that run happened to build.
-                pt["rep_spread"] = max(r10) - min(r10)
-                pt["rep_values"] = r10
-            points.append(pt)
-        merged["points"] = points
+        merged["points"] = [_fold_point(group) for group in by_ef.values()]
         merged["reps"] = len(docs)
         merged["rep_labels"] = from_reps
         (dest / name).write_text(json.dumps(merged, indent=2) + "\n")
