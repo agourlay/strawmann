@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -253,7 +254,7 @@ class QdrantBinaryLogFdTests(FullrunCase):
                 mock.patch.object(engine, "wipe_storage", lambda: True), \
                 mock.patch.object(e, "qdrant_cwd", lambda: Path(self.tmp.name)), \
                 mock.patch.object(e, "maybe_scope", lambda argv, _u: argv), \
-                mock.patch.object(e, "await_qdrant", lambda *a: "1.0"), \
+                mock.patch.object(e, "await_qdrant", lambda *a, **k: "1.0"), \
                 mock.patch.object(e.subprocess, "Popen",
                                   lambda argv, stdout=None, **k: handles.append(stdout)), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -261,6 +262,31 @@ class QdrantBinaryLogFdTests(FullrunCase):
         engine.lease.close()
         self.assertEqual(len(handles), 1)
         self.assertTrue(handles[0].closed)
+
+
+class QdrantExitedAtStartTests(FullrunCase):
+    def test_a_qdrant_that_dies_at_once_is_named_with_its_log(self):
+        """It cost the full 180 s, and the message named neither its exit nor
+        its log."""
+        f, e = self.f, self.f.engines
+        binary = Path(self.tmp.name) / "qdrant"
+        binary.write_text("#!/bin/sh\necho 'invalid config' >&2\nexit 3\n")
+        binary.chmod(0o755)
+        log = Path(self.tmp.name) / "qdrant-server.log"
+        engine = e.QdrantBinary(binary, "0", 1, 2, Path(self.tmp.name) / "storage", log)
+        with mock.patch.object(e, "stop_scope", lambda _u: True), \
+                mock.patch.object(e, "refuse_busy_ports", lambda *_a: False), \
+                mock.patch.object(e, "qdrant_cwd", lambda: Path(self.tmp.name)), \
+                mock.patch.object(e, "maybe_scope", lambda argv, _u: argv), \
+                mock.patch.object(f.provenance, "qdrant_rest_root",
+                                  side_effect=OSError("connection refused")), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            t0 = time.monotonic()
+            self.assertIsNone(engine.start())
+        self.assertLess(time.monotonic() - t0, 30)
+        for said in ("exited with 3", str(log), "invalid config"):
+            self.assertIn(said, err.getvalue())
 
 
 class PerfSetValidationTests(FullrunCase):

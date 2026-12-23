@@ -596,17 +596,25 @@ def qdrant_cwd() -> Path:
     return d
 
 
-def await_qdrant(rest: int, what: str, within_s: float = 180) -> str | None:
+def await_qdrant(rest: int, what: str, within_s: float = 180,
+                 proc: subprocess.Popen | None = None, log: Path | None = None) -> str | None:
     """Poll the REST root until it answers, and report what version did.
+
+    With `proc`, the native server, a start that dies is reported at once
+    with the end of its `log` rather than after `within_s`.
 
     Shared by both start paths: the readiness condition is the same question
     whichever way the process was started, and the version is read from the
     server rather than from the tag or the path, because both of those are
     claims and this is the answer.
     """
-    v, last = provenance.wait_qdrant_version(rest, within_s)
+    v, last = provenance.wait_qdrant_version(rest, within_s, proc.poll if proc else lambda: None)
     if v is not None:
         return v
+    if proc and proc.poll() is not None:
+        print(f"{what} {last} before it answered; see {log}", file=sys.stderr)
+        print(log.read_text(errors="replace")[-2000:] if log else "", file=sys.stderr)
+        return None
     print(f"{what} did not answer within {within_s:.0f}s ({last})", file=sys.stderr)
     return None
 
@@ -766,7 +774,7 @@ class QdrantBinary(ManagedQdrant):
         return self._ready(f"binary {self.binary}")
 
     def _ready(self, what: str) -> str | None:
-        if (v := await_qdrant(self.rest, what)) is not None:
+        if (v := await_qdrant(self.rest, what, proc=self.proc, log=self.log)) is not None:
             print(f"  qdrant {v} on cpus {self.server_cpus}, grpc {self.grpc} ({what})",
                   flush=True)
             return v

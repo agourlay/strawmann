@@ -41,6 +41,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 
@@ -114,8 +115,10 @@ def qdrant_rest_root(port: int | str, timeout: float = 5) -> dict:
         return json.loads(r.read())
 
 
-def wait_qdrant_version(port: int, within_s: float) -> tuple[str | None, str]:
-    """Poll `qdrant_rest_root` every 2 s until it answers, for at most `within_s`.
+def wait_qdrant_version(port: int, within_s: float,
+                        exited: Callable[[], int | None] = lambda: None) -> tuple[str | None, str]:
+    """Poll `qdrant_rest_root` every 2 s until it answers, for at most `within_s`
+    and only until `exited` gives the server's exit code.
 
     Returns the version the server reports (the tag and the path are claims,
     this is the answer), or None and the last error once the time is up.
@@ -123,6 +126,8 @@ def wait_qdrant_version(port: int, within_s: float) -> tuple[str | None, str]:
     deadline = time.time() + within_s
     last = ""
     while time.time() < deadline:
+        if (code := exited()) is not None:
+            return None, f"exited with {code}"
         try:
             return str(qdrant_rest_root(port).get("version", "unknown")), ""
         except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
