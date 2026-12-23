@@ -3427,3 +3427,19 @@ heap is unchanged. An `ef` that covers the graph is therefore exact on float32.
   out of range in a stored payload, which Qdrant's index drops. A tenant under
   `should` on a collection with `m: 0` and `search_allow_exact: false` is
   refused, which is the stricter reading.
+
+## What the harness refuses to publish or overwrite, decided 2026-12-23
+
+- **Publishing takes three passes.** No noise floor is folded below
+  three, so two passes leave every ratio unbanded. `publish.py` refuses them and
+  `fullrun.py` says so at the start.
+- **A W15 recall whose answers leave the truth is no recall.** `non_matching`
+  or `excess` above zero means the engine returned documents the exact
+  scoring does not, so the row carries none.
+- **`qdrant_ab.py` refuses labels that hold results.** `--labels` can name any
+  result set, a published one included, so it never deletes one to start.
+- **A night checks its inputs first.** A missing corpus, Qdrant binary or
+  pinned bfb exits before the night's directory exists. A missing binary goes
+  to stderr with exit 97, with no `night.log`.
+- **Ingest is upload plus wait.** The reports printed the wait alone, which
+  is not how long a load takes.

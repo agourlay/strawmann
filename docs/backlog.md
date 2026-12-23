@@ -344,7 +344,9 @@ Ranked by what a wrong or missing number costs.
   iteration is the comparison.
 - **Run W20 (multivector) on a night.** Built 2026-12-11 (decisions.md,
   "Multivectors scored by MaxSim are served"), unmeasured:
-  `FEATURES=multivector` on any corpus. strawmANN scores MaxSim with one dot
+  `FEATURES=multivector` on any corpus. The 2026-12-14 feature runs have
+  Qdrant's half only: strawmANN then refused the multivector placement, which
+  it accepts now. strawmANN scores MaxSim with one dot
   product per pair and no batching across a point's sub-vectors; Qdrant's
   per-pair scorer is the comparison, and its multivector build cost too.
 - **Run W21 (range) on a night.** Built 2026-12-11 (decisions.md, "An
