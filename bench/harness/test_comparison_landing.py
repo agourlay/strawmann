@@ -646,6 +646,28 @@ class PublishedPairsTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(compare.check_published(Path(tmp)), 1)
 
+    def test_a_published_pair_that_no_longer_qualifies_fails_the_gate(self):
+        """The step printed "cannot be published" and stayed green; CI, which
+        has no results, still passes, and so does `--check-readme`."""
+        import compare
+        with tempfile.TemporaryDirectory() as tmp:
+            name = "report-sift1m-sm-x-vs-qd-x-2026-12-01-1730.html"
+            (Path(tmp) / name).write_text("")
+
+            def check(rows: dict, refusals: list[str], published: bool = True) -> int:
+                with mock.patch.object(compare, "load", lambda *_: rows), \
+                        mock.patch.object(compare, "publication_refusals", lambda *_: refusals), \
+                        mock.patch.object(compare, "blocks_for", lambda *_: {}), \
+                        mock.patch.object(compare, "readme_is_current", lambda *_: 0), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    return (compare.check_published(Path(tmp)) if published
+                            else compare.check_pair("sm-x", "qd-x"))
+            self.assertEqual(check({"W3": {}}, ["STALE"]), 1)
+            self.assertEqual(check({"W3": {}}, ["STALE"], published=False), 0)
+            self.assertEqual(check({"W3": {}}, []), 0)
+            self.assertEqual(check({}, ["STALE"]), 0)
+
     def test_check_published_takes_no_labels(self):
         import compare
         with contextlib.redirect_stderr(io.StringIO()):

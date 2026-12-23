@@ -200,21 +200,23 @@ def publication_refusals(a_label: str, b_label: str) -> list[str]:
     return reasons
 
 
-def check_pair(a_label: str, b_label: str) -> int:
+def check_pair(a_label: str, b_label: str, published: bool = False) -> int:
     """`--check-readme` for one pair: its generated blocks against the docs.
-    Lenient loading: a stale or unlicensed set is reported, not fatal."""
+    Lenient loading: a stale or unlicensed set is reported, not fatal, unless
+    the pair is `published`: its tables are on the page and lost their licence."""
     use_context_of(a_label)
     a, b = load(a_label, False), load(b_label, False)
     if a and b and (reasons := publication_refusals(a_label, b_label)):
         print(f"!! {a_label} / {b_label} cannot be published. " + " ".join(reasons), file=sys.stderr)
-        return 0
+        return int(published)
     blocks = blocks_for(a_label, b_label, a, b)
     dataset = dataset_of(a_label) or dataset_of(b_label) or "sift1m"
     return readme_is_current(blocks, bool(a) and bool(b), a_label, b_label, dataset)
 
 
 def check_published(reports: Path) -> int:
-    """`--check-published`: `--check-readme` for every published pair."""
+    """`--check-published`: `--check-readme` for every published pair, failing
+    for one that no longer qualifies. A pair with no rows on this host passes."""
     pairs = published_pairs(reports)
     if not pairs:
         print(f"no published report under {reports}", file=sys.stderr)
@@ -222,7 +224,7 @@ def check_published(reports: Path) -> int:
     rc = 0
     for a_label, b_label in pairs:
         print(f"== {a_label} vs {b_label}")
-        rc = max(rc, check_pair(a_label, b_label))
+        rc = max(rc, check_pair(a_label, b_label, published=True))
     return rc
 
 

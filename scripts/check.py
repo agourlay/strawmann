@@ -129,12 +129,11 @@ def steps() -> list[Step]:
 
         # `bench/results/` is gitignored, so a fresh clone has nothing to check
         # against and this passes with a note. It only bites on a machine that
-        # has measured results and a README that disagrees with them. When the
-        # measured results themselves are stale (no harness stamp, or two
-        # labels from different harness configurations) or unlicensed
-        # (`licenses_comparative` false), compare.py prints a `!! WARNING`
-        # naming the reason and the tables carry STALE / UNLICENSED banners;
-        # the step still passes, so a host holding old results can develop.
+        # has measured results and a README that disagrees with them. A
+        # published pair whose results no longer qualify (stale, unlicensed, a
+        # lost row: `compare.publication_refusals`) fails the step too, with
+        # the reasons: its numbers are on the page. Unpublished labels are not
+        # read, so a host holding old results can develop.
         Step("readme-table-current", "the generated tables in README.md and "
                                      "docs/comparison-<dataset>.md must match the measured "
                                      "results, not a transcription of them",
