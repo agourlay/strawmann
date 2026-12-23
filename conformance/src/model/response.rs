@@ -4,7 +4,7 @@
 //! at the cutoff.
 use super::failure::{Violation, invariant};
 use super::fields::Field;
-use super::rpc::id;
+use super::rpc::{Graph, id};
 use super::state::{Id, Layout, Metric, Predicate, Row, Search, Space, State, Storage, Vector};
 use anyhow::{Context, Result};
 use qdrant_client::qdrant as q;
@@ -194,21 +194,39 @@ pub(super) fn check_top(
     Ok(keys)
 }
 
+/// An approximate search as wide as the collection. Strawmann's walk meets
+/// every row a graph links: it goes through the rows a filter rejects, a
+/// two-hop walk that ends short is walked again that way, and all of them are
+/// rescored. So it owes the exact answer, filtered, quantized or not. Qdrant
+/// scans, but with codes that can be older than the vectors.
+pub(super) fn check_wide(
+    metric: Metric,
+    graph: Option<Graph>,
+    scores: Vec<(Id, f32)>,
+    search: &Search,
+    got: &[q::ScoredPoint],
+) -> Result<()> {
+    if matches!(graph, Some(Graph::Strawmann)) {
+        check_top(metric, scores, 0, search.limit.into(), got).map(drop)
+    } else {
+        check_approximate(metric, scores, search, got)
+    }
+}
+
 /// Approximate results may prefer the wrong eligible rows, but whatever they
 /// return must be eligible (live, matching filter and threshold), carry the
-/// model's score, appear once and come in score order. `full`: nothing hides a
+/// model's score, appear once and come in score order. Nothing hides a
 /// candidate, so only a threshold, which applies to them, may shorten the page.
-pub(super) fn check_approximate(
+fn check_approximate(
     metric: Metric,
     scores: Vec<(Id, f32)>,
     search: &Search,
-    full: bool,
     got: &[q::ScoredPoint],
 ) -> Result<()> {
     let page = scores.len().min(search.limit.into());
     invariant!(
         "query length",
-        got.len() == page || ((search.threshold.is_some() || !full) && got.len() < page),
+        got.len() == page || (search.threshold.is_some() && got.len() < page),
         "expected {page}, got {} (threshold {:?})",
         got.len(),
         search.threshold
@@ -494,31 +512,35 @@ mod tests {
 
     #[test]
     fn approximate_pages_are_full_unless_a_threshold_cuts_them() {
-        let check = |threshold, got: &[q::ScoredPoint]| {
+        let judge = |graph, filter, threshold, got: &[q::ScoredPoint]| {
             let search = Search {
                 space: Space::Main,
                 query: super::super::state::Input::Vector(Vector::Dense([1, 0, 0])),
                 limit: 2,
                 offset: 0,
                 threshold,
-                filter: None,
+                filter,
                 with_data: false,
             };
-            check_approximate(
-                Metric::Dot,
-                vec![(0, 3.), (1, 2.), (2, 1.)],
-                &search,
-                true,
-                got,
-            )
-            .is_ok()
+            let scores = vec![(0, 3.), (1, 2.), (2, 1.)];
+            check_wide(Metric::Dot, graph, scores, &search, got).is_ok()
         };
+        let check = |threshold, got: &[q::ScoredPoint]| judge(None, None, threshold, got);
         assert!(check(None, &[hit(1, 2.), hit(2, 1.)]), "a wrong neighbour");
         assert!(!check(None, &[]));
         assert!(!check(None, &[hit(0, 3.)]));
         assert!(!check(None, &[hit(0, 3.), hit(1, 2.), hit(2, 1.)]));
         assert!(check(Some(1), &[]));
         assert!(check(Some(1), &[hit(0, 3.)]));
+        // A filter excuses neither engine, and Strawmann's walk is exact.
+        let red = || Some(Predicate::Tag("red".into()));
+        let (best, near) = ([hit(0, 3.), hit(1, 2.)], [hit(1, 2.), hit(2, 1.)]);
+        for graph in [Graph::Strawmann, Graph::Qdrant] {
+            assert!(!judge(Some(graph), red(), None, &[]));
+            assert!(judge(Some(graph), red(), None, &best));
+            let exact = matches!(graph, Graph::Strawmann);
+            assert_eq!(judge(Some(graph), red(), None, &near), !exact);
+        }
     }
 
     #[test]
