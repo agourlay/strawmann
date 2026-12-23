@@ -277,13 +277,14 @@ pub const Index = struct {
             if (self.searchLayer(&entries, 0, ef, scratch, &results, plain) != .complete) unreachable;
         };
 
-        // Fewer than the caller asked for: the rest does not exist, or the
-        // walk cannot reach it. A small graph, or one with many equal scores,
-        // can hold nodes no path leads to from here, and the repair cannot
-        // always link them. Score the points instead. A filter that admits
-        // fewer than were asked for pays this scan every time, after a walk
-        // that had spent the whole graph to find so few.
-        if (results.len < @min(ef, out.k)) return self.scoreAdmitted(filter, out);
+        // Short of `ef`: the walk has spent every node it can reach. The rest
+        // does not exist, or no path leads to it from here: a small graph, or
+        // one with many equal scores, can hold such nodes, and the repair
+        // cannot always link them. Against `ef` and not the page, which a walk
+        // of part of the graph can fill with the wrong points. A filter that
+        // admits fewer than `ef` pays this scan every time, after a walk that
+        // had spent the whole graph to find so few.
+        if (results.len < ef) return self.scoreAdmitted(filter, out);
 
         // Copy into the caller's heap, which may want fewer than `ef`.
         for (results.items[0..results.len]) |c| out.push(c);
@@ -329,7 +330,7 @@ test "searchLayer at ef = 1 returns the single best neighbour of a tiny graph" {
     try testing.expectEqual(@as(u32, 2), got[0].id);
 }
 
-test "a walk that finds fewer points than asked for scores the unreached ones too" {
+test "a walk that ends short of ef scores the points it did not reach" {
     const Ctx = struct {
         pub fn score(_: *const anyopaque, node: u32) f32 {
             return @floatFromInt(node);
@@ -352,10 +353,11 @@ test "a walk that finds fewer points than asked for scores the unreached ones to
     defer scratch.deinit(testing.allocator);
     const live: Index.Filter = .{ .ctx = @ptrCast(&ctx), .pred = Ctx.live };
     const cases = [_]struct { ef: usize, limit: usize, filter: ?Index.Filter, want: []const u32 }{
-        // The walk found enough, and stands.
-        .{ .ef = 8, .limit = 2, .filter = null, .want = &.{ 1, 0 } },
-        // One too few. Node 4 is past the bound, the caller's to scan.
-        .{ .ef = 8, .limit = 3, .filter = null, .want = &.{ 3, 2, 1 } },
+        // The walk filled its heap, and stands.
+        .{ .ef = 2, .limit = 1, .filter = null, .want = &.{1} },
+        // It did not, though it could fill the page. Node 4 is past the
+        // bound, the caller's to scan.
+        .{ .ef = 3, .limit = 2, .filter = null, .want = &.{ 3, 2 } },
         .{ .ef = 8, .limit = 3, .filter = live, .want = &.{ 2, 1, 0 } },
         // More asked for than there are, and than the walk is wide.
         .{ .ef = 8, .limit = 8, .filter = live, .want = &.{ 2, 1, 0 } },
@@ -520,13 +522,14 @@ test "a filtered walk follows payload-block links, an unfiltered one does not" {
     var scratch = try Index.Scratch.init(testing.allocator, 4, 8);
     defer scratch.deinit(testing.allocator);
     var buf: [1]Candidate = undefined;
+    // At `ef` 1 the walk fills its heap and no scan stands in for it.
     for ([_]bool{ false, true }) |two_hop| {
         var out = heap.TopK.init(&buf, 1);
-        idx.searchFiltered(4, &scratch, &out, .{ .pred = Ctx.admits, .ctx = @ptrCast(&ctx), .two_hop = two_hop });
+        idx.searchFiltered(1, &scratch, &out, .{ .pred = Ctx.admits, .ctx = @ptrCast(&ctx), .two_hop = two_hop });
         try testing.expectEqual(@as(u32, 3), out.finish()[0].id);
     }
     var out = heap.TopK.init(&buf, 1);
-    idx.search(4, &scratch, &out);
+    idx.search(1, &scratch, &out);
     try testing.expectEqual(@as(u32, 2), out.finish()[0].id);
 }
 
@@ -556,7 +559,7 @@ test "searchFrom starts where it is told and ignores the entry point" {
     var buf: [1]Candidate = undefined;
 
     var out = heap.TopK.init(&buf, 1);
-    idx.search(4, &scratch, &out);
+    idx.search(1, &scratch, &out);
     try testing.expectEqual(@as(u32, 1), out.finish()[0].id);
 
     out = heap.TopK.init(&buf, 1);

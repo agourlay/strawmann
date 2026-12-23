@@ -3393,7 +3393,9 @@ licensed on this pin yet.
 
 HNSW does not promise that every node is reachable, and on a small graph or
 one with many equal scores the repair cannot always link an orphan. When a
-walk ends with fewer hits than its caller asked for (the limit, or the
-candidate pool of a quantized search), `hnsw.Index.searchFiltered` scores the
-admitted covered points instead. A filter that matches fewer points than that
-pays the scan each time; a walk that found enough is unchanged.
+walk ends with fewer than `ef` hits it has spent every node it can reach, and
+`hnsw.Index.searchFiltered` scores the admitted covered points instead. The
+page is not the measure: a walk of part of the graph can fill it with the wrong
+points (112 points, `limit` 40, `ef` 256: 37 of 60 queries). A filter that
+matches fewer than `ef` points pays the scan each time; a walk that filled its
+heap is unchanged. An `ef` that covers the graph is therefore exact on float32.
