@@ -49,7 +49,14 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
     if (coll.config.strict_enabled == true and coll.config.limits.unindexed_filtering_retrieve == false) {
         coll.payload.lockFields();
         defer coll.payload.unlockFields();
-        if (coll.payload.field(qg.group_by) == null) return err(req, .invalid_argument, "group_by requires a payload index");
+        const field = coll.payload.field(qg.group_by) orelse return err(req, .invalid_argument, "group_by requires a payload index");
+        // Qdrant's `supports_match`.
+        const matches = switch (field.index) {
+            .keyword, .uuid, .boolean => true,
+            .integer => |ix| ix.mode != .range_only,
+            .float, .geo, .text, .datetime => false,
+        };
+        if (!matches) return err(req, .invalid_argument, "group_by requires a payload index that supports match");
     }
     const per_round = qg.query.limit *| qg.group_size;
     if (per_round > Workspace.max_limit)
@@ -151,7 +158,7 @@ fn encodeGroups(coll: *core.Collection, q: msg.QueryPoints, run: *const core.gro
         if (lookup) |l| {
             const external: ?core.ExternalId = switch (key) {
                 .integer => |n| if (n >= 0) .{ .num = @intCast(n) } else null,
-                .string => |s| core.ExternalId.parseUuid(s),
+                .string => |s| core.ids.parseUuidLenient(s),
             };
             const other = source.?;
             if (external) |ext| if (other.liveOffset(ext)) |off|

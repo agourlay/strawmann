@@ -23,6 +23,7 @@ fn buildGroupsQuery(buf: []u8, name: []const u8, query: []const f32, opts: struc
     limit: u64,
     group_size: u64,
     score_threshold: ?f32 = null,
+    lookup: ?[]const u8 = null,
 }) ![]const u8 {
     var w = wire.Writer.init(buf);
     try w.writeStringField(1, name);
@@ -39,6 +40,11 @@ fn buildGroupsQuery(buf: []u8, name: []const u8, query: []const f32, opts: struc
     try w.tag(13, .length_delimited);
     try w.varint(opts.group_by.len);
     try w.raw(opts.group_by);
+    if (opts.lookup) |name_of| {
+        const l = try w.beginNested(15, 1);
+        try w.writeStringField(1, name_of);
+        try w.endNested(l);
+    }
     return w.written();
 }
 
@@ -449,6 +455,75 @@ fn expectOrdered(got: []const OrderedPoint, want: []const [2]i64) !void {
     for (want, got) |w, g| {
         try testing.expectEqual(@as(u64, @intCast(w[0])), g.id);
         try testing.expectEqual(@as(?i64, w[1]), g.value);
+    }
+}
+
+test "e2e: QueryGroups looks a group's record up by its key, a UUID in any spelling" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+    for ([_][]const u8{ "gr", "docs" }) |name| _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&buf, name, 1, 2), &out);
+    const canonical = "550e8400-e29b-41d4-a716-446655440000";
+    var v = [_]f32{0};
+    const docs = h.engine.find("docs").?;
+    _ = try docs.upsert(core.ExternalId.parseUuid(canonical).?, &v);
+    _ = try docs.upsert(.{ .num = 7 }, &v);
+    const row: []const f32 = &.{0};
+    const cases = [_]struct { key: []const u8, group_by: []const u8 = "a", found: bool }{
+        .{ .key = "550e8400e29b41d4a716446655440000", .found = true },
+        .{ .key = "{550E8400-E29B-41D4-A716-446655440000}", .found = true },
+        .{ .key = "550e8400", .found = false },
+        .{ .key = "", .group_by = "n", .found = true },
+    };
+    for (cases) |case| {
+        const up = try buildUpsertWithPayload(&buf, "gr", &.{1}, &.{row}, &.{case.key}, &.{7});
+        try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/Upsert", up, &out)).status);
+        const resp = try c.call("/qdrant.Points/QueryGroups", try buildGroupsQuery(&buf, "gr", row, .{ .group_by = case.group_by, .limit = 1, .group_size = 1, .lookup = "docs" }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        // PointGroup.lookup = 3, of the one group.
+        var r = wire.Reader.init(resp.body);
+        try testing.expectEqual(1, (try r.tag()).field);
+        var result = try r.nested();
+        try testing.expectEqual(1, (try result.tag()).field);
+        var group = try result.nested();
+        var found: ?msg.PointId = null;
+        while (!group.atEnd()) {
+            const t = try group.tag();
+            if (t.field != 3) {
+                try group.skip(t.wire_type);
+                continue;
+            }
+            var record = try group.nested();
+            try testing.expectEqual(1, (try record.tag()).field);
+            var id = try record.nested();
+            found = try msg.PointId.decode(&id);
+        }
+        try testing.expectEqual(case.found, found != null);
+    }
+}
+
+test "e2e: strict mode groups by a field whose index supports match, as Qdrant's" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&buf, "gr", 1, 2), &out);
+    // enabled, unindexed_filtering_retrieve: false.
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Collections/Update", "\x0a\x02gr\x4a\x04\x08\x01\x20\x00", &out)).status);
+    const group = "/qdrant.Points/QueryGroups";
+    const Kind = core.payload.ScalarKind;
+    for ([_]?struct { Kind, bool }{ null, .{ .keyword, true }, .{ .integer, true }, .{ .boolean, true }, .{ .uuid, true }, .{ .float, false }, .{ .datetime, false }, .{ .geo, false } }) |case| {
+        const coll = h.engine.find("gr").?;
+        if (case) |k| try coll.payload.createIndex(coll.alloc, "n", k[0], coll.config.capacity);
+        const resp = try c.call(group, try buildGroupsQuery(&buf, "gr", &.{0}, .{ .group_by = "n", .limit = 1, .group_size = 1 }), &out);
+        const allowed = if (case) |k| k[1] else false;
+        try testing.expectEqual(if (allowed) grpc.Status.ok else .invalid_argument, resp.status);
+        if (case != null) try coll.payload.dropField(coll.alloc, "n");
     }
 }
 
