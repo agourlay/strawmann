@@ -183,7 +183,19 @@ pub const Index = struct {
         var plain = f;
         plain.two_hop = false;
         if (self.searchLayer(seeds[0..k], 0, ef, scratch, &results, plain) != .complete) unreachable;
+        // The seeds' blocks may not link everything the filter admits.
+        if (results.len < ef) return self.scoreAdmitted(f, out);
         for (results.items[0..results.len]) |c| out.push(c);
+    }
+
+    /// Score every admitted point of the covered prefix, leaving the pending
+    /// tail to the caller.
+    fn scoreAdmitted(self: *const Index, filter: Filter, out: *heap.TopK) void {
+        const end = @min(self.bound, @atomicLoad(usize, &self.graph.count, .acquire));
+        for (0..end) |i| {
+            const id: u32 = @intCast(i);
+            if (filter.admits(id)) out.push(.{ .id = id, .score = self.scorer.call(self.scorer.ctx, id) });
+        }
     }
 
     /// The level-0 search alone, from `entry`, with no descent.
@@ -243,14 +255,8 @@ pub const Index = struct {
         var results = heap.TopK.init(scratch.results, ef);
         const entries = [_]Candidate{.{ .id = entry, .score = entry_score }};
         if (self.searchLayer(&entries, 0, ef, scratch, &results, filter) == .scan) {
-            // Nothing from the partial walk has reached out. Score only the
-            // covered prefix, leaving the pending tail to the caller.
-            const end = @min(self.bound, @atomicLoad(usize, &g.count, .acquire));
-            for (0..end) |i| {
-                const id: u32 = @intCast(i);
-                if (filter.?.admits(id)) out.push(.{ .id = id, .score = self.scorer.call(self.scorer.ctx, id) });
-            }
-            return;
+            // Nothing from the partial walk has reached out.
+            return self.scoreAdmitted(filter.?, out);
         }
 
         // Even with bridges and payload links, a two-hop walk can run out
@@ -313,6 +319,34 @@ test "searchLayer at ef = 1 returns the single best neighbour of a tiny graph" {
     const got = out.finish();
     try testing.expectEqual(@as(usize, 1), got.len);
     try testing.expectEqual(@as(u32, 2), got[0].id);
+}
+
+test "a graph with no main links answers a filter its blocks do not cover" {
+    const Ctx = struct {
+        pub fn score(_: *const anyopaque, node: u32) f32 {
+            return @floatFromInt(node);
+        }
+        pub fn odd(_: *const anyopaque, node: u32) bool {
+            return node % 2 == 1;
+        }
+    };
+    var params = Params.fromM(4, 8, 1);
+    params.m0 = 0;
+    var g = try Graph.init(testing.allocator, params, 64);
+    defer g.deinit();
+    g.count = 64;
+    g.entry_point = 0;
+    const ctx: u8 = 0;
+    // Nodes from 60 are a reader's tail.
+    const idx = Index{ .graph = &g, .scorer = .{ .ctx = &ctx, .call = Ctx.score }, .bound = 60 };
+    var scratch = try Index.Scratch.init(testing.allocator, 64, 8);
+    defer scratch.deinit(testing.allocator);
+    var buf: [8]Candidate = undefined;
+    var out = heap.TopK.init(&buf, 8);
+    idx.searchFiltered(8, &scratch, &out, .{ .ctx = &ctx, .pred = Ctx.odd });
+    const got = out.finish();
+    try testing.expectEqual(@as(usize, 8), got.len);
+    for (got, 0..) |hit, i| try testing.expectEqual(@as(u32, @intCast(59 - 2 * i)), hit.id);
 }
 
 test "a two-hop walk crosses rejected points to an admitted one more than two hops away" {

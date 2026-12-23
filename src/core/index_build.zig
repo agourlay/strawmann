@@ -399,14 +399,14 @@ fn buildPayloadLinks(coll: *Collection, g: *hnsw.Graph, scorer: build_hnsw.Score
         coll: *Collection,
         n: usize,
         points: std.ArrayList(u32) = .empty,
-        /// End of each block in `points`.
-        ends: std.ArrayList(usize) = .empty,
+        /// End of each block in `points`, and its `blockKey`.
+        ends: std.ArrayList(struct { end: usize, key: ?u64 }) = .empty,
 
-        pub fn block(self: *@This(), points: []const u32) !void {
+        pub fn block(self: *@This(), c: payload_mod.Condition, points: []const u32) !void {
             for (points) |p| {
                 if (p < self.n and !self.coll.deleted.isSet(p)) try self.points.append(self.coll.alloc, p);
             }
-            try self.ends.append(self.coll.alloc, self.points.items.len);
+            try self.ends.append(self.coll.alloc, .{ .end = self.points.items.len, .key = payload_mod.blockKey(c) });
         }
     };
     var sink = Sink{ .coll = coll, .n = n };
@@ -421,12 +421,13 @@ fn buildPayloadLinks(coll: *Collection, g: *hnsw.Graph, scorer: build_hnsw.Score
     defer collector.deinit(coll.alloc);
     const params = hnsw.Params.fromM(pm, coll.config.hnsw_ef_construct, coll.config.seed);
     var start: usize = 0;
-    for (sink.ends.items) |end| {
+    for (sink.ends.items) |b| {
         if (@import("builtin").is_test) {
             if (coll.payload_link_hook) |hook| hook(coll);
         }
-        try collector.linkBlock(coll.alloc, scorer, sink.points.items[start..end], params, threads, &coll.drop_requested);
-        start = end;
+        try collector.linkBlock(coll.alloc, scorer, sink.points.items[start..b.end], params, threads, &coll.drop_requested);
+        if (b.key) |key| try g.payload_blocks.put(g.alloc, key, {});
+        start = b.end;
     }
     const kept = try collector.finish(g, n);
     if (log_rebuilds) index_log.print(

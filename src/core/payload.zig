@@ -102,6 +102,7 @@ pub const Store = store_mod.Store;
 pub const select = select_mod.select;
 pub const postingLen = select_mod.postingLen;
 pub const forEachPayloadBlock = @import("payload_blocks.zig").forEachPayloadBlock;
+pub const blockKey = @import("payload_blocks.zig").blockKey;
 pub const BitsCtx = select_mod.BitsCtx;
 pub const testBit = select_mod.testBit;
 pub const EvalCtx = select_mod.EvalCtx;

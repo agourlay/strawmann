@@ -79,7 +79,7 @@ test "payload blocks: values reaching the threshold, verified, and overlapping f
 
     const Sink = struct {
         got: std.ArrayList([]u32) = .empty,
-        pub fn block(self: *@This(), points: []const u32) !void {
+        pub fn block(self: *@This(), _: filter_mod.Condition, points: []const u32) !void {
             try self.got.append(testing.allocator, try testing.allocator.dupe(u32, points));
         }
     };

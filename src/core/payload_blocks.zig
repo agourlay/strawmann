@@ -11,7 +11,23 @@ const Match = filter_mod.Match;
 const Range = @import("value.zig").Range;
 const Store = @import("store.zig").Store;
 
-/// Hand `sink.block(points)` the points of every payload block, Qdrant's
+/// What `Graph.payload_blocks` holds for a block of the value `c` asks for,
+/// or null when `c` is not a condition one such block answers whole.
+pub fn blockKey(c: Condition) ?u64 {
+    if (c.rest.len != 0 or c.or_match != null) return null;
+    var h = std.hash.Wyhash.init(@backingInt(std.meta.activeTag(c.match)));
+    h.update(std.mem.asBytes(&c.key.len));
+    h.update(c.key);
+    switch (c.match) {
+        .keyword => |k| h.update(k),
+        .integer => |i| h.update(std.mem.asBytes(&i)),
+        else => return null,
+    }
+    return h.final();
+}
+
+/// Hand `sink.block(c, points)` the points of every payload block and the
+/// condition they answer, Qdrant's
 /// rule (`payload_blocks.rs`, `for_each_payload_block` at dev 4f4580b8c):
 ///
 /// - fields in name order, keyword, integer and float ones whose path has
@@ -124,5 +140,5 @@ fn emitBlock(
         n += 1;
     }
     if (n <= threshold / 4) return;
-    try sink.block(items[0..n]);
+    try sink.block(c, items[0..n]);
 }

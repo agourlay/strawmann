@@ -490,6 +490,83 @@ test "e2e: m 0 with payload_m, Qdrant's multitenant setting: unfiltered scans, a
     try testing.expect(hits >= 95);
 }
 
+/// `Condition { field { key = "a"; match { keywords } } }` as a `must`.
+fn writeAnyKeyword(w: *wire.Writer, keywords: []const []const u8) !void {
+    const cond = try w.beginNested(2, 2);
+    const field = try w.beginNested(1, 2);
+    try w.writeStringField(1, "a");
+    const match = try w.beginNested(2, 2);
+    const list = try w.beginNested(5, 2);
+    for (keywords) |k| try w.writeStringField(1, k);
+    try w.endNested(list);
+    try w.endNested(match);
+    try w.endNested(field);
+    try w.endNested(cond);
+}
+
+test "e2e: m 0 answers a filter no payload block holds exactly, quantized or not" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var req_buf: [1 << 16]u8 = undefined;
+    var out: [1 << 16]u8 = undefined;
+    const dim = 4;
+    const tenants = [_][]const u8{ "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7" };
+    for ([_][]const u8{ "plain", "scalar" }) |name| {
+        var w = wire.Writer.init(&req_buf);
+        try w.writeStringField(1, name);
+        const hc = try w.beginNested(4, 2); // hnsw_config
+        try w.writeVarintFieldAlways(1, 0); // m
+        try w.writeVarintField(3, 1); // full_scan_threshold, KB: 64 points at d=4
+        try w.writeVarintField(6, 8); // payload_m
+        try w.endNested(hc);
+        const vc = try w.beginNested(10, 2);
+        const vp = try w.beginNested(1, 2);
+        try w.writeVarintField(1, dim);
+        try w.writeVarintField(2, 2); // euclid
+        try w.endNested(vp);
+        try w.endNested(vc);
+        if (std.mem.eql(u8, name, "scalar")) try w.writeStringField(14, "\x0a\x02\x08\x01");
+        try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Collections/Create", w.written(), &out)).status);
+        var prng = std.Random.DefaultPrng.init(0x7e4c);
+        const rnd = prng.random();
+        const n = 800;
+        var row: [dim]f32 = undefined;
+        for (0..n) |i| {
+            for (&row) |*x| x.* = rnd.floatNorm(f32);
+            const up = try buildUpsertWithPayload(&req_buf, name, &.{i}, &.{&row}, &.{tenants[i % tenants.len]}, &.{@intCast(i)});
+            try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/Upsert", up, &out)).status);
+        }
+        try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, name, "a", 0), &out)).status);
+        _ = try waitGreen(&c, name, &req_buf, &out);
+        // Indexed after the build, so the graph has no block for it.
+        try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/CreateFieldIndex", try buildCreateFieldIndex(&req_buf, name, "n", 1), &out)).status);
+        const blocks = &h.engine.find(name).?.index.graph.?.payload_blocks;
+        try testing.expectEqual(tenants.len, blocks.count());
+        try testing.expect(blocks.contains(core.payload.blockKey(.{ .key = "a", .match = .{ .keyword = "t3" } }).?));
+
+        var any_buf: [256]u8 = undefined;
+        var any = wire.Writer.init(&any_buf);
+        try writeAnyKeyword(&any, tenants[1..]);
+        for (0..10) |_| {
+            for (&row) |*x| x.* = rnd.floatNorm(f32);
+            for ([_]helpers.FilterSpec{
+                .{ .key = "n", .range_gt = 2 },
+                .{ .raw = any.written() },
+            }) |filter| {
+                var ids: [2][10]u64 = undefined;
+                var scores: [10]f32 = undefined;
+                for (&ids, [_]bool{ false, true }) |*got, exact| {
+                    const q = try buildFilteredQuery(&req_buf, name, &row, .{ .hnsw_ef = 64, .exact = exact, .filter = filter });
+                    try testing.expectEqual(@as(usize, 10), try readFirstBatch((try c.call("/qdrant.Points/QueryBatch", q, &out)).body, got, &scores));
+                }
+                try testing.expectEqualSlices(u64, &ids[1], &ids[0]);
+            }
+        }
+    }
+}
+
 /// A fusion query over a dense stage (`using` "d") and a sparse one ("s"),
 /// each `limit` deep: `Query.fusion = 6` (RRF 0, DBSF 1), or `Query.rrf = 10`
 /// with `k` and weights when `rrf_k` is set.

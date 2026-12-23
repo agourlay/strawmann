@@ -67,6 +67,10 @@ pub const Graph = struct {
     /// unfiltered query does not, so its stride stays `m0`.
     payload_offsets: []u32 = &.{},
     payload_links: []u32 = &.{},
+    /// The keyword and integer values with a block of their own, by
+    /// `core/payload_blocks.zig` `blockKey`. Without a main graph (`m: 0`)
+    /// only a filter on one of them can be walked.
+    payload_blocks: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     /// Who owns `level0` and `upper_neighbours` when the allocator does not:
     /// a file mapping under a placement (`core.collection.mapGraph`), the
@@ -206,6 +210,7 @@ pub const Graph = struct {
         self.alloc.free(self.node_levels);
         self.alloc.free(self.payload_offsets);
         self.alloc.free(self.payload_links);
+        self.payload_blocks.deinit(self.alloc);
     }
 
     /// `node`'s payload-block links (`payload_offsets`), empty when it has none.
