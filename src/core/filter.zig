@@ -119,15 +119,15 @@ pub const Reads = union(enum) {
     text: @import("../text/text.zig").tokenizer.Options,
 };
 
-/// Whether `m` compares strings, every one of them a UUID.
+/// Whether `m` compares strings, every one of them a UUID, as Qdrant collects
+/// them: an empty list is one its index answers.
 pub fn listsUuids(m: Match) bool {
     switch (m) {
         .keyword => |k| return ids.parseUuidLenient(k) != null,
         .keywords, .except_keywords => |list| {
             var it = RepeatedStrings.init(list);
-            var n: usize = 0;
-            while (it.next() catch return false) |s| : (n += 1) if (ids.parseUuidLenient(s) == null) return false;
-            return n > 0;
+            while (it.next() catch return false) |s| if (ids.parseUuidLenient(s) == null) return false;
+            return true;
         },
         else => return false,
     }

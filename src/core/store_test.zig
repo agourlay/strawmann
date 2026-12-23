@@ -599,6 +599,10 @@ test "an except an index answers reads only the values it holds" {
         .{ .{ .except_integers = "\x08\x01" }, .integer, .{ false, false, true, false, true } },
         // An index of another type leaves the condition to the payload.
         .{ .{ .except_integers = "\x08\x01" }, .keyword, .{ true, false, true, true, true } },
+        // One that excludes nothing keeps to them too.
+        .{ .{ .except_keywords = "" }, .keyword, .{ true, false, false, false, true } },
+        .{ .{ .except_keywords = "" }, .uuid, @splat(false) },
+        .{ .{ .except_integers = "" }, .integer, .{ false, true, true, false, true } },
     }) |case| {
         var store = try Store.init(testing.allocator, values.len);
         defer store.deinit(testing.allocator);
@@ -734,6 +738,36 @@ test "a text match ORed with another condition keeps both on a text index, and n
             var bits: [1]u64 = undefined;
             try testing.expect(select(&store, &f, &bits, 4) == null);
         }
+    }
+}
+
+test "a nested filter reads the payload when a uuid index declines one of its strings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = pt.Vb{ .a = arena.allocator() };
+    const id = "5c4704cd-9098-4c78-a401-ac7d3f26735f";
+    for ([_]struct { stored: []const u8, match: filter_mod.Match, want: bool }{
+        .{ .stored = id, .match = .{ .keyword = id }, .want = true },
+        .{ .stored = id, .match = .{ .except_keywords = "" }, .want = true },
+        .{ .stored = "xyz", .match = .{ .keyword = "xyz" }, .want = false },
+        .{ .stored = "xyz", .match = .{ .keywords = v.wrap(1, "xyz") }, .want = false },
+        .{ .stored = "xyz", .match = .{ .prefix = "x" }, .want = false },
+    }) |case| {
+        // 1.0 is the integer 1 to an integer index alone.
+        const element = v.obj(&.{ .{ "b", v.dbl(1.0) }, .{ "u", v.str(case.stored) } });
+        var store = try Store.init(testing.allocator, 1);
+        defer store.deinit(testing.allocator);
+        try store.set(testing.allocator, 0, v.payload(&.{.{ "a", v.list(&.{element}) }}), 3);
+        try store.createScopedIndex(testing.allocator, "a[].b", .{ .kind = .integer, .nested = true }, 1, null);
+        try store.createScopedIndex(testing.allocator, "a[].u", .{ .kind = .uuid, .nested = true }, 1, null);
+        var t = filter_mod.TreeFilter{ .node_count = 3 };
+        t.nodes[0] = .{ .clause = .must, .end = 3, .test_value = .{ .nested = try t.addArray("a") } };
+        t.nodes[1] = .{ .clause = .must, .end = 2, .test_value = .{ .field = try t.addPath(.{ .key = "b", .match = .{ .integer = 1 } }) } };
+        t.nodes[2] = .{ .clause = .must, .end = 3, .test_value = .{ .field = try t.addPath(.{ .key = "u", .match = case.match }) } };
+        var f = filter_mod.Filter{ .tree = t };
+        store.bindIndexes(&f);
+        // SAFETY: a nested filter reads nothing of the point itself.
+        try testing.expectEqual(case.want, f.matchesPoint(store.get(0), undefined));
     }
 }
 

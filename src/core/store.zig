@@ -189,8 +189,13 @@ pub const Store = struct {
                 self.bindField(&c, steps[0].key, steps[1..len]);
                 // A keyword index does look for a part of a string.
                 if (!c.per_element) return false;
-                const part = c.match == .substring and self.fieldAt(steps[0].key, steps[1..len]).?.index == .keyword;
-                if (!c.indexed and !part) return false;
+                const index = self.fieldAt(steps[0].key, steps[1..len]).?.index;
+                if (!c.indexed and !(c.match == .substring and index == .keyword)) return false;
+                // Nor does a uuid index answer for a string that is no UUID.
+                switch (c.match) {
+                    .keyword, .keywords, .prefix, .except_keywords => if (index == .uuid and !filter_mod.listsUuids(c.match)) return false,
+                    else => {},
+                }
             },
         };
         return true;
