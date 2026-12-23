@@ -49,6 +49,8 @@ pub enum Refusal {
     BuildUnknown(Vec<&'static str>),
     TierFailed(Tier),
     TierNotRun(Tier),
+    /// Run, and only reported (`TierResult::advisory`).
+    TierAdvisory(Tier),
 }
 
 impl std::fmt::Display for Refusal {
@@ -67,6 +69,9 @@ impl std::fmt::Display for Refusal {
             ),
             Refusal::TierFailed(t) => write!(f, "{} did not pass", t.as_str()),
             Refusal::TierNotRun(t) => write!(f, "{} was not run", t.as_str()),
+            Refusal::TierAdvisory(t) => {
+                write!(f, "{} was advisory only, not evidence", t.as_str())
+            }
         }
     }
 }
@@ -101,6 +106,7 @@ impl ConformanceRow {
             .find_map(|t| match self.tier_passed(t) {
                 Some(true) => None,
                 Some(false) => Some(Refusal::TierFailed(t)),
+                None if self.tiers.iter().any(|r| r.tier == t) => Some(Refusal::TierAdvisory(t)),
                 None => Some(Refusal::TierNotRun(t)),
             })
     }

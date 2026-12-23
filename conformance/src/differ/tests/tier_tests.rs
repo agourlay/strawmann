@@ -340,6 +340,42 @@ fn t3_fails_when_the_raised_engine_overtakes_or_the_ladder_ends() {
 }
 
 #[test]
+fn t3_over_too_few_queries_is_advisory_and_licenses_nothing() {
+    // One query: recall 0 against recall 1, whose intervals still overlap.
+    let few = |mut g: Geometric, queries| {
+        g.queries = queries;
+        g
+    };
+    let (none, all) = (at(0.0, 0.0, 0.79), at(1.0, 0.21, 1.0));
+    let r = t3_verdict(&[step(128, 128, few(none, 1), few(all, 1))]);
+    assert!(!r.passed && r.advisory, "{}", r.detail);
+    assert!(
+        r.detail.contains("1 queries, and T3 needs 1000"),
+        "{}",
+        r.detail
+    );
+    assert!(!r.detail.contains("QPS is comparable"), "{}", r.detail);
+    let mut row = row_with(&[
+        (Tier::T0Wire, true),
+        (Tier::T1ExactValue, true),
+        (Tier::Metamorphic, true),
+        (Tier::T2RankTies, true),
+    ]);
+    row.tiers.push(r);
+    assert_eq!(
+        row.comparative_refusal(),
+        Some(Refusal::TierAdvisory(Tier::T3AnnStatistical))
+    );
+    assert_eq!(row.tier_reached(), Some(Tier::T2RankTies));
+
+    // The floor itself, counted on the side that answered fewer.
+    let same = at(0.9, 0.8, 1.0);
+    let run = |a, b| t3_verdict(&[step(128, 128, few(same.clone(), a), few(same.clone(), b))]);
+    assert!(run(T3_MIN_QUERIES, T3_MIN_QUERIES).passed);
+    assert!(!run(T3_MIN_QUERIES, T3_MIN_QUERIES - 1).passed);
+}
+
+#[test]
 fn t3_flags_unequal_recall_rather_than_comparing_qps_anyway() {
     // §7.4: "Compare at equal recall."
     //

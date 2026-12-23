@@ -17,6 +17,12 @@ use super::*;
 /// being more accurate.
 pub const T3_EF_LADDER: [u64; 3] = [128, 256, 512];
 
+/// The fewest queries T3 can license a comparison on. §8.5 asks for
+/// "thousands", and the intervals widen as queries get fewer, so a short set
+/// makes the overlap easier: over one query, recall 0 "matched" recall 1. The
+/// smallest vector corpus in `datasets.json` has this many.
+pub const T3_MIN_QUERIES: usize = 1_000;
+
 /// One T3 comparison: each engine's `ef` and the recall it reached there.
 #[derive(Clone, Debug)]
 pub struct T3Step {
@@ -67,13 +73,16 @@ pub fn t3_next(steps: &[T3Step]) -> Option<(u64, u64)> {
 
 /// T3's verdict over the steps taken: passed when the last one matched. The
 /// detail names the `ef` each engine was compared at, and the shared-`ef`
-/// comparison it started from when that one did not match.
+/// comparison it started from when that one did not match. Under
+/// `T3_MIN_QUERIES` the result is advisory and never a pass.
 pub fn t3_verdict(steps: &[T3Step]) -> TierResult {
     let invalid = invalid_step(steps);
     let last = invalid
         .or_else(|| steps.last())
         .expect("T3 compares at least once");
     let matched = relevance::recall_is_matched(&last.ours, &last.theirs);
+    let queries = last.ours.queries.min(last.theirs.queries);
+    let enough = queries >= T3_MIN_QUERIES;
     let mut detail = format!(
         "strawmann ef {} {} | qdrant ef {} {} | recall@10 CIs {}",
         last.ef_ours,
@@ -82,6 +91,8 @@ pub fn t3_verdict(steps: &[T3Step]) -> TierResult {
         last.theirs.describe(),
         if invalid.is_some() {
             "cannot license a comparison with invalid ANN results"
+        } else if matched && !enough {
+            "overlap"
         } else if matched {
             "overlap, so QPS is comparable at matched recall"
         } else {
@@ -101,10 +112,15 @@ pub fn t3_verdict(steps: &[T3Step]) -> TierResult {
             first.theirs.recall_at_10_ci95.high
         ));
     }
+    if !enough {
+        detail.push_str(&format!(
+            " | {queries} queries, and T3 needs {T3_MIN_QUERIES} to license a comparison"
+        ));
+    }
     TierResult {
-        advisory: false,
+        advisory: !enough,
         tier: Tier::T3AnnStatistical,
-        passed: matched,
+        passed: matched && enough,
         detail,
         distribution: None,
     }

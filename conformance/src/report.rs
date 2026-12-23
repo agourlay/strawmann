@@ -59,7 +59,11 @@ pub fn tier_line(r: &differ::TierResult) -> String {
     format!(
         "{}: {} - {}",
         r.tier.as_str(),
-        if r.passed { "PASS" } else { "FAIL" },
+        match (r.passed, r.advisory) {
+            (true, _) => "PASS",
+            (false, false) => "FAIL",
+            (false, true) => "NOT MET (advisory)",
+        },
         r.detail
     )
 }
@@ -328,6 +332,11 @@ mod tests {
             tier_line(&fail),
             "T2 rank agreement under ties: FAIL - 3 off"
         );
+        let advisory = differ::TierResult {
+            advisory: true,
+            ..fail
+        };
+        assert!(tier_line(&advisory).contains(": NOT MET (advisory) - "));
     }
 
     #[test]

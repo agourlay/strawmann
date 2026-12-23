@@ -137,8 +137,8 @@ pub struct TierResult {
     pub passed: bool,
     pub detail: String,
     pub distribution: Option<Distribution>,
-    /// A finding about the *other* engine rather than a tier of the row under
-    /// test: Qdrant's T4 fidelity, pushed beside strawmann's. Recorded in the
+    /// Not a tier of the row under test: Qdrant's T4 fidelity, pushed beside
+    /// strawmann's, or a T3 over too few queries (`T3_MIN_QUERIES`). Recorded in the
     /// row and printed, but `tier_reached` does not stop on it: the rule
     /// `Tier::Metamorphic` already states for its properties, applied to the
     /// one other place a Qdrant verdict enters the row.

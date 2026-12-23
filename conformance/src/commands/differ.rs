@@ -104,6 +104,9 @@ pub async fn run_differ(a: DifferRun) -> anyhow::Result<()> {
     // §4.3: a stale ground truth is caught here, before it can quietly
     // produce meaningless recall.
     gt.check_inputs(&base.data, &queries.data, m)?;
+    if let Some(w) = few_queries_warning(queries.n, max_tier) {
+        eprintln!("{w}");
+    }
 
     let engines = connect_both(strawmann_url, qdrant_url).await?;
 
@@ -186,6 +189,19 @@ fn check_limit(limit: usize, max_tier: MaxTier) -> anyhow::Result<()> {
          use --limit 10 or more, or --max-tier T2"
     );
     Ok(())
+}
+
+/// Said before the upload: over this few queries T3 is advisory, so the run
+/// cannot license a comparison however it comes out. Not refused: a short query
+/// file is how a development run stays quick.
+fn few_queries_warning(queries: usize, max_tier: MaxTier) -> Option<String> {
+    let min = differ::T3_MIN_QUERIES;
+    (max_tier >= MaxTier::T3 && queries < min).then(|| {
+        format!(
+            "WARNING: {queries} queries, and T3 needs {min} to license a comparison; \
+             it will be advisory in this run"
+        )
+    })
 }
 
 /// The truth must reach as deep as the lists T1 judges: past its last rank the
@@ -543,6 +559,14 @@ mod tests {
             let e = check_limit(9, t).unwrap_err().to_string();
             assert!(e.contains("--max-tier T2"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_short_query_file_is_announced_when_t3_will_run() {
+        let min = differ::T3_MIN_QUERIES;
+        assert!(few_queries_warning(min - 1, MaxTier::T4).is_some());
+        assert_eq!(few_queries_warning(min, MaxTier::T4), None);
+        assert_eq!(few_queries_warning(1, MaxTier::T2), None);
     }
 
     #[test]

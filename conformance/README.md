@@ -65,7 +65,7 @@ Cumulative: each licenses something the next depends on.
 | **T1** exact-search value equality | `(id, score)` pairs: scores within ε, **ids equal up to permutation within an ε-tie**, against Qdrant and against the fp64 oracle; every query answered, every list exactly `limit` long | **the tier that licenses the performance claim**, an id-mapping bug with correct scores fails it |
 | **§8.6** metamorphic properties | the oracle-free invariants below, on strawmann (Qdrant's side is a finding) | recorded as a tier so a violated invariant enters the row and its hash |
 | **T2** rank agreement under ties | multisets grouped into score-equivalence classes at width ε, never ordered lists; passes iff the tie-class multisets agree at every cut both engines draw | a tie broken differently being read as a wrong answer |
-| **T3** ANN statistical equivalence | against §4.3's shared ground truth, *not* against either engine's own exact search | one engine's bug becoming the other's target |
+| **T3** ANN statistical equivalence | against §4.3's shared ground truth, *not* against either engine's own exact search; under 1,000 queries it is advisory and licenses nothing | one engine's bug becoming the other's target |
 | **T4** quantization fidelity | encoded-vs-original behaviour; passes iff §8.6's quantization dominance holds and rank correlation with the oracle clears a floor | "the most seductive way to fake a win: a cheaper quantizer that is faster because it is less accurate" |
 
 None of the tiers passes on nothing: an empty comparison is a structural
