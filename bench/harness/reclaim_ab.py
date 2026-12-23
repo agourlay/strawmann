@@ -99,6 +99,8 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv[1:])
 
     ab_common.prepare(args.dataset, args.client_cpus)
+    if not ab_common.rows_known(args.rows):
+        return 2
     fullrun.provenance.warn_stale_strawmann(args.binary)  # this driver never builds
     table = workloads.by_id()
     out = fullrun.RESULTS / args.tag

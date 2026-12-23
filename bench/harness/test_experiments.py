@@ -10,6 +10,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -360,6 +361,57 @@ class CommitAbTests(unittest.TestCase):
             self.ab.main(["commit_ab.py", "--server-cpus", "4-11", "--client-cpus", "0-3",
                           "--commits", "HEAD", "--upload", "W12-upload", "--recall-tests"])
         prep.assert_not_called()
+
+    def _main(self, *extra):
+        with mock.patch.object(self.ab.ab_common, "host_setting_failures", list), \
+                mock.patch.object(self.ab.ab_common, "warn_foreign", lambda *_a: None), \
+                mock.patch.object(self.ab.ab_common, "prepare",
+                                  lambda ds, _cpus: workloads.use_dataset(ds)), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = self.ab.main(["commit_ab.py", "--server-cpus", "4-11", "--client-cpus", "0-3",
+                               "--commits", "HEAD", *extra])
+        return rc, err.getvalue()
+
+    def test_a_mistyped_row_stops_before_the_build(self):
+        """A KeyError after the builds, and for `--rows` after the upload."""
+        self.addCleanup(workloads.use_dataset, workloads.DATASET)
+        with mock.patch.object(self.ab, "build", side_effect=AssertionError("built")):
+            for flags in (("--rows", "W4", "W10-ef129"), ("--upload", "W12-uplaod")):
+                rc, err = self._main("--dataset", "sift1m", *flags)
+                self.assertEqual(rc, 2)
+                self.assertIn(flags[-1], err)
+                self.assertNotIn("W4", err)
+        # The two drivers that index the table the same way.
+        for name, args in (("qdrant_build_ab", ["--arm", f"a={sys.executable}"]),
+                           ("reclaim_ab", [])):
+            ab = importlib.import_module(name)
+            with mock.patch.object(ab.ab_common, "prepare", lambda *_a: None), \
+                    mock.patch.object(ab.ab_common, "session",
+                                      side_effect=AssertionError("started")), \
+                    mock.patch.object(importlib.import_module("procstat"),
+                                      "ENGINE_PREFIXES", ("python",)), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(ab.main([name, "--server-cpus", "4-11", "--client-cpus", "0-3",
+                                          *args, "--rows", "W10-ef129"]), 2)
+            self.assertIn("W10-ef129", err.getvalue())
+
+    def test_an_earlier_run_s_recall_is_not_this_one_s(self):
+        """The default tag is per day, so a second run whose sweep failed
+        printed the first one's W16 recall."""
+        self.addCleanup(workloads.use_dataset, workloads.DATASET)
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "recall.json"
+            old.write_text(json.dumps({"points": [{"ef": 32, "recall_at_10": 0.9957}]}))
+            with mock.patch.object(self.ab.recall, "recall_path", lambda *_a, **_k: old), \
+                    mock.patch.object(self.ab.fullrun, "RESULTS", Path(tmp)), \
+                    mock.patch.object(self.ab, "build", lambda _c: Path("/x/strawmann")), \
+                    mock.patch.object(self.ab, "run_sessions", lambda *_a: 1):
+                rc, _ = self._main("--dataset", "laion-small-clip", "--tag", "t",
+                                   "--upload", "W16-upload", "--rows", "W16-ef32",
+                                   "--recall-tests")
+            self.assertEqual(rc, 1)
+            self.assertNotIn("0.9957", (Path(tmp) / "t/summary.txt").read_text())
 
     def test_commits_are_required(self):
         """The default was findings 69's October range: a bare invocation built

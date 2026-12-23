@@ -62,6 +62,17 @@ def prepare(dataset: str, client_cpus: str | None) -> None:
         os.sched_setaffinity(0, cpu_set(client_cpus))
 
 
+def rows_known(ids: list[str]) -> bool:
+    """Whether every id is a row of the corpus in use (`prepare` first), the
+    others named on stderr. Asked before the builds and the upload, which a
+    mistyped `--rows` otherwise costs."""
+    unknown = sorted(set(ids) - workloads.by_id().keys())
+    if unknown:
+        print(f"no such row for {workloads.DATASET}: {', '.join(unknown)}; "
+              f"`workloads.py list` prints the table", file=sys.stderr)
+    return not unknown
+
+
 def warn_foreign(oom: bool = False, claude: bool = True) -> None:
     """Warned, not refused: the rows record their own foreign load, and the
     sessions are the user's."""

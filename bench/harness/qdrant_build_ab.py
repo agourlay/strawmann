@@ -108,6 +108,8 @@ def main(argv: list[str]) -> int:
         print(f"no executable at {', '.join(missing)}", file=sys.stderr)
         return 2
     ab_common.prepare(args.dataset, args.client_cpus)
+    if not ab_common.rows_known([args.upload, *args.rows]):
+        return 2
     ab_common.warn_foreign()
     out = fullrun.RESULTS / f"{args.tag}-{args.dataset}"
     out.mkdir(parents=True, exist_ok=True)

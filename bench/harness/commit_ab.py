@@ -198,10 +198,14 @@ def recall_argv(tag: str, arm: str, uri: str) -> list[str]:
             recall_label(tag, arm), "--engine", uri, "--collections", recall.TESTS_COLLECTION]
 
 
+def arm_recall_path(tag: str, arm: str, dataset: str) -> Path:
+    return recall.recall_path(recall_label(tag, arm), dataset, recall.TESTS_COLLECTION,
+                              workloads.w16_limit(), grade=recall.TESTS_GRADE)
+
+
 def arm_recall(tag: str, arm: str, dataset: str) -> dict[int, float]:
     """`{ef: recall@10}` from one arm's sweep, empty when it did not run."""
-    f = recall.recall_path(recall_label(tag, arm), dataset, recall.TESTS_COLLECTION,
-                           workloads.w16_limit(), grade=recall.TESTS_GRADE)
+    f = arm_recall_path(tag, arm, dataset)
     if not f.exists():
         return {}
     return {pt["ef"]: pt["recall_at_10"] for pt in json.loads(f.read_text())["points"]
@@ -329,6 +333,8 @@ def main(argv: list[str]) -> int:
         return 1
 
     ab_common.prepare(args.dataset, args.client_cpus)
+    if not ab_common.rows_known([args.upload, *args.rows]):
+        return 2
     ab_common.warn_foreign()
     try:
         args.arms = parse_arms(args.commits, args.flags)
@@ -341,6 +347,11 @@ def main(argv: list[str]) -> int:
     out.mkdir(parents=True, exist_ok=True)
     rows: list[dict] = []
     names = [a.name for a in args.arms]
+    if args.recall_tests:
+        # The default tag is one per day: a run whose sweep fails must not
+        # report the recall an earlier run of the day left.
+        for n in names:
+            arm_recall_path(args.tag, n, args.dataset).unlink(missing_ok=True)
     try:
         return run_sessions(args, out, binaries, rows)
     finally:
