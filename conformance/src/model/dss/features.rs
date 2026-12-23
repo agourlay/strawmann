@@ -109,12 +109,18 @@ impl Models {
             Probe::Create => !main,
             Probe::CreateCorpus => !corpus,
             Probe::Live(op) => {
-                main && matches!(
-                    op.kind(),
-                    OpKind::Rows | OpKind::Refused | OpKind::Schema | OpKind::Read
-                ) && !matches!(op, Op::Select { .. } | Op::Approximate(_))
-                    && self.main.valid(op)
-                    && op.unambiguous(&self.main, Metric::Dot)
+                // The reads are those `wire` has a request for.
+                let sent = matches!(op.kind(), OpKind::Rows | OpKind::Refused | OpKind::Schema)
+                    || matches!(
+                        op,
+                        Op::Get { .. }
+                            | Op::Facet { .. }
+                            | Op::Order(_)
+                            | Op::Search(_)
+                            | Op::Rerank { .. }
+                            | Op::QueryBatch { .. }
+                    );
+                main && sent && self.main.valid(op) && op.unambiguous(&self.main, Metric::Dot)
             }
             Probe::Corpus(op) => {
                 corpus
@@ -298,6 +304,7 @@ impl Semantics {
 mod tests {
     use super::*;
     use crate::model::dss::{History, Reply};
+    use crate::model::state;
     use crate::model::state::{Mode as Write, Row};
     use prost::Message;
     use qdrant_client::qdrant as q;
@@ -347,9 +354,43 @@ mod tests {
     fn operations_without_a_simulator_request_are_refused() {
         let mut m = Models::default();
         m.apply(&Probe::Create);
+        let text = Op::FieldIndex {
+            field: crate::model::fields::Field::Text,
+            kind: Some(crate::model::fields::IndexKind::Ranked),
+        };
+        m.apply(&Probe::Live(text));
         assert!(m.accepts(&Probe::Live(Op::Search(dense()))));
         for op in [
             Op::Approximate(dense()),
+            Op::Text {
+                query: "rose".into(),
+                filter: None,
+            },
+            Op::Groups(state::Groups {
+                search: dense(),
+                by: state::GroupKey::Tag,
+                default_limit: false,
+                size: None,
+            }),
+            Op::Formula(state::Formula {
+                prefetch: dense(),
+                tag: "red".into(),
+                rank: 0,
+                limit: 1,
+            }),
+            Op::Recommend(state::Recommend {
+                space: Space::Main,
+                positive: vec![Input::Vector(Vector::Dense([1, 0, 0]))],
+                negative: vec![],
+                strategy: state::Strategy::Average,
+                filter: None,
+                limit: 1,
+            }),
+            Op::Raw(state::Raw::Broken {
+                call: state::RawCall::Count,
+                damage: state::Damage::Overlong,
+                id: 1,
+            }),
             Op::Optimize,
             Op::Quantize {
                 storage: crate::model::state::Storage::Scalar,
