@@ -75,26 +75,9 @@ impl Engine {
         let first = resp.result.first();
         let points = first.map(|b| b.result.as_slice()).unwrap_or(&[]);
 
-        let mut variant = IdVariant::Absent;
-        for p in points {
-            let v = match p.id.as_ref().and_then(|i| i.point_id_options.as_ref()) {
-                Some(qdrant_client::qdrant::point_id::PointIdOptions::Num(_)) => IdVariant::Num,
-                Some(qdrant_client::qdrant::point_id::PointIdOptions::Uuid(_)) => IdVariant::Uuid,
-                None => IdVariant::Absent,
-            };
-            variant = match variant {
-                IdVariant::Absent => v,
-                existing if existing == v => existing,
-                // Spelled out rather than `_`: this is our own enum, and a
-                // variant added later must be decided here rather than
-                // silently folded into `Mixed`.
-                IdVariant::Num | IdVariant::Uuid | IdVariant::Mixed => IdVariant::Mixed,
-            };
-        }
-
         Ok(WireShape {
             result_count: points.len(),
-            id_variant: variant,
+            id_variant: id_variant(points),
             // §8.5 T0 checks *presence*; the value is on the ignore-list
             // because it differs by construction on every call.
             has_time: resp.time > 0.0,
@@ -102,6 +85,28 @@ impl Engine {
             // A successful reply carries `OK`, which is 0 in the gRPC numbering.
             status_code: GRPC_OK,
         })
+    }
+}
+
+/// The one id variant every point carries, `Mixed` when they differ (a point
+/// with no id among numbered ones included), `Absent` for no points.
+fn id_variant(points: &[qdrant_client::qdrant::ScoredPoint]) -> IdVariant {
+    use qdrant_client::qdrant::point_id::PointIdOptions;
+    let mut variants =
+        points.iter().map(
+            |p| match p.id.as_ref().and_then(|i| i.point_id_options.as_ref()) {
+                Some(PointIdOptions::Num(_)) => IdVariant::Num,
+                Some(PointIdOptions::Uuid(_)) => IdVariant::Uuid,
+                None => IdVariant::Absent,
+            },
+        );
+    let Some(first) = variants.next() else {
+        return IdVariant::Absent;
+    };
+    if variants.all(|v| v == first) {
+        first
+    } else {
+        IdVariant::Mixed
     }
 }
 
@@ -164,6 +169,21 @@ pub fn grpc_status_code(e: &qdrant_client::QdrantError) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_missing_id_is_mixed_wherever_it_sits() {
+        use qdrant_client::qdrant::{PointId, ScoredPoint};
+        let point = |id: Option<PointId>| ScoredPoint {
+            id,
+            ..Default::default()
+        };
+        let num = || point(Some(PointId::from(7u64)));
+        assert_eq!(id_variant(&[num(), num()]), IdVariant::Num);
+        assert_eq!(id_variant(&[num(), point(None)]), IdVariant::Mixed);
+        assert_eq!(id_variant(&[point(None), num()]), IdVariant::Mixed);
+        assert_eq!(id_variant(&[point(None)]), IdVariant::Absent);
+        assert_eq!(id_variant(&[]), IdVariant::Absent);
+    }
 
     #[test]
     fn a_server_status_is_propagated_as_its_grpc_code_and_a_client_fault_is_not() {

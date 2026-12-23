@@ -25,7 +25,6 @@ fn identity_needs_all_three_builds() {
     assert!(!identity_known("abc", "1.19.0", crate::build::ISA_UNSET));
 }
 use super::*;
-use crate::engine::IdVariant;
 use crate::fixtures::{abs_eps, gt, ret, row_with, tier};
 
 fn eps(metric: Metric, value: f64) -> Epsilon {
@@ -99,6 +98,24 @@ fn t0_compares_the_refusals_as_well_as_the_answer() {
         r.detail,
         "wrong dimension: answered by both engines, not refused"
     );
+    // So do both refusing the valid query, or answering it with nothing.
+    let bare = |result_count, id_variant, has_payload| WireShape {
+        result_count,
+        id_variant,
+        has_payload,
+        ..ok.clone()
+    };
+    for (first, why) in [
+        (refused(13), "refused by both"),
+        (bare(0, IdVariant::Absent, false), "no point"),
+        (bare(10, IdVariant::Mixed, true), "without numeric ids"),
+        (bare(10, IdVariant::Num, false), "numeric ids or payloads"),
+    ] {
+        let both = [first, refused(3), refused(5)];
+        let r = compare_probes(&both, &both);
+        assert!(!r.passed && r.detail.starts_with("valid query: "));
+        assert!(r.detail.contains(why), "{}", r.detail);
+    }
 }
 
 #[test]

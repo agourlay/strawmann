@@ -62,8 +62,22 @@ pub fn compare_shape(ours: &WireShape, theirs: &WireShape) -> TierResult {
 /// each engine must refuse with the same status.
 pub const T0_PROBES: [&str; 3] = ["valid query", "wrong dimension", "missing collection"];
 
+/// What the valid query's answer must hold, beyond the two engines agreeing:
+/// two refusals, or two empty answers, agree too.
+fn unanswered(s: &WireShape) -> Option<String> {
+    if s.status_code != crate::engine::GRPC_OK {
+        Some(format!("refused by both engines (gRPC {})", s.status_code))
+    } else if s.result_count == 0 {
+        Some("answered with no point by both engines".into())
+    } else if s.id_variant != IdVariant::Num || !s.has_payload {
+        Some("answered without numeric ids or payloads by both engines".into())
+    } else {
+        None
+    }
+}
+
 /// T0 over every probe: each pair of shapes as `compare_shape` judges it, the
-/// problems named by probe. Every probe after the first must be refused by
+/// problems named by probe. The first must be answered in full. Every probe after the first must be refused by
 /// both engines, as text T0 requires: two engines that both answer a
 /// wrong-dimension query agree, and are both wrong.
 pub fn compare_probes(ours: &[WireShape], theirs: &[WireShape]) -> TierResult {
@@ -72,7 +86,9 @@ pub fn compare_probes(ours: &[WireShape], theirs: &[WireShape]) -> TierResult {
         let r = compare_shape(a, b);
         if !r.passed {
             problems.push(format!("{probe}: {}", r.detail));
-        } else if i > 0 && a.status_code == crate::engine::GRPC_OK {
+        } else if i == 0 {
+            problems.extend(unanswered(a).map(|why| format!("{probe}: {why}")));
+        } else if a.status_code == crate::engine::GRPC_OK {
             problems.push(format!("{probe}: answered by both engines, not refused"));
         }
     }
