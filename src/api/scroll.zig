@@ -1,6 +1,7 @@
 //! `qdrant.Points/Scroll`, and the order_by paths a scroll and a query share.
 //! Split out of `handlers.zig`.
 
+const checkpoint = @import("checkpoint.zig");
 const output = @import("output.zig");
 const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
@@ -43,7 +44,7 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
 
     const held = ctx.engine.acquire(sp.collection_name) orelse return notFound(req);
     defer held.release();
-    @import("checkpoint.zig").pause(.read_acquired);
+    checkpoint.pause(.read_acquired);
     const coll = held.coll;
     if (coll.config.strict_enabled == true) {
         const f = sp.filter() catch |e| return decodeErr(req, e);
@@ -101,7 +102,7 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     if (reply_mod.queryExpired(req, sp.timeout)) |failure| return failure;
     var completion = ok(req, out.commit(w.pos));
     completion.result.success.time_field = 3;
-    @import("checkpoint.zig").pause(.read_encoded);
+    checkpoint.pause(.read_encoded);
     return completion;
 }
 
@@ -124,7 +125,8 @@ fn scrollOrdered(ctx: *Context, req: *const server.Request, coll: *core.Collecti
     var w = wire.Writer.init(out.available());
     const page: OrderedPage = .{ .ctx = ctx, .coll = coll, .sp = &sp, .plan = &plan, .filter = &filter_opt };
     // A write between the choice of the rows and their encoding may move a
-    // row within the order. The page is then read again with writes held off.
+    // row within the order or out of the page. The page is then read again
+    // with writes held off.
     const refused = page.write(&w, false) catch |e| retry: {
         if (e != error.Moved) return err(req, .resource_exhausted, "scroll response exceeds the buffer");
         coll.write_lock.lock();
@@ -155,10 +157,16 @@ const OrderedPage = struct {
         };
         const vectors = output.resolve(coll, self.sp.with_vectors).?;
         const choice = predicate_mod.bindFilter(coll, self.filter.*);
+        if (!held) checkpoint.betweenReads(coll);
         for (rows) |row| {
             if (!held) coll.write_lock.lock();
             defer if (!held) coll.write_lock.unlock();
-            if (!output.stands(coll, row.off, if (choice) |*f| f else null)) continue;
+            if (!output.stands(coll, row.off, if (choice) |*f| f else null)) {
+                // Without it the page is short, and an ordered page has no
+                // cursor to say that more follow.
+                if (!held) return error.Moved;
+                continue;
+            }
             if (!core.order.holds(coll, &self.plan.order, self.plan.kind, row.off, row.value)) return error.Moved;
             try output.livePoint(w, 2, coll, row.off, self.sp.with_payload, self.sp.payload_selector, vectors, row.value);
         }

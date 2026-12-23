@@ -2,6 +2,7 @@
 const std = @import("std");
 const strawmann_net = @import("../net/net.zig");
 const proto = @import("../proto/proto.zig");
+const core = @import("../core/core.zig");
 const grpc = strawmann_net.grpc;
 const wire = proto.wire;
 const msg = proto.messages;
@@ -448,6 +449,39 @@ fn expectOrdered(got: []const OrderedPoint, want: []const [2]i64) !void {
     for (want, got) |w, g| {
         try testing.expectEqual(@as(u64, @intCast(w[0])), g.id);
         try testing.expectEqual(@as(?i64, w[1]), g.value);
+    }
+}
+
+test "e2e: an ordered page is full although a row it chose was deleted or left the filter meanwhile" {
+    var h = try Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try Client.connect(h.port);
+    defer c.close();
+    var buf: [1 << 14]u8 = undefined;
+    var out: [1 << 14]u8 = undefined;
+    _ = try c.call("/qdrant.Collections/Create", try buildCreateCollection(&buf, "ob", 1, 3), &out);
+    const row: []const f32 = &.{1};
+    const up = try helpers.buildUpsertWithPayload(&buf, "ob", &.{ 1, 2, 3, 4 }, &.{ row, row, row, row }, &.{ "red", "red", "red", "red" }, &.{ 1, 2, 3, 4 });
+    try testing.expectEqual(grpc.Status.ok, (try c.call("/qdrant.Points/Upsert", up, &out)).status);
+    _ = try c.call("/qdrant.Points/CreateFieldIndex", try helpers.buildCreateFieldIndex(&buf, "ob", "n", 1), &out);
+
+    const Hook = struct {
+        fn delete(coll: *core.Collection) void {
+            _ = coll.delete(.{ .num = 1 });
+        }
+        fn clear(coll: *core.Collection) void {
+            var v = [_]f32{1};
+            _ = coll.upsert(.{ .num = 2 }, &v) catch @panic("upsert failed");
+        }
+    };
+    const checkpoint = @import("checkpoint.zig");
+    defer checkpoint.read_hook = null;
+    for ([_]*const fn (*core.Collection) void{ Hook.delete, Hook.clear }, [_][2]u64{ .{ 2, 3 }, .{ 3, 4 } }) |hook, want| {
+        checkpoint.read_hook = hook;
+        const resp = try c.call("/qdrant.Points/Scroll", try buildOrderScroll(&buf, "ob", .{ .limit = 2, .keyword = "red" }), &out);
+        try testing.expectEqual(grpc.Status.ok, resp.status);
+        const page = try helpers.decodeScroll(resp.body);
+        try testing.expectEqualSlices(u64, &want, page.ids[0..page.n]);
     }
 }
 
