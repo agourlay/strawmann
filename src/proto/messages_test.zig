@@ -829,6 +829,13 @@ test "RepeatedField's next and skip agree on the same body" {
     // A field nobody sent: nothing, not an error.
     var none = RepeatedField.init(w.written(), 5);
     try testing.expect((try none.nextNested()) == null);
+    // The field as a varint: refused by both, not passed over.
+    try w.writeVarintFieldAlways(2, 5);
+    it = RepeatedField.init(w.written(), 2);
+    try it.skip(3);
+    try testing.expectError(error.InvalidWireType, it.nextNested());
+    it = RepeatedField.init(w.written(), 2);
+    try testing.expectError(error.InvalidWireType, it.skip(4));
 }
 
 test "an InvalidArgument detail is taken once and does not outlive its request" {

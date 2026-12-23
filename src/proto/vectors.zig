@@ -375,6 +375,7 @@ pub const Vectors = union(enum) {
 /// `points` of an upsert, the `query_points` of a batch, the `ids` of a
 /// selector. Four iterators and two counters used to be five copies of this
 /// loop, differing only in the field number and what they did with the bytes.
+/// The field under another wire type is an error, as prost has it.
 pub const RepeatedField = struct {
     r: Reader,
     field: u32,
@@ -387,7 +388,7 @@ pub const RepeatedField = struct {
     pub fn nextNested(self: *RepeatedField) DecodeError!?Reader {
         while (!self.r.atEnd()) {
             const t = try self.r.tag();
-            if (t.field == self.field and t.wire_type == .length_delimited) return try self.r.nested();
+            if (t.field == self.field) return try self.r.nested();
             try self.r.skip(t.wire_type);
         }
         return null;
@@ -400,7 +401,7 @@ pub const RepeatedField = struct {
         var left = n;
         while (left > 0 and !self.r.atEnd()) {
             const t = try self.r.tag();
-            if (t.field == self.field and t.wire_type == .length_delimited) {
+            if (t.field == self.field) {
                 _ = try self.r.bytes();
                 left -= 1;
                 continue;
