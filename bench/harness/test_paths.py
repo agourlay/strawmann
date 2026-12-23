@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness_fixtures import HERE, _reload
+from harness_fixtures import HERE, _reload, workloads_patch
 
 from workloads import stamp_hash
 
@@ -384,6 +384,30 @@ class DoctorVerdictTests(unittest.TestCase):
         self.assertEqual([i.status for i in section.items], [d.OK, d.WARN])
         self.assertIn("linger is off", section.items[1].detail)
         self.assertTrue(facts["gate_pass"])
+
+    def test_bfb_is_judged_as_a_run_would_judge_it(self):
+        """It searched two of the harness's three places, fell past a `$BFB`
+        that does not exist, and called a stale binary at the pin `ok`."""
+        d, w = self.doc, self.doc.workloads
+        with tempfile.TemporaryDirectory() as tmp:
+            bfb = Path(tmp) / "bfb/target/release/bfb"
+
+            def item(refusal=None, head=w.BFB_COMMIT):
+                with mock.patch.object(w.CTX, "BFB", bfb), \
+                        workloads_patch(check_bfb_pin=lambda: refusal), \
+                        mock.patch.object(d, "run", lambda *_a, **_k: (0, head + "f00\n")):
+                    return next(i for i in d.section_build().items if i.name == "bfb")
+
+            gone = item()
+            self.assertEqual(gone.status, d.BAD)
+            self.assertIn(str(bfb), gone.detail)
+            bfb.parent.mkdir(parents=True)
+            bfb.write_text("")
+            self.assertEqual(item().status, d.OK)
+            self.assertEqual(item(head="0" * 7).status, d.WARN)
+            stale = item("bfb was built before the pin.\n  `cargo build`")
+            self.assertEqual((stale.status, stale.detail, stale.hint),
+                             (d.BAD, "bfb was built before the pin.", "`cargo build`"))
 
     def test_a_dangling_link_is_not_reported_as_a_digest_failure(self):
         d = self.doc

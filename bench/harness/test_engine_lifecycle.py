@@ -474,6 +474,18 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual((e.failures, e.lines), (0, []))
         self.assertIn(st.check_night_services, st.CHECKS)
 
+    def test_only_the_pinned_zig_passes(self):
+        """Any `0.17.x` passed the gate, while the doctor and §9 ask for one."""
+        st = self.setup
+        for ver, failures in ((st.pinned_zig(), 0), ("0.17.0", 1), ("0.17.10", 1)):
+            env = st.Env(lax=False)
+            with mock.patch.object(st.subprocess, "run", return_value=
+                                   subprocess.CompletedProcess([], 0, ver + "\n", "")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                st.check_toolchain(env)
+            self.assertEqual(env.failures, failures, ver)
+            self.assertIn(f"zig={ver}", env.lines)
+
     def test_a_lax_check_does_not_vouch_for_a_host_that_failed(self):
         """It printed the failure as a warning, then "this host is fit to
         produce published numbers"."""

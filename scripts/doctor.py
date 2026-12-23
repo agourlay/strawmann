@@ -43,9 +43,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
-sys.path.insert(0, str(ROOT / "bench/harness"))
+sys.path[:0] = [str(ROOT / "bench/harness"), str(ROOT / "bench")]
 import paths  # noqa: E402  (after ROOT, and stdlib-only itself)
-import workloads  # noqa: E402  (for BFB_PIN; stdlib-only, same as paths)
+import setup  # noqa: E402  (bench/setup.py; stdlib-only, same as paths)
+import workloads  # noqa: E402  (for the bfb pin; stdlib-only, same as paths)
 
 GREEN, RED, YELLOW, DIM, BOLD, OFF = (
     "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[1m", "\033[0m")
@@ -54,14 +55,6 @@ if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
 
 OK, WARN, BAD = "ok", "warn", "FAIL"
 MARK = {OK: f"{GREEN}ok  {OFF}", WARN: f"{YELLOW}warn{OFF}", BAD: f"{RED}FAIL{OFF}"}
-
-#: §9 pins the compiler: "a benchmark that silently changes compiler is not a
-#: benchmark." Read from build.zig.zon so this file cannot disagree with it.
-def pinned_zig() -> str:
-    m = re.search(r"minimum_zig_version\s*=\s*\"([^\"]+)\"",
-                  (ROOT / "build.zig.zon").read_text())
-    return m.group(1) if m else "unknown"
-
 
 @dataclass
 class Item:
@@ -113,7 +106,7 @@ def tool_version(exe: str, *args: str) -> str | None:
 
 def section_toolchain() -> Section:
     s = Section("Toolchain")
-    want = pinned_zig()
+    want = setup.pinned_zig()
     zig = tool_version("zig", "version")
     if zig is None:
         s.add("zig", BAD, "not on PATH", f"install {want} exactly (§9)")
@@ -158,32 +151,27 @@ def section_build() -> Section:
     else:
         s.add("ISA arms", WARN, "none", "zig build bench-isa, for §7.5")
 
-    bfb = os.environ.get("BFB")
-    cands = [Path(bfb)] if bfb else []
-    cands += [ROOT.parent / "bfb/target/release/bfb", Path.home() / "Workspace/bfb/target/release/bfb"]
-    hit = next((c for c in cands if c.exists()), None)
-    if hit:
-        code, out = run(["git", "-C", str(hit.parents[2]), "rev-parse", "HEAD"], 20)
-        # As long as the pin: `--short` picks its own length, and a longer one
-        # never matched.
-        rev = out.strip()[:len(workloads.BFB_COMMIT)] if code == 0 else "?"
-        # `workloads.BFB_COMMIT`, not a copy of it. This held the literal
-        # `8b6dec0a`, the upstream commit the pin was based on while the
-        # `--rps` reaping fix (findings 32) made the pin a one-patch fork. So
-        # doctor warned "a different load generator is a different benchmark"
-        # at the checkout `check_bfb_pin` requires, and would have called the
-        # wrong one pinned, the failure mode a second source of truth has.
-        pin = workloads.BFB_COMMIT
-        if rev == pin:
-            s.add("bfb", OK, f"{rev} (pinned)")
-        else:
-            s.add("bfb", WARN, f"at {rev}, pinned is {pin}",
-                  "a different load generator is a different benchmark")
-    else:
-        s.add("bfb", BAD, "not built",
+    # The harness's own search and its own refusal, so that what this vouches
+    # for is what a run would use and accept.
+    bfb, pin = workloads.CTX.BFB, workloads.BFB_COMMIT
+    if not bfb.exists():
+        s.add("bfb", BAD, f"not built: no {bfb}",
               f"git clone https://github.com/qdrant/bfb && cd bfb && "
               f"git fetch origin {workloads.BFB_REF} && "
-              f"git checkout {workloads.BFB_COMMIT} && cargo build --release")
+              f"git checkout {pin} && cargo build --release")
+    elif refusal := workloads.check_bfb_pin():
+        why, _, fix = refusal.partition("\n")
+        s.add("bfb", BAD, why, fix.strip())
+    else:
+        code, out = run(["git", "-C", str(bfb.parent.parent.parent), "rev-parse", "HEAD"], 20)
+        # As long as the pin: `--short` picks its own length, and a longer one
+        # never matched.
+        rev = out.strip()[:len(pin)] if code == 0 else "?"
+        if rev == pin:
+            s.add("bfb", OK, f"{rev} (pinned)")
+        else:       # no git tree to ask, or $BFB_PIN_LAX
+            s.add("bfb", WARN, f"at {rev}, pinned is {pin}",
+                  "a different load generator is a different benchmark")
 
     venv = ROOT / "bench/.venv"
     s.add("bench venv", OK if venv.is_dir() else WARN,
@@ -194,7 +182,8 @@ def section_build() -> Section:
 
 def section_host(quick: bool) -> tuple[Section, dict]:
     s = Section("Host discipline (§7.1)")
-    code, out = run([sys.executable, str(ROOT / "bench/setup.py"), "check"], 120)
+    code, out = run([sys.executable, str(ROOT / "bench/setup.py"), "check"],
+                    workloads.GATE_TIMEOUT_S)
     checks = 0
     def label(text: str) -> str:
         """A short name for a gate line.
@@ -386,8 +375,8 @@ def verdict(sections: list[Section], host: dict, quick: bool) -> list[str]:
     gate = host.get("gate_pass", False)
 
     if tool_bad or build_bad:
-        out.append(f"{RED}Cannot measure.{OFF} A required tool or build artifact is missing; "
-                   "fix the FAIL lines above first.")
+        out.append(f"{RED}Cannot measure.{OFF} A required tool or build artifact is missing "
+                   "or off its pin; fix the FAIL lines above first.")
         return out
 
     if gate:

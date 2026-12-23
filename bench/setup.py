@@ -451,6 +451,13 @@ def io_missing(root: str | None = None) -> list[Path]:
             if "io" not in (read(str(d / "cgroup.subtree_control")) or "").split()]
 
 
+def pinned_zig() -> str:
+    """`build.zig.zon`'s compiler, read so that nothing here disagrees with it."""
+    text = (Path(__file__).resolve().parents[1] / "build.zig.zon").read_text()
+    m = re.search(r'minimum_zig_version\s*=\s*"([^"]+)"', text)
+    return m.group(1) if m else "unknown"
+
+
 def check_toolchain(e: Env) -> None:
     """§9 pins the compiler; an unpinned one turns the ISA matrix into noise."""
     try:
@@ -459,8 +466,11 @@ def check_toolchain(e: Env) -> None:
     except Exception:  # noqa: BLE001  (failed below as zig=missing)
         ver = "missing"
     e.note(f"zig={ver}")
-    (e.ok if ver.startswith("0.17") else e.fail)(f"zig={ver}"
-                                                 + ("" if ver.startswith("0.17") else ", expected 0.17.x"))
+    want = pinned_zig()
+    if ver == want:
+        e.ok(f"zig={ver}")
+    else:
+        e.fail(f"zig={ver}, expected {want}")
 
 
 #: Processes that are supposed to be running during a measurement.
