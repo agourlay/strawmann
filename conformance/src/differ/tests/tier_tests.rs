@@ -468,6 +468,16 @@ fn t3_does_not_pass_on_nothing() {
 }
 
 #[test]
+fn t4_fails_a_collection_that_was_never_quantized() {
+    assert!(unquantized("sq8/strawmann", "scalar", Some("scalar")).is_none());
+    for (got, says) in [(None, "`none`"), (Some("binary"), "`binary`")] {
+        let r = unquantized("sq8/strawmann", "scalar", got).unwrap();
+        assert!(!r.passed && r.tier == Tier::T4QuantFidelity);
+        assert!(r.detail.contains(says), "{}", r.detail);
+    }
+}
+
+#[test]
 fn t4_reports_the_distribution_and_gates_on_dominance_and_rank_correlation() {
     let q = vec![ret(&[1, 2, 3], &[1.1, 2.1, 3.1])];
     let f = vec![ret(&[1, 2, 3], &[1.0, 2.0, 3.0])];

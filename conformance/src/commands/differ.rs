@@ -464,6 +464,17 @@ async fn quantization_tier(
         scratch.load(e, &qcoll, base, spec, None, 3600).await?;
     }
     for (i, e) in engines.iter().enumerate() {
+        let label = e.label.as_str();
+        let encoding = format!("sq8/{label}");
+        // Qdrant's fidelity is a finding about Qdrant, reported in the
+        // row; strawmann's is the tier of the row under test
+        // (`TierResult::advisory`).
+        let advisory = i != 0;
+        let config = e.collection_config(&qcoll).await?;
+        if let Some(r) = differ::unquantized(&encoding, "scalar", config["quantization"].as_str()) {
+            report(tiers, differ::TierResult { advisory, ..r });
+            continue;
+        }
         // Quantized scores, then the same queries forced onto the fp32 path
         // via `ignore`. Rescore stays off: with it on we would measure the
         // rescorer, not the encoding.
@@ -491,7 +502,6 @@ async fn quantization_tier(
             },
         )
         .await?;
-        let label = e.label.as_str();
 
         // §8.6: "Quantization dominance: with `rescore = true` and
         // oversampling `n`, recall is monotonically non-decreasing in `n`."
@@ -535,12 +545,8 @@ async fn quantization_tier(
 
         // The tier's verdict is the fidelity numbers *and* the dominance
         // property together; see `quantization_fidelity`.
-        let mut r = differ::quantization_fidelity(&q, &f, gt, &format!("sq8/{label}"), &p);
-        // Qdrant's fidelity is a finding about Qdrant, reported in the
-        // row; strawmann's is the tier of the row under test
-        // (`TierResult::advisory`).
-        r.advisory = i != 0;
-        report(tiers, r);
+        let r = differ::quantization_fidelity(&q, &f, gt, &encoding, &p);
+        report(tiers, differ::TierResult { advisory, ..r });
     }
     Ok(())
 }

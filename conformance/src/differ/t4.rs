@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// T4 of a collection its engine does not report as `want`: `None` when it
+/// does. An engine that ignores the quantization config answers both passes
+/// from fp32, where every delta is 0 and τ is 1, and passed.
+pub fn unquantized(encoding: &str, want: &str, got: Option<&str>) -> Option<TierResult> {
+    (got != Some(want)).then(|| TierResult {
+        advisory: false,
+        tier: Tier::T4QuantFidelity,
+        passed: false,
+        detail: format!(
+            "{encoding}: the collection reads back quantization `{}`, not `{want}`: nothing to judge",
+            got.unwrap_or("none")
+        ),
+        distribution: None,
+    })
+}
+
 /// §8.5 T4: "Per encoding: the distribution of `|quantized_score − fp32_score|`,
 /// rank correlation against the fp64 oracle, and recall at matched
 /// oversampling. This is the tier that catches the most seductive way to fake a
