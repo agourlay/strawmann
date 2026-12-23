@@ -16,6 +16,7 @@ pub enum Field {
     When,
     Place,
     Uid,
+    Flag,
     /// A list of `{"n": number}`, read at `items[].n`.
     Items,
 }
@@ -33,16 +34,18 @@ pub enum Kind {
     Datetime,
     Geo,
     Uuid,
+    Bool,
 }
 
 impl Field {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Num,
         Self::Word,
         Self::Text,
         Self::When,
         Self::Place,
         Self::Uid,
+        Self::Flag,
         Self::Items,
     ];
 
@@ -55,6 +58,7 @@ impl Field {
             Self::When => "when",
             Self::Place => "place",
             Self::Uid => "uid",
+            Self::Flag => "flag",
             Self::Items => "items",
         }
     }
@@ -63,9 +67,13 @@ impl Field {
     pub fn path(self) -> &'static str {
         match self {
             Self::Items => "items[].n",
-            Self::Num | Self::Word | Self::Text | Self::When | Self::Place | Self::Uid => {
-                self.name()
-            }
+            Self::Num
+            | Self::Word
+            | Self::Text
+            | Self::When
+            | Self::Place
+            | Self::Uid
+            | Self::Flag => self.name(),
         }
     }
 
@@ -77,6 +85,7 @@ impl Field {
             Self::When => &[Kind::Datetime],
             Self::Place => &[Kind::Geo],
             Self::Uid => &[Kind::Uuid],
+            Self::Flag => &[Kind::Bool],
             Self::Items => &[Kind::Integer, Kind::Elements],
         }
     }
@@ -150,6 +159,7 @@ pub enum Part {
     IsInt(i64),
     AnyInt(Vec<i64>),
     ExceptInt(Vec<i64>),
+    IsBool(bool),
     Prefix(String),
     Substring(String),
     Text(String),
@@ -191,6 +201,7 @@ impl Part {
             | Self::IsInt(_)
             | Self::AnyInt(_)
             | Self::ExceptInt(_)
+            | Self::IsBool(_)
             | Self::Prefix(_)
             | Self::Substring(_)
             | Self::Text(_)
@@ -210,6 +221,7 @@ impl Part {
             Self::Count(b) => !b.is_empty(),
             Self::Is(_)
             | Self::IsInt(_)
+            | Self::IsBool(_)
             | Self::Prefix(_)
             | Self::Substring(_)
             | Self::Text(_)
@@ -245,6 +257,7 @@ impl Part {
                 Self::IsInt(_) | Self::AnyInt(_) | Self::ExceptInt(_) | Self::Range(_)
             ),
             Kind::Float => matches!(self, Self::Range(_)),
+            Kind::Bool => matches!(self, Self::IsBool(_)),
             Kind::Text => matches!(self, Self::Text(_) | Self::TextAny(_)),
             Kind::Datetime => matches!(self, Self::During(_)),
             Kind::Geo => matches!(self, Self::Radius { .. } | Self::Box { .. }),
@@ -266,6 +279,7 @@ impl Part {
             Self::IsInt(n) => v.as_i64() == Some(*n),
             Self::AnyInt(list) => v.as_i64().is_some_and(|n| list.contains(&n)),
             Self::ExceptInt(list) => !v.is_null() && !v.as_i64().is_some_and(|n| list.contains(&n)),
+            Self::IsBool(b) => v.as_bool() == Some(*b),
             Self::Prefix(s) => string(&|t| t.starts_with(s)),
             Self::Substring(s) => string(&|t| t.contains(s)),
             Self::Text(q) => string(&|t| {
@@ -318,7 +332,7 @@ impl Part {
                 listed.into_iter().any(|s| uuid(s) == Some(own)) != matches!(self, Self::Except(_))
             }),
             Kind::Keyword => v.is_string() && self.holds(v),
-            Kind::Float | Kind::Text | Kind::Datetime | Kind::Geo => self.holds(v),
+            Kind::Float | Kind::Text | Kind::Datetime | Kind::Geo | Kind::Bool => self.holds(v),
         }
     }
 
@@ -387,9 +401,13 @@ pub fn valid_together(beside: Option<Kind>, parts: &[Part]) -> bool {
 pub fn matches(field: Field, kind: Option<Kind>, parts: &[Part], value: Option<&Value>) -> bool {
     let found: Vec<&Value> = match field {
         Field::Items => elements(value).filter_map(|v| v.get("n")).collect(),
-        Field::Num | Field::Word | Field::Text | Field::When | Field::Place | Field::Uid => {
-            value.into_iter().collect()
-        }
+        Field::Num
+        | Field::Word
+        | Field::Text
+        | Field::When
+        | Field::Place
+        | Field::Uid
+        | Field::Flag => value.into_iter().collect(),
     };
     let each = |p: &Part| found.iter().any(|v| p.on(kind, Some(v)));
     parts.iter().any(|p| {
@@ -630,6 +648,23 @@ mod tests {
         assert!(!valid(Field::Place, &parts, true));
         let twice = [Part::IsInt(1), Part::Is("a".into())];
         assert!(!valid(Field::Num, &twice, false));
+    }
+
+    #[test]
+    fn a_boolean_matches_in_a_list_but_not_as_a_word() {
+        let part = Part::IsBool(true);
+        for kind in [None, Some(Kind::Bool)] {
+            for (value, want) in [
+                (json!(true), true),
+                (json!([false, true]), true),
+                (json!([[true]]), false),
+                (json!(false), false),
+                (json!("true"), false),
+                (json!(1), false),
+            ] {
+                assert_eq!(on(Field::Flag, kind, &part, &value), want, "{value}");
+            }
+        }
     }
 
     #[test]

@@ -134,6 +134,7 @@ impl Kind {
             Self::Datetime => q::FieldType::Datetime,
             Self::Geo => q::FieldType::Geo,
             Self::Uuid => q::FieldType::Uuid,
+            Self::Bool => q::FieldType::Bool,
         }
     }
 
@@ -146,6 +147,7 @@ impl Kind {
             Self::Datetime => q::PayloadSchemaType::Datetime,
             Self::Geo => q::PayloadSchemaType::Geo,
             Self::Uuid => q::PayloadSchemaType::Uuid,
+            Self::Bool => q::PayloadSchemaType::Bool,
         }
     }
 }
@@ -174,6 +176,7 @@ fn field_condition(key: &str, parts: &[Part]) -> q::FieldCondition {
             Part::IsInt(n) => MatchValue::Integer(*n),
             Part::AnyInt(list) => MatchValue::Integers(integers(list)),
             Part::ExceptInt(list) => MatchValue::ExceptIntegers(integers(list)),
+            Part::IsBool(b) => MatchValue::Boolean(*b),
             Part::Prefix(s) => MatchValue::Prefix(s.clone()),
             Part::Substring(s) => MatchValue::Substring(s.clone()),
             Part::Text(s) => MatchValue::Text(s.clone()),

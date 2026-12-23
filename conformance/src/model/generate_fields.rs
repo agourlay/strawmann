@@ -89,6 +89,7 @@ fn typed(rng: &mut ChaCha8Rng, field: Field) -> Value {
                 json!({"lon": 1.0}),
             ],
         ),
+        Field::Flag => json!(rng.random::<bool>()),
         Field::Items => (0..rng.random_range(0..4))
             .map(|_| match rng.random_range(0..5) {
                 0 => json!({}),
@@ -106,7 +107,7 @@ fn stray(field: Field) -> Field {
         Field::Num => Field::Word,
         Field::Word => Field::Num,
         Field::Place => Field::Text,
-        Field::Text | Field::When | Field::Uid | Field::Items => Field::Place,
+        Field::Text | Field::When | Field::Uid | Field::Flag | Field::Items => Field::Place,
     }
 }
 
@@ -229,6 +230,7 @@ fn own(rng: &mut ChaCha8Rng, field: Field) -> Part {
             2 => Part::Except(vec![pick(rng, &UUIDS).into()]),
             _ => Part::Is(pick(rng, &UUIDS).into()),
         },
+        Field::Flag => Part::IsBool(rng.random()),
         Field::Text if rng.random() => Part::TextAny(text(rng)),
         Field::Text => Part::Text(if rng.random() {
             text(rng)
@@ -336,7 +338,7 @@ pub fn telling(rng: &mut ChaCha8Rng, state: &State) -> Predicate {
 /// Create an index twice as often as dropping one. Only the items have a kind
 /// of their own, so it comes back soon.
 pub fn index(rng: &mut ChaCha8Rng, state: &State) -> Op {
-    if !state.field_indexes.contains_key(&Field::Items) && rng.random_ratio(1, 6) {
+    if !state.field_indexes.contains_key(&Field::Items) && rng.random_ratio(1, 4) {
         return Op::FieldIndex {
             field: Field::Items,
             kind: Some(Kind::Elements),
