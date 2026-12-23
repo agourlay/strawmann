@@ -60,7 +60,8 @@
     "file": "src/core/published_index.zig",
     "old": "        if (self.revived_unlinked.load(.acquire) != 0) return true;",
     "new": "",
-    "bug": "e7df89b"
+    "bug": "e7df89b",
+    "missed": "a walk that ends below ef scans, and in the campaigns ef covers the collection, so the unlinked point is still found; the unit tests of index_build_test.zig fail on it"
   },
   {
     "name": "drainer-forgets-tombstones",
