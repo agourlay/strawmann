@@ -305,6 +305,10 @@ Ranked by what a wrong or missing number costs.
 - **Speed-only changes the review left for an A/B.** `flushOut` arming epoll
   when nothing is pending, the queue's pop paths, `Frontier.push` sifting up,
   the unused `turbo.Scalars.xm`, and PQ's two table builders.
+- **Price the drainer's scratch.** `drainLive` makes a builder per thread for
+  every chunk, which zeroes 4 bytes per point of capacity. A trickle of
+  single upserts pays that each time. Keep the builders for the length of
+  `drainTail` if a measurement says it matters.
 - **Validate the bridge limit (item 77).** Repeat the h-and-m W16 ladder
   in reverse build order on a quiet host. Check laion W16 and h-and-m
   W12 with blocks on and off. Reuse identical W12 assignments and query

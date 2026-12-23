@@ -2871,10 +2871,14 @@ The third of the ten features put in scope on 2026-12-11.
   build publishes a graph whose nodes have no main links (`m0` 0) and links
   the payload blocks over it, uncapped (`maxPayloadBlock`). A filtered walk
   starts from admitted points (`hnsw.Index.searchBlocks`, the first admitted
-  at four spaced offsets) and follows only block links. The dispatcher scans
-  an unfiltered query, a filter no index counts, and a set under
-  `full_scan_threshold`. The drainer links nothing; appended points stay in
-  the scanned tail until a rebuild.
+  at four spaced offsets) and follows only block links. The dispatcher walks
+  a filter that asks, in a top-level `must`, for a keyword or integer value
+  with a block in the published graph, when no point it admits had its
+  payload written since the build began (`Index.rewritten`): such a point may
+  have joined the value without a link in its block. It scans every other
+  filter, an unfiltered query and a set under `full_scan_threshold`. The
+  drainer links nothing; appended points stay in the scanned tail until a
+  rebuild.
 - **Not replicated.** Upper levels inside a block (strawmANN's walks a
   block's level 0 from its seeds, where Qdrant descends the block's own
   hierarchy); Qdrant's fallback to a main graph when a field's blocks exceed
@@ -2912,6 +2916,8 @@ The fourth of the ten features put in scope on 2026-12-11.
 - **Not replicated.** Nested prefetch, `lookup_from`, a prefetch rescored by
   a vector or text query, a filter on both a stage and its query, a stage's
   own `score_threshold`, more than eight stages: each refused by name.
+  Superseded: all but more than eight stages are served since, nesting to
+  four levels (docs/spec.md).
 - **A Qdrant bug, confirmed.** DBSF reads the postprocessed scores as
   larger-better, and a euclid or manhattan stage's postprocessed score is a
   distance, smaller-better, so DBSF ranks a stage's farthest points first. On
@@ -3383,3 +3389,11 @@ rows (W6, W14) need fresh measurements. The proto drops the shard history
 from `LocalShardInfo`, which neither strawmANN nor bfb reads. No corpus is
 licensed on this pin yet.
 
+## A graph walk that comes back short gives way to a scan, decided 2026-12-23
+
+HNSW does not promise that every node is reachable, and on a small graph or
+one with many equal scores the repair cannot always link an orphan. When a
+walk ends with fewer hits than its caller asked for (the limit, or the
+candidate pool of a quantized search), `hnsw.Index.searchFiltered` scores the
+admitted covered points instead. A filter that matches fewer points than that
+pays the scan each time; a walk that found enough is unchanged.
