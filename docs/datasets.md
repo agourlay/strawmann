@@ -36,8 +36,9 @@ between them is visible in `datasets.py list` rather than invisible across two.
 | `dbpedia-openai-100K-1536-angular` | 100k | 1536 | cosine | tgz | the headline dimensionality at a tenth of the size and a sixteenth of the download |
 | `laion-small-clip` | 100k | 512 | cosine | tgz | filtered search: every query carries a float range condition |
 | `h-and-m-2048-angular-filters` | 105k | 2048 | cosine | tgz | filtered search at high dim, over a 24-field product payload |
+| `industrial-title-granite-768` | 426k | 768 | cosine | raw f32 | filtered search with conditions correlated with the query |
 
-The last three come from [ann-filtered-benchmark][afb], which is also where
+The three `tgz` entries come from [ann-filtered-benchmark][afb], which is also where
 vector-db-benchmark takes them from. Each is one `.tgz` holding `vectors.npy`,
 a `tests.jsonl` query set, and (except dbpedia-100K) a `payloads.jsonl`.
 
@@ -73,6 +74,22 @@ cargo run --release -- oracle --base $D/base.fbin --queries $D/queries.fbin \
     --metric cosine --k 100 --dataset laion-small-clip \
     --out $D/gt/laion-small-clip.cosine.k100.gt.json
 ```
+
+`industrial-title-granite-768` is made by one script. Upstream ships vectors,
+product details and unfiltered neighbours of 2,000 queries, so
+`industrial.py` writes the bundle (`bundle/`, 5,000 filtered tests), has the
+Rust oracle check its neighbours, then runs the two steps above:
+
+```sh
+conformance/datasets/datasets.py fetch industrial-title-granite-768
+bench/.venv/bin/python bench/harness/industrial.py
+```
+
+Its tests are five interleaved arms, named per test in `bundle/filters.jsonl`:
+the query's own `category_1`, `category_2`, `material` or `color`, and
+`category_2_other`, a category from another branch of the tree. W16's rows
+measure the mix. Recall splits by arm through `relevance --per-query`, whose
+query index is the line of `filters.jsonl`; throughput does not split.
 
 ## Choosing the dataset directory
 

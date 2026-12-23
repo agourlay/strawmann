@@ -48,7 +48,8 @@ PLANS = ("scan", "two_hop")
 WORKLOADS = {"W12": ("W12-upload", "W12-sel10-ef{ef}", PLANS),
              "W16": ("W16-upload", "W16-ef{ef}", ("scan", "two_hop", "walk", "auto"))}
 #: The corpora that ship filtered tests, so carry W16.
-W16_DATASETS = ("laion-small-clip", "h-and-m-2048-angular-filters")
+W16_DATASETS = ("laion-small-clip", "h-and-m-2048-angular-filters",
+                "industrial-title-granite-768")
 EFS = workloads.EF_LADDER
 #: `hnsw_m * 2` at the engine's default m of 16, which W12 does not override.
 M0 = 32
@@ -156,7 +157,7 @@ def main(args_in: list[str]) -> int:
     ap.add_argument("--server-cpus", default=paths.server_cpus())
     ap.add_argument("--client-cpus", default=paths.client_cpus())
     ap.add_argument("--workload", default="W12", choices=list(WORKLOADS))
-    ap.add_argument("--datasets", nargs="+", choices=list(DATASETS),
+    ap.add_argument("--datasets", nargs="+", choices=sorted({*DATASETS, *W16_DATASETS}),
                     help="default: every corpus, or those with filtered tests for W16")
     ap.add_argument("--plans", nargs="+",
                     help="force only these (default: every plan the workload has); h-and-m's "

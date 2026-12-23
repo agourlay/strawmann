@@ -386,6 +386,63 @@
     }
   },
   {
+    "name": "industrial-title-granite-768",
+    "role": "filtered search at 768 dim over product titles, with keyword conditions correlated with the query to different degrees; bench/harness/industrial.py computes each query's neighbours under its condition (k=10)",
+    "format": "tar",
+    "vector_size": 768,
+    "distance": "cosine",
+    "n": 425539,
+    "n_queries": 5000,
+    "gt_shipped": false,
+    "status": "available",
+    "dtype": "float32",
+    "notes": "ibm-granite/granite-embedding-125m-english over the titles of Amazon Reviews 2023's Industrial and Scientific category. The bucket ships 2,000 queries and unfiltered neighbours; `bench/harness/industrial.py` makes the 5,000 filtered tests and the bundle W16 reads. The bucket is mutable and publishes no sha256 (its X-Linked-ETag is a Xet hash, 64 hex characters too), so these digests were computed from the files as downloaded on 2026-12-23. The bucket states no license and points to the original dataset's terms: check them before redistributing the files.",
+    "files": [
+      {
+        "path": "docs.f32",
+        "link": "https://huggingface.co/buckets/itsclelia/industrial-scientific-title-embeddings/resolve/docs.f32",
+        "bytes": 1307255808,
+        "sha256": "1a34a7ea36e99f69c89621f52941b910b412096e6c93b9b66e79fd62e34acce2",
+        "role": "base"
+      },
+      {
+        "path": "queries.f32",
+        "link": "https://huggingface.co/buckets/itsclelia/industrial-scientific-title-embeddings/resolve/queries.f32",
+        "bytes": 6144000,
+        "sha256": "2a4d168512ddf4de16d0717c0a9b9c210d75c8e16549614b5cbfd4fc518feb73",
+        "role": "queries"
+      },
+      {
+        "path": "docs.jsonl",
+        "link": "https://huggingface.co/buckets/itsclelia/industrial-scientific-title-embeddings/resolve/docs.jsonl",
+        "bytes": 59777638,
+        "sha256": "f23e6eb78adeb87b3be100399c1ffacb62d7a92f0cbba680cf214d4a2b919f6b",
+        "role": "titles"
+      },
+      {
+        "path": "queries.jsonl",
+        "link": "https://huggingface.co/buckets/itsclelia/industrial-scientific-title-embeddings/resolve/queries.jsonl",
+        "bytes": 283358,
+        "sha256": "6a97a8ef4748b5df5057d8ed9f1ad7ea79912d32c5b946408ddd792e7c50ab15",
+        "role": "titles"
+      },
+      {
+        "path": "details.jsonl",
+        "link": "https://huggingface.co/buckets/itsclelia/industrial-scientific-title-embeddings/resolve/details.jsonl",
+        "bytes": 188009322,
+        "sha256": "e83d68c7f9ba9acfa99e712c6966b0441928d736fb963ae2a34518f441226575",
+        "role": "payloads"
+      }
+    ],
+    "bundle": "industrial-title-granite-768/bundle",
+    "payload_schema": {
+      "category_1": "keyword",
+      "category_2": "keyword",
+      "material": "keyword",
+      "color": "keyword"
+    }
+  },
+  {
     "name": "dbpedia-openai-100K-1536-angular",
     "role": "the headline tier's dimensionality at a tenth of its size, for iterating on the 1536-dim path without the 9 GB fetch; queries are unconditional and ship k=10 neighbours",
     "format": "tar",

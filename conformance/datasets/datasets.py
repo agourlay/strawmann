@@ -720,8 +720,11 @@ def bfb_path(d: Dataset) -> str:
     `vectors.npy`, and its fbin/parquet readers open a file. So an entry with an
     `extract` block resolves to where its base member lands, and one without
     resolves to the file we fetched. Emitting the `.tgz` we downloaded would
-    hand bfb a path it can open and cannot read.
+    hand bfb a path it can open and cannot read. `bundle` names the directory
+    of an entry whose tar layout is made by a converter of ours.
     """
+    if d.raw.get("bundle"):
+        return d.raw["bundle"]
     if d.extract_members:
         base = next((m for m in d.extract_members if m["role"] == "base"),
                     d.extract_members[0])

@@ -195,6 +195,7 @@ _CORPUS = {
     "dbpedia-openai-100K-1536-angular": ("base.fbin", "queries.fbin"),
     "laion-small-clip": ("base.fbin", "queries.fbin"),
     "h-and-m-2048-angular-filters": ("base.fbin", "queries.fbin"),
+    "industrial-title-granite-768": ("base.fbin", "queries.fbin"),
 }
 
 #: `datasets.json`, for the dimension and the metric. Read from the descriptor
@@ -328,7 +329,8 @@ def missing_file_message(f: Path, name: str) -> str:
     return (f"missing {f}\n"
             f"the archives come from: conformance/datasets/datasets.py fetch {name}\n"
             f"the fbin and the ground truth are made by the dataset's own "
-            f"conversion (for dbpedia-openai-1m: bench/harness/headline.py)")
+            f"conversion (for dbpedia-openai-1m: bench/harness/headline.py, "
+            f"for industrial-title-granite-768: bench/harness/industrial.py)")
 
 
 class TextCorpus(NamedTuple):
@@ -404,7 +406,8 @@ class FilteredTests(NamedTuple):
 BFB_SENDS_KEYWORD_MATCH = True
 
 #: The corpora W16 runs on, keyed as `_CORPUS`. The bundle directories are
-#: `datasets.json`'s `extract.dir`. The fields are written down rather than read
+#: `datasets.json`'s `extract.dir`, or its `bundle` where a converter of ours
+#: made it (`industrial.py`). The fields are written down rather than read
 #: from there: its `payload_schema` lists all 24 h-and-m fields where the tests
 #: filter on ten.
 #: Those ten are `filters.json`'s `name`s, the fields the query generator drew
@@ -420,6 +423,10 @@ FILTERED_TESTS = {
             "perceived_colour_master_name", "perceived_colour_value_name",
             "product_group_name", "product_type_name", "section_name")),
         25, needs_keyword_match=True),
+    "industrial-title-granite-768": FilteredTests(
+        "industrial-title-granite-768/bundle",
+        tuple((f, "keyword") for f in ("category_1", "category_2", "material", "color")),
+        10, needs_keyword_match=True),
 }
 
 

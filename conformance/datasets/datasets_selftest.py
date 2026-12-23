@@ -148,6 +148,11 @@ def run(cli) -> int:
                                                             "bytes": 1, "role": "base"}]}})
     assert cli.bfb_path(nested) == "s/sift", "the member's own directory, not the archive's"
 
+    assert cli.bfb_path(cli.Dataset({
+        "name": "raw", "bundle": "raw/bundle",
+        "files": [{"path": "docs.f32", "link": "", "bytes": 1, "sha256": ""}]})) == "raw/bundle", \
+        "a converted bundle is what bfb opens, not the file it was made from"
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         d = cli.Dataset({"name": "one", "status": "available",

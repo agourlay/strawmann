@@ -74,7 +74,8 @@ FAMILIES = {"sift1m": "sift-perf",
             "dbpedia-openai-100K-1536-angular": "dbp100k-perf",
             "dbpedia-openai-1m": "dbp1m-perf",
             "laion-small-clip": "laion-perf",
-            "h-and-m-2048-angular-filters": "hnm-perf"}
+            "h-and-m-2048-angular-filters": "hnm-perf",
+            "industrial-title-granite-768": "industrial-perf"}
 
 
 def child_env() -> dict[str, str]:
