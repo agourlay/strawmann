@@ -194,8 +194,8 @@ def summary(runs: list[Run], df: pd.DataFrame) -> dict:
         rows = matched_ratios(pa, pb)
         if rows:
             bands = [r["band"] for r in rows if r["band"]]
-            out["matched"] = {"lo": min(r["ratio"] for r in rows),
-                              "hi": max(r["ratio"] for r in rows),
+            lo, hi = min(r["ratio"] for r in rows), max(r["ratio"] for r in rows)
+            out["matched"] = {"lo": lo, "hi": hi,
                               "lo_recall": min(r["recall"] for r in rows),
                               "hi_recall": max(r["recall"] for r in rows),
                               # The same range once the recall CIs the Recall
@@ -206,7 +206,7 @@ def summary(runs: list[Run], df: pd.DataFrame) -> dict:
                               "ci_lo": min(b_[0] for b_ in bands) if bands else None,
                               "ci_hi": max(b_[1] for b_ in bands) if bands else None,
                               "a": a.label, "b": b.label,
-                              "smoke": smoke_ordering(a, b)}
+                              "smoke": smoke_ordering(a, b, lo, hi)}
     return out
 
 
@@ -388,7 +388,7 @@ def disk_kpi(runs: list[Run]) -> dict | None:
     return _kpi("written to disk", [procstat.human_bytes(v) for v in vals], sub, vals)
 
 
-def smoke_ordering(a: Run, b: Run) -> dict | None:
+def smoke_ordering(a: Run, b: Run, lo: float, hi: float) -> dict | None:
     """How the conformance binary's own single-client rate orders the engines.
 
     The headline said "the same recall sweep read against the conformance
@@ -396,8 +396,8 @@ def smoke_ordering(a: Run, b: Run) -> dict | None:
     sentence in the template. It happened to be true of the run it was written
     on and would have been printed unchanged on one where it was not. So it is
     computed: per `ef` where both sweeps carry a smoke rate, the ratio a/b, and
-    a verdict of `opposite`, `same` or `mixed` against the bfb matched-recall
-    ratio (which is > 1 when `a` is faster). `None` when either side lacks the
+    a verdict of `opposite`, `same` or `mixed` against `lo` to `hi`, the bfb
+    matched-recall ratios (> 1 when `a` is faster). `None` when either side lacks the
     smoke rate, and the template then says nothing about it.
 
     The smoke rate is a `QueryBatch` of 32 from one client, sequentially: a
@@ -412,9 +412,10 @@ def smoke_ordering(a: Run, b: Run) -> dict | None:
     if not pairs:
         return None
     ratios = [r for _, r in pairs]
-    if all(r < 1 for r in ratios):
+    slower, faster = all(r < 1 for r in ratios), all(r > 1 for r in ratios)
+    if (slower and lo > 1) or (faster and hi < 1):
         verdict = Direction.opposite
-    elif all(r >= 1 for r in ratios):
+    elif (slower and hi < 1) or (all(r >= 1 for r in ratios) and lo >= 1):
         verdict = Direction.same   # equal rates order nobody, and are not "opposite"
     else:
         verdict = Direction.mixed

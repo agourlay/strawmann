@@ -528,16 +528,22 @@ class ReportHostTests(ReportCase):
                 Path(tmp), [*w10, _row("W3", 4000)],
                 [_row("W10-ef32", 4500, ef=32), _row("W10-ef64", 3000, ef=64), _row("W3", 2000)],
                 sw_a=sw, sw_b=sw_b)
-            sm = report.smoke_ordering(runs[0], runs[1])
+            sm = report.smoke_ordering(runs[0], runs[1], 1.5, 2.0)
             self.assertEqual((sm["verdict"], sm["n"]), ("opposite", 2))
             self.assertAlmostEqual(sm["lo"], 0.5)
+            # Slower at equal recall too: the two instruments agree.
+            self.assertEqual(report.smoke_ordering(runs[0], runs[1], 0.5, 0.9)["verdict"], "same")
+            self.assertEqual(report.smoke_ordering(runs[1], runs[0], 0.5, 0.9)["verdict"],
+                             "opposite")
+            self.assertEqual(report.smoke_ordering(runs[0], runs[1], 0.9, 1.1)["verdict"], "mixed")
             pts_b[0]["smoke_qps"] = 0.5
             sw_b = [("recall.sift1m.bench2.json", _sweep("bench2", "sift1m", 0.98, points=pts_b))]
             report, runs, df = self._pair(
                 Path(tmp), [*w10, _row("W3", 4000)],
                 [_row("W10-ef32", 4500, ef=32), _row("W10-ef64", 3000, ef=64), _row("W3", 2000)],
                 sw_a=sw, sw_b=sw_b)
-            self.assertEqual(report.smoke_ordering(runs[0], runs[1])["verdict"], "mixed")
+            self.assertEqual(report.smoke_ordering(runs[0], runs[1], 1.5, 2.0)["verdict"],
+                             "mixed")
 
     def test_no_ratio_across_the_smoke_rate_and_w10(self):
         with tempfile.TemporaryDirectory() as tmp:
