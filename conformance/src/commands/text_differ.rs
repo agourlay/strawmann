@@ -78,9 +78,9 @@ struct RankingCheck {
     max_rel: f64,
     rank_mismatches: usize,
     non_matching: usize,
-    /// Queries answered with fewer points than the truth holds: T1 fails on
-    /// them, as the vector T1 does on a list of the wrong length.
-    short_lists: usize,
+    /// Queries answered with fewer or more points than the truth holds: T1
+    /// fails on them, as the vector T1 does.
+    wrong_lengths: usize,
     /// Points returned and compared. With none, every other field is a clean
     /// zero, so no verdict passes on it.
     scored: usize,
@@ -93,7 +93,7 @@ impl RankingCheck {
         self.scored > 0
             && self.max_rel <= value_epsilon
             && self.non_matching == 0
-            && self.short_lists == 0
+            && self.wrong_lengths == 0
     }
 
     /// T2: every query's points are the truth's, ties apart.
@@ -141,7 +141,7 @@ fn text_tiers(
         out.max_rel = out.max_rel.max(c.max_rel_delta);
         out.rank_mismatches += usize::from(c.rank_mismatch);
         out.non_matching += usize::from(c.non_matching);
-        out.short_lists += usize::from(got[q].ids.len() < w.len());
+        out.wrong_lengths += usize::from(got[q].ids.len() != w.len());
         out.scored += got[q].ids.len();
     }
     out
@@ -252,11 +252,11 @@ impl TextDiffer<'_> {
                 engine,
                 outcome: Outcome::of(c.values_hold(value_epsilon)),
                 detail: format!(
-                    "max relative |Δscore| {:.3e} (ε {:.0e}); {} points hold no query term; {} short lists{}",
+                    "max relative |Δscore| {:.3e} (ε {:.0e}); {} points hold no query term; {} lists of the wrong length{}",
                     c.max_rel,
                     value_epsilon,
                     c.non_matching,
-                    c.short_lists,
+                    c.wrong_lengths,
                     c.nothing_note()
                 ),
             });
@@ -585,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_list_fails_the_value_tier() {
+    fn a_list_of_the_wrong_length_fails_the_value_tier() {
         let a = differ_run(&[]);
         let docs = vec![vec!["alpha".to_string()]; 3];
         let index = text::Bm25Index::build(a.text.params(), &docs);
@@ -600,7 +600,17 @@ mod tests {
         };
         assert!(run(3).values_hold(1e-5));
         let c = run(1);
-        assert!(!c.values_hold(1e-5) && c.short_lists == 1, "{c:?}");
+        assert!(!c.values_hold(1e-5) && c.wrong_lengths == 1, "{c:?}");
+        // A point more than the truth holds, with the oracle's own score.
+        let mut long = want.clone();
+        let extra = long[0].pop().unwrap();
+        let got = relevance::Returned {
+            ids: want[0].iter().map(|h| h.0).collect(),
+            scores: want[0].iter().map(|h| h.1).collect(),
+        };
+        let c = text_tiers(&index, &queries, &long, &[got], &a.rule());
+        assert_eq!((c.max_rel, c.non_matching), (0.0, 0), "{extra:?}");
+        assert!(!c.values_hold(1e-5) && c.wrong_lengths == 1, "{c:?}");
     }
 
     #[test]
