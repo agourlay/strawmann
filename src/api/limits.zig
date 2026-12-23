@@ -48,6 +48,13 @@ pub fn query(c: *Collection, q: msg.QueryPoints, f: *const ?Filter) ?[]const u8 
     return check(c, q.timeout, f, if (q.depth == 0) .read else .stage);
 }
 
+/// The strict limit on a request's timeout, for the RPCs that have no filter
+/// to `check`.
+pub fn timeout(c: *const Collection, seconds: ?u64) ?[]const u8 {
+    if (c.config.strict_enabled != true) return null;
+    return if (exceeds(c.config.limits.max_timeout, seconds orelse 0)) "max_timeout exceeded" else null;
+}
+
 fn conditionSize(m: core.payload.Match) usize {
     var n: usize = 0;
     switch (m) {
@@ -64,10 +71,10 @@ fn conditionSize(m: core.payload.Match) usize {
     return n;
 }
 
-pub fn check(c: *Collection, timeout: ?u64, filter: *const ?Filter, scope: Scope) ?[]const u8 {
+pub fn check(c: *Collection, seconds: ?u64, filter: *const ?Filter, scope: Scope) ?[]const u8 {
     if (c.config.strict_enabled != true) return null;
     const l = c.config.limits;
-    if (exceeds(l.max_timeout, timeout orelse 0)) return "max_timeout exceeded";
+    if (timeout(c, seconds)) |why| return why;
     const indexed = (if (scope == .write) l.unindexed_filtering_update else l.unindexed_filtering_retrieve) == false;
     var tenant = false;
     if (l.require_tenant_filter == true and scope == .read) {
@@ -177,7 +184,7 @@ pub fn writeCost(c: *Collection, sel: ?msg.PointsSelector) usize {
                 defer c.payload.unlockFields();
                 const cond = f.flat.must[0];
                 if (c.payload.fieldAt(cond.key, f.flat.restOf(cond))) |field| {
-                    if (core.payload.postingLen(field, cond.match)) |n| return @max(1, n);
+                    if (core.payload.postingLen(field, cond)) |n| return @max(1, n);
                 }
             }
             return @max(1, if (raw.len == 0) c.count() else (c.count() + 1) / 2);

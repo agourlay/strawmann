@@ -1242,5 +1242,5 @@ test "the build and the query path reproduce a frozen graph and frozen results" 
     }
     try testing.expectEqual(@as(u64, 0x5c021cdf71096f03), sums[0]);
     try testing.expectEqual(@as(u64, 0x833fab0abe812ae1), sums[1]);
-    try testing.expectEqual(@as(u64, 0x1daeda21b70b2a89), results);
+    try testing.expectEqual(@as(u64, 0xc00fd15e64e456e8), results);
 }

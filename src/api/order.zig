@@ -87,7 +87,7 @@ pub fn orderedRows(ctx: *Context, coll: *core.Collection, plan: *const OrderPlan
     // SAFETY: `requestPredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     const prepared = requestPredicate(ctx, coll, filter_opt, &pred_state);
-    if (prepared) |p| if (p.selected) |sel| if (preFilterOrder(sel, coll.id_space.count(), want)) {
+    if (prepared) |p| if (p.selected == .exact and preFilterOrder(p.selected.exact, coll.id_space.count(), want)) {
         ws.order.reset();
         const bits = ws.filter_bits;
         for (bits[0 .. (p.bound + 63) / 64], 0..) |word, wi| {

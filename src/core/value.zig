@@ -111,6 +111,15 @@ pub fn Bounded(comptime T: type, comptime order: fn (T, T) std.math.Order, compt
             };
         }
 
+        /// Whether the bounds admit an integer, compared exactly, as Qdrant's
+        /// integer index does after rounding the bounds to integers.
+        pub fn containsInt(self: Self, v: i64) bool {
+            comptime std.debug.assert(T == f64);
+            const lo = cmpIntFloat(v, self.lo);
+            const hi = cmpIntFloat(v, self.hi);
+            return (lo == .gt or (lo == .eq and !self.lo_strict)) and (hi == .lt or (hi == .eq and !self.hi_strict));
+        }
+
         pub fn contains(self: Self, v: T) bool {
             if (@typeInfo(T) == .float and std.math.isNan(v)) return false;
             return self.aboveLo(v) and self.belowHi(v);
@@ -123,6 +132,17 @@ pub fn orderedCmp(a: f64, b: f64) std.math.Order {
     if (std.math.isNan(a)) return if (std.math.isNan(b)) .eq else .gt;
     if (std.math.isNan(b)) return .lt;
     return std.math.order(a, b);
+}
+
+/// An integer against a double, exactly, NaN above everything.
+pub fn cmpIntFloat(i: i64, f: f64) std.math.Order {
+    if (std.math.isNan(f)) return .lt;
+    if (f >= 0x1p63) return .lt;
+    if (f < -0x1p63) return .gt;
+    const fl = @floor(f);
+    const fi: i64 = @intFromFloat(fl);
+    if (i != fi) return std.math.order(i, fi);
+    return if (fl == f) .eq else .lt;
 }
 
 /// An order value as Qdrant reports it (`OrderValue`): an integer field's

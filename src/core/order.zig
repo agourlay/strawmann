@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const payload = @import("payload.zig");
+const cmpIntFloat = @import("value.zig").cmpIntFloat;
 const collection = @import("collection.zig");
 const scroll = @import("scroll.zig");
 const hnsw = @import("../index/hnsw.zig");
@@ -52,16 +53,6 @@ pub fn cmp(a: Value, b: Value) std.math.Order {
             .float => |y| payload.orderedCmp(x, y),
         },
     };
-}
-
-fn cmpIntFloat(i: i64, f: f64) std.math.Order {
-    if (std.math.isNan(f)) return .lt;
-    if (f >= 0x1p63) return .lt;
-    if (f < -0x1p63) return .gt;
-    const fl = @floor(f);
-    const fi: i64 = @intFromFloat(fl);
-    if (i != fi) return std.math.order(i, fi);
-    return if (fl == f) .eq else .lt;
 }
 
 /// Whether `v` is at or past the order's start.
@@ -194,6 +185,10 @@ pub fn byIndex(coll: *Collection, s: *Scratch, alloc: std.mem.Allocator, order: 
     var st = Stream{ .coll = coll, .s = s, .alloc = alloc, .order = order, .filter = filter, .limit = limit, .bound = coll.id_space.count() };
     if (!coll.payload.orderEntries(order.first, order.steps, &st)) return error.NoIndex;
     if (st.tail_len >= payload.order_settle_min) coll.payload.settleOrder(coll.alloc, order.first, order.steps);
+    if (st.unordered) {
+        for (0..st.bound) |off| try collect(coll, s, alloc, order, st.kind, filter, @intCast(off));
+        return finish(coll, s, order, limit);
+    }
     if (st.err) return error.OutOfMemory;
     return s.rows.items;
 }
@@ -209,16 +204,19 @@ const Stream = struct {
     kind: Kind = .integer,
     tail_len: usize = 0,
     err: bool = false,
+    unordered: bool = false,
 
     pub fn entries(self: *Stream, kind: Kind, e: payload.OrderEntries) void {
         self.kind = kind;
         self.tail_len = switch (e) {
             .float => |f| f.tail.len,
             .micros => |m| m.tail.len,
+            .unordered => 0,
         };
         switch (e) {
             .float => |f| self.walk(f64, payload.FloatEntry, f.sorted, f.tail, &self.s.tail_f),
             .micros => |m| self.walk(i64, payload.MicrosEntry, m.sorted, m.tail, &self.s.tail_m),
+            .unordered => self.unordered = true,
         }
     }
 
@@ -481,4 +479,20 @@ test "order: an integer and a double compare exactly, NaN above all" {
     try testing.expectEqual(std.math.Order.gt, cmp(.{ .float = std.math.nan(f64) }, .{ .int = std.math.maxInt(i64) }));
     try testing.expectEqual(std.math.Order.eq, cmp(.{ .float = std.math.nan(f64) }, .{ .float = std.math.nan(f64) }));
     try testing.expectEqual(std.math.Order.gt, cmp(.{ .int = 9007199254740993 }, .{ .float = 9007199254740992.0 }));
+}
+
+test "order: a leap second goes by its microsecond count, streamed or gathered" {
+    var c = try collection.makeCollection(4, .dot, 16);
+    defer c.deinit();
+    try c.createPayloadIndex("k", .datetime);
+    try put(&c, 1, .{ .s = "2016-12-31T23:59:60.5Z" });
+    try put(&c, 2, .{ .s = "2017-01-01T00:00:00.2Z" });
+    try put(&c, 3, .{ .s = "2016-12-31T23:59:59Z" });
+    var s = Scratch{};
+    defer s.deinit(testing.allocator);
+    var buf: [16][2]f64 = undefined;
+    var asc = Order{ .first = "k", .steps = &.{} };
+    const rows = try both(&c, &s, &asc, .datetime, null, 10, &buf);
+    try testing.expectEqual(3, rows.len);
+    for (rows, [_]f64{ 3, 2, 1 }) |r, id| try testing.expectEqual(id, r[0]);
 }

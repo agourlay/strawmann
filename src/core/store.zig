@@ -565,7 +565,7 @@ pub const Store = struct {
         switch (f.index) {
             .integer => |*ii| if (ii.mode == .lookup_only) return false else visitor.entries(.integer, .{ .float = .{ .sorted = ii.sorted.sorted.items, .tail = ii.sorted.tail.items } }),
             .float => |*fi| visitor.entries(.float, .{ .float = .{ .sorted = fi.sorted.items, .tail = fi.tail.items } }),
-            .datetime => |*di| visitor.entries(.datetime, .{ .micros = .{ .sorted = di.sorted.sorted.items, .tail = di.sorted.tail.items } }),
+            .datetime => |*di| visitor.entries(.datetime, if (di.leap) .unordered else .{ .micros = .{ .sorted = di.sorted.sorted.items, .tail = di.sorted.tail.items } }),
             .geo, .keyword, .uuid, .boolean, .text => return false,
         }
         return true;

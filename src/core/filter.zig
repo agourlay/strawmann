@@ -691,8 +691,9 @@ fn valueMatchesAt(value: []const u8, m: Match, reads: Reads) bool {
             .integer => |v| switch (m) {
                 .integer => |i| if (v == i) return true,
                 .integers => |list| if (repeatedIntegersContain(list, v)) return true,
-                // `as_f64`, as Qdrant compares an integer to a range.
-                .range => |rg| if (rg.contains(@floatFromInt(v))) return true,
+                // `as_f64`, as Qdrant's payload check compares an integer to a
+                // range; its index compares integers.
+                .range => |rg| if (if (indexed) rg.containsInt(v) else rg.contains(@floatFromInt(v))) return true,
                 else => {},
             },
             .double => |v| switch (m) {

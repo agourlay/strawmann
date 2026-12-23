@@ -33,6 +33,9 @@ pub const Workspace = struct {
     /// with the HNSW scratch to the largest collection this worker served).
     /// Two words per 64 points: the second half is `select`'s scratch.
     filter_bits: []u64 = &.{},
+    /// The rows that were deleted when a filter's preparation began, a part
+    /// of `filter_bits`' allocation.
+    dead_bits: []u64 = &.{},
     /// A decoded sparse vector (upsert or query), `max_sparse_nnz` long, and
     /// the sparse search's per-point scores.
     sparse_indices: []u32 = &.{},
@@ -108,13 +111,15 @@ pub const Workspace = struct {
         const want_cap = @max(capacity, self.hnsw_capacity);
         var fresh = try index.hnsw.Index.Scratch.init(alloc, want_cap, max_ef);
         errdefer fresh.deinit(alloc);
-        // Twice the words: the second half is `select`'s scratch for a
-        // full-text match of several terms.
-        const bits = try alloc.alloc(u64, 2 * ((want_cap + 63) / 64));
+        // Three times the words: the second third is `select`'s scratch for a
+        // full-text match of several terms, the last `dead_bits`.
+        const words = (want_cap + 63) / 64;
+        const bits = try alloc.alloc(u64, 3 * words);
         errdefer alloc.free(bits);
         if (self.hnsw_owned) |*old| old.deinit(alloc);
         if (self.filter_bits.len > 0) alloc.free(self.filter_bits);
         self.filter_bits = bits;
+        self.dead_bits = bits[2 * words ..];
         self.hnsw_owned = fresh;
         self.hnsw = &self.hnsw_owned.?;
         self.hnsw_capacity = want_cap;

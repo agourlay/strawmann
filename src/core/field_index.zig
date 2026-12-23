@@ -93,6 +93,9 @@ pub fn settle(index: anytype, alloc: std.mem.Allocator) void {
 pub const OrderEntries = union(enum) {
     float: struct { sorted: []const FloatEntry, tail: []const FloatEntry },
     micros: struct { sorted: []const MicrosEntry, tail: []const MicrosEntry },
+    /// A datetime field that stores a leap second: its keys do not give
+    /// Qdrant's order, which is the plain microsecond count's.
+    unordered,
 };
 
 /// `FieldType` values this engine indexes (`FieldTypeKeyword = 0`,
@@ -234,9 +237,11 @@ fn microsOrder(a: i64, b: i64) std.math.Order {
 
 /// `r` as a `MicrosRange`, and whether that is `exact`: it admits exactly
 /// the keys of the instants `r` admits when no stored instant is a leap
-/// second. A leap-second bound is made inclusive instead, a superset.
+/// second. A bound whose key a leap second shares is made inclusive instead,
+/// a superset: a leap second itself, and as a lower bound the microsecond
+/// before it, which excludes that instant and not the leap second.
 pub fn microsRange(r: DatetimeRange) struct { range: MicrosRange, exact: bool } {
-    const lo_leap = r.lo.secs != Instant.min.secs and r.lo.micros >= 1_000_000;
+    const lo_leap = r.lo.secs != Instant.min.secs and r.lo.micros >= 999_999;
     const hi_leap = r.hi.secs != Instant.max.secs and r.hi.micros >= 1_000_000;
     return .{
         .range = .{
@@ -343,6 +348,22 @@ pub fn SortedIndex(comptime V: type, comptime R: type) type {
     };
 }
 
+/// `r` over an integer field's `f64` keys, and whether that is `exact`. The
+/// field's integers are compared exactly (`Range.containsInt`), and from 2^53
+/// on several share a key: a bound there is made inclusive, a superset.
+pub fn keyRange(r: Range) struct { range: Range, exact: bool } {
+    var k = r;
+    const lo = shares(r.lo);
+    const hi = shares(r.hi);
+    if (lo) k.lo_strict = false;
+    if (hi) k.hi_strict = false;
+    return .{ .range = k, .exact = !lo and !hi };
+}
+
+fn shares(bound: f64) bool {
+    return std.math.isFinite(bound) and @abs(bound) >= 0x1p53;
+}
+
 pub const Field = struct {
     /// The path as `CreateFieldIndex` named it; `first` and `steps` borrow it.
     name: []u8,
@@ -383,9 +404,9 @@ pub const Field = struct {
     pub const IntegerIndex = struct {
         postings: std.AutoHashMapUnmanaged(i64, Postings) = .empty,
         /// The values as `f64`, sorted, Qdrant's integer index with
-        /// `range: true` (`NumericIndex<IntPayloadType>`). A range compares
-        /// an integer as `f64` (`valueMatchesAt`), so the entries are exactly
-        /// what a range admits from the field's integers.
+        /// `range: true` (`NumericIndex<IntPayloadType>`). Integers from 2^53
+        /// on share keys, so a range with a bound there is verified
+        /// (`keyRange`).
         sorted: FloatIndex = .{},
         mode: value_mod.IntegerMode = .both,
     };

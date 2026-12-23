@@ -307,6 +307,11 @@ Ranked by what a wrong or missing number costs.
   still walks: W12, W16), a query whose prefetch or MMR stage has a filter is
   run again when a hit was overwritten meanwhile (W25 under writes), and each
   row commit tests whether stored bytes are counted (W1, W11). The
+  second review of that day adds a tombstone copy per filtered query, an upper
+  bound for the planner under a group round (W27), selections from boolean and
+  uuid postings, a filtered frontier that drops an eighth when full, and a repeat for
+  any MMR or formula query whose hit was overwritten (decisions.md, "What a
+  filter knows of its selection"): filtered rows W12, W16, W27 and W28. The
   differ and the text differ changed as well, and ran against no live engine:
   run both once before the next published pair.
 - **Speed-only changes the review left for an A/B.** `flushOut` arming epoll

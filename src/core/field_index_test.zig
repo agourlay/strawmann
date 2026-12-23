@@ -225,7 +225,7 @@ const FloatModel = struct {
             for (self.entries.items) |e| {
                 if (r.contains(e.v)) want_entries += 1;
             }
-            try testing.expectEqual(want_entries, postingLen(field, .{ .range = r }).?);
+            try testing.expectEqual(want_entries, postingLen(field, .{ .key = "", .match = .{ .range = r } }).?);
             try checkSelect(self, "x", .{ .range = r }, .{ .range = middle }, r, middle, &bits, bound);
         }
     }
@@ -416,7 +416,12 @@ const DatetimeModel = struct {
         var b: [4]?Instant = .{ null, null, null, null };
         for (&b) |*x| {
             if (self.rnd.uintLessThan(u8, 3) != 0) continue;
-            const secs = new_year.secs - 2 + @as(i64, self.rnd.uintLessThan(u32, 185));
+            // Often a minute's last second, whose last microsecond shares its
+            // key with a leap second.
+            const secs = new_year.secs + if (self.rnd.uintLessThan(u8, 3) == 0)
+                60 * @as(i64, self.rnd.uintLessThan(u32, 3)) + 59
+            else
+                @as(i64, self.rnd.uintLessThan(u32, 185)) - 2;
             const micros: u32 = switch (self.rnd.uintLessThan(u8, 5)) {
                 0 => 0,
                 1 => 500_000,
@@ -442,7 +447,7 @@ const DatetimeModel = struct {
             for (self.entries.items) |e| {
                 if (mr.contains(e.v)) want_entries += 1;
             }
-            try testing.expectEqual(want_entries, postingLen(field, .{ .datetime = r }).?);
+            try testing.expectEqual(want_entries, postingLen(field, .{ .key = "", .match = .{ .datetime = r } }).?);
             try checkSelect(self, "d", .{ .datetime = r }, .{ .datetime = middle }, r, middle, &bits, bound);
         }
     }
@@ -485,10 +490,12 @@ test "a leap second's key ties with the second's last microsecond, and a range o
     try testing.expectEqual(std.math.Order.lt, leap.order(next));
     try testing.expectEqual(microsKey(last), microsKey(leap));
     try testing.expectEqual(microsKey(next), microsKey(leap) + 1);
-    // `gt: last` excludes `last` and admits `leap`; over keys it is made
-    // inclusive only when a bound is a leap second.
+    // `gt: last` excludes `last` and admits `leap`: over keys it is inclusive.
     const r = microsRange(DatetimeRange.fromBounds(null, last, null, null));
-    try testing.expect(r.exact and !r.range.contains(microsKey(last)));
+    try testing.expect(!r.exact and r.range.contains(microsKey(leap)));
+    // `lt: next` excludes neither, and `gt: next` only itself.
+    const above = microsRange(DatetimeRange.fromBounds(null, next, null, null));
+    try testing.expect(above.exact and !above.range.contains(microsKey(next)));
     const rl = microsRange(DatetimeRange.fromBounds(leap, null, null, null));
     try testing.expect(!rl.exact and rl.range.contains(microsKey(leap)) and rl.range.contains(microsKey(last)));
     const open = microsRange(.{});
@@ -510,4 +517,75 @@ test "a keyword whose key copy fails leaves no entry behind" {
     try f.addKeyword(testing.allocator, 1, &key);
     key[0] = 'z';
     try testing.expect(f.index.keyword.get("ab") != null);
+}
+
+test "an indexed integer range compares integers past 2^53, where several share a key" {
+    var store = try Store.init(testing.allocator, 8);
+    defer store.deinit(testing.allocator);
+    try store.createIndex(testing.allocator, "n", .integer, 0);
+    var e: [64]u8 = undefined;
+    var m: [128]u8 = undefined;
+    const big: i64 = 1 << 53;
+    const values = [_]i64{ big - 1, big, big + 1, big + 2, -big, -big - 1 };
+    for (values, 0..) |v, i| try store.set(testing.allocator, @intCast(i), mapBytes(&m, &.{entryBytes(&e, "n", value_integer, v)}), 3);
+    const b: f64 = @floatFromInt(big);
+    // The range, and the values it admits, one bit each.
+    const cases = [_]struct { Range, u64 }{
+        .{ Range.fromBounds(null, b, null, null), 0b001100 },
+        .{ Range.fromBounds(null, null, b, null), 0b001110 },
+        .{ Range.fromBounds(b, null, null, null), 0b110001 },
+        .{ Range.fromBounds(-b, null, null, null), 0b100000 },
+        .{ Range.fromBounds(null, null, null, -b), 0b110000 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{any}\n", .{case[0]});
+        var f = rangeFilter("n", case[0]);
+        store.bindFlat(&f);
+        var bits: [1]u64 = undefined;
+        const sel = select(&store, &f, &bits, values.len).?;
+        try testing.expectEqual(case[1], bits[0]);
+        try testing.expectEqual(@popCount(case[1]), sel.count);
+        for (0..values.len) |i| try testing.expectEqual(case[1] >> @intCast(i) & 1 == 1, store.matches(@intCast(i), &f));
+    }
+}
+
+test "a boolean and a uuid index select what their points match, across overwrites" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = Vb{ .a = arena.allocator() };
+    const n = 200;
+    var store = try Store.init(testing.allocator, n);
+    defer store.deinit(testing.allocator);
+    try store.createIndex(testing.allocator, "b", .boolean, 0);
+    try store.createIndex(testing.allocator, "u", .uuid, 0);
+    const uuids = [_][]const u8{ "550e8400-e29b-41d4-a716-446655440000", "550e8400e29b41d4a716446655440000", "550e8400-e29b-41d4-a716-446655440001", "not one" };
+    var prng = std.Random.DefaultPrng.init(0xb001);
+    const rnd = prng.random();
+    for (0..2 * n) |i| {
+        const flag: []const u8 = if (rnd.boolean()) &.{ value_mod.value_bool << 3, 1 } else &.{ value_mod.value_bool << 3, 0 };
+        const off: u32 = if (i < n) @intCast(i) else rnd.uintLessThan(u32, n);
+        try store.set(testing.allocator, off, v.payload(&.{ .{ "b", flag }, .{ "u", v.str(uuids[rnd.uintLessThan(usize, uuids.len)]) } }), 3);
+    }
+    var bits: [(n + 63) / 64]u64 = undefined;
+    const matches = [_]struct { []const u8, Match }{
+        .{ "b", .{ .boolean = true } },
+        .{ "b", .{ .boolean = false } },
+        .{ "u", .{ .keyword = uuids[0] } },
+        // Two spellings of one uuid: its points are counted once.
+        .{ "u", .{ .keywords = v.a.dupe(u8, &(.{ 10, 36 } ++ uuids[0][0..36].* ++ .{ 10, 32 } ++ uuids[1][0..32].*)) catch unreachable } },
+    };
+    for (matches) |case| {
+        var f = FlatFilter{};
+        try f.add(.must, .{ .key = case[0], .match = case[1] });
+        store.bindFlat(&f);
+        const sel = select(&store, &f, &bits, n) orelse return error.NoPostings;
+        var want: usize = 0;
+        for (0..n) |off| {
+            const in = store.matches(@intCast(off), &f);
+            want += @intFromBool(in);
+            try testing.expectEqual(in, bits[off / 64] >> @intCast(off % 64) & 1 == 1);
+        }
+        try testing.expect(want > 0);
+        try testing.expectEqual(want, sel.count);
+    }
 }

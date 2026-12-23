@@ -6,10 +6,12 @@ const text = @import("../text/text.zig");
 const Field = @import("field_index.zig").Field;
 const Postings = @import("field_index.zig").Postings;
 const microsRange = @import("field_index.zig").microsRange;
+const keyRange = @import("field_index.zig").keyRange;
+const parseUuidLenient = @import("ids.zig").parseUuidLenient;
+const wire = @import("../wire.zig");
 const filter_mod = @import("filter.zig");
 const Condition = filter_mod.Condition;
 const FlatFilter = filter_mod.FlatFilter;
-const Match = filter_mod.Match;
 const TextMatch = filter_mod.TextMatch;
 const max_text_query_tokens = filter_mod.max_text_query_tokens;
 const RepeatedIntegers = @import("value.zig").RepeatedIntegers;
@@ -31,7 +33,7 @@ fn cheapestMust(store: *const Store, filter: *const FlatFilter) ?Pick {
     for (filter.musts()) |c| {
         if (c.or_match != null) continue;
         const f = store.fieldAt(c.key, filter.restOf(c)) orelse continue;
-        const n = postingLen(f, c.match) orelse continue;
+        const n = postingLen(f, c) orelse continue;
         if (n < best_len) {
             best_len = n;
             best = .{ .f = f, .c = c };
@@ -88,8 +90,10 @@ const TextLists = struct {
     }
 };
 
-pub fn postingLen(f: *const Field, m: Match) ?usize {
-    switch (m) {
+/// How many entries of `f`'s index the condition reads; null when no index
+/// of its kind answers it.
+pub fn postingLen(f: *const Field, c: Condition) ?usize {
+    switch (c.match) {
         .text => |tm| {
             if (f.index != .text) return null;
             // SAFETY: `init` writes every field.
@@ -99,35 +103,15 @@ pub fn postingLen(f: *const Field, m: Match) ?usize {
             for (tl.lists[0..tl.n_lists]) |l| n += l.len;
             return n;
         },
-        .keyword => |k| {
-            if (f.index != .keyword) return null;
-            return if (f.index.keyword.get(k)) |p| p.list.items.len else 0;
-        },
-        .integer => |i| {
-            if (f.index != .integer or f.index.integer.mode == .range_only) return null;
-            return if (f.index.integer.postings.get(i)) |p| p.list.items.len else 0;
-        },
-        .keywords => |list| {
-            if (f.index != .keyword) return null;
+        .keyword, .keywords, .integer, .integers, .boolean => {
+            var lists = PostingLists.init(f, c) orelse return null;
             var n: usize = 0;
-            var it = RepeatedStrings.init(list);
-            while (it.next() catch return null) |s| {
-                if (f.index.keyword.get(s)) |p| n += p.list.items.len;
-            }
-            return n;
-        },
-        .integers => |list| {
-            if (f.index != .integer or f.index.integer.mode == .range_only) return null;
-            var n: usize = 0;
-            var it = RepeatedIntegers.init(list);
-            while (it.next() catch return null) |v| {
-                if (f.index.integer.postings.get(v)) |p| n += p.list.items.len;
-            }
+            while (lists.next() catch return null) |p| n += p.list.items.len;
             return n;
         },
         .range => |r| switch (f.index) {
             .float => |*fi| return fi.count(r),
-            .integer => |*ii| return if (ii.mode == .lookup_only) null else ii.sorted.count(r),
+            .integer => |*ii| return if (ii.mode == .lookup_only) null else ii.sorted.count(keyRange(r).range),
             else => return null,
         },
         .datetime => |r| {
@@ -137,7 +121,7 @@ pub fn postingLen(f: *const Field, m: Match) ?usize {
         // No index holds what these ask: the blobs decide, as for an
         // unindexed field.
         .geo => return if (f.index == .geo) f.index.geo.items.len else null,
-        .prefix, .except_keywords, .except_integers, .substring, .boolean, .values_count, .is_empty, .is_null, .all_empty => return null,
+        .prefix, .except_keywords, .except_integers, .substring, .values_count, .is_empty, .is_null, .all_empty => return null,
     }
 }
 
@@ -176,7 +160,10 @@ pub fn select(store: *const Store, filter: *const FlatFilter, bits: []u64, bound
             if (pick.c.match.geo.contains(entry.point)) admit(store, filter, bits, bound, trusted, entry.off);
         },
         .float => |*fi| admitRange(store, fi, pick.c.match.range, filter, bits, bound, trusted),
-        .integer => |*ii| if (pick.c.match == .range) admitRange(store, &ii.sorted, pick.c.match.range, filter, bits, bound, trusted),
+        .integer => |*ii| if (pick.c.match == .range) {
+            const k = keyRange(pick.c.match.range);
+            admitRange(store, &ii.sorted, k.range, filter, bits, bound, trusted and k.exact);
+        },
         .datetime => |*di| {
             // Keys stand for instants exactly only without a leap second
             // (`DatetimeIndex`); otherwise every entry is verified.
@@ -223,8 +210,9 @@ pub fn select(store: *const Store, filter: *const FlatFilter, bits: []u64, bound
         },
         else => {},
     }
-    var lists = PostingLists.init(pick.f, pick.c.match);
-    while (lists.next()) |p| {
+    // A malformed list was not picked (`postingLen`).
+    var lists = PostingLists.init(pick.f, pick.c);
+    while (if (lists) |*l| l.next() catch null else null) |p| {
         // A trusted dense posting is its own answer, masked to the
         // published points as `has` masks a list's.
         if (trusted and p.dense.len != 0) {
@@ -264,50 +252,55 @@ inline fn admit(store: *const Store, filter: *const FlatFilter, bits: []u64, bou
     bits[w] |= m;
 }
 
-/// The posting lists one `Match` reads: one for a scalar, several for a
-/// `keywords`/`integers` list.
+/// The posting lists one condition reads: one for a scalar, one for each
+/// value a `keywords` or `integers` list names and the index holds.
 const PostingLists = struct {
     f: *const Field,
-    m: Match,
-    strings: RepeatedStrings,
-    integers: RepeatedIntegers,
-    done: bool = false,
+    values: union(enum) {
+        one: ?*const Postings,
+        strings: RepeatedStrings,
+        integers: RepeatedIntegers,
+    },
 
-    /// `postingLen` picked `f` for `m`, so its index is of `m`'s kind.
-    fn init(f: *const Field, m: Match) PostingLists {
-        const raw: []const u8 = switch (m) {
-            .keywords, .integers => |l| l,
-            else => &.{},
-        };
-        return .{ .f = f, .m = m, .strings = RepeatedStrings.init(raw), .integers = RepeatedIntegers.init(raw) };
+    /// Null when `f`'s index has no postings that answer `c`. A uuid index
+    /// answers only a condition bound to compare UUIDs (`Reads.uuid`).
+    fn init(f: *const Field, c: Condition) ?PostingLists {
+        switch (c.match) {
+            .keyword, .keywords => if (f.index != .keyword and !(f.index == .uuid and c.reads == .uuid)) return null,
+            .integer, .integers => if (f.index != .integer or f.index.integer.mode == .range_only) return null,
+            .boolean => if (f.index != .boolean) return null,
+            else => return null,
+        }
+        return .{ .f = f, .values = switch (c.match) {
+            .keyword => |k| .{ .one = ofString(f, k) },
+            .integer => |i| .{ .one = f.index.integer.postings.getPtr(i) },
+            .boolean => |b| .{ .one = &f.index.boolean[@intFromBool(b)] },
+            .keywords => |list| .{ .strings = RepeatedStrings.init(list) },
+            .integers => |list| .{ .integers = RepeatedIntegers.init(list) },
+            else => unreachable,
+        } };
     }
 
-    fn next(self: *PostingLists) ?*const Postings {
-        switch (self.m) {
-            .keyword => |k| {
-                if (self.done) return null;
-                self.done = true;
-                return if (self.f.index.keyword.getPtr(k)) |p| p else null;
+    fn ofString(f: *const Field, s: []const u8) ?*const Postings {
+        return switch (f.index) {
+            .keyword => |*map| map.getPtr(s),
+            .uuid => |*map| map.getPtr((parseUuidLenient(s) orelse return null).uuid),
+            else => unreachable,
+        };
+    }
+
+    fn next(self: *PostingLists) wire.Error!?*const Postings {
+        switch (self.values) {
+            .one => |p| {
+                self.values = .{ .one = null };
+                return p;
             },
-            .integer => |i| {
-                if (self.done) return null;
-                self.done = true;
-                return if (self.f.index.integer.postings.getPtr(i)) |p| p else null;
-            },
-            // A float or datetime field's entries are not postings;
-            // `select` reads them before this runs.
-            // A text field's entries are not postings either.
-            .geo, .prefix, .except_keywords, .except_integers, .substring, .boolean, .range, .datetime, .values_count, .is_empty, .is_null, .all_empty, .text => return null,
-            .keywords => {
-                while (self.strings.next() catch return null) |s| {
-                    if (self.f.index.keyword.getPtr(s)) |p| return p;
-                }
+            .strings => |*it| {
+                while (try it.next()) |s| if (ofString(self.f, s)) |p| return p;
                 return null;
             },
-            .integers => {
-                while (self.integers.next() catch return null) |v| {
-                    if (self.f.index.integer.postings.getPtr(v)) |p| return p;
-                }
+            .integers => |*it| {
+                while (try it.next()) |v| if (self.f.index.integer.postings.getPtr(v)) |p| return p;
                 return null;
             },
         }

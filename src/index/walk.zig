@@ -206,6 +206,7 @@ pub fn Walk(comptime S: type, comptime Visited: type) type {
             // then read an unwritten slot.
             std.debug.assert(out.k >= 1);
             var frontier = heap.Frontier.init(frontier_buf);
+            if (comptime S.filtered) frontier.when_full = .drop_eighth;
             const hop = if (comptime S.filtered) filter != null and filter.?.two_hop else false;
             var bridges: usize = 0;
 

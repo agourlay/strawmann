@@ -311,10 +311,12 @@ Newest entries at the bottom of each section.
   harness recorded `isa build: native` and nothing contradicted it; the two
   were told apart afterwards by file size. §9 licenses numbers from ReleaseFast
   only. The optimize mode is now a build option printed in the banner and in
-  `--probe`, alongside the dispatch tier, which `dispatch.active` fixes at
-  comptime, making it the one fact that separates two binaries at one path. The
-  report prints `ReleaseFast, native build, dispatch avx512, vnni on`, and
-  refuses anything else with a pill rather than showing it as a neutral fact.
+  `--probe`, beside the ISA build and whether VNNI is on. The report prints
+  those three and refuses anything else with a pill rather than showing it as a
+  neutral fact. (This entry said until 2026-12-23 that the report prints a
+  dispatch tier too. It never did: its reader looked for a line the engine does
+  not print under that name, and the `dispatch table` line the engine does print
+  is about the bench and `--probe`, since no served query uses that table.)
 
 - **An uncontrolled placement refuses the storage comparison** (2026-08-18).
   §5.5's placement decides whether vectors live in anonymous memory or in a file
@@ -2980,15 +2982,18 @@ The sixth of the ten features put in scope on 2026-12-11.
 - **What Qdrant does.** An integer field index is a value map (`lookup`)
   and a sorted numeric index (`range`), both on by default
   (`IntegerIndexParams`); a range condition on the field is answered from the
-  numeric index, as a float field's is. Integers are compared to a range's
-  bounds as `f64`.
+  numeric index, as a float field's is. The index compares integers, so
+  `gt 2^53` admits 2^53 + 1; without one the payload check compares as `f64`
+  and does not.
 - **What strawmANN did.** A range was read from an index only on a float
   field. An integer field's postings are per value, so a range on it read
   every point's payload, a plain scan of the blobs whatever the selectivity.
 - **What strawmANN does.** An integer field keeps a sorted copy of its
   values as `f64` beside its postings (`Field.int_sorted`, the float index's
   `SortedIndex`), and a range on it is answered from that copy, verified as
-  a float field's is. A `double_value` on an integer field, which the copy
+  a float field's is. From 2^53 on several integers share a key: a bound there
+  is widened to its key and the points it brings are compared as integers
+  (2026-12-23). A `double_value` on an integer field, which the copy
   does not hold and a range admits, sends that field's ranges back to the
   blobs for good (`int_has_double`), so the index never misses a point.
   `IntegerIndexParams` stay accepted and ignored: `range: false` still
@@ -3399,3 +3404,26 @@ page is not the measure: a walk of part of the graph can fill it with the wrong
 points (112 points, `limit` 40, `ef` 256: 37 of 60 queries). A filter that
 matches fewer than `ef` points pays the scan each time; a walk that filled its
 heap is unchanged. An `ef` that covers the graph is therefore exact on float32.
+
+## What a filter knows of its selection, decided 2026-12-23
+
+- **An upper bound is worth planning with.** A group round or a stage's
+  exclusions narrow a filter by a test the index bits do not hold, and the
+  planner used to be told nothing, so a filter of a few points walked the
+  graph. It now gets the filter's own count as an upper bound (`at_most`),
+  and a scan narrows the bits first.
+- **Rows deleted before the filter reads them stay out.** A deleted row keeps
+  its payload. An upsert could revive it between the filter's read and the
+  visit, and the point came back on its old payload. The filter takes the
+  tombstones first and leaves those rows out.
+- **Boolean and uuid fields answer from their postings.** They were indexed
+  and never read as a selection. A build links no payload block for either.
+- **A full frontier drops its worst eighth in a filtered walk.** Such a walk
+  queues every rejected node it crosses while it is short of `ef` hits, and
+  finding the worst entry again at each push made it quadratic. Dropping half
+  was tried and cost a rare filter recall. Graph builds keep the old rule, so
+  graphs do not change.
+- **Left as they are.** An unindexed geo condition does not refuse a longitude
+  out of range in a stored payload, which Qdrant's index drops. A tenant under
+  `should` on a collection with `m: 0` and `search_allow_exact: false` is
+  refused, which is the stricter reading.

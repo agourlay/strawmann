@@ -32,6 +32,15 @@ pub fn count(self: *const Tombstones) usize {
     return self.removed.load(.acquire);
 }
 
+/// The tombstones below `bound` as they are now, copied into `out`; null when
+/// there is none.
+pub fn snapshot(self: *const Tombstones, bound: usize, out: []u64) ?[]const u64 {
+    if (self.count() == 0) return null;
+    const words = (bound + 63) / 64;
+    for (out[0..words], self.bits.masks[0..words]) |*w, *mask| w.* = @atomicLoad(usize, mask, .acquire);
+    return out[0..words];
+}
+
 pub fn publish(self: *Tombstones, total: usize) void {
     self.live.store(total - self.count(), .release);
 }

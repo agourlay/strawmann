@@ -20,6 +20,7 @@ const Searched = reply_mod.Searched;
 const allFinite = points_mod.allFinite;
 const refuse = reply_mod.refuse;
 const requestPredicate = predicate_mod.requestPredicate;
+const narrow = predicate_mod.narrow;
 
 /// Qdrant's default when a request does not say: rescore on, except for
 /// TurboQuant at 4 bits (`quantized_vectors.rs:198-203`), whose scores it
@@ -213,19 +214,26 @@ fn resolve(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, ef: usize,
 
     if (requestPredicate(ctx, coll, filter_opt, pred_state)) |prepared| {
         pred.* = prepared.filter;
-        if (no_main_graph and prepared.selected == null) return .exact;
-        if (prepared.selected) |n| {
+        if (no_main_graph and prepared.selected == .unknown) return .exact;
+        const count: ?usize = switch (prepared.selected) {
+            .exact, .at_most => |n| n,
+            .unknown => null,
+        };
+        if (count) |n| {
             const m0 = coll.config.hnsw_m * 2;
             // Without a main graph, only a payload block links the matching
             // set. Under `full_scan_threshold` Qdrant's own planner scans too.
             const plan: FilteredPlan = if (exact)
                 .scan
             else if (no_main_graph)
-                (if (n < core.collection.fullScanThresholdPoints(coll) or !inBlock(coll, filter_opt, ctx.workspace.filter_bits, prepared.bound)) .scan else .walk)
+                (if (prepared.selected == .at_most or n < core.collection.fullScanThresholdPoints(coll) or !inBlock(coll, filter_opt, ctx.workspace.filter_bits, prepared.bound)) .scan else .walk)
             else
                 ctx.engine.filtered_plan orelse plan_mod.requestedPlan(n, prepared.bound, ef, m0, coll.config.dim, q.params.acorn_max_selectivity);
             switch (plan) {
-                .scan => return .{ .selected = @intCast(prepared.bound) },
+                .scan => {
+                    narrow(ctx, prepared);
+                    return .{ .selected = @intCast(prepared.bound) };
+                },
                 .two_hop => {
                     pred.*.?.two_hop = true;
                     if (ctx.engine.filtered_plan == null) pred.*.?.limitBridges(n);

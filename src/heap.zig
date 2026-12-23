@@ -40,7 +40,8 @@ pub const Candidate = struct {
     /// everything, so it falls through to the id tie-break and the results
     /// around it can come out of order. The API refuses non-finite vectors,
     /// which leaves finite ones whose products overflow (components near 1e19
-    /// and up, or past 65504 stored as float16). Not checked for: a test here
+    /// and up, near 1e18 as int8 codes, or past 65504 stored as float16). Not
+    /// checked for: a test here
     /// is paid by every point scored. Qdrant has no one rule either, its scan
     /// drops a NaN and its graph search ranks it first.
     pub fn better(a: Candidate, b: Candidate) bool {
@@ -157,6 +158,22 @@ pub const TopK = struct {
 pub const Frontier = struct {
     items: []Candidate,
     len: usize = 0,
+    when_full: WhenFull = .evict_worst,
+
+    pub const WhenFull = enum {
+        /// Replace the worst candidate, found by a scan of the leaves: what
+        /// builds a graph, so that a graph does not depend on this choice.
+        evict_worst,
+        /// Drop the worst eighth and go on. A filtered search can queue far
+        /// more than the frontier holds while its results stay short of
+        /// `ef`, and a leaf scan for each push past that made the walk
+        /// quadratic. Not half: a rare filter's walk comes back to what was
+        /// dropped, and half cost it recall (2396 of 2400 true hits to 2372,
+        /// index/build_test.zig's frozen graph). An unfiltered search loses
+        /// nothing either way: the frontier holds at least twice `ef`, and
+        /// only a candidate among the `ef` best can still matter.
+        drop_eighth,
+    };
 
     pub fn init(storage: []Candidate) Frontier {
         return .{ .items = storage };
@@ -184,6 +201,11 @@ pub const Frontier = struct {
     /// the eviction scan covers the heap's leaf half, which is where a
     /// max-heap's minimum must be.
     pub fn push(self: *Frontier, c: Candidate) void {
+        if (self.len == self.items.len and self.when_full == .drop_eighth) {
+            // Best first is a valid max-heap.
+            std.sort.pdq(Candidate, self.items, {}, betterFirst);
+            self.len -= @max(1, self.len / 8);
+        }
         if (self.len == self.items.len) {
             if (self.len == 0) return;
             var worst: usize = self.len / 2;
@@ -212,6 +234,10 @@ pub const Frontier = struct {
             std.mem.swap(Candidate, &self.items[parent], &self.items[i]);
             i = parent;
         }
+    }
+
+    fn betterFirst(_: void, a: Candidate, b: Candidate) bool {
+        return a.better(b);
     }
 
     /// Remove and return the best candidate.
@@ -466,4 +492,19 @@ test "a full frontier evicts its worst candidate, not the newest one" {
         try std.testing.expect(c.score <= last);
         last = c.score;
     }
+}
+
+test "a full frontier that drops an eighth loses its worst and pops best first" {
+    var storage: [16]Candidate = undefined;
+    var f = Frontier.init(&storage);
+    f.when_full = .drop_eighth;
+    for (0..16) |i| f.push(.{ .id = @intCast(i), .score = @floatFromInt((i * 7) % 16 + 1) });
+    try testing.expectEqual(@as(usize, 16), f.len);
+    // Past it: 1 and 2 go, and the arrivals join the rest, poor or not.
+    f.push(.{ .id = 16, .score = 0.5 });
+    f.push(.{ .id = 17, .score = 17 });
+    var want: f32 = 17;
+    while (want > 2) : (want -= 1) try testing.expectEqual(want, f.pop().?.score);
+    try testing.expectEqual(@as(f32, 0.5), f.pop().?.score);
+    try testing.expect(f.pop() == null);
 }

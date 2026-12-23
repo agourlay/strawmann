@@ -277,8 +277,9 @@ pub const Index = struct {
             if (self.searchLayer(&entries, 0, ef, scratch, &results, plain) != .complete) unreachable;
         };
 
-        // Short of `ef`: the walk has spent every node it can reach. The rest
-        // does not exist, or no path leads to it from here: a small graph, or
+        // Short of `ef`: the walk has spent every node it can reach, or all its
+        // frontier kept (`Frontier.WhenFull.drop_eighth`). The rest does not exist,
+        // or no path leads to it from here: a small graph, or
         // one with many equal scores, can hold such nodes, and the repair
         // cannot always link them. Against `ef` and not the page, which a walk
         // of part of the graph can fill with the wrong points. A filter that
