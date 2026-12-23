@@ -195,6 +195,18 @@ def clear_n_pins(labels: list[str]) -> None:
         n_pin_path(label).unlink(missing_ok=True)
 
 
+def clear_readback(label: str) -> None:
+    """Forget the collections an earlier launch read back under this label.
+
+    A failed read-back leaves the file as it is, so after a relaunch the
+    publication checks judged the earlier launch's collections instead of
+    refusing a pass with no record. The base label too: its file is a fold's
+    copy of the first pass's.
+    """
+    for name in (label, re.sub(r"-rep\d+$", "", label)):
+        (RESULTS / name / "collections.json").unlink(missing_ok=True)
+
+
 def run_workloads(cfg: RunConfig, uri: str, label: str, storage: str | None,
                   only: list[str] | None = None) -> int:
     """§4's rows, with the load generator kept off the server's cores.
@@ -742,6 +754,7 @@ def measure_features(cfg: RunConfig, uri: str, label: str, storage: str | None,
 def measure(cfg: RunConfig, uri: str, label: str, storage: str | None,
             qdrant: bool = False) -> int:
     """Every row, the recall sweeps, then the rows that would invalidate them."""
+    clear_readback(label)
     if paths.is_text(cfg.dataset):
         return measure_text(cfg, uri, label, storage, qdrant)
     if cfg.features_only:

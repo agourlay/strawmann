@@ -191,6 +191,25 @@ class PlacementInvariantTests(FullrunCase):
         self.assertTrue(seen)
         self.assertTrue(all(seen))
 
+    def test_a_failed_read_back_does_not_leave_an_earlier_launch_s(self):
+        """A relaunched label whose read-back failed passed the publication
+        check on the collections the earlier launch had read back."""
+        f, publish = self.f, importlib.import_module("publish")
+        for name in ("lbl-rep1", "lbl"):
+            (f.RESULTS / name).mkdir(parents=True)
+            (f.RESULTS / name / "collections.json").write_text(
+                json.dumps({"collections": [{"collection": "bench2"}]}))
+        rows = [{"id": "W3", "collection": "bench2", "n_queries": 10, "status": "ok", "qps": 1.0}]
+        self.assertEqual(publish.missing_readback("lbl-rep1", rows), [])
+        with fullrun_patch(run_workloads=lambda *a, **k: 0), \
+                fullrun_patch(run_recall=lambda *a, **k: 0), \
+                fullrun_patch(drop_collections=lambda *a: None), \
+                fullrun_patch(sh=lambda *a, **k: (1, "refused")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            f.measure(f.RunConfig(client_cpus="0-3"), "http://x", "lbl-rep1", None)
+        self.assertEqual(len(publish.missing_readback("lbl-rep1", rows)), 1)
+        self.assertFalse((f.RESULTS / "lbl/collections.json").exists())
+
     def test_a_residency_one_engine_cannot_serve_is_refused_before_the_run(self):
         f, P = self.f, self.w.Placement
         # Qdrant v1.19.0: "`pinned` memory placement is not supported for dense
