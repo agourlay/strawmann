@@ -76,7 +76,13 @@ pub async fn run_metamorphic(
             },
         )
         .await?;
-        props.push(metamorphic::offset_consistency(&offset, &large, limit, eps));
+        props.push(metamorphic::offset_consistency(
+            &offset,
+            &large,
+            limit,
+            (limit + 5).min(base.n),
+            eps,
+        ));
 
         // §8.6: "`score(x, x)` is maximal, and exact top-1 for an indexed
         // vector as query is that vector itself." Queried with the *base*

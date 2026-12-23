@@ -273,16 +273,26 @@ pub fn prefix_property(small: &[Returned], large: &[Returned], eps: &Epsilon) ->
 /// differently by the two requests) is not excused: the helper excuses the
 /// far cut only. It has not been observed; it would show as an id present in
 /// one list only, at position 0.
+///
+/// `full_len` is how long each `without` list must be, `min(L + O, points)`:
+/// an engine that caps its lists at `O` returns an empty tail both ways.
 pub fn offset_consistency(
     with_offset: &[Returned],
     without: &[Returned],
     offset: usize,
+    full_len: usize,
     eps: &Epsilon,
 ) -> PropertyResult {
     let n = with_offset.len().min(without.len());
     each_query("offset_consistency", n, |qi| {
         let a = &with_offset[qi].ids;
         let full = &without[qi].ids;
+        if full.len() != full_len {
+            return Err(format!(
+                "query {qi}: the list without an offset holds {} results, not {full_len}",
+                full.len()
+            ));
+        }
         if offset >= full.len() {
             if !a.is_empty() {
                 return Err(format!(
@@ -535,7 +545,7 @@ mod tests {
         assert!(!permutation_invariance(&[], &[], &e).held);
         assert!(!query_order_invariance(&[], &[], &e).held);
         assert!(!prefix_property(&[], &[], &e).held);
-        assert!(!offset_consistency(&[], &[], 3, &e).held);
+        assert!(!offset_consistency(&[], &[], 3, 3, &e).held);
         assert!(!idempotent_upsert(&[], &[], 1, 1, &e).held);
         assert!(!quantization_dominance(&[]).held);
         assert!(!quantization_dominance(&[(1.0, 0.5)]).held);
@@ -577,9 +587,9 @@ mod tests {
 
         // offset 1 of the top_5, with the tie reordered.
         let off = vec![ret(&[2, 3, 4, 5], &[2.0, 2.0, 4.0, 5.0])];
-        assert!(offset_consistency(&off, &large, 1, &e).held);
+        assert!(offset_consistency(&off, &large, 1, 5, &e).held);
         let off_changed = vec![ret(&[2, 3, 9, 5], &[2.0, 2.0, 4.0, 5.0])];
-        assert!(!offset_consistency(&off_changed, &large, 1, &e).held);
+        assert!(!offset_consistency(&off_changed, &large, 1, 5, &e).held);
     }
 
     /// §8.7 breaks ties on the lower id, so a duplicate of the query that
@@ -599,22 +609,26 @@ mod tests {
         let e = eps();
         let full = vec![r(&[1, 2, 3, 4, 5])];
         let offset2 = vec![r(&[3, 4, 5])];
-        assert!(offset_consistency(&offset2, &full, 2, &e).held);
+        assert!(offset_consistency(&offset2, &full, 2, 5, &e).held);
 
         let wrong = vec![r(&[4, 5])];
-        assert!(!offset_consistency(&wrong, &full, 2, &e).held);
+        assert!(!offset_consistency(&wrong, &full, 2, 5, &e).held);
 
         // An engine that ignores the offset and returns nothing, or a prefix
         // of the tail, is not consistent: the tail is 3 long.
         let nothing = vec![r(&[])];
-        assert!(!offset_consistency(&nothing, &full, 2, &e).held);
+        assert!(!offset_consistency(&nothing, &full, 2, 5, &e).held);
         let truncated = vec![r(&[3, 4])];
-        assert!(!offset_consistency(&truncated, &full, 2, &e).held);
+        assert!(!offset_consistency(&truncated, &full, 2, 5, &e).held);
 
         // An offset past the end must return nothing.
         let empty = vec![r(&[])];
-        assert!(offset_consistency(&empty, &full, 99, &e).held);
-        assert!(!offset_consistency(&offset2, &full, 99, &e).held);
+        assert!(offset_consistency(&empty, &full, 99, 5, &e).held);
+        assert!(!offset_consistency(&offset2, &full, 99, 5, &e).held);
+
+        // Asked for 10 and cut at 5: both tails are empty, and equal.
+        assert!(!offset_consistency(&empty, &full, 5, 10, &e).held);
+        assert!(offset_consistency(&empty, &full, 5, 5, &e).held);
     }
 
     #[test]
