@@ -43,6 +43,7 @@ import os
 import statistics
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import results_io
@@ -574,31 +575,40 @@ def _fold_spread(wid: str, got: list[dict], merged: dict, notes: list[str]) -> f
     return s
 
 
+def _by_id(passes: list[list[dict]]) -> dict[str, list[dict]]:
+    """Every pass's rows under their id, in the order first seen."""
+    by_id: dict[str, list[dict]] = {}
+    for rows in passes:
+        for r in rows:
+            by_id.setdefault(r["id"], []).append(r)
+    return by_id
+
+
+def not_folded(passes: list[list[dict]]) -> dict[str, str]:
+    """The rows `fold` leaves out of the folded file, and why.
+
+    `main` records them in the folded `run.json`: nothing in `rows.json` says
+    a row is gone, so the tables lost its line and publication went through.
+    """
+    duplicates = {wid for rows in passes
+                  for wid, count in Counter(r["id"] for r in rows).items() if count > 1}
+    out = {}
+    for wid, got in _by_id(passes).items():
+        if wid in duplicates:
+            out[wid] = "duplicate measurements in one pass, not aggregated"
+        elif (why := _not_foldable(got, len(passes))) is not None:
+            out[wid] = why
+    return out
+
+
 def fold(passes: list[list[dict]]) -> tuple[list[dict], dict, list[str]]:
     """`(rows, rsd_by_row, notes)` from one list of rows per pass."""
-    by_id: dict[str, list[dict]] = {}
-    order: list[str] = []
-    duplicates = set()
-    for rows in passes:
-        seen_ids = set()
-        for r in rows:
-            if r["id"] in seen_ids:
-                duplicates.add(r["id"])
-            seen_ids.add(r["id"])
-            if r["id"] not in by_id:
-                by_id[r["id"]] = []
-                order.append(r["id"])
-            by_id[r["id"]].append(r)
-
     out, rsd, notes = [], {}, []
     n = len(passes)
-    for wid in order:
-        got = by_id[wid]
-        if wid in duplicates:
-            notes.append(f"{wid}: duplicate measurements in one pass, not aggregated")
-            continue
-        if (why := _not_foldable(got, n)) is not None:
-            notes.append(f"{wid}: {why}")
+    dropped = not_folded(passes)
+    for wid, got in _by_id(passes).items():
+        if wid in dropped:
+            notes.append(f"{wid}: {dropped[wid]}")
             continue
         merged = dict(got[0])
         _fold_numbers(wid, got, merged, notes)
@@ -865,6 +875,7 @@ def main(argv: list[str]) -> int:
             # started and when its last row did.
             meta["label"] = label
             meta["passes"] = pass_spans(reps, passes)
+            meta["not_folded"] = not_folded(passes)
             (dest / name).write_text(json.dumps(meta, indent=2) + "\n")
         elif name == "collections.json":
             # One pass's readback, which is what it stays: the engines that

@@ -90,6 +90,43 @@ class PublicationTests(ComparisonCase):
             [_row("W3", 1, reps=3), _row("W9", None, reps=3, status="n/a")]))
         self.assertEqual(list(fr.publish_refusals("failed")), [])
 
+    def test_a_row_the_fold_dropped_is_a_reason_not_to_publish(self):
+        """W4 failed in one pass of three: the fold leaves it out of
+        `rows.json`, and the pair published without the line."""
+        import publish
+
+        import aggregate
+        root = self.fx.root / "bench/results"
+        reps = ["sm-rep1", "sm-rep2", "sm-rep3"]
+        with mock.patch.object(aggregate, "ROOT", self.fx.root):
+            for bad in ("ok", "FAILED"):
+                for rep in reps:
+                    self.fx.label(rep, [_row("W3", 1), _row("W4", 1, status=(
+                        bad if rep == "sm-rep2" else "ok"))], None)
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(aggregate.main(["aggregate.py", "sm", *reps]), 0)
+                why = publish.publish_refusals("sm", root)
+                if bad == "ok":
+                    self.assertEqual(why, [])
+        self.assertTrue(any("lost 1 row(s) in the fold (W4: statuses disagree" in r for r in why), why)
+
+    def test_a_row_only_one_arm_has_is_a_reason_not_to_publish(self):
+        """A label folded before `not_folded` existed says nothing of a lost row."""
+        import publish
+        root = self.fx.root / "bench/results"
+
+        def why(sm: list[dict], qd: list[dict]) -> str:
+            self.fx.label("sm", sm, None)
+            self.fx.label("qd", qd, None)
+            return " ".join(publish.pair_refusals(["sm", "qd"], root))
+        w3, w4 = _row("W3", 1, reps=3), _row("W4", 1, reps=3)
+        declined = _row("W20", None, reps=3, status="n/a")
+        self.assertIn("one engine only (W4 on qd)", why([w3], [w3, w4]))
+        self.assertIn("one engine only (W4 on sm)", why([w3, w4], [w3]))
+        for sm, qd in (([w3, w4], [w4, w3]), ([w3, declined], [w3]), ([], [w3])):
+            self.assertNotIn("one engine only", why(sm, qd))
+
     def test_a_single_pass_may_not_be_spliced_into_the_front_page(self):
         """Separate labels do not protect README.md, because it is keyed by
         corpus rather than by label.

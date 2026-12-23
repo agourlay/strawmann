@@ -99,6 +99,13 @@ def publish_refusals(label: str, results: Path | None = None) -> list[str]:
                    f"({', '.join(failed[:6])}{', …' if len(failed) > 6 else ''}): "
                    f"a page with a FAILED row would replace the published one")
 
+    # A row the passes disagreed on is not in `rows.json` at all
+    # (`aggregate.not_folded`), so nothing above can see it.
+    if gone := meta.get("not_folded"):
+        out.append(f"{label} lost {len(gone)} row(s) in the fold ("
+                   + "; ".join(f"{wid}: {why}" for wid, why in list(gone.items())[:6])
+                   + f"{'; …' if len(gone) > 6 else ''}): the tables would drop them unsaid")
+
     # A single pass gives neither §7.2(5)'s alternation nor §7.4's three
     # repetitions, and folds no noise floor, so no ratio is banded. The report
     # banners that; README.md is keyed by corpus, not by label, so a clean
@@ -237,6 +244,32 @@ def session_refusals(labels: list[str], skipped: list[str],
             for label, theirs in seen.items() if not theirs or theirs != want]
 
 
+def one_armed_rows(labels: list[str], runs: list[dict], root: Path) -> str | None:
+    """Rows one arm has and the other lacks, which every table skips.
+
+    For a label folded before `not_folded` was recorded. Both arms of a run
+    record every row they were asked for, a declined one as `n/a`, so a row
+    only one arm has was lost. An `n/a` row alone has no figure to lose, and
+    two sessions, or an arm with no rows, are refused by name elsewhere.
+    """
+    if len(runs) != 2 or runs[0].get("session") != runs[1].get("session"):
+        return None
+    try:
+        arms = [{r["id"]: r for r in results_io.rows_of(root / label / "rows.json") or []}
+                for label in labels]
+    except (OSError, ValueError):
+        return None  # `publish_refusals` names the unreadable file
+    if not all(arms):
+        return None
+    alone = [f"{wid} on {label}" for label, mine, theirs in zip(labels, arms, arms[::-1], strict=True)
+             for wid, r in mine.items()
+             if wid not in theirs and r.get("status") != workloads.Status.not_applicable]
+    if not alone:
+        return None
+    return (f"{len(alone)} row(s) were measured on one engine only ({', '.join(alone[:6])}"
+            f"{', …' if len(alone) > 6 else ''}): the tables would drop them unsaid")
+
+
 def pair_refusals(labels: list[str], results: Path | None = None) -> list[str]:
     """Apply the same row and placement checks to live and saved pairs."""
     reasons: list[str] = []
@@ -253,6 +286,8 @@ def pair_refusals(labels: list[str], results: Path | None = None) -> list[str]:
         reasons.append("run.json is missing an environment hash")
     if any(host != hosts[0] for host in hosts):
         reasons.append("run.json environment hashes differ between engines")
+    if (why := one_armed_rows(labels, runs, root)) is not None:
+        reasons.append(why)
     if len(runs) == 2 and runs[0].get("reps", 1) != runs[1].get("reps", 1):
         reasons.append("run.json repetition counts differ between engines")
     return reasons
