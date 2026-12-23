@@ -178,6 +178,19 @@ class FullrunStaleBinaryTests(FullrunCase):
             self.assertEqual(armed, [1])        # warned about, not refused
 
 
+class FullrunSkippedArmTests(FullrunCase):
+    def test_the_estimate_is_for_the_arms_that_run(self):
+        said = []
+        with fullrun_patch(announce_estimate=lambda *a: said.append(a[-1])), \
+                fullrun_patch(measure_passes=lambda *_a: None):
+            for skip, arms in (([], [["strawmann", "qdrant"]]),
+                               (["--skip", "qdrant"], [["strawmann"]]),
+                               (["--skip", "qdrant", "--skip", "strawmann"], [])):
+                said.clear()
+                _drive_fullrun_to_first_arm(self.f, *skip)
+                self.assertEqual(said, arms)
+
+
 class FullrunSigtermTests(FullrunCase):
     """`systemctl --user stop` of a night unit sent SIGTERM, Python died where
     it stood, the `finally` blocks that stop the engines never ran, and both

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from collections.abc import Sequence
 
 import gate
 from run_common import RESULTS
@@ -29,9 +30,14 @@ def planned_rows(features_only: bool = False) -> list[str] | None:
     return [w.id for w in workloads.table()]
 
 
-def estimated_minutes(dataset: str, reps: int,
-                      features_only: bool = False) -> tuple[float, str] | None:
-    """Minutes of measurement passes, from the arms already run on this corpus.
+#: The two arms of a pass, as `run.json` and `fullrun --skip` name them.
+ENGINES = ("strawmann", "qdrant")
+
+
+def estimated_minutes(dataset: str, reps: int, features_only: bool = False,
+                      measured: Sequence[str] = ENGINES) -> tuple[float, str] | None:
+    """Minutes of measurement passes over the `measured` engines, from the arms
+    already run on this corpus.
 
     Printed before the run, not discovered during it:'s
     dbpedia-openai-1m run held the machine all night and nothing said so first.
@@ -77,7 +83,7 @@ def estimated_minutes(dataset: str, reps: int,
             rows = json.loads(d.read_text())
         except (OSError, json.JSONDecodeError):
             continue
-        engine = next((e for e in ("strawmann", "qdrant") if e in meta), None)
+        engine = next((e for e in ENGINES if e in meta), None)
         if engine is None:
             continue
 
@@ -153,13 +159,13 @@ def estimated_minutes(dataset: str, reps: int,
     if not per_engine:
         return None
 
-    arms = [(rows_s * min(ratios), label)
-            for _, rows_s, label, ratios in per_engine.values()]
-    # Only one engine has ever run here: the best guess for the other arm is
-    # that it costs the same.
-    per_pass = sum(a for a, _ in arms) * (1 if len(arms) == 2 else 2)
-    basis = ", ".join(label for _, label in sorted(arms, reverse=True))
-    return reps * per_pass / 60, basis
+    cost = {engine: (rows_s * min(ratios), label)
+            for engine, (_, rows_s, label, ratios) in per_engine.items()}
+    # An engine that has never run here: the best guess is that it costs what
+    # the other does.
+    arms = [cost.get(engine) or next(iter(cost.values())) for engine in measured]
+    basis = ", ".join(label for _, label in sorted(set(arms), reverse=True))
+    return reps * sum(a for a, _ in arms) / 60, basis
 
 
 def settle_clause(settles: int) -> str:

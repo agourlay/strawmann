@@ -1308,6 +1308,32 @@ class RunEstimateTests(FullrunCase):
         self.assertAlmostEqual(f.estimated_minutes("sift1m", 3)[0],
                                (3 * 2 * 870) / 60, places=2)
 
+    def test_a_run_of_one_engine_is_priced_for_that_engine(self):
+        f = self.f
+        self._label("a", "sift1m", self._rows(10, 60, 30), engine="strawmann")
+        self._label("b", "sift1m", self._rows(10, 120, 30))
+        sm, both = 870, 870 + 1470
+        self.assertAlmostEqual(f.estimated_minutes("sift1m", 1)[0], both / 60, places=2)
+        mins, basis = f.estimated_minutes("sift1m", 1, measured=["strawmann"])
+        self.assertAlmostEqual(mins, sm / 60, places=2)
+        self.assertEqual(basis, "a")
+
+    def test_the_differ_alone_measures_announces_and_clears_nothing(self):
+        """`--skip strawmann --skip qdrant` announced hours of passes, printed
+        the `--reps 1` warnings and deleted the measured labels' pins."""
+        f = self.f
+        args = f.argument_parser().parse_args(
+            ["--server-cpus", "4-11", "--client-cpus", "0-3", "--skip", "build",
+             "--skip", "strawmann", "--skip", "qdrant"])
+        plan = f.RunPlan.create(f.RESULTS, args)
+        pin = f.n_pin_path("strawmann")
+        pin.parent.mkdir(parents=True)
+        pin.write_text("{}")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(f.measure_passes(plan, f.RunConfig(), 7, 1000), 0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertTrue(pin.exists())
+
     def test_under_other_stamps_the_newest_arm_is_the_basis(self):
         """dbpedia 1110 had no arm on its own stamp and was priced from 0924,
         the heaviest ever run: 12.2 h against 10 h 37 min."""

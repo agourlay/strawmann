@@ -57,6 +57,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from estimate import (  # noqa: F401  (re-exported for the drivers and tests)
+    ENGINES,
     estimated_minutes,
     iso,
     planned_rows,
@@ -331,11 +332,13 @@ def argument_parser() -> argparse.ArgumentParser:
 def measure_passes(plan: RunPlan, cfg: RunConfig, workers: int, capacity: int) -> int | None:
     """None aborts the run on startup failure. Row failures still get a report."""
     count = len(plan.passes)
+    labels = [label for engine, label in zip(ENGINES, plan.labels, strict=True)
+              if engine not in plan.skip]
     # Alternating the arms (§7.2(5)) *and* makes `aggregate.py` fold each label its own
     # `noise.json`, which `regression.floor_for` prefers over the global file,
     # so a repeated run measures this corpus's spread on both engines instead of
     # borrowing sift1m's, which the report refuses.
-    if count < 2:
+    if count < 2 and labels:
         print("\n!! --reps 1: this run will not satisfy §7.2(5) or §7.4, and its "
               "report will say so twice.", flush=True)
         print("   - the arms are measured A-then-B, so anything that drifts on this "
@@ -348,6 +351,8 @@ def measure_passes(plan: RunPlan, cfg: RunConfig, workers: int, capacity: int) -
 
     if "build" not in plan.skip and not build_strawmann():
         return None
+    if not labels:
+        return 0        # the differ alone, over rows measured earlier
 
     # A/B/A/B at the granularity this host allows. Interleaving *within* a row
     # would need both engines up at once, and they are pinned to the same cores
@@ -356,7 +361,7 @@ def measure_passes(plan: RunPlan, cfg: RunConfig, workers: int, capacity: int) -
     # §7.4's "three interleaved repetitions per cell", so one mechanism serves
     # both. Each pass writes its own label; `aggregate.py` folds them.
     rc = 0
-    clear_n_pins(list(plan.labels))
+    clear_n_pins(labels)
     for rep, (sm_label, qd_label) in enumerate(plan.passes, 1):
         if count > 1:
             say(f"pass {rep} of {count}")
@@ -389,7 +394,7 @@ def measure_passes(plan: RunPlan, cfg: RunConfig, workers: int, capacity: int) -
 
     if count > 1:
         say(f"folding {count} passes per engine (§7.4: median and spread)")
-        for engine, label, reps in zip(("strawmann", "qdrant"), plan.labels,
+        for engine, label, reps in zip(ENGINES, plan.labels,
                                         zip(*plan.passes, strict=True), strict=True):
             if engine in plan.skip:
                 continue
@@ -487,13 +492,14 @@ def unwritable_or_unreadable(plan: RunPlan, args: argparse.Namespace, dataset: s
     return None
 
 
-def announce_estimate(dataset: str, reps: int, features_only: bool, differ: bool) -> None:
+def announce_estimate(dataset: str, reps: int, features_only: bool, differ: bool,
+                      measured: list[str]) -> None:
     """What this run costs, from the previous one's own rows."""
     # Said before the gate rather than after it: the gate settles for a minute
     # and then starts the run, and an operator who learns the cost afterwards
     # has already committed. dbpedia-openai-1m at --reps 3 is nine and a half
     # hours, and nothing said so until it was morning.
-    est = estimated_minutes(dataset, reps, features_only)
+    est = estimated_minutes(dataset, reps, features_only, measured)
     if est:
         mins, src = est
         done = time.strftime("%H:%M", time.localtime(time.time() + mins * 60))
@@ -503,7 +509,7 @@ def announce_estimate(dataset: str, reps: int, features_only: bool, differ: bool
         # between the 05:41 estimate and the 05:56 finish. Counted from what
         # `measure` actually invokes rather than written down, since splitting
         # the stable rows around W1 made it three per arm.
-        settles = 2 * invocations_per_arm(features_only) * reps
+        settles = len(measured) * invocations_per_arm(features_only) * reps
         print(f"estimate    ~{mins / 60:.1f} h of measurement passes for "
               f"{dataset} x{reps}{tail}"
               f"\n            passes alone would end about {done}; measured from "
@@ -554,7 +560,7 @@ def main(argv: list[str]) -> int:
               "user, or drop --perf.", file=sys.stderr)
         return 2
 
-    measured = [e for e in ("strawmann", "qdrant") if e not in args.skip]
+    measured = [e for e in ENGINES if e not in args.skip]
 
     # `workloads.py` refuses a row whose bfb is off the pin, but per invocation,
     # and only the accumulated return code is read at the end:
@@ -638,7 +644,9 @@ def main(argv: list[str]) -> int:
               "the report will refuse to read their latency percentiles across the "
               "two columns")
 
-    announce_estimate(dataset, args.reps, cfg.features_only, "conformance" not in args.skip)
+    if measured:
+        announce_estimate(dataset, args.reps, cfg.features_only,
+                          "conformance" not in args.skip, measured)
 
     engines.stop_leftover_scopes()
     verdict = wait_until_admitted(args.lax, args.wait_for_gate)
