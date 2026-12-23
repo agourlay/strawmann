@@ -144,6 +144,9 @@ pub enum IdVariant {
 /// `tonic::Code::Ok as i32`.
 pub const GRPC_OK: i32 = 0;
 
+/// `tonic::Code::NotFound as i32`.
+pub const GRPC_NOT_FOUND: i32 = 5;
+
 /// The gRPC status code a client error carries, if the server sent one.
 ///
 /// `tonic::Code`'s discriminants are the wire numbering (`Ok=0`,

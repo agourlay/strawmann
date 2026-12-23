@@ -15,7 +15,7 @@
 mod introspect;
 mod text_client;
 mod wire;
-pub use wire::{GRPC_OK, IdVariant, WireShape, grpc_status_code};
+pub use wire::{GRPC_NOT_FOUND, GRPC_OK, IdVariant, WireShape, grpc_status_code};
 
 use crate::oracle::Metric;
 use crate::score::Returned;

@@ -40,13 +40,22 @@ pub async fn run_collection_info(
             }
             // A collection a run never created is absent, not a failure: the
             // row that would have built it may simply not have run.
-            Err(e) => println!("  {name}: absent ({e})"),
+            Err(e) if is_absent(&e) => println!("  {name}: absent ({e})"),
+            Err(e) => return Err(e.context(format!("reading {name} back from {url}"))),
         }
     }
     let doc = serde_json::json!({ "label": label, "engine": url, "collections": got });
     crate::common::write_json(out, &doc)?;
     println!("wrote {}", out.display());
     Ok(())
+}
+
+/// The engine answered that there is no such collection. Any other error, an
+/// engine that is not running included, says nothing about the collection.
+fn is_absent(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<qdrant_client::QdrantError>()
+        .and_then(engine::grpc_status_code)
+        == Some(engine::GRPC_NOT_FOUND)
 }
 
 /// Delete each named collection, reporting what went and what was already gone.
@@ -132,6 +141,19 @@ fn check_walk(seen: usize, count: u64, stopped: bool) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_not_found_reads_as_an_absent_collection() {
+        let server =
+            |status| anyhow::Error::from(qdrant_client::QdrantError::ResponseError { status });
+        assert!(is_absent(&server(tonic::Status::not_found(
+            "no such collection"
+        ))));
+        assert!(!is_absent(&server(tonic::Status::unavailable(
+            "connection refused"
+        ))));
+        assert!(!is_absent(&anyhow::anyhow!("no result")));
+    }
 
     #[test]
     fn a_walk_that_misses_points_is_not_a_clean_scroll() {
