@@ -27,24 +27,38 @@ use std::time::{Duration, Instant};
 static RAN: AtomicU32 = AtomicU32::new(0);
 static OVERLAPPED: AtomicU32 = AtomicU32::new(0);
 static CONTESTED: AtomicU32 = AtomicU32::new(0);
-/// Points read during races, and those read while a write was in flight.
+/// Points read during races, and the races in which they ruled out a result
+/// that the statuses allow.
 static READS: AtomicU32 = AtomicU32::new(0);
-static MIDWAY: AtomicU32 = AtomicU32::new(0);
+static NARROWED: AtomicU32 = AtomicU32::new(0);
 /// Batches of several writes, and those one of the writes stopped.
 static BATCHES: AtomicU32 = AtomicU32::new(0);
 static STOPPED: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn summary() -> String {
     format!(
-        "{} races, {} with overlapping requests, {} whose order changes the result, {} points read meanwhile, {} during a write, {} batches, {} stopped by a refusal",
+        "{} races, {} with overlapping requests, {} whose order changes the result, {} points read meanwhile, which rule out a result in {}, {} batches, {} stopped by a refusal",
         RAN.load(Relaxed),
         OVERLAPPED.load(Relaxed),
         CONTESTED.load(Relaxed),
         READS.load(Relaxed),
-        MIDWAY.load(Relaxed),
+        NARROWED.load(Relaxed),
         BATCHES.load(Relaxed),
         STOPPED.load(Relaxed)
     )
+}
+
+/// The races of a campaign of whole seeds must have checked something.
+pub(super) fn check_exercised() -> Result<()> {
+    for (count, what) in [
+        (&OVERLAPPED, "had overlapping requests"),
+        (&CONTESTED, "could end in more than one way"),
+        (&READS, "was read meanwhile"),
+        (&NARROWED, "was narrowed down by its reads"),
+    ] {
+        ensure!(count.load(Relaxed) > 0, "no race {what}");
+    }
+    Ok(())
 }
 
 /// One request as its client saw it: one write, or an update batch of several.
@@ -561,9 +575,7 @@ impl Collection<'_> {
         let mut others = before.clone();
         others.rows.retain(|id, _| !ids.contains(id));
         let states = explained(&raced, &readings, &[]);
-        let midway = |r: &&Read| calls.iter().any(|c| c.began < r.ended && r.began < c.ended);
         READS.fetch_add(reads.len() as u32, Relaxed);
-        MIDWAY.fetch_add(reads.iter().filter(midway).count() as u32, Relaxed);
         RAN.fetch_add(1, Relaxed);
         let batches = calls.iter().filter(|c| c.ops.len() > 1);
         BATCHES.fetch_add(batches.clone().count() as u32, Relaxed);
@@ -593,6 +605,7 @@ impl Collection<'_> {
                     .collect::<Vec<_>>()
             );
         }
+        NARROWED.fetch_add(u32::from(watched.len() < states.len()), Relaxed);
         let states = watched;
         let points: Vec<_> = ids.iter().map(|i| id(*i)).collect();
         let request = q::GetPointsBuilder::new(self.name, points)

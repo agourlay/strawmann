@@ -210,7 +210,7 @@ Every request of a race is limited to its points, filtered ones by an ID conditi
 
 Some requests send the settings of Optimize, so that segments are rebuilt during the race. Strawmann may answer those with ABORTED, for the caller to retry, while other requests use the collection.
 
-`--races` runs only these histories. The summary line counts the races whose requests overlapped and those whose order changed the result. A race depends on timing, so a replay can pass. The error text holds every request with its times and status, and the rows that were read. For a read that no order explains, it names the first such read and the earlier reads of that point.
+`--races` runs only these histories. The summary line counts the races whose requests overlapped, those whose order changed the result and those in which the reads ruled out a result that the statuses allow. A campaign fails when one of these is zero, since its races then checked nothing. A race depends on timing, so a replay can pass. The error text holds every request with its times and status, and the rows that were read. For a read that no order explains, it names the first such read and the earlier reads of that point.
 
 ```sh
 cargo run --locked -- model --races --seeds 20

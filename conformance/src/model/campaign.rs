@@ -302,6 +302,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
         "model mismatches at seeds {failures:?}"
     );
     directed?;
+    races::check_exercised()?;
     let replaced = reference::Reference::get().map_or(0, reference::Reference::replaced);
     ensure!(
         replaced == 0,
