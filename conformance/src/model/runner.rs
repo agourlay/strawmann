@@ -10,6 +10,7 @@ use std::time::Duration;
 use super::{
     divergence::Ledger,
     failure::{Failure, Phase},
+    races::Refused,
     rpc::{Collection, Graph},
     state::{Client, Delivery, Dispatch, Op, State},
     trace::Trace,
@@ -120,6 +121,12 @@ impl Session {
     }
 }
 
+/// What has to pass once the collection settled, before a failure at `op` is
+/// excused: its own reads, and each one a race was refused.
+fn repeated<'a>(op: &'a Op, refused: &'a Refused) -> impl Iterator<Item = &'a Op> {
+    std::iter::once(op).chain(&refused.reads)
+}
+
 impl Target<'_> {
     pub fn label(&self) -> &'static str {
         match self {
@@ -207,14 +214,14 @@ impl Target<'_> {
                 failure = Some(Failure::new(self.label(), at, op, &e));
                 break;
             }
-            let mut refused = None;
+            let mut refused = Refused::default();
             let result = if let Op::Race(race) = op {
                 // One more for the reader.
                 while racers.len() <= race.clients.len() {
                     racers.push(session.connection()?);
                 }
                 let race = collection.check_race(&racers, &state, race).await;
-                race.map(|read| refused = read)
+                race.map(|reads| refused = reads)
             } else {
                 Ok(())
             };
@@ -230,8 +237,8 @@ impl Target<'_> {
                 failure = Some(Failure::new(self.label(), at, op, &e));
                 break;
             }
-            let result = if let Some(read) = refused {
-                Err(read)
+            let result = if let Some(first) = refused.first.take() {
+                Err(first)
             } else if let Op::Dispatch(event) = op {
                 session
                     .dispatch(&mut clients, &collection, &state, event)
@@ -250,7 +257,10 @@ impl Target<'_> {
                         .lasting(async || {
                             let read = async {
                                 collection.settle(&state).await?;
-                                collection.observe(&state, op).await
+                                for read in repeated(op, &refused) {
+                                    collection.observe(&state, read).await?;
+                                }
+                                Ok(())
                             };
                             let e = read.await.err()?;
                             Some(Failure::new(self.label(), at, op, &e))
@@ -286,4 +296,17 @@ impl Target<'_> {
         }
         Ok(failure)
     }
+}
+
+#[test]
+fn an_excused_race_repeats_the_reads_it_was_refused() {
+    let refused = Refused {
+        first: None,
+        reads: vec![Op::Facet {
+            filter: None,
+            limit: 4,
+        }],
+    };
+    let race = Op::Optimize;
+    assert!(repeated(&race, &refused).eq([&race, &refused.reads[0]]));
 }

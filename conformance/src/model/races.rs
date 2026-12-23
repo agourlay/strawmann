@@ -302,6 +302,33 @@ fn requests(ops: &[Op], batch: usize) -> impl Iterator<Item = &[Op]> {
         .flat_map(move |run| run.chunks(batch.max(1)))
 }
 
+/// Reads that Qdrant refused, all with one code: it may while it optimizes.
+/// The race goes on, and the ledger judges them once the reads are repeated.
+#[derive(Debug, Default)]
+pub(super) struct Refused {
+    pub first: Option<Error>,
+    pub reads: Vec<Op>,
+}
+
+impl Refused {
+    /// Any failure but another refusal with the same code ends the race: an
+    /// excuse for the first must not cover it.
+    fn add(&mut self, read: Op, e: Error) -> Result<()> {
+        let code = |e: &Error| {
+            e.downcast_ref::<QdrantError>()
+                .and_then(crate::engine::grpc_status_code)
+        };
+        if code(&e).is_none() || self.first.as_ref().is_some_and(|f| code(f) != code(&e)) {
+            return Err(e);
+        }
+        self.first.get_or_insert(e);
+        if !self.reads.contains(&read) {
+            self.reads.push(read);
+        }
+        Ok(())
+    }
+}
+
 impl Collection<'_> {
     async fn send<'a>(
         &self,
@@ -396,8 +423,7 @@ impl Collection<'_> {
     }
 
     /// Read the raced points over and over until the writers are `done`. Also
-    /// answers the first refusal of an ordered scroll, which Qdrant may give
-    /// while it optimizes: the race goes on, and the ledger judges it.
+    /// answers the ordered scrolls that were refused.
     async fn watch(
         &self,
         connection: &Qdrant,
@@ -405,9 +431,9 @@ impl Collection<'_> {
         before: &State,
         start: Instant,
         done: &AtomicBool,
-    ) -> Result<(Vec<Read>, Option<Error>)> {
+    ) -> Result<(Vec<Read>, Refused)> {
         let mut reads: Vec<Read> = Vec::new();
-        let mut refused = None;
+        let mut refused = Refused::default();
         let ids: Vec<Id> = race.after.iter().map(|r| r.id).collect();
         let points: Vec<_> = ids.iter().map(|i| id(*i)).collect();
         for turn in RAN.load(Relaxed) as usize * 5.. {
@@ -480,7 +506,7 @@ impl Collection<'_> {
                     match connection.scroll(request).await {
                         Ok(page) => page.result,
                         Err(e) => {
-                            refused = refused.or(Some(e.into()));
+                            refused.add(Op::Order(order), e.into())?;
                             continue;
                         }
                     }
@@ -507,14 +533,13 @@ impl Collection<'_> {
     }
 
     /// `before` is the state the race starts from. The caller applies the
-    /// operation, which leaves the rows of `after`. Answers a refused read, or
-    /// what a check after the race found.
+    /// operation, which leaves the rows of `after`. Answers the refused reads.
     pub(super) async fn check_race(
         &self,
         connections: &[Qdrant],
         before: &State,
         race: &Race,
-    ) -> Result<Option<Error>> {
+    ) -> Result<Refused> {
         let start = Instant::now();
         let client = |i| self.send(connections.get(i), i, race, start);
         let ids: Vec<Id> = race.after.iter().map(|r| r.id).collect();
@@ -604,8 +629,9 @@ impl Collection<'_> {
         // The rows are right, so indexes and vectors must now agree with them.
         if let Op::Rebuild { probes } = generate::checkpoint(&state) {
             for probe in &probes {
-                let probed = self.observe(&state, probe).await;
-                refused = refused.or(probed.err());
+                if let Err(e) = self.observe(&state, probe).await {
+                    refused.add(probe.clone(), e)?;
+                }
             }
         }
         self.mutate(&Op::Write {
@@ -1040,6 +1066,29 @@ mod tests {
         assert_eq!(run(None).len(), 1);
         // The filter saw the old row and the score the new one.
         assert!(run(Some(3.0)).is_empty());
+    }
+
+    #[test]
+    fn a_refused_read_covers_no_other_failure() {
+        let refusal = |status| Error::new(QdrantError::ResponseError { status });
+        let no_index = || refusal(tonic::Status::invalid_argument("No appropriate index"));
+        let facet = Op::Facet {
+            filter: None,
+            limit: 4,
+        };
+        let mut refused = Refused::default();
+        refused.add(Op::Optimize, no_index()).unwrap();
+        // Each refused read has to be repeated, once.
+        refused.add(facet.clone(), no_index()).unwrap();
+        refused.add(facet.clone(), no_index()).unwrap();
+        assert_eq!(refused.reads, [Op::Optimize, facet.clone()]);
+        let wrong = Error::msg("x").context(Violation("facet count"));
+        for other in [wrong, refusal(tonic::Status::internal("x"))] {
+            assert!(refused.add(facet.clone(), other).is_err());
+        }
+        // Nor does a wrong answer become an excuse of its own.
+        let wrong = Error::msg("x").context(Violation("facet count"));
+        assert!(Refused::default().add(facet, wrong).is_err());
     }
 
     #[test]
