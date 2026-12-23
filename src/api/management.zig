@@ -13,6 +13,7 @@ const wire = @import("../wire.zig");
 const server = @import("../net/server.zig");
 const reply = @import("reply.zig");
 const collections = @import("collections.zig");
+const limits = @import("limits.zig");
 const Context = @import("engine.zig").Context;
 const Handle = @import("engine.zig").Engine.Handle;
 const sysinfo = @import("../sysinfo.zig");
@@ -164,6 +165,7 @@ pub fn vector(ctx: *Context, req: *const server.Request, body: []const u8, out: 
 }
 fn changeVector(ctx: *Context, req: *const server.Request, change: Change, out: *server.ResponseBuf, busy: *?Busy) server.Completion {
     const c = ctx.engine.findLocked(change.collection) orelse return reply.notFound(req);
+    if (limits.timeout(c, change.opts.timeout)) |why| return err(req, .invalid_argument, why);
     if (exclusive(c, req, change.opts.timeout, busy)) |failure| return failure;
     const column = c.vectorColumn(change.name);
     // `decode` gives a create a kind and a delete none.
@@ -190,6 +192,9 @@ fn changeVector(ctx: *Context, req: *const server.Request, change: Change, out: 
             if (dense) {
                 c.index.reset(c.alloc);
                 c.config.has_dense = false;
+                // As a collection created without one: nothing can search a
+                // graph over its empty rows.
+                c.config.hnsw_m = 0;
                 c.quant_mode = .none;
                 if (c.multi) |*multi| multi.deinit();
                 c.multi = null;

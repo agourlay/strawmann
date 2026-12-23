@@ -129,6 +129,8 @@ test "e2e: removing the primary vector and reusing its name preserves the other 
     try call(&c, "/qdrant.Points/DeleteVectorName", a, .ok);
     try testing.expect(!coll.hasDense(off));
     try testing.expect(coll.vectorColumn("a") == null);
+    // No build links a graph over the empty rows that are left.
+    try testing.expectEqual(0, coll.config.hnsw_m);
     try call(&c, "/qdrant.Points/CreateVectorName", a ++ "\x22\x04\x08\x03\x10\x03", .ok);
     const new = &coll.extra[coll.vectorColumn("a").?.extra];
     try testing.expectEqual(3, new.kind.dense.dim);
@@ -290,7 +292,7 @@ test "e2e: a point overwritten between a filter and the scoring over it is searc
     try testing.expectEqual(1, Overwriter.calls);
 }
 
-test "e2e: a filtered MMR search whose candidate loses its vector meanwhile runs again" {
+test "e2e: an MMR search whose candidate loses its vector meanwhile runs again, filtered, unfiltered or a stage" {
     var h = try client.Harness.start(testing.allocator);
     defer h.stop();
     var c = try client.Client.connect(h.port);
@@ -305,17 +307,29 @@ test "e2e: a filtered MMR search whose candidate loses its vector meanwhile runs
     const vector = comptime bytesField(2, bytesField(1, zeros));
     const vectors = comptime bytesField(4, bytesField(2, bytesField(1, bytesField(1, "a") ++ vector) ++ bytesField(1, bytesField(1, "b") ++ vector)));
     const payload = comptime bytesField(3, bytesField(1, "a") ++ bytesField(2, bytesField(4, "red")));
-    inline for (.{ "\x08\x01", "\x08\x02" }) |id|
-        try call(&c, "/qdrant.Points/Upsert", comptime (bytesField(1, "x") ++ bytesField(3, bytesField(1, id) ++ payload ++ vectors)), .ok);
-    Overwriter.mode = .remove_vector;
-    Overwriter.calls = 0;
-    var out: [4096]u8 = undefined;
-    const resp = try c.call("/qdrant.Points/Query", Red.mmr_over_b, &out);
-    try testing.expectEqual(Status.ok, resp.status);
-    try testing.expectEqual(2, Overwriter.calls);
-    var hits = client.Points{ .r = wire.Reader.init(resp.body) };
-    try testing.expectEqual(2, (try hits.nextHit()).?.id);
-    try testing.expect(try hits.nextHit() == null);
+    const x = comptime bytesField(1, "x");
+    // PrefetchQuery: query = 2, using = 3.
+    const stage = comptime bytesField(2, bytesField(2, bytesField(9, bytesField(1, Red.input))) ++ bytesField(3, "b"));
+    // Each with the reads its two attempts make: a stage's repeat has two.
+    const queries = comptime .{
+        .{ Red.mmr_over_b, 2 },
+        .{ x ++ Red.mmr_query ++ bytesField(4, "b"), 2 },
+        .{ x ++ stage ++ bytesField(3, Red.near) ++ bytesField(4, "a"), 3 },
+    };
+    inline for (queries, 0..) |query, i| {
+        errdefer std.debug.print("query {d}\n", .{i});
+        inline for (.{ "\x08\x01", "\x08\x02" }) |id|
+            try call(&c, "/qdrant.Points/Upsert", comptime (x ++ bytesField(3, bytesField(1, id) ++ payload ++ vectors)), .ok);
+        Overwriter.mode = .remove_vector;
+        Overwriter.calls = 0;
+        var out: [4096]u8 = undefined;
+        const resp = try c.call("/qdrant.Points/Query", comptime query[0], &out);
+        try testing.expectEqual(Status.ok, resp.status);
+        try testing.expectEqual(query[1], Overwriter.calls);
+        var hits = client.Points{ .r = wire.Reader.init(resp.body) };
+        try testing.expectEqual(2, (try hits.nextHit()).?.id);
+        try testing.expect(try hits.nextHit() == null);
+    }
 }
 
 test "e2e: strict mode checks a filter as it was sent, a prefetch's apart from its query's" {
@@ -420,7 +434,7 @@ test "e2e: strict mode bounds the points and the payload indexes of a collection
     try call(&c, "/qdrant.Points/Upsert", try client.buildUpsert(&buf, "x", true, &.{2}, &.{&.{1}}), .invalid_argument);
     try testing.expectEqual(1, h.engine.find("x").?.count());
     try call(&c, "/qdrant.Points/CreateFieldIndex", try helpers.buildCreateFieldIndex(&buf, "x", "a", 0), .ok);
-    try call(&c, "/qdrant.Points/CreateFieldIndex", try helpers.buildCreateFieldIndex(&buf, "x", "b", 0), .resource_exhausted);
+    try call(&c, "/qdrant.Points/CreateFieldIndex", try helpers.buildCreateFieldIndex(&buf, "x", "b", 0), .invalid_argument);
 }
 
 test "e2e: strict budgets charge point counts and reject unindexed filtering after index deletion" {
@@ -735,5 +749,72 @@ test "e2e: Update refuses a config as Create does" {
         const created = try c.call("/qdrant.Collections/Create", w.written(), &out);
         try testing.expectEqual(case[3], created.status);
         try testing.expectEqualStrings(reason, created.message);
+    }
+}
+
+test "e2e: a read strict mode refuses costs nothing of the read rate" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 2), .ok);
+    try call(&c, "/qdrant.Points/CreateFieldIndex", try helpers.buildCreateFieldIndex(&buf, "x", "a", 0), .ok);
+    const x = comptime bytesField(1, "x");
+    const near = comptime (x ++ bytesField(3, Red.near));
+    // enabled, max_query_limit 1, read_rate_limit 100. Each default limit is 10.
+    try call(&c, "/qdrant.Collections/Update", comptime (x ++ bytesField(9, "\x08\x01\x10\x01\x58\x64")), .ok);
+    const coll = h.engine.find("x").?;
+    const refused = comptime .{
+        .{ "Query", near },
+        .{ "Query", near ++ bytesField(2, bytesField(2, Red.near)) ++ "\x40\x01" },
+        .{ "QueryBatch", x ++ bytesField(2, near) },
+        .{ "QueryGroups", near ++ "\x6a\x01a" },
+        .{ "Scroll", x },
+        .{ "Facet", x ++ bytesField(2, "a") },
+    };
+    inline for (refused) |case| {
+        errdefer std.debug.print("{s} {x}\n", .{ case[0], case[1] });
+        try call(&c, "/qdrant.Points/" ++ case[0], comptime case[1], .invalid_argument);
+        try testing.expectEqual(0, coll.reads.last);
+    }
+    try call(&c, "/qdrant.Points/Query", comptime (near ++ "\x40\x01"), .ok);
+    try testing.expect(coll.reads.last != 0);
+}
+
+test "e2e: max_timeout bounds a new payload index and a vector's schema change" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 2), .ok);
+    const x = comptime bytesField(1, "x");
+    try call(&c, "/qdrant.Collections/Update", comptime (x ++ bytesField(9, "\x08\x01\x18\x03")), .ok);
+    const field = comptime (x ++ bytesField(3, "a") ++ "\x20\x00");
+    try call(&c, "/qdrant.Points/CreateFieldIndex", comptime (field ++ "\x38\x04"), .invalid_argument);
+    try call(&c, "/qdrant.Points/CreateFieldIndex", comptime (field ++ "\x38\x03"), .ok);
+    // The index is there: nothing is checked.
+    try call(&c, "/qdrant.Points/CreateFieldIndex", comptime (field ++ "\x38\x04"), .ok);
+    const vector = comptime (x ++ bytesField(3, "v"));
+    const create = comptime (vector ++ bytesField(5, "")); // sparse
+    try call(&c, "/qdrant.Points/CreateVectorName", comptime (create ++ "\x30\x04"), .invalid_argument);
+    try call(&c, "/qdrant.Points/CreateVectorName", comptime (create ++ "\x30\x03"), .ok);
+    try call(&c, "/qdrant.Points/DeleteVectorName", comptime (vector ++ "\x20\x04"), .invalid_argument);
+    try call(&c, "/qdrant.Points/DeleteVectorName", comptime (vector ++ "\x20\x03"), .ok);
+}
+
+test "e2e: a strict limit of zero is refused by its name" {
+    var h = try client.Harness.start(testing.allocator);
+    defer h.stop();
+    var c = try client.Client.connect(h.port);
+    defer c.close();
+    var buf: [4096]u8 = undefined;
+    var out: [512]u8 = undefined;
+    try call(&c, "/qdrant.Collections/Create", try client.buildCreateCollection(&buf, "x", 2, 2), .ok);
+    inline for (.{ .{ "\x18\x00", "max_timeout" }, .{ "\x58\x00", "read_rate_limit" } }) |case| {
+        const resp = try c.call("/qdrant.Collections/Update", comptime (bytesField(1, "x") ++ bytesField(9, case[0])), &out);
+        try testing.expectEqual(Status.invalid_argument, resp.status);
+        try testing.expect(std.mem.endsWith(u8, resp.message, "strict_mode_config." ++ case[1]));
     }
 }

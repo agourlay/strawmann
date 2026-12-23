@@ -60,6 +60,14 @@ pub const Limits = struct {
         return false;
     }
 
+    /// What to say of a value `read` refused as InvalidArgument.
+    pub fn refusal(field: u32) []const u8 {
+        inline for (@typeInfo(Limits).@"struct".field_names, fields) |f, id| {
+            if (field == id) return "invalid strict_mode_config." ++ f;
+        }
+        return "";
+    }
+
     pub fn write(self: Limits, w: *wire.Writer) wire.Writer.Error!void {
         inline for (@typeInfo(Limits).@"struct".field_names, fields) |f, id| {
             if (@field(self, f)) |v| switch (@FieldType(Limits, f)) {

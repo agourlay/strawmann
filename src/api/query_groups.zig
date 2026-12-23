@@ -25,6 +25,7 @@ const queryBatchFits = response.queryBatchFits;
 const reportedScore = response.reportedScore;
 const passesThreshold = response.passesThreshold;
 const searchOne = @import("search.zig").searchOne;
+const strictRefusal = @import("search.zig").strictRefusal;
 
 /// `QueryGroups`: the query run in rounds by `core.groups.Run`, as Qdrant's
 /// `GroupByDriver` runs it, each round's search with the round's filter
@@ -40,7 +41,6 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
     const held = ctx.engine.acquire(qg.query.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
-    if (!limits.rate(coll, false, example_inputs.queryCost(coll, qg.query))) return err(req, .resource_exhausted, "read rate limit exceeded");
     const ws = &ctx.workspace;
     ws.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
         return err(req, .internal, "workspace allocation failed");
@@ -74,6 +74,8 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
     q.limit = per_round;
     q.offset = 0;
     q.prefetch_limit_scale = qg.group_size;
+    if (strictRefusal(coll, q)) |f| return err(req, f.status, f.message);
+    if (!limits.rate(coll, false, example_inputs.queryCost(coll, qg.query))) return err(req, .resource_exhausted, "read rate limit exceeded");
     const with_payload = q.with_payload;
     q.with_payload = false;
     var run = core.groups.Run.init(

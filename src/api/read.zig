@@ -99,6 +99,7 @@ pub fn handle(kind: Kind, ctx: *Context, req: *const server.Request, body: []con
         } else if (limits.check(coll, params.timeout, &f, .read)) |why| return reply.err(req, .invalid_argument, why);
         if (params.operation == .count and params.count_exact and coll.config.limits.search_allow_exact == false)
             return reply.err(req, .invalid_argument, "exact count disabled");
+        if (params.operation == .facet and coll.exceedsQueryLimit(params.operation.facet.limit)) return reply.err(req, .invalid_argument, "facet limit exceeds collection limit");
         const cost = if (params.operation == .get) limits.repeatedCount(body, 2) else 1 + limits.conditions(&f);
         if (!limits.rate(coll, false, cost)) return reply.err(req, .resource_exhausted, "read rate limit exceeded");
     }
@@ -132,7 +133,6 @@ pub fn handle(kind: Kind, ctx: *Context, req: *const server.Request, body: []con
                 w.writeVarintField(1, count) catch return overflow(req);
                 w.endNested(result) catch return overflow(req);
             } else {
-                if (coll.exceedsQueryLimit(params.operation.facet.limit)) return reply.err(req, .invalid_argument, "facet limit exceeds collection limit");
                 coll.payload.lockFields();
                 defer coll.payload.unlockFields();
                 const field = coll.payload.field(params.operation.facet.key) orelse return noIndex(req);

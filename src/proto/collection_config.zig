@@ -231,7 +231,10 @@ pub const StrictMode = struct {
                     self.max_query_limit = limit;
                 },
                 // Accepting an unknown constraint would promise enforcement.
-                else => if (!(try self.limits.read(t.field, r))) return unimplemented("unknown strict_mode_config constraint"),
+                else => if (!(self.limits.read(t.field, r) catch |e| return switch (e) {
+                    error.InvalidArgument => invalidArgument(@TypeOf(self.limits).refusal(t.field)),
+                    else => |other| other,
+                })) return unimplemented("unknown strict_mode_config constraint"),
             }
         }
     }

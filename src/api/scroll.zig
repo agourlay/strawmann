@@ -48,11 +48,9 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     checkpoint.pause(.read_acquired);
     const coll = held.coll;
     const filter_opt = sp.filter() catch |e| return decodeErr(req, e);
-    if (coll.config.strict_enabled == true) {
-        if (!limits.rate(coll, false, 1 + limits.conditions(&filter_opt))) return err(req, .resource_exhausted, "read rate limit exceeded");
-        if (limits.check(coll, sp.timeout, &filter_opt, .read)) |why| return err(req, .invalid_argument, why);
-    }
+    if (limits.check(coll, sp.timeout, &filter_opt, .read)) |why| return err(req, .invalid_argument, why);
     if (coll.exceedsQueryLimit(sp.limit)) return err(req, .invalid_argument, "limit exceeds strict_mode_config.max_query_limit");
+    if (!limits.rate(coll, false, 1 + limits.conditions(&filter_opt))) return err(req, .resource_exhausted, "read rate limit exceeded");
 
     // Validate the projection even on an empty page.
     const vectors = output.resolve(coll, sp.with_vectors) orelse return err(req, .invalid_argument, "unknown vector name in with_vectors");

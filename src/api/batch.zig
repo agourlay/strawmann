@@ -31,6 +31,7 @@ const max_limit_text = workspace_mod.max_limit_text;
 const orderValuesOf = @import("order.zig").orderValuesOf;
 const pageWant = workspace_mod.pageWant;
 const searchOne = search_mod.searchOne;
+const strictRefusal = search_mod.strictRefusal;
 
 // =========================================================================
 // qdrant.Points/QueryBatch
@@ -58,6 +59,10 @@ pub fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, o
             held.release();
             return decodeErr(req, e);
         }) |q| {
+            if (strictRefusal(coll, q)) |f| {
+                held.release();
+                return err(req, f.status, f.message);
+            }
             count += 1;
             cost += @import("example_inputs.zig").queryCost(coll, q);
         }

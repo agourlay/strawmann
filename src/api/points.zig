@@ -168,7 +168,11 @@ pub fn createFieldIndex(ctx: *Context, req: *const server.Request, body: []const
     coll.write_lock.lock();
     defer coll.write_lock.unlock();
     if (coll.config.strict_enabled == true) {
-        if (coll.config.limits.max_payload_index_count) |max| if (coll.payload.fields.items.len >= max and coll.payload.field(cf.field_name) == null) return err(req, .resource_exhausted, "max_payload_index_count reached");
+        // Qdrant checks nothing for an index that is there already.
+        if (coll.payload.field(cf.field_name) == null) {
+            if (limits.timeout(coll, cf.options.timeout)) |why| return err(req, .invalid_argument, why);
+            if (coll.config.limits.max_payload_index_count) |max| if (coll.payload.fields.items.len >= max) return err(req, .invalid_argument, "max_payload_index_count reached");
+        }
     }
     const built = if (kind == .text) blk: {
         const opts = switch (textIndexOptions(if (cf.params) |p| p.text else null)) {

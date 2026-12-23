@@ -20,6 +20,7 @@ const err = reply_mod.err;
 const notFound = reply_mod.notFound;
 const decodeErr = reply_mod.decodeErr;
 const decodeFailure = reply_mod.decodeFailure;
+const QueryFailure = reply_mod.QueryFailure;
 const refuse = reply_mod.refuse;
 const Context = @import("engine.zig").Context;
 const workspace_mod = @import("workspace.zig");
@@ -53,6 +54,7 @@ pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, 
     const held = ctx.engine.acquire(q.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
+    if (strictRefusal(coll, q)) |f| return err(req, f.status, f.message);
     if (!limits.rate(coll, false, example_inputs.queryCost(coll, q))) return err(req, .resource_exhausted, "read rate limit exceeded");
     ctx.workspace.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
         return err(req, .internal, "workspace allocation failed");
@@ -81,7 +83,6 @@ pub fn querySingle(ctx: *Context, req: *const server.Request, body: []const u8, 
 /// repeats nothing. The payload a hit is returned with is read later still
 /// (docs/model-testing.md).
 pub fn searchOne(ctx: *Context, req: *const server.Request, timeout: ?u64, coll: *core.Collection, q: msg.QueryPoints, want: usize) Searched {
-    if (q.filter_raw == null and q.prefetch_len == 0) return searchOnce(ctx, coll, q, want);
     if (!readsTwice(&q)) return searchOnce(ctx, coll, q, want);
     for (0..max_repeats) |_| {
         const since = coll.changes.mark();
@@ -101,17 +102,33 @@ pub fn searchOne(ctx: *Context, req: *const server.Request, timeout: ?u64, coll:
     return searchOnce(ctx, coll, q, want);
 }
 
-/// Whether the query tests a point's payload and then scores the point.
-fn readsTwice(q: *const msg.QueryPoints) bool {
-    if (q.prefetch_len == 0) switch (q.query orelse return false) {
-        .sample, .order_by => return false,
-        else => {},
-    };
-    return hasFilter(q);
+/// Why strict mode refuses `q` or a prefetch stage of it, each checked on its
+/// filter as the client sent it. Before the read rate is charged, as Qdrant:
+/// a refused query costs nothing.
+pub fn strictRefusal(coll: *core.Collection, q: msg.QueryPoints) ?QueryFailure {
+    if (coll.config.strict_enabled != true) return null;
+    if (coll.exceedsQueryLimit(q.limit)) return .{ .status = .invalid_argument, .message = "limit exceeds strict_mode_config.max_query_limit" };
+    const own = q.filter() catch |e| return decodeFailure(e, "malformed filter", "malformed filter");
+    if (limits.query(coll, q, &own)) |reason| return .{ .status = .invalid_argument, .message = reason };
+    // The search refuses a deeper one.
+    if (q.depth >= msg.QueryPoints.max_depth) return null;
+    for (0..q.prefetch_len) |i| {
+        const stage = q.prefetchStage(i) catch |e| return decodeFailure(e, "malformed prefetch stage", "malformed prefetch stage");
+        if (strictRefusal(coll, stage)) |f| return f;
+    }
+    return null;
 }
 
-/// Whether the query or a prefetch stage of it, at any depth, has a condition.
-fn hasFilter(q: *const msg.QueryPoints) bool {
+/// Whether the query chooses points by one read of them and scores or
+/// compares them by another: a payload filter and then the vector, MMR's
+/// nearest points and then their vectors, a stage's score and then a formula
+/// over the payload.
+fn readsTwice(q: *const msg.QueryPoints) bool {
+    if (q.query) |mode| switch (mode) {
+        .mmr, .formula => return true,
+        .sample, .order_by => if (q.prefetch_len == 0) return false,
+        .nearest, .examples, .text, .fusion => {},
+    } else if (q.prefetch_len == 0) return false;
     if (q.filter_raw) |raw| if (raw.len != 0) return true;
     for (0..q.prefetch_len) |i| {
         const stage = q.prefetchStage(i) catch {
@@ -119,7 +136,7 @@ fn hasFilter(q: *const msg.QueryPoints) bool {
             _ = msg.takeInvalidDetail();
             return false;
         };
-        if (hasFilter(&stage)) return true;
+        if (readsTwice(&stage)) return true;
     }
     return false;
 }
@@ -135,7 +152,6 @@ noinline fn searchOnce(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints
         const other = ctx.engine.acquire(l.collection) orelse return refuse(.not_found, "lookup collection not found");
         other.release();
     }
-    if (coll.exceedsQueryLimit(q.limit)) return refuse(.invalid_argument, "limit exceeds strict_mode_config.max_query_limit");
     if (q.score_threshold != null and q.query != null and q.query.? == .order_by)
         return refuse(.invalid_argument, "score_threshold cannot be used with order_by");
     // An *empty* `Filter{}` is a filter with no conditions, which Qdrant
@@ -146,8 +162,6 @@ noinline fn searchOnce(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints
     // engine has no way to do; ignoring it would return points the client
     // asked not to see. Same rule as `hnsw_config.on_disk`: refused by
     // name rather than silently degraded.
-    // A stage was checked before it took on the query's filter (`runStage`).
-    if (q.depth == 0) if (limits.query(coll, q, &filter_opt)) |reason| return refuse(.invalid_argument, reason);
     if (q.params.indexed_only) return refuse(.unimplemented, "params.indexed_only");
     _ = output.resolve(coll, q.with_vectors) orelse return refuse(.invalid_argument, "unknown vector name in with_vectors");
 
@@ -277,10 +291,6 @@ fn collectStages(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints) Refu
 /// One prefetch stage of `q`, as every query over stages runs it: the root
 /// filter pushed down, the stage's limit bounded by the page.
 fn runStage(ctx: *Context, coll: *core.Collection, q: msg.QueryPoints, stage: *msg.QueryPoints) Searched {
-    if (coll.config.strict_enabled == true) {
-        const own = stage.filter() catch |e| return .{ .refused = decodeFailure(e, "malformed filter", "malformed filter") };
-        if (limits.query(coll, stage.*, &own)) |reason| return refuse(.invalid_argument, reason);
-    }
     const original = stage.filter_raw;
     defer stage.filter_raw = original;
     var combined: ?[]u8 = null;
