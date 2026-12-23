@@ -512,6 +512,67 @@ def not_measured(a: dict[str, dict], b: dict[str, dict]) -> dict[str, str]:
     return out
 
 
+class RowVerdict(StrEnum):
+    """What one row's change between two runs is worth."""
+    regression = "regression"
+    improvement = "improvement"
+    #: Inside the noise band.
+    inconclusive = "inconclusive"
+    #: No spread was measured for the row, so nothing to judge it by.
+    no_noise = "no noise"
+    #: The change is the instrument's, for one of three reasons, so it gets no
+    #: place in the tally or the exit code.
+    redefined = "redefined"
+    reoffered = "reoffered"
+    contaminated = "contaminated"
+
+
+VERDICT_COLOUR = {
+    RowVerdict.regression: RED, RowVerdict.improvement: GREEN,
+    RowVerdict.inconclusive: DIM, RowVerdict.no_noise: DIM,
+    RowVerdict.redefined: YELLOW, RowVerdict.reoffered: YELLOW, RowVerdict.contaminated: YELLOW,
+}
+
+
+def judge(ra: dict, rb: dict, rsd: float | None) -> tuple[RowVerdict, str]:
+    """The verdict on one row both runs measured, and its wording."""
+    basis = (ra.get("qps_basis") or "", rb.get("qps_basis") or "")
+    if basis[0] != basis[1]:
+        # One harness hash covers both definitions of a mixed row's qps
+        # (findings 61): 0929's W11-steady 956 was its whole search, 0930's
+        # 580 the append alone.
+        return RowVerdict.redefined, (f"not attributable: qps measured differently "
+                                      f"({basis[0] or 'whole search'} -> {basis[1] or 'whole search'})")
+    # An open-loop row's qps is the rate it was asked for, not a capacity it
+    # reached, so two runs at different `--rps-reference` differ by exactly
+    # the ratio of the references. That read as
+    # `improvement (4.3%)` on three rows of *both* engines over a 0.00%
+    # floor, zero because the offered rate is pinned, which is what made
+    # the arithmetic exact and the finding pure instrument.
+    offered = (ra.get("rps_target"), rb.get("rps_target"))
+    if (ra.get("load_mode") == LoadMode.open_loop
+            and all(isinstance(o, (int, float)) for o in offered) and offered[0] != offered[1]):
+        return RowVerdict.reoffered, (f"not attributable: offered rate changed "
+                                      f"({offered[0]:,.0f} -> {offered[1]:,.0f} rps)")
+    if dirty := ra.get("foreign") or rb.get("foreign"):
+        # A contaminated row's difference is not attributable to the change
+        # under test, whatever the arithmetic says, so it gets no verdict
+        # and no place in the tally: `decisions.md` makes the per-row
+        # foreign-load flag a hard gate, and a "REGRESSION [contaminated]"
+        # that still counted towards the exit code was a soft one.
+        return RowVerdict.contaminated, f"not attributable: contaminated ({dirty})"
+    if rsd is None:
+        return RowVerdict.no_noise, "no noise estimate"
+    # A baseline and a candidate are two independent measurements,
+    # each with this spread, so the band is the two-arm one.
+    change, band = (rb["qps"] - ra["qps"]) / ra["qps"], noise_band(rsd, arms=2)
+    if abs(change) <= band:
+        return RowVerdict.inconclusive, f"inconclusive (<{band * 100:.1f}%)"
+    if change < 0:
+        return RowVerdict.regression, f"REGRESSION ({abs(change) * 100:.1f}%)"
+    return RowVerdict.improvement, f"improvement ({change * 100:.1f}%)"
+
+
 def cmd_compare(args) -> int:
     a, b = load_rows(args.baseline), load_rows(args.candidate)
     # The floor that describes *these* labels (`floor_for`: a folded label's
@@ -541,80 +602,32 @@ def cmd_compare(args) -> int:
           f"{'noise':>7}  verdict")
     print(f"  {'-' * 12} {'-' * 10} {'-' * 10} {'-' * 9} {'-' * 7}  {'-' * 30}")
 
-    regressions = improvements = inconclusive = unknown = 0
-    contaminated: list[str] = []
-    reoffered: list[str] = []
-    redefined: list[str] = []
+    tally: dict[RowVerdict, list[str]] = {v: [] for v in RowVerdict}
     lost = not_measured(a, b)
     for row in [r for r in a if r in b and r not in lost]:
         qa, qb = a[row].get("qps"), b[row].get("qps")
         if qa is None or qb is None or qa <= 0:
             continue
-        d = (qb - qa) / qa
         s = noise.of(row)
-        dirty = a[row].get("foreign") or b[row].get("foreign")
-        # An open-loop row's qps is the rate it was asked for, not a capacity it
-        # reached, so two runs at different `--rps-reference` differ by exactly
-        # the ratio of the references. That read as
-        # `improvement (4.3%)` on three rows of *both* engines over a 0.00%
-        # floor, zero because the offered rate is pinned, which is what made
-        # the arithmetic exact and the finding pure instrument.
-        offered = (a[row].get("rps_target"), b[row].get("rps_target"))
-        moved = (a[row].get("load_mode") == LoadMode.open_loop
-                 and all(isinstance(o, (int, float)) for o in offered)
-                 and offered[0] != offered[1])
+        verdict, text = judge(a[row], b[row], s)
+        tally[verdict].append(row)
+        print(f"  {row:<12} {qa:>10,.0f} {qb:>10,.0f} {(qb - qa) / qa * 100:>8.1f}% "
+              f"{(s * 100 if s else 0):>6.2f}%  {VERDICT_COLOUR[verdict]}{text}{OFF}")
 
-        basis = (a[row].get("qps_basis") or "", b[row].get("qps_basis") or "")
-        if basis[0] != basis[1]:
-            # One harness hash covers both definitions of a mixed row's qps
-            # (findings 61): 0929's W11-steady 956 was its whole search, 0930's
-            # 580 the append alone.
-            verdict, colour = (f"not attributable: qps measured differently "
-                               f"({basis[0] or 'whole search'} -> {basis[1] or 'whole search'})"), YELLOW
-            redefined.append(row)
-        elif moved:
-            verdict, colour = (f"not attributable: offered rate changed "
-                               f"({offered[0]:,.0f} -> {offered[1]:,.0f} rps)"), YELLOW
-            reoffered.append(row)
-        elif dirty:
-            # A contaminated row's difference is not attributable to the change
-            # under test, whatever the arithmetic says, so it gets no verdict
-            # and no place in the tally: `decisions.md` makes the per-row
-            # foreign-load flag a hard gate, and a "REGRESSION [contaminated]"
-            # that still counted towards the exit code was a soft one.
-            verdict, colour = f"not attributable: contaminated ({dirty})", YELLOW
-            contaminated.append(row)
-        elif s is None:
-            verdict, colour = "no noise estimate", DIM
-            unknown += 1
-        else:
-            # A baseline and a candidate are two independent measurements,
-            # each with this spread, so the band is the two-arm one.
-            thr = noise_band(s, arms=2)
-            if abs(d) <= thr:
-                verdict, colour = f"inconclusive (<{thr * 100:.1f}%)", DIM
-                inconclusive += 1
-            elif d < 0:
-                verdict, colour = f"REGRESSION ({abs(d) * 100:.1f}%)", RED
-                regressions += 1
-            else:
-                verdict, colour = f"improvement ({d * 100:.1f}%)", GREEN
-                improvements += 1
-        print(f"  {row:<12} {qa:>10,.0f} {qb:>10,.0f} {d * 100:>8.1f}% "
-              f"{(s * 100 if s else 0):>6.2f}%  {colour}{verdict}{OFF}")
-
-    print(f"\n  {regressions} regression(s), {improvements} improvement(s), "
-          f"{inconclusive} inconclusive, {unknown} with no noise estimate")
-    if contaminated:
+    regressions, unknown = tally[RowVerdict.regression], tally[RowVerdict.no_noise]
+    print(f"\n  {len(regressions)} regression(s), {len(tally[RowVerdict.improvement])} "
+          f"improvement(s), {len(tally[RowVerdict.inconclusive])} inconclusive, "
+          f"{len(unknown)} with no noise estimate")
+    if contaminated := tally[RowVerdict.contaminated]:
         print(f"  {YELLOW}{len(contaminated)} row(s) not attributable: measured under "
               f"foreign load ({', '.join(contaminated)}); excluded from the tally and "
               f"the exit code.{OFF}")
-    if reoffered:
+    if reoffered := tally[RowVerdict.reoffered]:
         print(f"  {YELLOW}{len(reoffered)} open-loop row(s) not attributable: the two runs "
               f"were given different `--rps-reference`, so their qps is the offered rate "
               f"and not a result ({', '.join(reoffered)}); excluded from the tally and "
               f"the exit code.{OFF}")
-    if redefined:
+    if redefined := tally[RowVerdict.redefined]:
         print(f"  {YELLOW}{len(redefined)} row(s) not attributable: their qps counts different "
               f"things in the two runs ({', '.join(redefined)}); excluded from the tally and "
               f"the exit code.{OFF}")
