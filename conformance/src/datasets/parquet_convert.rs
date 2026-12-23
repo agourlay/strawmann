@@ -99,11 +99,13 @@ fn shard_number(path: &Path) -> Option<(usize, usize)> {
 
 /// Refuse a sharded set with a shard missing: every row after the gap would
 /// take another row's id (§4.3), and a missing tail would move the held-out
-/// split. Under `limit` the tail may be absent, since only a prefix is read.
-fn check_shards(paths: &[PathBuf], limit: Option<usize>) -> anyhow::Result<()> {
+/// split. Under `limit` the tail may be absent, since only a prefix is read:
+/// returns whether every shard is there, for `convert` to hold the prefix to
+/// the rows that are.
+fn check_shards(paths: &[PathBuf], limit: Option<usize>) -> anyhow::Result<bool> {
     let numbered: Vec<(usize, usize)> = paths.iter().filter_map(|p| shard_number(p)).collect();
     let Some(&(_, count)) = numbered.first() else {
-        return Ok(());
+        return Ok(true);
     };
     let missing = (0..count).find(|i| numbered.get(*i).map(|n| n.0) != Some(*i));
     if let Some(i) = missing {
@@ -113,7 +115,7 @@ fn check_shards(paths: &[PathBuf], limit: Option<usize>) -> anyhow::Result<()> {
             paths[0].display()
         );
     }
-    Ok(())
+    Ok(missing.is_none())
 }
 
 /// The leaf column index for `<column>.list.item`.
@@ -180,9 +182,17 @@ pub fn convert(
     limit: Option<usize>,
 ) -> anyhow::Result<Converted> {
     let paths = shard_paths(dir)?;
-    check_shards(&paths, limit)?;
+    let whole = check_shards(&paths, limit)?;
     let counts = row_counts(&paths)?;
     let rows_available: usize = counts.iter().sum();
+    if let Some(l) = limit.filter(|_| !whole) {
+        anyhow::ensure!(
+            l <= rows_available,
+            "--limit {l} reads past the {rows_available} rows of the {} shards present, and the \
+             rest are missing; run `conformance/datasets/datasets.py fetch`",
+            paths.len()
+        );
+    }
     let rows_total = limit
         .map(|l| l.min(rows_available))
         .unwrap_or(rows_available);
@@ -422,6 +432,22 @@ mod tests {
         assert!(check(&[1, 2], None).unwrap_err().contains("shard 0 of 3"));
         // A name with no numbering says nothing about a gap.
         assert!(check_shards(&[PathBuf::from("data.parquet")], None).is_ok());
+    }
+
+    #[test]
+    fn a_limit_past_the_shards_present_is_refused() {
+        // Clamped to the 100 rows there, the held-out queries were rows
+        // 90..100 instead of 140..150.
+        let d = tmpdir("short-prefix");
+        write_shard(&d.join("train-00000-of-00002.parquet"), 0, 100, 3);
+        let (base, queries) = (d.join("base.fbin"), d.join("q.fbin"));
+        let run = |limit| convert(&d, "openai", &base, &queries, 10, Some(limit));
+        let e = run(150).unwrap_err().to_string();
+        assert!(e.contains("--limit 150") && e.contains("100 rows"), "{e}");
+        assert_eq!(run(100).unwrap().rows_total, 100);
+        // With every shard there, a limit past the end reads them all.
+        write_shard(&d.join("train-00001-of-00002.parquet"), 100, 20, 3);
+        assert_eq!(run(150).unwrap().rows_total, 120);
     }
 
     #[test]
