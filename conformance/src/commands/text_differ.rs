@@ -74,15 +74,22 @@ struct RankingCheck {
     max_rel: f64,
     rank_mismatches: usize,
     non_matching: usize,
+    /// Queries answered with fewer points than the truth holds: T1 fails on
+    /// them, as the vector T1 does on a list of the wrong length.
+    short_lists: usize,
     /// Points returned and compared. With none, every other field is a clean
     /// zero, so no verdict passes on it.
     scored: usize,
 }
 
 impl RankingCheck {
-    /// T1: every returned point holds a query term and scores the oracle's.
+    /// T1: every point asked for came back, holds a query term and scores the
+    /// oracle's.
     fn values_hold(&self, value_epsilon: f64) -> bool {
-        self.scored > 0 && self.max_rel <= value_epsilon && self.non_matching == 0
+        self.scored > 0
+            && self.max_rel <= value_epsilon
+            && self.non_matching == 0
+            && self.short_lists == 0
     }
 
     /// T2: every query's points are the truth's, ties apart.
@@ -130,6 +137,7 @@ fn text_tiers(
         out.max_rel = out.max_rel.max(c.max_rel_delta);
         out.rank_mismatches += usize::from(c.rank_mismatch);
         out.non_matching += usize::from(c.non_matching);
+        out.short_lists += usize::from(got[q].ids.len() < w.len());
         out.scored += got[q].ids.len();
     }
     out
@@ -239,10 +247,11 @@ impl TextDiffer<'_> {
                 engine,
                 outcome: Outcome::of(c.values_hold(value_epsilon)),
                 detail: format!(
-                    "max relative |Δscore| {:.3e} (ε {:.0e}); {} points hold no query term{}",
+                    "max relative |Δscore| {:.3e} (ε {:.0e}); {} points hold no query term; {} short lists{}",
                     c.max_rel,
                     value_epsilon,
                     c.non_matching,
+                    c.short_lists,
                     c.nothing_note()
                 ),
             });
@@ -535,6 +544,25 @@ mod tests {
             }],
         );
         assert!(c.holds(1e-5) && c.nothing_note().is_empty(), "{c:?}");
+    }
+
+    #[test]
+    fn a_short_list_fails_the_value_tier() {
+        let a = differ_run(&[]);
+        let docs = vec![vec!["alpha".to_string()]; 3];
+        let index = text::Bm25Index::build(a.text.params(), &docs);
+        let queries = ["alpha".to_string()];
+        let want = vec![index.search("alpha", 1.2, 0.75, 10, None)];
+        let run = |n: usize| {
+            let got = relevance::Returned {
+                ids: want[0][..n].iter().map(|h| h.0).collect(),
+                scores: want[0][..n].iter().map(|h| h.1).collect(),
+            };
+            text_tiers(&index, &queries, &want, &[got], &a.rule())
+        };
+        assert!(run(3).values_hold(1e-5));
+        let c = run(1);
+        assert!(!c.values_hold(1e-5) && c.short_lists == 1, "{c:?}");
     }
 
     #[test]
