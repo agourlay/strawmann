@@ -1486,6 +1486,19 @@ test "an empty condition is dropped from a compound filter as from a flat one" {
     const f = try decodeFilter("\x12\x00\x22\x02\x0a\x00");
     try testing.expectEqual(1, f.tree.node_count);
     try testing.expect((try decodeFilter("\x12\x00")).isEmpty());
+
+    // The same with an unknown variant, field 99, for `{}`.
+    const unknown = try decodeFilter("\x12\x03\x98\x06\x01\x22\x05\x0a\x03\x98\x06\x01");
+    try testing.expectEqual(1, unknown.tree.node_count);
+    try testing.expect((try decodeFilter("\x12\x03\x98\x06\x01")).isEmpty());
+    // Beside a variant, a slice { total: 2 }, it is skipped on either side.
+    for ([_][]const u8{ "\x12\x07\x98\x06\x01\x42\x02\x08\x02", "\x12\x07\x42\x02\x08\x02\x98\x06\x01" }) |raw| {
+        const beside = try decodeFilter(raw);
+        try testing.expectEqual(1, beside.tree.node_count);
+        try testing.expectEqual(2, beside.tree.nodes[0].test_value.slice.total);
+    }
+    // Two slices are two variants.
+    try testing.expectError(DecodeError.InvalidArgument, decodeFilter("\x12\x08\x42\x02\x08\x02\x42\x02\x08\x02"));
 }
 
 test "oversampling below 1 is refused, as Qdrant validates it" {

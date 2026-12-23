@@ -280,6 +280,19 @@ fn compound(bytes: []const u8) DecodeError!bool {
     return false;
 }
 
+/// The field number of a `Condition`'s next variant, its value still to be
+/// read, or null when only fields this build does not know are left.
+fn nextVariant(cond: *Reader) DecodeError!?u32 {
+    while (!cond.atEnd()) {
+        const t = try cond.tag();
+        switch (t.field) {
+            1...8 => return t.field,
+            else => try cond.skip(t.wire_type),
+        }
+    }
+    return null;
+}
+
 fn group(r: *Reader, out: *cfilter.TreeFilter, minimum: ?u8, depth: usize) DecodeError!void {
     if (depth > 12) return invalidArgument("filter nesting too deep");
     while (!r.atEnd()) {
@@ -304,9 +317,10 @@ fn group(r: *Reader, out: *cfilter.TreeFilter, minimum: ?u8, depth: usize) Decod
             },
         };
         var cond = try r.nested();
+        const variant = if (t.field == 4) null else try nextVariant(&cond);
         // Qdrant drops a condition with no variant (qdrant#5690), and so does
-        // the flat path.
-        if (t.field != 4 and cond.atEnd()) continue;
+        // the flat path. A field unknown to this build is not one.
+        if (t.field != 4 and variant == null) continue;
         if (out.node_count == out.nodes.len) return unimplemented("more than 64 filter nodes");
         const idx = out.node_count;
         const node = &out.nodes[idx];
@@ -316,8 +330,8 @@ fn group(r: *Reader, out: *cfilter.TreeFilter, minimum: ?u8, depth: usize) Decod
             node.test_value = .{ .minimum = 0 };
             try group(&cond, out, idx, depth + 1);
         } else {
-            const k = try cond.tag();
-            switch (k.field) {
+            const kind = variant.?;
+            switch (kind) {
                 3 => {
                     const raw = try cond.bytes();
                     _ = cfilter.containsId(raw, null) catch return invalidArgument("invalid has_id selector");
@@ -339,7 +353,7 @@ fn group(r: *Reader, out: *cfilter.TreeFilter, minimum: ?u8, depth: usize) Decod
                             else => try inner.skip(field.wire_type),
                         }
                     }
-                    if (k.field == 7) {
+                    if (kind == 7) {
                         node.test_value = .{ .vector = key };
                     } else {
                         node.test_value = .{ .nested = out.addArray(key) catch |e| return refuseAdd(e, key) };
@@ -362,12 +376,12 @@ fn group(r: *Reader, out: *cfilter.TreeFilter, minimum: ?u8, depth: usize) Decod
                     node.test_value = .{ .slice = slice };
                 },
                 1, 2, 5 => {
-                    const c = try fieldCondition(&cond, k.field);
+                    const c = try fieldCondition(&cond, kind);
                     node.test_value = .{ .field = out.addPath(c) catch |e| return refuseAdd(e, c.key) };
                 },
-                else => return unimplemented("unsupported filter condition"),
+                else => unreachable,
             }
-            if (!cond.atEnd()) return invalidArgument("multiple variants in condition");
+            if (try nextVariant(&cond) != null) return invalidArgument("multiple variants in condition");
         }
         node.end = out.node_count;
     }
