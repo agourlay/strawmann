@@ -522,9 +522,9 @@
     3·&radic;(rsd<sub>a</sub>&sup2;&thinsp;+&thinsp;rsd<sub>b</sub>&sup2;), from
     {{ noise_prov.arms | join(' and ') }}'s own repeated passes rather than from one
     engine's spread used for both.
-    {%- else %}
+    {%- elif runs | length > 1 %}
     Two engines means the spreads add, so the band is 3·&radic;2·rsd either side of 1.0.
-    The floor was measured on strawmANN alone; using it for both sides assumes the other
+    The floor was measured on {{ noise_prov.arms[0] }} alone; using it for both sides assumes the other
     arm is no noisier, which is an assumption rather than a measurement.
     {%- endif %}</p>
     {%- elif noise_prov.stamp_note %}

@@ -925,6 +925,24 @@ class ReportValidationTests(ReportCase):
             finally:
                 regression.RESULTS = old_results
 
+    def test_a_one_engine_floor_names_the_engine_it_was_measured_on(self):
+        """A Qdrant-only page said its floor "was measured on strawmANN alone"."""
+        with tempfile.TemporaryDirectory() as tmp:
+            report, runs, _df = self._pair(Path(tmp), [_row("W3", 4000)], [_row("W3", 2000)],
+                                          sw_a=[], sw_b=[])
+            for label in ("a", "b"):
+                p = report.ROOT / "bench/results" / label / "run.json"
+                p.write_text(json.dumps({**json.loads(p.read_text()), "engine_comm": "qdrant"}))
+            (report.ROOT / "bench/results/noise.json").write_text(json.dumps({
+                "rsd": {"W3": 0.02}, "reps": {"W3": 3}, "arms": ["qdrant"]}))
+            html = " ".join(report.build(runs, "t").split())
+            self.assertIn("measured on Qdrant alone; using it for both sides", html)
+            self.assertNotIn("measured on strawmANN alone", html)
+            # One engine's page has no ratio, so no second side to assume for.
+            alone = report.build(runs[1:], "t")
+            self.assertIn("run-to-run noise", " ".join(alone.split()))
+            self.assertNotIn("Two engines means", alone)
+
     def test_noise_text_derives_from_noise_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             report, runs, _df = self._pair(Path(tmp), [_row("W3", 4000)], [_row("W3", 2000)],
