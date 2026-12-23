@@ -93,9 +93,10 @@ Each maps to a spec section by name.
 | `token-sample` | | text values with the oracle's tokens, what strawmANN's tokenizer is checked against |
 | `convert-vecs`, `convert-parquet`, `convert-npy` | 9 | dataset conversion; §4.3 makes `fbin` canonical |
 | `drop-collections` | 8.5 | delete explicitly named scratch collections after interrupted runs |
-| `scroll-check` | 12 | page a collection with `Scroll` through the real client, checking `prost` decodes what we emit |
+| `scroll-check` | 12 | page a collection with `Scroll` through the real client, checking `prost` decodes what we emit and that the walk returns every point |
 | `collection-info` | 4, 8.9 | read back what a collection **is** (segments, config) from the engine, as JSON, rather than what it was asked to be |
 | `datasets` | 4.2 | list the dataset tiers |
+| `model` | | generated or replayed operation sequences checked against a state model, see [docs/model-testing.md](../docs/model-testing.md) |
 
 The metric comes from the ground truth where a command reads one (`differ`,
 `relevance`), and `--metric` may only repeat it. `oracle` takes it from
@@ -144,7 +145,7 @@ bugs:
 
 - `score(x, x)` is maximal; exact top-1 for an indexed vector as query is that
   vector itself (under ANN this is a recall canary, not an assertion)
-- **permutation invariance**) insertion order must not change exact results.
+- **permutation invariance**, insertion order must not change exact results.
   Run for real: a slice of the base is inserted forwards into one scratch
   collection and backwards into another, and the exact results compared up to
   ε-ties (§8.7 breaks ties on internal id, which *is* insertion order). The
@@ -155,14 +156,14 @@ bugs:
   with a request that actually carries `offset = limit`
 - **idempotent upsert**, re-upserting identical points changes nothing observable
 - **filter subsetting**, filtered ⊆ unfiltered ∩ matching (phase 3, not implemented)
+- **quantization dominance**. With `rescore = true`, recall is monotonically
+  non-decreasing in oversampling `n`
 
 The positional ones (prefix, offset, batch order, idempotent upsert) are
 judged up to ε-ties with the same rule T1 uses, and self-retrieval accepts a
 duplicate of the query at the top: on a dataset with duplicate vectors Qdrant
 orders a tie differently from one request to the next, and an exact `ids ==`
 recorded that as a Qdrant finding against properties it does not violate.
-- **quantization dominance**. With `rescore = true`, recall is monotonically
-  non-decreasing in oversampling `n`
 
 ### What is *not* measured: semantic relevance
 
@@ -259,6 +260,8 @@ src/
                      tie rules, and ε calibration from cross-ISA spread (§8.4)
   build.rs           which builds a row judged (its identity)
   differ/            T0-T4 tiers (§8.5): claims, t0..t4, row
+  model/             the state model, its generators and the simulator behind
+                     `model`
   metamorphic/       oracle-free invariants (§8.6)
   relevance/         recall@k, MRDE, nDCG@10 (§4.4)
   text/              the BM25 oracle: tokenizer, index, files, truth,
@@ -267,6 +270,10 @@ src/
   datasets/          fbin conversion, parquet shards (§9)
   commands/          one driver per subcommand; `text-differ` and the tokenizer
                      fixtures have files of their own beside text.rs
+  text_inputs.rs     the text corpus settings and the parity rule both text
+                     and engine read
+  collections.rs     `scroll-check`, `collection-info`, `drop-collections`
+  common.rs          reading vectors, metric resolution, writing outputs
   report.rs          console lines and the JSON rows the harness reads
 
 Library modules form a DAG: oracle and datasets, then score and build,
