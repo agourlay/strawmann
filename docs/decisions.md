@@ -2448,8 +2448,9 @@ The 2026-10-13 move carries qdrant#11112, which renumbered `TextQuery`'s
 shape was released. It moved with the clients again: bfb to d2a6b6c
 (qdrant/bfb#189) and conformance to rust-client 0309260
 (qdrant/rust-client#302), and strawmANN's decoder reads field 2 as the message
-and skips the flat fixed32 `k` there, `b = 3` and `bm25 = 4`, as Qdrant now
-does. It also brings the shared stopword filters of qdrant#11113, so Qdrant's
+and skips `b = 3` and `bm25 = 4`, as Qdrant now does. The flat fixed32 `k` at
+field 2 is refused by both (prost checks a known field's wire type); until
+2026-12-23 strawmANN skipped it. It also brings the shared stopword filters of qdrant#11113, so Qdrant's
 text rows are a new instrument again. text-differ against it passes every tier
 on both engines on scifact, ArguAna, FiQA and Quora at the defaults and at
 0.9 / 0.4, T1 9.6e-7 at most (Qdrant on ArguAna at 0.9 / 0.4).
