@@ -1,13 +1,5 @@
+use super::wire::server_status;
 use super::*;
-
-/// The codes the client puts on a channel that failed (its `channel_pool`
-/// drops the channel on these); a refused connection is `Internal`.
-const CHANNEL_FAULTS: [i32; 4] = [
-    tonic::Code::Cancelled as i32,
-    tonic::Code::Unknown as i32,
-    tonic::Code::Internal as i32,
-    tonic::Code::Unavailable as i32,
-];
 
 impl Engine {
     /// A collection for the `text` query: a 4-dimension placeholder vector the
@@ -151,10 +143,7 @@ impl Engine {
             .await
         {
             Ok(_) => Ok(GRPC_OK),
-            Err(e) => match grpc_status_code(&e) {
-                Some(code) if !CHANNEL_FAULTS.contains(&code) => Ok(code),
-                _ => Err(e.into()),
-            },
+            Err(e) => server_status(&e).ok_or_else(|| e.into()),
         }
     }
 }

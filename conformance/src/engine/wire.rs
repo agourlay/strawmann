@@ -57,7 +57,7 @@ impl Engine {
         {
             Ok(r) => r,
             Err(e) => {
-                return match grpc_status_code(&e) {
+                return match server_status(&e) {
                     Some(code) => Ok(WireShape {
                         result_count: 0,
                         id_variant: IdVariant::Absent,
@@ -65,8 +65,7 @@ impl Engine {
                         has_payload: false,
                         status_code: code,
                     }),
-                    // Not a server verdict (a transport or client fault),
-                    // so there is no shape to record.
+                    // Not a server verdict, so there is no shape to record.
                     None => Err(e.into()),
                 };
             }
@@ -169,9 +168,32 @@ pub fn grpc_status_code(e: &qdrant_client::QdrantError) -> Option<i32> {
     }
 }
 
+/// The codes the client puts on a channel that failed (its `channel_pool`
+/// drops the channel on these); a refused connection is `Internal`.
+const CHANNEL_FAULTS: [i32; 4] = [
+    tonic::Code::Cancelled as i32,
+    tonic::Code::Unknown as i32,
+    tonic::Code::Internal as i32,
+    tonic::Code::Unavailable as i32,
+];
+
+/// The status an engine refused a request with, for T0. `None` for one the
+/// client may have made up itself: an engine that cannot be reached refused
+/// nothing, and the same on both sides would pass the tier.
+pub(super) fn server_status(e: &qdrant_client::QdrantError) -> Option<i32> {
+    grpc_status_code(e).filter(|code| !CHANNEL_FAULTS.contains(code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreachable_engine_has_no_shape() {
+        let eng = Engine::connect_quiet("gone", "http://127.0.0.1:1").unwrap();
+        let got = eng.wire_shape("c", &[1.0], 1).await;
+        assert!(got.is_err(), "{got:?}");
+    }
 
     #[test]
     fn one_missing_id_is_mixed_wherever_it_sits() {

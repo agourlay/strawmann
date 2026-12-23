@@ -77,9 +77,9 @@ fn unanswered(s: &WireShape) -> Option<String> {
 }
 
 /// T0 over every probe: each pair of shapes as `compare_shape` judges it, the
-/// problems named by probe. The first must be answered in full. Every probe after the first must be refused by
-/// both engines, as text T0 requires: two engines that both answer a
-/// wrong-dimension query agree, and are both wrong.
+/// problems named by probe. The first must be answered in full. Every probe
+/// after the first must be refused by both engines, as text T0 requires: two
+/// engines that both answer a wrong-dimension query agree, and are both wrong.
 pub fn compare_probes(ours: &[WireShape], theirs: &[WireShape]) -> TierResult {
     let mut problems = Vec::new();
     for (i, ((probe, a), b)) in T0_PROBES.iter().zip(ours).zip(theirs).enumerate() {
