@@ -97,7 +97,8 @@ def host_setting_failures() -> list[str]:
     """
     try:
         gate = subprocess.run([sys.executable, str(workloads.ROOT / "bench/setup.py"), "check"],
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True,
+                              timeout=workloads.GATE_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return ["bench/setup.py check timed out"]
     if gate.returncode == 0:

@@ -443,7 +443,7 @@ class CommitAbTests(unittest.TestCase):
         with mock.patch.object(self.ab.ab_common.subprocess, "run", side_effect=hung) as run:
             self.assertEqual(self.ab.ab_common.host_setting_failures(),
                              ["bench/setup.py check timed out"])
-        self.assertEqual(run.call_args.kwargs["timeout"], 120)
+        self.assertEqual(run.call_args.kwargs["timeout"], workloads.GATE_TIMEOUT_S)
         with gate("x"), workloads_patch(
                 transient_gate_failure=mock.Mock(return_value=True)):
             self.assertEqual(self.ab.ab_common.host_setting_failures(), [])
