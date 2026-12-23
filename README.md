@@ -111,8 +111,10 @@ bench/harness/fullrun.py --server-cpus 4-11 --client-cpus 0-3 --reps 3 \
   --qdrant-binary /path/to/qdrant --perf
 ```
 
-`fullrun.py` runs the §7.1 gate, builds ReleaseFast, runs W0-W28 against
-strawmANN on the server cores with the load generator on the client cores,
+`fullrun.py` runs the §7.1 gate, builds ReleaseFast, runs the dataset's rows
+(W0 to W14 and W16 on vectors, W15 on text, W17 to W28 when `$FEATURES` names
+them) against strawmANN on the server cores with the load generator on the
+client cores,
 sweeps recall while the collections still match the ground truth, runs the
 mutating rows last, repeats all of it against Qdrant on the same cores, runs
 the §8 differ, then renders the report and regenerates the tables in this file.
@@ -275,9 +277,11 @@ What the table does not say:
   sift1m, and on dbpedia-openai-1m (the 2026-09-27 pair) from 1.38x to parity.
 - **Only search rows carry a noise floor.** Ingest and index-build rows carry
   no verdict. A floor from three passes is itself noisy.
-- **W11 measures the rebuild window, not search during write.** The append
-  crosses `rebuild_ratio`, the graph is rebuilt, and the row mostly measures a
-  brute-force scan. Its ratio is refused.
+- **W11 has no ratio.** The collection changes under the search, so no recall
+  describes the row. A background drainer links the appended points into the
+  live graph while queries scan what is left. On dbpedia-openai-1m the writer
+  outruns it, the tail crosses `rebuild_ratio` and a rebuild starts, so the row
+  there is mostly a scan of that tail.
 - **Both arms run at `cached` residency, which is not strawmANN's default.**
   Qdrant 1.20 does not support `pinned` for dense vectors.
   `--placement pinned --skip qdrant` measures strawmANN's default alone.
@@ -350,8 +354,8 @@ uv run --project bench bench/harness/report.py strawmann qdrant --open
 
 One self-contained file per run, Plotly embedded:
 `bench/results/report-<dataset>-<a>-vs-<b>-<day>-<hhmm>.html`. It carries the
-gate output, build and binary hashes, throughput with in-band ratios marked
-*inconclusive*, latency labelled open or closed loop, recall against the oracle
+gate output, build and binary hashes, throughput with ratios inside the noise
+floor shown as parity, latency labelled open or closed loop, recall against the oracle
 with the matched-recall frontier, storage and I/O, scheduler and stall
 counters, and per-row ambient load. It refuses rather than estimates.
 
@@ -364,8 +368,8 @@ why the pages are not a series.
 
 ## Where the vectors live
 
-Qdrant's `VectorParams.memory` has three values and strawmANN honours all three
-for the vector arena.
+Qdrant's `VectorParams.memory` has three values and strawmANN honours all three,
+for the vectors, the graph and the quantized codes.
 
 | placement | what it is | strawmANN | Qdrant |
 |---|---|---|---|
@@ -382,8 +386,11 @@ strawmann --data-dir /var/lib/... --default-placement cached   # match qdrant's 
 - A cold collection is not cold after an upload. Ingest writes through the page
   cache; `fsync` + `fadvise(DONTNEED)` empties it.
 - On tmpfs, cold is never cold: the page cache is the storage.
-- Only the vector arena has a placement. Graph and codes are always pinned, and
-  `hnsw_config.memory` is refused with `UNIMPLEMENTED`.
+- The graph takes `hnsw_config.memory` (or `on_disk`) and is pinned when neither
+  is sent. Quantized codes take the quantization's `memory`, then `always_ram`,
+  then the vectors' placement, as in Qdrant. `Cached` and `Cold` need
+  `--data-dir`.
+- Sparse postings, multivector rows and payloads are always in memory.
 - `on_disk: false` means `Cached`, not `Pinned`, as in Qdrant.
 
 ## What it does not protect you from
@@ -404,12 +411,16 @@ present and unsafe.
 - **Nothing is durable.** No WAL, no fsync, no recovery; `persist` is never
   called. Under `cached` and `cold` the arena's dirty pages still reach the
   disk, gigabytes per run, counted in the *Storage and I/O* table.
-- **Deletes reclaim nothing.** A tombstone bit. The row keeps its space and its
-  place in the graph until the collection is dropped.
+- **Deletes give no space back.** A delete sets a tombstone bit. Once 20% of the
+  graph's points are deleted (`deleted_threshold`, on collections of at least
+  `vacuum_min_vector_number`, 1,000), a rebuild leaves them out of the graph.
+  Their vectors, payloads and offsets stay, so capacity is not returned until
+  the collection is dropped.
 - **Capacity is fixed at startup and applied to every collection.**
   `--capacity` (default 1,100,000) has no per-collection override on the wire.
-  Above it an upsert fails with `RESOURCE_EXHAUSTED`. A full run creates seven
-  collections and preallocates seven arenas.
+  Above it an upsert fails with `RESOURCE_EXHAUSTED`. A full run on sift1m
+  creates thirteen collections, each with an arena of that size; the harness
+  drops the quantized variants as it goes.
 - **A rebuild doubles the graph's memory.** Old and new graph, each sized to
   capacity.
 - **`uint8` storage converts like Rust's `x as u8`.** Saturate outside
@@ -433,8 +444,10 @@ src/
   net/      epoll loop, HTTP/2 + HPACK, gRPC framing, fuzzers
   api/      RPC handlers, end-to-end tests over a real socket
   core/     collection, ids, arenas, quantized store, storage, payload + filters
-  index/    hnsw build/search, brute force, visited set, heaps
-  quant/    sq8, binary, pq, codebook training
+  index/    hnsw build/search, brute force, visited set
+  quant/    sq8, binary, pq, turboquant, codebook training
+  text/     tokenizer, stemmer, stopwords, BM25 index
+  sim/      seeded simulation of the server and its peer
 bench/
   micro/    bandwidth, latency, MLP, TLB, kernel matrix, perf counters
   isa/      forced-ISA asm probe, dump_asm.py (docs/asm/ regeneration + --check)
@@ -446,7 +459,7 @@ bench/
 conformance/  Rust, uses qdrant-client: one client, both engines (README.md)
   src/oracle/      fp64 exhaustive reference + ground-truth cache
   src/differ/      T0-T4 tiers, tolerance calibration
-  src/relevance/   recall@k, MRDE, Wilson intervals (nDCG needs qrels: unrun)
+  src/relevance/   recall@k, MRDE, Wilson intervals, nDCG on corpora with qrels
   src/metamorphic/ oracle-free invariants
   src/datasets/    fbin/fvecs/parquet readers
   datasets/        datasets.json + datasets.py: fetch, verify, convert (§4.2)
@@ -463,10 +476,11 @@ docs/asm/     disassembly per ISA arm, regenerated by dump_asm.py
 | [`validation.md`](docs/validation.md) | what has been checked, what has not, and what would close the gap |
 | [`decisions.md`](docs/decisions.md) | the decision log, including the wrong calls and the measurements behind them |
 | [`comparison-sift1m.md`](docs/comparison-sift1m.md) | the full table for SIFT1M, every row, generated with the run |
-| [`comparison-dbpedia-openai-1m.md`](docs/comparison-dbpedia-openai-1m.md) | the same at d=1536, 1M, licensed 2026-09-24 |
+| [`comparison-dbpedia-openai-1m.md`](docs/comparison-dbpedia-openai-1m.md) | the same at d=1536, 1M |
 | [`comparison-dbpedia-openai-100K-1536-angular.md`](docs/comparison-dbpedia-openai-100K-1536-angular.md) | the same at d=1536, 100K, measured once on 2026-08-26 |
-| [`comparison-laion-small-clip.md`](docs/comparison-laion-small-clip.md) | the same at d=512, 100K CLIP embeddings, licensed 2026-09-27 |
-| [`comparison-h-and-m-2048-angular-filters.md`](docs/comparison-h-and-m-2048-angular-filters.md) | the same at d=2048, 105K product embeddings, licensed 2026-09-29 |
+| [`comparison-laion-small-clip.md`](docs/comparison-laion-small-clip.md) | the same at d=512, 100K CLIP embeddings |
+| [`comparison-h-and-m-2048-angular-filters.md`](docs/comparison-h-and-m-2048-angular-filters.md) | the same at d=2048, 105K product embeddings |
+| [`comparison-scifact.md`](docs/comparison-scifact.md), [`fiqa`](docs/comparison-fiqa.md), [`arguana`](docs/comparison-arguana.md), [`quora`](docs/comparison-quora.md) | BM25 over a text index on four BEIR corpora, with nDCG@10 |
 | [`reports/`](https://agourlay.github.io/strawmann/) | the rendered page for each published run, from the landing page |
 | [`cost-model.md`](docs/cost-model.md) | the measured constants, and where the model was wrong |
 | [`datasets.md`](docs/datasets.md) | the descriptor, what is pinned, how to add a dataset |
@@ -475,6 +489,7 @@ docs/asm/     disassembly per ISA arm, regenerated by dump_asm.py
 | [`dataset-runs.md`](docs/dataset-runs.md) | both tiers end to end: recall curves, scroll walk |
 | [`isa-matrix.md`](docs/isa-matrix.md) | §7.5, and §6.6.1's prediction under test |
 | [`kernel-matrix-*.md`](docs/kernel-matrix-native.md) | `zig build bench` dumps per ISA arm; development-grade, not re-measured since the harness fixes in `cost-model.md` |
+| [`model-testing.md`](docs/model-testing.md) | the randomised model tester: what it generates, checks and has found |
 | [`tolerance.md`](docs/tolerance.md) | §8.4's calibrated ε and the spreads behind it |
 | [`conformance/README.md`](conformance/README.md) | the correctness gate: the three claims, T0-T4, why it is a separate Rust binary |
 
