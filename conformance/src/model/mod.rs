@@ -14,6 +14,7 @@ mod order;
 mod queries;
 mod races;
 mod raw;
+mod raw_client;
 mod rebuild;
 mod reduce;
 mod reference;
@@ -22,6 +23,7 @@ mod response;
 mod rpc;
 mod runner;
 mod scenarios;
+mod scores;
 mod simulation;
 mod state;
 #[cfg(test)]

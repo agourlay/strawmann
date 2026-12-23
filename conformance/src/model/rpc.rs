@@ -1,14 +1,16 @@
 //! One gRPC encoding for both targets. All mutations wait for completion.
-use super::fields::{Bounds, Field, IndexKind, Part, Point};
+mod filter;
+pub use filter::filter;
+
+use super::fields::{Field, IndexKind};
+use super::raw_client::ElementIndex;
 use super::state::{
     Change, Direction, Id, Input, Layout, Metric, Mode, Op, Order, Payload, Predicate, Row, Search,
     Space, Storage, Target, Vector,
 };
 use anyhow::{Context, Result, ensure};
-use prost::Message;
-use qdrant_client::{Qdrant, QdrantError, qdrant as q};
+use qdrant_client::{Qdrant, qdrant as q};
 use std::collections::{BTreeSet, HashMap};
-use tonic::codegen::http::uri::PathAndQuery;
 
 pub struct Collection<'a> {
     pub client: &'a Qdrant,
@@ -66,64 +68,6 @@ impl Metric {
     }
 }
 
-pub fn filter(f: &Predicate) -> q::Filter {
-    use q::Condition as C;
-    let tag = |s: &String| C::matches("tag", s.clone());
-    let rank = |n: i16| {
-        C::range(
-            "rank",
-            q::Range {
-                gte: Some(n.into()),
-                ..Default::default()
-            },
-        )
-    };
-    q::Filter::must(match f {
-        Predicate::Offer(shop, price) => vec![C::nested(
-            "meta.offers",
-            q::Filter::must([
-                C::matches("shop", shop.clone()),
-                C::range(
-                    "price",
-                    q::Range {
-                        lte: Some((*price).into()),
-                        ..Default::default()
-                    },
-                ),
-            ]),
-        )],
-        Predicate::Field { field, parts } => vec![field_condition(field.path(), parts).into()],
-        Predicate::Element(parts) => {
-            let each = |p| field_condition("n", std::slice::from_ref(p)).into();
-            let all: Vec<C> = parts.iter().map(each).collect();
-            vec![C::nested(Field::Items.name(), q::Filter::must(all))]
-        }
-        Predicate::Ids(ids) => vec![C::has_id(ids.iter().copied().map(id))],
-        Predicate::Except(tags) => vec![C::matches(
-            "tag",
-            q::r#match::MatchValue::ExceptKeywords(q::RepeatedStrings {
-                strings: tags.clone(),
-            }),
-        )],
-        Predicate::Not(condition) => return q::Filter::must_not([filter(condition).into()]),
-        Predicate::MinShould {
-            minimum,
-            conditions,
-        } => {
-            return q::Filter::min_should(
-                u64::from(*minimum),
-                conditions.iter().map(|c| filter(c).into()),
-            );
-        }
-        Predicate::Tag(t) => vec![tag(t)],
-        Predicate::AtLeast(n) => vec![rank(*n)],
-        Predicate::Both(t, n) => vec![tag(t), rank(*n)],
-        Predicate::Has(s) => vec![C::has_vector(s.name())],
-        Predicate::MissingTag => vec![C::is_empty("tag")],
-        Predicate::Prefix(s) => vec![C::matches_prefix("tag", s.clone())],
-    })
-}
-
 impl IndexKind {
     fn wire(self) -> q::FieldType {
         match self {
@@ -150,84 +94,6 @@ impl IndexKind {
             Self::Bool => q::PayloadSchemaType::Bool,
         }
     }
-}
-
-fn field_condition(key: &str, parts: &[Part]) -> q::FieldCondition {
-    use q::r#match::MatchValue;
-    let mut out = q::FieldCondition {
-        key: key.into(),
-        ..Default::default()
-    };
-    let point = |p: Point| {
-        let (lon, lat) = p.degrees();
-        Some(q::GeoPoint { lon, lat })
-    };
-    let strings = |s: &[String]| q::RepeatedStrings {
-        strings: s.to_vec(),
-    };
-    let integers = |n: &[i64]| q::RepeatedIntegers {
-        integers: n.to_vec(),
-    };
-    for part in parts {
-        let matched = match part {
-            Part::Is(s) => MatchValue::Keyword(s.clone()),
-            Part::Any(list) => MatchValue::Keywords(strings(list)),
-            Part::Except(list) => MatchValue::ExceptKeywords(strings(list)),
-            Part::IsInt(n) => MatchValue::Integer(*n),
-            Part::AnyInt(list) => MatchValue::Integers(integers(list)),
-            Part::ExceptInt(list) => MatchValue::ExceptIntegers(integers(list)),
-            Part::IsBool(b) => MatchValue::Boolean(*b),
-            Part::Prefix(s) => MatchValue::Prefix(s.clone()),
-            Part::Substring(s) => MatchValue::Substring(s.clone()),
-            Part::Text(s) => MatchValue::Text(s.clone()),
-            Part::TextAny(s) => MatchValue::TextAny(s.clone()),
-            Part::Range(b) => {
-                let Bounds { gt, gte, lt, lte } = b.each(|n| n as f64 / 2.0);
-                out.range = Some(q::Range { gt, gte, lt, lte });
-                continue;
-            }
-            Part::During(b) => {
-                let Bounds { gt, gte, lt, lte } =
-                    b.each(|seconds| q::Timestamp { seconds, nanos: 0 });
-                out.datetime_range = Some(q::DatetimeRange { gt, gte, lt, lte });
-                continue;
-            }
-            Part::Radius { center, km } => {
-                out.geo_radius = Some(q::GeoRadius {
-                    center: point(*center),
-                    radius: f32::from(*km) * 1000.0,
-                });
-                continue;
-            }
-            Part::Box {
-                top_left,
-                bottom_right,
-            } => {
-                out.geo_bounding_box = Some(q::GeoBoundingBox {
-                    top_left: point(*top_left),
-                    bottom_right: point(*bottom_right),
-                });
-                continue;
-            }
-            Part::Count(b) => {
-                let Bounds { gt, gte, lt, lte } = b.each(u64::from);
-                out.values_count = Some(q::ValuesCount { gt, gte, lt, lte });
-                continue;
-            }
-            Part::Empty(want) => {
-                out.is_empty = Some(*want);
-                continue;
-            }
-            Part::Null(want) => {
-                out.is_null = Some(*want);
-                continue;
-            }
-        };
-        out.r#match = Some(q::Match {
-            match_value: Some(matched),
-        });
-    }
-    out
 }
 
 fn vector(v: Vector) -> q::Vector {
@@ -296,42 +162,6 @@ pub(super) struct Requests<'a> {
     pub layout: Layout,
     pub storage: Storage,
     pub graph: Option<Graph>,
-}
-
-/// `CreateFieldIndexCollection` with `IntegerIndexParams.nested`, which the
-/// pinned client predates.
-#[derive(Clone, PartialEq, Message)]
-pub(super) struct ElementIndex {
-    #[prost(string, tag = "1")]
-    collection_name: String,
-    #[prost(bool, optional, tag = "2")]
-    wait: Option<bool>,
-    #[prost(string, tag = "3")]
-    field_name: String,
-    #[prost(int32, optional, tag = "4")]
-    field_type: Option<i32>,
-    #[prost(message, optional, tag = "5")]
-    params: Option<IndexParams>,
-}
-#[derive(Clone, PartialEq, Message)]
-struct IndexParams {
-    #[prost(message, optional, tag = "2")]
-    integer: Option<IntegerParams>,
-}
-#[derive(Clone, PartialEq, Message)]
-struct IntegerParams {
-    #[prost(string, optional, tag = "7")]
-    nested: Option<String>,
-}
-
-impl ElementIndex {
-    async fn send(self, client: &Qdrant) -> Result<q::PointsOperationResponse> {
-        let mut rpc = super::batch::connect(client).await?;
-        let path = PathAndQuery::from_static("/qdrant.Points/CreateFieldIndex");
-        let codec = tonic_prost::ProstCodec::<Self, q::PointsOperationResponse>::default();
-        let reply = rpc.unary(tonic::Request::new(self), path, codec).await;
-        Ok(reply.map_err(QdrantError::from)?.into_inner())
-    }
 }
 
 pub(super) enum Mutation {
@@ -791,17 +621,12 @@ impl Requests<'_> {
             Op::FieldIndex {
                 kind: Some(IndexKind::Elements),
                 ..
-            } => Mutation::CreateElementIndex(ElementIndex {
+            } => Mutation::CreateElementIndex(ElementIndex::new(
                 collection_name,
-                wait,
                 field_name,
-                field_type: Some(kind as i32),
-                params: Some(IndexParams {
-                    integer: Some(IntegerParams {
-                        nested: Some(Field::Items.name().into()),
-                    }),
-                }),
-            }),
+                kind,
+                Field::Items.name(),
+            )),
             Op::RankIndex { enabled: true }
             | Op::Index { enabled: true }
             | Op::FieldIndex { kind: Some(_), .. } => {

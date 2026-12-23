@@ -1,7 +1,7 @@
 //! Requests an engine may only refuse, most of them no client library builds.
 //! It must answer them, stay up and leave the rows alone.
-use super::batch::connect;
 use super::failure::{Phase, Violation, invariant};
+use super::raw_client::connect;
 use super::rpc::{Collection, Requests, filter, id};
 use super::state::{Damage, Id, Predicate, Raw, RawCall, State};
 use anyhow::{Context, Result};
@@ -11,15 +11,6 @@ use qdrant_client::qdrant as q;
 use tonic::Code;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::http::uri::PathAndQuery;
-
-impl Raw {
-    pub fn valid(&self) -> bool {
-        match self {
-            Self::Broken { .. } => true,
-            Self::SliceFormula { total, index } => index < total,
-        }
-    }
-}
 
 impl RawCall {
     fn path(self) -> &'static str {

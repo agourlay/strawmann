@@ -1,14 +1,12 @@
 //! The pinned Rust client does not yet expose BatchErrorMode or BatchResult.error.
 //! Use its existing prost types for all fields except the two missing extensions.
 use super::failure::{Phase, Violation, status};
+use super::raw_client::connect;
 use super::rpc::id;
 use super::state::{MissingKind, MissingQuery};
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use qdrant_client::{Qdrant, qdrant as q};
-use std::time::Duration;
-use tonic::client::Grpc;
-use tonic::transport::Channel;
 
 #[derive(Clone, PartialEq, Message)]
 struct Request {
@@ -51,19 +49,6 @@ fn insert_missing(name: &str, queries: &mut Vec<q::QueryPoints>, missing: Missin
             .limit(1)
             .build(),
     );
-}
-
-/// A connection of its own to the client's server, for requests that the
-/// client cannot build.
-pub(super) async fn connect(client: &Qdrant) -> Result<Grpc<Channel>> {
-    let channel = tonic::transport::Endpoint::from_shared(client.config.uri.clone())?
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(5))
-        .connect()
-        .await?;
-    let mut rpc = Grpc::new(channel);
-    rpc.ready().await?;
-    Ok(rpc)
 }
 
 /// Submit identical inputs under both policies. An invalid query must reject

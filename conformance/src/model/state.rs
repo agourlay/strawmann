@@ -569,6 +569,15 @@ pub enum Raw {
     SliceFormula { total: u8, index: u8 },
 }
 
+impl Raw {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Broken { .. } => true,
+            Self::SliceFormula { total, index } => index < total,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MissingQuery {
