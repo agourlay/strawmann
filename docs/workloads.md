@@ -84,7 +84,7 @@ Other `dev` commits that touch the surface this harness depends on:
 | commit | why it matters here |
 |---|---|
 | `0a88bcdb` Unified `--json` results document (#150) | `bench/harness/results.py` parses bfb output; the JSON document is a better ingest path than scraping stdout |
-| `e2317d59` track qdrant-client dev, expose 1.19 collection & search options (#160) | consistent with our pinned `qdrant-client =1.19.0` |
+| `e2317d59` track qdrant-client dev, expose 1.19 collection & search options (#160) | consistent with our pinned `qdrant-client =1.21.0` |
 | `47ac3de2` `--shard-key` in search/query/scroll (#159) | sharding is a §1 non-goal; we must keep returning `UNIMPLEMENTED` |
 | `9e5a350c` scroll sub-command (#151) | reaches `/qdrant.Points/Scroll`, which §2 lists as phase 2 and which is implemented; W13 runs the legacy `--scroll` flag path, see §3 |
 | `7a0153d3` split large modules, dissolve `common.rs` (#148) | **`src/search.rs` no longer exists**, which spec §4.1 used to cite by name |

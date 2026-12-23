@@ -137,7 +137,7 @@ BFB_COMMIT = "4a5ae54"
 BFB_CLIENT = "qdrant-client 1.16.1-dev (git dev branch)"
 
 
-HARNESS_CLIENT = "qdrant-client git 0309260 (dev, qdrant/rust-client#302 merged, 1.16.1-dev line)"
+HARNESS_CLIENT = "qdrant-client 1.21.0 (crates.io)"
 
 
 def stale_bfb_binary(repo: Path) -> str | None:
