@@ -563,7 +563,7 @@ def config_collection_header(collection: str, indexing_kb: int | None,
         f"  name: {collection}\n"
         f"  on_disk_payload: {CTX.ON_DISK_PAYLOAD}\n"
         "  hnsw:\n"
-        f"    full_scan_threshold: {full_scan_kb or CTX.FULL_SCAN_THRESHOLD_KB}\n"
+        f"    full_scan_threshold: {CTX.FULL_SCAN_THRESHOLD_KB if full_scan_kb is None else full_scan_kb}\n"
         + (payload_m_config() if hnsw is None else hnsw)
     )
     opt = ([f"    default_segment_number: {seg}"] if seg is not None else []) + (
@@ -695,18 +695,9 @@ def tests_upload_config(collection: str, memory: str | None = None) -> str:
         raise SystemExit(f"{CTX.DATASET}: no filtered tests W16 can run "
                          f"(paths.FILTERED_TESTS, BFB_SENDS_KEYWORD_MATCH)")
     src = _tests_source()
-    seg, ceiling = segments(), max_segment_size_kb()
-    opt = ([f"    default_segment_number: {seg}"] if seg is not None else []) + (
-        [f"    max_segment_size: {ceiling}"] if ceiling is not None else []) + [
-        f"    indexing_threshold: {upload_indexing_threshold_kb()}"]
     return (
-        "collection:\n"
-        f"  name: {collection}\n"
-        f"  on_disk_payload: {CTX.ON_DISK_PAYLOAD}\n"
-        "  hnsw:\n"
-        f"    full_scan_threshold: {CTX.W12_FULL_SCAN_THRESHOLD_KB}\n"
-        + payload_m_config() +
-        "  optimizers:\n" + "".join(f"{x}\n" for x in opt) +
+        config_collection_header(collection, CTX.INDEXING_THRESHOLD_KB,
+                                 full_scan_kb=CTX.W12_FULL_SCAN_THRESHOLD_KB) +
         "  vectors:\n"
         f"    - size: {CTX.DIM}\n"
         f"      distance: {CTX.METRIC.lower()}\n"
