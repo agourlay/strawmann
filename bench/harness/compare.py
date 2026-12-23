@@ -56,8 +56,6 @@ from compare_licence import (  # noqa: F401  re-exported: `compare.X` is the cal
     ROOT,
     build_identities,
     commit_drift,
-    conformance_recovery,
-    conformance_row,
     conformance_tier,
     dataset_of,
     dataset_spec_of,
@@ -70,13 +68,11 @@ from compare_licence import (  # noqa: F401  re-exported: `compare.X` is the cal
     mixed_build_reasons,
     orphaned_row_reasons,
     read_json,
-    read_noise_meta,
     segment_confound,
     stale_reasons,
     t3_split,
 )
 from compare_markdown import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
-    DISPLAY,
     anchor_tail,
     as_names,
     banners,
@@ -94,15 +90,12 @@ from compare_markdown import (  # noqa: F401  re-exported: `compare.X` is the ca
     latency_cell,
     matched_line,
     md_note,
-    note_text,
-    relevance,
     relevance_block,
     scope_line,
     storage_and_io,
     text_index_note,
     unbanded_banner,
     unsettled,
-    variant_text,
     wrap,
 )
 from compare_notes import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
@@ -111,21 +104,17 @@ from compare_notes import (  # noqa: F401  re-exported: `compare.X` is the calle
 )
 from compare_ratio import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
     Ratio,
-    band_side,
 )
 from compare_recall import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
     _RECALL_CACHE,
     recall_at,
-    recall_key_of,
 )
 from compare_row import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
     RECALL_FLOOR,
     RECALL_TOL,
-    RESCORE_CAUSE,
     Row,
     joined,
     parity_band,
-    payload_indexes,
 )
 from compare_splice import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
     HEADLINE_DATASET,
@@ -140,7 +129,6 @@ from compare_splice import (  # noqa: F401  re-exported: `compare.X` is the call
     splice_readme,
 )
 from row_lookup import (  # noqa: F401  re-exported: `compare.X` is the callers' entry point
-    collection_of,
     recall_required_of,
 )
 

@@ -37,10 +37,7 @@ import compare_licence
 import workloads
 from report_cells import (  # noqa: F401  re-exported
     CAVEATS,
-    W16_CAVEAT,
     ratio_cell,
-    ratio_class,
-    short_notes,
 )
 from report_charts import (  # noqa: F401  (re-exported: `report.X` is the tests' entry point)
     chart_build,
@@ -87,17 +84,13 @@ from report_data import (  # noqa: F401
     is_text_pair,
     load_run,
     matched_ratios,
-    matched_recall_refusal,
     populated_of,
     row_bracket_s,
-    run_meta_tag,
     segment_note,
     segments_of,
-    text_segment_note,
 )
 from report_ingest import _duration_cell, ingest_table  # noqa: F401  re-exported
 from report_latency import (  # noqa: F401  re-exported
-    _us,
     compact_latency_table,
     latency_table,
     open_loop_is_instrument_limited,
@@ -144,7 +137,6 @@ from report_resources import (  # noqa: F401  re-exported
     storage_table,
 )
 from report_summary import (  # noqa: F401  re-exported
-    _kpi,
     disk_kpi,
     grouped_losses,
     kpis,
@@ -167,8 +159,8 @@ from report_workloads import (  # noqa: F401  re-exported
     collection_table,
     workload_sections,
 )
-from row_lookup import UPLOAD_ROWS, describe  # noqa: F401
-from workloads import Direction, Gate, Status  # noqa: F401  re-exported
+from row_lookup import UPLOAD_ROWS  # noqa: F401
+from workloads import Status  # noqa: F401  re-exported
 
 
 def run_stamp(runs: list[Run]) -> str:
