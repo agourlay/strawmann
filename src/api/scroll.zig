@@ -2,6 +2,7 @@
 //! Split out of `handlers.zig`.
 
 const checkpoint = @import("checkpoint.zig");
+const limits = @import("limits.zig");
 const output = @import("output.zig");
 const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
@@ -46,25 +47,23 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
     defer held.release();
     checkpoint.pause(.read_acquired);
     const coll = held.coll;
+    const filter_opt = sp.filter() catch |e| return decodeErr(req, e);
     if (coll.config.strict_enabled == true) {
-        const f = sp.filter() catch |e| return decodeErr(req, e);
-        const limits = @import("limits.zig");
-        if (!limits.rate(coll, false, 1 + limits.conditions(&f))) return err(req, .resource_exhausted, "read rate limit exceeded");
-        if (@import("limits.zig").check(coll, sp.timeout, &f, .read)) |why| return err(req, .invalid_argument, why);
+        if (!limits.rate(coll, false, 1 + limits.conditions(&filter_opt))) return err(req, .resource_exhausted, "read rate limit exceeded");
+        if (limits.check(coll, sp.timeout, &filter_opt, .read)) |why| return err(req, .invalid_argument, why);
     }
     if (coll.exceedsQueryLimit(sp.limit)) return err(req, .invalid_argument, "limit exceeds strict_mode_config.max_query_limit");
 
     // Validate the projection even on an empty page.
     const vectors = output.resolve(coll, sp.with_vectors) orelse return err(req, .invalid_argument, "unknown vector name in with_vectors");
     if (sp.has_shard_key) return err(req, .unimplemented, @import("../proto/decode_error.zig").sharding_detail);
-    if (sp.order_by) |ob| return scrollOrdered(ctx, req, coll, sp, ob, out);
+    if (sp.order_by) |ob| return scrollOrdered(ctx, req, coll, sp, &filter_opt, ob, out);
 
     const start: ?core.ExternalId = if (sp.offset) |o| toExternalId(o) orelse
         return err(req, .invalid_argument, "malformed point id in offset") else null;
 
     // A filtered scroll admits the points the filter does, in id order, the
     // same predicate a filtered query uses (`preparePredicate`).
-    const filter_opt = sp.filter() catch |e| return decodeErr(req, e);
     // SAFETY: `preparePredicate` fills it whenever the filter it returns points into it.
     var pred_state: PredicateState = undefined;
     var pred: ?index.hnsw.Index.Filter = null;
@@ -109,12 +108,11 @@ pub fn scroll(ctx: *Context, req: *const server.Request, body: []const u8, out: 
 /// A scroll page by `order_by`: the rows `orderedRows` answers, each with
 /// its order value, and no next page (Qdrant pages an order by its
 /// `start_from` and a filter instead).
-fn scrollOrdered(ctx: *Context, req: *const server.Request, coll: *core.Collection, sp: msg.ScrollPoints, ob: msg.OrderBy, out: *server.ResponseBuf) server.Completion {
+fn scrollOrdered(ctx: *Context, req: *const server.Request, coll: *core.Collection, sp: msg.ScrollPoints, filter: *const ?core.payload.Filter, ob: msg.OrderBy, out: *server.ResponseBuf) server.Completion {
     // Qdrant's check comes first (`LocalShard::scroll_by`).
     if (sp.offset != null) return err(req, .invalid_argument, "Cannot use an `offset` when using `order_by`. The alternative for paging is to use `order_by.start_from` and a filter to exclude the IDs that you've already seen for the `order_by.start_from` value");
     if (sp.limit > Workspace.max_limit)
         return err(req, .invalid_argument, "limit exceeds this server's maximum of " ++ max_limit_text);
-    const filter_opt = sp.filter() catch |e| return decodeErr(req, e);
     var steps: [core.payload.max_path_steps]core.payload.PathStep = undefined;
     const plan = switch (order.orderPlan(coll, ob, &steps)) {
         .ok => |p| p,
@@ -123,7 +121,7 @@ fn scrollOrdered(ctx: *Context, req: *const server.Request, coll: *core.Collecti
     ctx.workspace.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
         return err(req, .internal, "workspace allocation failed");
     var w = wire.Writer.init(out.available());
-    const page: OrderedPage = .{ .ctx = ctx, .coll = coll, .sp = &sp, .plan = &plan, .filter = &filter_opt };
+    const page: OrderedPage = .{ .ctx = ctx, .coll = coll, .sp = &sp, .plan = &plan, .filter = filter };
     // A write between the choice of the rows and their encoding may move a
     // row within the order or out of the page. The page is then read again
     // with writes held off.

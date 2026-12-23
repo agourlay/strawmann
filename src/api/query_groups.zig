@@ -6,6 +6,7 @@ const msg = @import("../proto/messages.zig");
 const wire = @import("../wire.zig");
 const server = @import("../net/server.zig");
 const example_inputs = @import("example_inputs.zig");
+const limits = @import("limits.zig");
 const output = @import("output.zig");
 const order_mod = @import("order.zig");
 const isOrderQuery = order_mod.isOrderQuery;
@@ -39,7 +40,7 @@ pub fn queryGroups(ctx: *Context, req: *const server.Request, body: []const u8, 
     const held = ctx.engine.acquire(qg.query.collection_name) orelse return notFound(req);
     defer held.release();
     const coll = held.coll;
-    if (!@import("limits.zig").rate(coll, false, example_inputs.queryCost(coll, qg.query))) return err(req, .resource_exhausted, "read rate limit exceeded");
+    if (!limits.rate(coll, false, example_inputs.queryCost(coll, qg.query))) return err(req, .resource_exhausted, "read rate limit exceeded");
     const ws = &ctx.workspace;
     ws.ensureHnsw(ctx.engine.alloc, coll.config.capacity) catch
         return err(req, .internal, "workspace allocation failed");

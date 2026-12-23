@@ -3,6 +3,7 @@ const std = @import("std");
 const Reader = @import("../wire.zig").Reader;
 const msg = @import("../proto/messages.zig");
 const core = @import("../core/core.zig");
+const limits = @import("limits.zig");
 const points = @import("points.zig");
 const index = @import("../index/index.zig");
 
@@ -111,7 +112,7 @@ const Cost = struct {
     ids: usize = 0,
     pub fn accept(self: *Cost, _: Role, input: msg.VectorInput) !void {
         self.vectors += switch (input) {
-            .multi => |mv| @import("limits.zig").repeatedCount(mv.raw, 1),
+            .multi => |mv| limits.repeatedCount(mv.raw, 1),
             .id => |pid| blk: {
                 self.ids += 1;
                 const c = self.coll;
@@ -129,7 +130,7 @@ const Cost = struct {
 pub fn queryCost(coll: *core.Collection, q: msg.QueryPoints) usize {
     if (coll.config.strict_enabled != true or coll.config.limits.read_rate_limit == null) return 1;
     const filter = q.filter() catch return 1;
-    const count = @import("limits.zig").conditions(&filter);
+    const count = limits.conditions(&filter);
     if (q.prefetch_len > 0) {
         var total: usize = 0;
         for (0..q.prefetch_len) |i| total += count + queryCost(coll, q.prefetchStage(i) catch return 1);

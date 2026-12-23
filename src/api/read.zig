@@ -10,6 +10,7 @@ const server = @import("../net/net.zig").server;
 const Context = @import("engine.zig").Context;
 const reply = @import("reply.zig");
 const predicate = @import("predicate.zig");
+const limits = @import("limits.zig");
 const points = @import("points.zig");
 const output = @import("output.zig");
 
@@ -88,7 +89,6 @@ pub fn handle(kind: Kind, ctx: *Context, req: *const server.Request, body: []con
     defer held.release();
     const coll = held.coll;
     if (coll.config.strict_enabled == true) {
-        const limits = @import("limits.zig");
         const f = switch (params.operation) {
             .get => null,
             .count => |filter| filter,

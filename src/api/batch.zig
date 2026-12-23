@@ -6,6 +6,7 @@ const proto = @import("../proto/proto.zig");
 const net = @import("../net/net.zig");
 const core = @import("../core/core.zig");
 const index = @import("../index/index.zig");
+const limits = @import("limits.zig");
 const dense_search = @import("dense_search.zig");
 const wire = proto.wire;
 const msg = proto.messages;
@@ -50,7 +51,6 @@ pub fn queryBatch(ctx: *Context, req: *const server.Request, body: []const u8, o
     const held = ctx.engine.acquire(qb.collection_name) orelse return notFound(req);
     const coll = held.coll;
     if (coll.config.strict_enabled == true) {
-        const limits = @import("limits.zig");
         var it = qb.queryIterator();
         var count: usize = 0;
         var cost: usize = 0;
