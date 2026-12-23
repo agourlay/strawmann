@@ -1041,6 +1041,18 @@ class ReportReadabilityTests(ReportCase):
                  for x in ("a", "b")]
         self.assertNotIn("more", report.disk_kpi(quiet)["sub"])
 
+    def test_bytes_written_by_some_of_the_rows_make_no_tile(self):
+        """With the count on two of Qdrant's rows the tile read 5.4 GiB against
+        405.1 MiB and called Qdrant better; the storage table refused it."""
+        report = self.report
+
+        def rows(second: int | None) -> list[dict]:
+            return [_row("W2", 100, io_source="cgroup", disk_write_bytes=5),
+                    _row("W3", 100, io_source="cgroup", disk_write_bytes=second)]
+        whole = report.Run("sm", rows(7), "", True, "h")
+        self.assertIsNotNone(report.disk_kpi([whole, whole]))
+        self.assertIsNone(report.disk_kpi([whole, report.Run("qd", rows(None), "", True, "h")]))
+
     def test_the_page_opens_on_the_summary_and_closes_the_appendix(self):
         with tempfile.TemporaryDirectory() as tmp:
             report, runs, _ = self._sweep_pair(Path(tmp))

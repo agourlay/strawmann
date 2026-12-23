@@ -97,12 +97,14 @@ def written_before_writers(run: Run) -> tuple[int | None, int]:
     is the harness's write rate rather than the engine's ingest: Qdrant's
     W11-steady wrote 24.4 GiB at 2,000 points/s on 0924 and 88.8 GiB at 200 on
     0925, rewriting its segment each time the optimizer caught up.
+
+    None when some of the rows lack the count (`procstat.io_total`): a part
+    of the run read as an engine that wrote less.
     """
     pre = procstat.settled_rows(run.rows)
     ids = {id(r) for r in pre}
-    got = [r["disk_write_bytes"] for r in pre if r.get("disk_write_bytes") is not None]
     rest = sum(r.get("disk_write_bytes") or 0 for r in run.rows if id(r) not in ids)
-    return (sum(got) if got else None), rest
+    return procstat.io_total(pre, "disk_write_bytes"), rest
 
 
 #: The storage and I/O rows, in the order they are shown, as
