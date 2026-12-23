@@ -4,7 +4,9 @@ use crate::model::failure::{Phase, Violation, invariant};
 use crate::model::generate;
 use crate::model::response::check_row;
 use crate::model::rpc::{Collection, id};
-use crate::model::state::{Direction, Id, Input, Mode, Op, Order, Predicate, Race, Search, State};
+use crate::model::state::{
+    Direction, Id, Input, Mode, Op, Order, Predicate, Race, Row, Search, Space, State,
+};
 use anyhow::{Context, Error, Result, ensure};
 use qdrant_client::{Qdrant, QdrantError, qdrant as q};
 use std::collections::BTreeSet;
@@ -403,6 +405,11 @@ impl Collection<'_> {
             .rows
             .extend(outcome.into_iter().flat_map(|s| s.rows.clone()));
         self.post_write(&state).await?;
+        // Every other search of a race scans. This one walks the graph the
+        // writes were linked into and unlinked from.
+        if let Some(search) = self.graph.and_then(|_| every_row(&state)) {
+            self.observe(&state, &search).await?;
+        }
         // The rows are right, so indexes and vectors must now agree with them.
         if let Op::Rebuild { probes } = generate::checkpoint(&state) {
             for probe in &probes {
@@ -419,6 +426,20 @@ impl Collection<'_> {
         .context(Phase::Mutation)?;
         Ok(refused)
     }
+}
+
+/// An approximate search that must find every row with a main vector.
+fn every_row(state: &State) -> Option<Op> {
+    let vector = |r: &Row| r.vectors.get(&Space::Main).copied();
+    Some(Op::Approximate(Search {
+        space: Space::Main,
+        query: Input::Vector(state.rows.values().find_map(vector)?),
+        filter: None,
+        limit: u8::MAX,
+        offset: 0,
+        threshold: None,
+        with_data: false,
+    }))
 }
 
 #[cfg(test)]
