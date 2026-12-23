@@ -824,6 +824,47 @@ class NightrunTests(unittest.TestCase):
                          "qdrant build e5fa1f3ce (sidecar qdrant-dev-e5fa1f3ce.json, run.json)")
         self.assertIsNone(self.n.qdrant_build_recorded(self.root / "absent.json"))
 
+    def test_a_night_fullrun_would_refuse_leaves_no_directory(self):
+        """The directory was made first, so the night was analysed with
+        nothing measured and the corrected relaunch found its name taken."""
+        cases = [({"OVERSAMPLING_POLICY": "matchd"}, [], "matchd"),
+                 ({"REPS": "three"}, [], "three"),
+                 ({"REPS": "0"}, [], "--reps must be positive"),
+                 ({"RPS_REFERENCE": "fast"}, [], "$RPS_REFERENCE"),
+                 ({}, ["--features-only"], "$FEATURES names no table")]
+        for env, flags, why in cases:
+            with self.subTest(env=env, flags=flags), mock.patch.dict(os.environ, env), \
+                    workloads_patch(FEATURES=()), \
+                    mock.patch.object(self.n.subprocess, "run",
+                                      side_effect=AssertionError("nothing is run")), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = self.n.main([*flags, "2026-09-23", "sift1m"], root=self.root)
+                self.assertEqual(rc, self.n.EXIT_REFUSED)
+                self.assertIn(why, err.getvalue())
+            self.assertEqual(list((self.root / "bench/results").iterdir()), [])
+
+    def test_a_mistyped_corpus_is_refused_and_not_answered_with_no_pair(self):
+        for flags in ([], ["--print-prev"], ["--print-ref"]):
+            with self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.n.main([*flags, "2026-09-23", "sift1n"], root=self.root)
+            self.assertIn("sift1n", err.getvalue())
+
+    def test_a_run_that_measured_nothing_is_not_analysed(self):
+        (self.root / "bench/harness").mkdir(parents=True)
+        (self.root / "bench/harness/fullrun.py").write_text("raise SystemExit(1)\n")
+        binary = self.root / "qdrant"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        with mock.patch.dict(os.environ, {"QDRANT_BINARY": str(binary)}), \
+                fullrun_patch(previous_pair=lambda labels: None), \
+                mock.patch.object(self.n, "analyse",
+                                  side_effect=AssertionError("nothing to analyse")):
+            self.assertEqual(self.n.main(["2026-09-24", "sift1m"], root=self.root), 1)
+        log = (self.n.night_dir(self.root, "2026-09-24", "sift1m") / "night.log").read_text()
+        self.assertIn("analysis skipped", log)
+
     def test_a_whole_night_end_to_end_with_a_stub_fullrun(self):
         """Every step once, in order, from a temp tree: provenance, the one
         `fullrun.py` call and its flags, the report copy, the closing line."""
@@ -835,6 +876,8 @@ class NightrunTests(unittest.TestCase):
             "sm, qd = a[a.index('--strawmann-label') + 1], a[a.index('--qdrant-label') + 1]\n"
             "pathlib.Path('bench/results/report-sift1m-' + sm + '-vs-' + qd + "
             "'-2026-09-24-0230.html').write_text('page')\n"
+            "d = pathlib.Path('bench/results') / (sm + '-rep1')\n"
+            "d.mkdir(); (d / 'rows.json').write_text('[]')\n"
             "print('args', ' '.join(a[1:]))\n")
         binary = self.root / "qdrant"
         binary.write_text("#!/bin/sh\n")
@@ -892,7 +935,7 @@ class NightrunTests(unittest.TestCase):
         self.assertIn("rps reference: none needed, scifact's table has no open-loop row", log)
         self.assertNotIn("each engine uses its own saturation", log)
         # A features-only night forwards the flag, under its own labels.
-        with mock.patch.dict(os.environ, env), \
+        with mock.patch.dict(os.environ, env), workloads_patch(FEATURES=("sparse",)), \
                 fullrun_patch(previous_pair=lambda labels: None):
             self.assertEqual(self.n.main(["--features-only", "2026-09-29", "sift1m"],
                                          root=self.root), 0)

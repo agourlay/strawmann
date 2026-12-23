@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import io
 import json
 import os
 import shlex
@@ -55,6 +56,7 @@ ROOT = HERE.parent.parent
 EXIT_LOG_EXISTS = 96
 EXIT_NO_QDRANT = 97
 EXIT_NO_NIGHT = 95
+EXIT_REFUSED = 94
 
 #: How long `fullrun.py` asks a busy host again before giving up: two hours.
 WAIT_FOR_GATE_MIN = float(os.environ.get("WAIT_FOR_GATE_MIN", 120))
@@ -347,6 +349,32 @@ def run_reference(dataset: str, pair: list[str], features_only: bool = False) ->
     return fullrun.startup_rps_reference(os.environ.get("RPS_REFERENCE") or None, pair, cfg)
 
 
+def refused(args: list[str]) -> str | None:
+    """Why `fullrun.py` would refuse these arguments before it measures, or
+    None: its own parser and checks, so `$REPS` and `$OVERSAMPLING_POLICY` have
+    one definition of valid."""
+    import fullrun
+
+    import workloads
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(said):
+            got = fullrun.argument_parser().parse_args(args)
+        fullrun.RunPlan.create(fullrun.RESULTS, got)
+    except SystemExit:
+        return said.getvalue().strip().splitlines()[-1]
+    except (ValueError, OSError) as exc:
+        return str(exc)
+    return fullrun.features_only_refusal(got.features_only, got.dataset, workloads.FEATURES)
+
+
+def measured(results: Path, *labels: str) -> bool:
+    """Whether any pass of either label has rows. A night cut short has them
+    under its `-rep1` alone, and that is worth an analysis."""
+    return any(any(results.glob(f"{label}{tail}/rows.json"))
+               for label in labels for tail in ("", "-rep*"))
+
+
 def main(argv: list[str], root: Path = ROOT) -> int:
     ap = argparse.ArgumentParser(description="An unattended publication run.")
     ask = ap.add_mutually_exclusive_group()
@@ -366,7 +394,8 @@ def main(argv: list[str], root: Path = ROOT) -> int:
     ap.add_argument("--features-only", action="store_true",
                     help="run only the tables $FEATURES names, under the <family>-feat labels")
     ap.add_argument("date", help="YYYY-MM-DD, which names the labels and the night directory")
-    ap.add_argument("dataset", nargs="?", default="sift1m")
+    ap.add_argument("dataset", nargs="?", default="sift1m", choices=paths.runnable(),
+                    metavar="DATASET", help="the corpus (default sift1m)")
     args = ap.parse_args(argv)
     # `labels` slices the string, so `2026-12-8` made `sm-...-128`. Round-
     # tripped, because `fromisoformat` also takes `20261208`.
@@ -417,26 +446,49 @@ def main(argv: list[str], root: Path = ROOT) -> int:
               f"{args.date} has used this directory.\n  move it aside, or pass a "
               f"different date, rather than sharing a log.", file=sys.stderr)
         return EXIT_LOG_EXISTS
-    night.mkdir(parents=True, exist_ok=True)
-    log = Log(night / "night.log")
 
     reps = os.environ.get("REPS", "3")
     # `defaults` is `fullrun.py`'s own default. The two quantized experiments
     # hash apart, so a night at `matched` cannot merge into a `defaults` page.
     oversampling = os.environ.get("OVERSAMPLING_POLICY", "defaults")
-    log(f"night run starting: {args.dataset}, labels {sm} / {qd}, reps {reps}, "
-        f"oversampling {oversampling}")
-    log(f"strawmann {provenance.git_head(root, short=True)} "
-        f"{dirty_summary(git(['status', '--short', '--untracked-files=all'], root) or '')}")
     binary = Path(os.environ.get("QDRANT_BINARY") or default_qdrant_binary(root))
-    if not os.access(binary, os.X_OK):
-        log(f"EXIT={EXIT_NO_QDRANT} (no Qdrant binary at {binary}; set QDRANT_BINARY)")
-        return EXIT_NO_QDRANT
-    log(qdrant_provenance(binary))
     # An explicit reference, when the previous pair's is not this pair's
     # regime: 0925's W4 was Qdrant's development profile, 4 search threads,
     # and "90% of saturation" off it is ~72% of a production Qdrant.
     rps_override = os.environ.get("RPS_REFERENCE")
+    python = shutil.which("python3", path=child_env()["PATH"]) or sys.executable
+    cmd = [python, "bench/harness/fullrun.py",
+           "--server-cpus", paths.server_cpus(),
+           "--client-cpus", paths.client_cpus(),
+           "--dataset", args.dataset, "--reps", reps, "--segment-policy", "equal-work",
+           "--oversampling-policy", oversampling,
+           "--perf", "--qdrant-binary", str(binary),
+           "--wait-for-gate", f"{WAIT_FOR_GATE_MIN:g}",
+           "--strawmann-label", sm, "--qdrant-label", qd,
+           *(["--rps-reference", rps_override] if rps_override else []),
+           *(["--features-only"] if args.features_only else [])]
+    # Before the directory exists: `fullrun.py` refuses in a second what it was
+    # asked wrongly, and the relaunch then found the night's name taken.
+    why = refused(cmd[2:])
+    if why is None and rps_override:
+        try:
+            run_reference(args.dataset, [sm, qd], args.features_only)
+        except ValueError as e:
+            why = f"$RPS_REFERENCE: {e}"
+    if why:
+        print(f"nightrun: fullrun.py would refuse this night: {why}", file=sys.stderr)
+        return EXIT_REFUSED
+
+    night.mkdir(parents=True, exist_ok=True)
+    log = Log(night / "night.log")
+    log(f"night run starting: {args.dataset}, labels {sm} / {qd}, reps {reps}, "
+        f"oversampling {oversampling}")
+    log(f"strawmann {provenance.git_head(root, short=True)} "
+        f"{dirty_summary(git(['status', '--short', '--untracked-files=all'], root) or '')}")
+    if not os.access(binary, os.X_OK):
+        log(f"EXIT={EXIT_NO_QDRANT} (no Qdrant binary at {binary}; set QDRANT_BINARY)")
+        return EXIT_NO_QDRANT
+    log(qdrant_provenance(binary))
     log(rps_reference_line(args.dataset, args.features_only, rps_override, pair))
 
     # Sessions of the CLI are ambient load the gate sees (findings 44). Named,
@@ -451,17 +503,6 @@ def main(argv: list[str], root: Path = ROOT) -> int:
             f"session is foreign load the gate counts, and memory pressure the engine "
             f"can be oom-killed under")
 
-    python = shutil.which("python3", path=child_env()["PATH"]) or sys.executable
-    cmd = [python, "bench/harness/fullrun.py",
-           "--server-cpus", paths.server_cpus(),
-           "--client-cpus", paths.client_cpus(),
-           "--dataset", args.dataset, "--reps", reps, "--segment-policy", "equal-work",
-           "--oversampling-policy", oversampling,
-           "--perf", "--qdrant-binary", str(binary),
-           "--wait-for-gate", f"{WAIT_FOR_GATE_MIN:g}",
-           "--strawmann-label", sm, "--qdrant-label", qd,
-           *(["--rps-reference", rps_override] if rps_override else []),
-           *(["--features-only"] if args.features_only else [])]
     # The one line an analysis otherwise has to reconstruct from this file.
     log("command: " + shlex.join(cmd))
     out = night / "fullrun.out"
@@ -475,7 +516,10 @@ def main(argv: list[str], root: Path = ROOT) -> int:
         log(built)
 
     keep_report(root, night, args.dataset, sm, qd, log)
-    analyse(root, night, args.dataset, sm, qd, pair[0] if pair else None, log)
+    if measured(root / "bench/results", sm, qd):
+        analyse(root, night, args.dataset, sm, qd, pair[0] if pair else None, log)
+    else:
+        log("no row was measured; analysis skipped")
     log("ALL_DONE")
     return rc
 
