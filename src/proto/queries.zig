@@ -16,7 +16,7 @@ const DenseVector = vector_mod.DenseVector;
 const SparseVector = vector_mod.SparseVector;
 const MultiDenseVector = vector_mod.MultiDenseVector;
 const RepeatedField = vector_mod.RepeatedField;
-const decodeFilter = filter.decodeFilter;
+const optionalFilter = filter.optionalFilter;
 const readTimestampBound = filter.readTimestampBound;
 
 /// `PointId { oneof point_id_options { uint64 num = 1; string uuid = 2; } }`
@@ -655,13 +655,9 @@ pub const QueryPoints = struct {
         return out;
     }
 
-    /// The query's filter, or null for none. An empty `Filter{}` is no
-    /// filter, as Qdrant reads it, and so is one whose clauses are all empty.
+    /// The query's filter, or null for none.
     pub fn filter(self: QueryPoints) DecodeError!?cfilter.Filter {
-        const raw = self.filter_raw orelse return null;
-        if (raw.len == 0) return null;
-        const f = try decodeFilter(raw);
-        return if (f.isEmpty()) null else f;
+        return optionalFilter(self.filter_raw);
     }
 };
 

@@ -33,6 +33,15 @@ pub fn decodeFilter(bytes: []const u8) DecodeError!cfilter.Filter {
     return out;
 }
 
+/// A request's filter, or null for none. An empty `Filter{}` is no filter,
+/// as Qdrant reads it, and so is one whose clauses are all empty.
+pub fn optionalFilter(raw: ?[]const u8) DecodeError!?cfilter.Filter {
+    const bytes = raw orelse return null;
+    if (bytes.len == 0) return null;
+    const f = try decodeFilter(bytes);
+    return if (f.isEmpty()) null else f;
+}
+
 /// `Formula { Expression expression = 1; map<string, Value> defaults = 2; }`
 /// and its `Expression` oneof (VERIFIED, points.proto at dee95af44), into
 /// `out`. Geo distances and datetimes are refused by name; past 64 nodes,
@@ -655,11 +664,6 @@ fn decodeMatch(r: *Reader) DecodeError!cfilter.Match {
     var out: ?cfilter.Match = null;
     while (!r.atEnd()) {
         const t = try r.tag();
-        switch (t.field) {
-            2, 3 => if (t.wire_type != .varint) return error.InvalidWireType,
-            1, 4...12 => if (t.wire_type != .length_delimited) return error.InvalidWireType,
-            else => {},
-        }
         out = switch (t.field) {
             1 => .{ .keyword = try r.bytes() },
             2 => .{ .integer = @bitCast(try r.varint()) },

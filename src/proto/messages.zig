@@ -111,13 +111,8 @@ fn validateEntryAt(entry: []const u8, depth: usize) DecodeError!void {
     while (!r.atEnd()) {
         const t = try r.tag();
         switch (t.field) {
-            value_mod.entry_key, value_mod.entry_value => {
-                if (t.wire_type != .length_delimited) return error.InvalidWireType;
-                const bytes = try r.bytes();
-                if (t.field == value_mod.entry_key) {
-                    if (!std.unicode.utf8ValidateSlice(bytes)) return invalidArgument("map key is not valid UTF-8");
-                } else try validateValue(bytes, depth);
-            },
+            value_mod.entry_key => if (!std.unicode.utf8ValidateSlice(try r.bytes())) return invalidArgument("map key is not valid UTF-8"),
+            value_mod.entry_value => try validateValue(try r.bytes(), depth),
             else => try r.skip(t.wire_type),
         }
     }
@@ -165,7 +160,6 @@ pub const PointStruct = struct {
                     id = try PointId.decode(&sub);
                 },
                 payload_field => {
-                    if (t.wire_type != .length_delimited) return error.InvalidWireType;
                     const item = try r.bytes();
                     try validateEntry(item);
                     if (payload_start == null) payload_start = before;
@@ -192,6 +186,7 @@ pub const PointStruct = struct {
 
 // Filters and formulas: `filter.zig`.
 pub const decodeFilter = filter.decodeFilter;
+const optionalFilter = filter.optionalFilter;
 pub const decodeFormula = filter.decodeFormula;
 pub const invalidJsonPath = filter.invalidJsonPath;
 
@@ -266,10 +261,7 @@ pub const ScrollPoints = struct {
 
     /// As `QueryPoints.filter`.
     pub fn filter(self: ScrollPoints) DecodeError!?cfilter.Filter {
-        const raw = self.filter_raw orelse return null;
-        if (raw.len == 0) return null;
-        const f = try decodeFilter(raw);
-        return if (f.isEmpty()) null else f;
+        return optionalFilter(self.filter_raw);
     }
 };
 
@@ -399,7 +391,7 @@ pub const UpsertPoints = struct {
                 .collection => out.collection_name = try r.bytes(),
                 .wait => out.options.wait = try r.boolean(),
                 .points => {
-                    try out.countPoint(r, t.wire_type);
+                    try out.countPoint(r);
                     out.points_field = t.field;
                 },
                 .shard_key => return sharding(),
@@ -413,10 +405,8 @@ pub const UpsertPoints = struct {
     }
 
     /// Pass over one entry of the points field. The count sizes the staging
-    /// array, so it must agree with `RepeatedField`, which skips an entry of
-    /// any other wire type by that type rather than as bytes.
-    fn countPoint(self: *UpsertPoints, r: *Reader, wire_type: wire.WireType) DecodeError!void {
-        if (wire_type != .length_delimited) return DecodeError.InvalidArgument;
+    /// array.
+    fn countPoint(self: *UpsertPoints, r: *Reader) DecodeError!void {
         // At minimum an id and a vector envelope. Reject short entries
         // before allocating the staging array.
         if ((try r.bytes()).len < 4) return DecodeError.InvalidArgument;
@@ -827,7 +817,6 @@ pub const SetPayloadPoints = struct {
                 .collection => out.collection_name = try r.bytes(),
                 .wait => out.options.wait = try r.boolean(),
                 .payload, .payload_keys => {
-                    if (t.wire_type != .length_delimited) return error.InvalidWireType;
                     const item = try r.bytes();
                     if (field == .payload) try validateEntry(item);
                     if (payload_start == null) payload_start = before;
