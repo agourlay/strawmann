@@ -641,6 +641,35 @@ class NoiseTests(unittest.TestCase):
             self.assertIn("inconclusive (<4.2%)", out)
             self.assertIn("0 improvement(s)", out)
 
+    def test_a_row_the_candidate_did_not_measure_fails_the_comparison(self):
+        """A candidate with W4 failed and W3 gone printed neither and exited 0,
+        which `qdrant_ab.py` returns as its verdict."""
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg = _reload(root)["regression"]
+            noise = root / "noise.json"
+            noise.write_text(json.dumps({"rsd": dict.fromkeys(("W3", "W4", "W5"), 0.01),
+                                         "arms": ["new", "old"]}))
+            # W20 was never measured in the baseline, so losing it is no news.
+            old = [_row("W2", None), _row("W3", 1000.0), _row("W4", 1000.0), _row("W5", 1000.0),
+                   _row("W20", None, status="n/a")]
+
+            def compare(new: list[dict]) -> tuple[int, str]:
+                self._rep(root, "old", old)
+                self._rep(root, "new", new)
+                args = type("A", (), {"baseline": "old", "candidate": "new",
+                                      "noise": str(noise)})()
+                with contextlib.redirect_stdout(io.StringIO()) as buf:
+                    return reg.cmd_compare(args), buf.getvalue()
+            self.assertEqual(compare(old[:4])[0], 0)
+            rc, out = compare([_row("W2", None, status="FAILED"),
+                               _row("W4", None, status="FAILED"), _row("W5", 1000.0)])
+            self.assertEqual(rc, 1, out)
+            self.assertIn("3 row(s) not measured in the candidate: W2 (FAILED), W3 (no row), "
+                          "W4 (FAILED)", out)
+
     def test_an_open_loop_row_at_the_same_rate_still_gets_a_verdict(self):
         """The exemption is the reference *moving*, not the row being open-loop:
         two runs at one offered rate are comparable, and a row that cannot ever

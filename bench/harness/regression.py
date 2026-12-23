@@ -61,7 +61,7 @@ from results_io import read_json, rows_of
 
 import paths
 from identity import stamp_hash
-from row_schema import LoadMode
+from row_schema import LoadMode, Status
 
 ROOT = paths.checkout_root()
 RESULTS = ROOT / "bench/results"
@@ -488,6 +488,23 @@ def floor_stamp_notes(noise: Noise, labels: list[str]) -> list[str]:
     return out
 
 
+def not_measured(a: dict[str, dict], b: dict[str, dict]) -> dict[str, str]:
+    """The baseline's measured rows that `b` lacks or did not measure, and
+    why. A candidate that broke a row says nothing about its speed."""
+    out = {}
+    for row, ra in a.items():
+        if ra.get("status", Status.ok) != Status.ok:
+            continue
+        rb = b.get(row)
+        if rb is None:
+            out[row] = "no row"
+        elif (status := rb.get("status", Status.ok)) != Status.ok:
+            out[row] = status
+        elif ra.get("qps") is not None and rb.get("qps") is None:
+            out[row] = "no qps"
+    return out
+
+
 def cmd_compare(args) -> int:
     a, b = load_rows(args.baseline), load_rows(args.candidate)
     # The floor that describes *these* labels (`floor_for`: a folded label's
@@ -521,7 +538,8 @@ def cmd_compare(args) -> int:
     contaminated: list[str] = []
     reoffered: list[str] = []
     redefined: list[str] = []
-    for row in [r for r in a if r in b]:
+    lost = not_measured(a, b)
+    for row in [r for r in a if r in b and r not in lost]:
         qa, qb = a[row].get("qps"), b[row].get("qps")
         if qa is None or qb is None or qa <= 0:
             continue
@@ -599,7 +617,10 @@ def cmd_compare(args) -> int:
     if not noise.rsd:
         print(f"\n  {YELLOW}No noise floor exists.{OFF} Build one with:")
         print("    regression.py --measure-noise <dir-of-rep*-directories>")
-    return 1 if regressions else 0
+    if lost:
+        print(f"\n  {RED}{len(lost)} row(s) not measured in the candidate{OFF}: "
+              + ", ".join(f"{row} ({why})" for row, why in lost.items()))
+    return 1 if regressions or lost else 0
 
 
 def main(argv: list[str]) -> int:
