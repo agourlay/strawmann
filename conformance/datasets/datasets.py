@@ -100,6 +100,7 @@ import tarfile
 import textwrap
 import zipfile
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -273,11 +274,26 @@ def digest(path: Path, algo: str = "sha256") -> str:
     return h.hexdigest()
 
 
+class OnDisk(Enum):
+    PRESENT = auto()
+    #: Not there, or not at its pinned size.
+    ABSENT = auto()
+    #: The right size and the wrong digest.
+    CORRUPT = auto()
+
+
 @dataclass
 class FileState:
     file: File
-    present: bool
-    wrong_digest: bool
+    on_disk: OnDisk
+
+    @property
+    def present(self) -> bool:
+        return self.on_disk is OnDisk.PRESENT
+
+    @property
+    def corrupt(self) -> bool:
+        return self.on_disk is OnDisk.CORRUPT
 
 
 def survey(d: Dataset, root: Path, check_digest: bool = True) -> list[FileState]:
@@ -285,12 +301,12 @@ def survey(d: Dataset, root: Path, check_digest: bool = True) -> list[FileState]
     for f in d.files:
         p = f.local(root)
         if not p.exists() or p.stat().st_size != f.bytes:
-            out.append(FileState(f, False, False))
-            continue
-        if check_digest and digest(p) != f.sha256:
-            out.append(FileState(f, False, True))
-            continue
-        out.append(FileState(f, True, False))
+            state = OnDisk.ABSENT
+        elif check_digest and digest(p) != f.sha256:
+            state = OnDisk.CORRUPT
+        else:
+            state = OnDisk.PRESENT
+        out.append(FileState(f, state))
     return out
 
 
@@ -304,7 +320,7 @@ def to_fetch(states: list[FileState], root: Path) -> list[File]:
     """
     for s in states:
         p = s.file.local(root)
-        if s.wrong_digest or (p.exists() and p.stat().st_size > s.file.bytes):
+        if s.corrupt or (p.exists() and p.stat().st_size > s.file.bytes):
             p.unlink(missing_ok=True)
     return [s.file for s in states if not s.present]
 
@@ -378,7 +394,7 @@ def inventory(ds: list[Dataset], root: Path, check_digest: bool = True) -> list[
                "stale_links": len(stale_links(d, root)), "not_extracted": 0}
         if d.status != "declared":
             st = survey(d, root, check_digest=check_digest)
-            bad = sum(1 for x in st if x.wrong_digest)
+            bad = sum(1 for x in st if x.corrupt)
             row["files_present"] = sum(1 for x in st if x.present)
             row["files_total"] = len(st)
             row["declared_bytes"] = d.total_bytes
@@ -508,7 +524,7 @@ def cmd_verify(args) -> int:
         st = survey(d, DATA_ROOT)
         before = bad + missing
         for s in st:
-            if s.wrong_digest:
+            if s.corrupt:
                 print(f"  {RED}!!{OFF} {d.name}/{s.file.path}: right size, WRONG digest",
                       file=sys.stderr)
                 bad += 1

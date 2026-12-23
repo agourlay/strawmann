@@ -186,10 +186,10 @@ def run(cli) -> int:
                                  for n in ("good", "bad", "long", "part"))
         for f, size in ((good, 4), (bad, 4), (long, 5), (part, 3)):
             f.local(root).write_bytes(b"x" * size)
-        todo = cli.to_fetch([cli.FileState(good, True, False),
-                             cli.FileState(bad, False, True),
-                             cli.FileState(long, False, False),
-                             cli.FileState(part, False, False)], root)
+        todo = cli.to_fetch([cli.FileState(good, cli.OnDisk.PRESENT),
+                             cli.FileState(bad, cli.OnDisk.CORRUPT),
+                             cli.FileState(long, cli.OnDisk.ABSENT),
+                             cli.FileState(part, cli.OnDisk.ABSENT)], root)
         assert todo == [bad, long, part], "every file but the good one is fetched"
         assert not bad.local(root).exists(), "and it is gone before curl sees it"
         assert not long.local(root).exists(), "as is one longer than the pinned size"
