@@ -1,8 +1,8 @@
-/* Text colours meet WCAG AA (4.5:1) on both themes' cards. --accent is the
+/* Text colours meet WCAG AA (4.5:1) on both themes' cards and banners. --accent is the
    Zig amber, 2.0:1 on white, so it stays decoration (borders, tints) and text
    that used it takes --warn. --ok was #2EA44F, 3.2:1 on white, on every win. */
 :root{--bg:#fbfbfa;--card:#fff;--ink:#1a1a19;--muted:#6b6b66;--line:#e6e4df;
---accent:#F7A41D;--warn:#9A5B00;--ok:#1A7F37;--bad:#C8102E;--code:#f4f2ee;--link:#A85A00}
+--accent:#F7A41D;--warn:#9A5B00;--ok:#187A34;--bad:#C8102E;--code:#f4f2ee;--link:#A25600}
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]){
 --bg:#131312;--card:#1b1b1a;--ink:#e9e7e2;--muted:#9a978f;--line:#2c2b28;--code:#232220;
 --link:#FFB547;--warn:#F7A41D;--ok:#3FB950;--bad:#FF7B8F}}

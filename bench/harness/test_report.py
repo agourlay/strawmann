@@ -100,6 +100,14 @@ class ContrastTests(unittest.TestCase):
         x, y = sorted((lum(a), lum(b)), reverse=True)
         return (x + 0.05) / (y + 0.05)
 
+    @staticmethod
+    def _mix(a: str, b: str, share: float) -> str:
+        """CSS `color-mix(in srgb, a share, b)` as a hex colour."""
+        a, b = (c.lstrip("#") if len(c) > 4 else "".join(x * 2 for x in c[1:]) for c in (a, b))
+        return "#" + "".join(
+            f"{round(share * int(a[i:i + 2], 16) + (1 - share) * int(b[i:i + 2], 16)):02x}"
+            for i in (0, 2, 4))
+
     def test_text_colours_meet_wcag_aa_in_both_themes(self):
         """--ok was 3.2:1 on white on every win, the amber 2.0:1, and dark
         mode never overrode --ok or --bad."""
@@ -107,7 +115,15 @@ class ContrastTests(unittest.TestCase):
         light = dict(re.findall(r"--([a-z]+):(#[0-9A-Fa-f]{3,6})", css.split("@media", 1)[0]))
         dark_block = css.split(":root[data-theme=dark]{", 1)[1].split("}", 1)[0]
         dark = {**light, **dict(re.findall(r"--([a-z]+):(#[0-9A-Fa-f]{3,6})", dark_block))}
+        # The banners tint the card, and their text had 4.35:1 on the tint.
+        tints = re.findall(r"\.banner[.a-z]*\{background:color-mix\(in srgb,var\(--([a-z]+)\) "
+                           r"(\d+)%,var\(--card\)\)", css)
+        self.assertEqual(len(tints), 3)
         for theme in (light, dark):
+            for name, share in tints:
+                tint = self._mix(theme[name], theme["card"], int(share) / 100)
+                for fg in ("ink", "ok", "link"):
+                    self.assertGreaterEqual(self._contrast(theme[fg], tint), 4.5, (fg, name))
             for fg in ("ink", "muted", "ok", "bad", "warn", "link"):
                 for bg in ("bg", "card"):
                     self.assertGreaterEqual(self._contrast(theme[fg], theme[bg]), 4.5,

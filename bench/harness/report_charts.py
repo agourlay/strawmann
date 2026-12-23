@@ -776,7 +776,7 @@ def chart_dram_per_query(runs: list[Run], df: pd.DataFrame) -> dict | None:
     return dict(section="hardware", title="Demand loads from DRAM per query",
                 html=fig_html(fig),
                 note="Demand loads served from DRAM, times the cache line the "
-                     "measuring host reported. Lower is better."
+                     "measuring host reported. Lower is better. "
                       "<b>Demand only</b>: the hardware prefetcher's fills are a "
                        "separate counter and are not in this number, so a row that "
                        "streams (an exact scan above all) moved far more than this "
