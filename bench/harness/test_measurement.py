@@ -422,6 +422,22 @@ class MeasurementTests(WorkloadCase):
         # A transient process list must not move the hash, verdict or not.
         self.assertEqual(hashes[0], hashes[1])
 
+    def test_a_high_load_average_fails_the_gate_beside_a_named_process(self):
+        """At load 18 on 24 cores it failed with nothing named, and passed
+        once Xorg showed 7%."""
+        setup = importlib.import_module("setup")
+        for used in (0.0, 0.07):
+            samples = iter([{1: (0.0, "/usr/bin/Xorg")}, {1: (used, "/usr/bin/Xorg")}])
+            env = setup.Env(lax=False)
+            with mock.patch.object(setup, "read", lambda _p: "18.0 9.0 5.0 1/100 1"), \
+                    mock.patch.object(setup.os, "cpu_count", lambda: 24), \
+                    mock.patch.object(setup.time, "sleep", lambda _s: None), \
+                    mock.patch.object(setup, "cpu_seconds", lambda s=samples: next(s)), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                setup.check_quiescent(env)
+            self.assertEqual(env.failures, 1, used)
+            self.assertIn("load 18.0 over 24 cores", err.getvalue())
+
     def test_the_gate_names_the_cpu_count_in_its_verdict(self):
         """`cores` was rebound to the foreign-core sum before the verdict was
         printed, so env.txt archived "quiescent (load 0.4 over 0.03 cores)"."""

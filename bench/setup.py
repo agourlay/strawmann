@@ -553,7 +553,8 @@ FOREIGN_PCT = 5.0
 FOREIGN_BUDGET_CORES = float(os.environ.get("FOREIGN_BUDGET_CORES", 1.0))
 
 #: One-minute load average, as a percentage of one core, above which the gate
-#: refuses a host that names no busy process: load made of many small ones.
+#: refuses a host whose sampled foreign load is under the budget: load made of
+#: many small processes.
 LOAD_PER_CORE_MAX_PCT = 10.0
 
 
@@ -705,8 +706,8 @@ def check_quiescent(e: Env) -> None:
     # a moment ago", and it read 1.15 (inside the threshold) sixty seconds
     # after a `rustc` at 102% had been seen by this very sampler. That run
     # measured ten of one engine's rows against a pinned core and published
-    # them. `busy` is the measurement; load1 stays as the check for load made of
-    # many small processes that no single entry catches.
+    # them. The sample is the measurement; load1 stays as the check for load
+    # made of many small processes, whether or not one of them was named.
     if foreign > FOREIGN_BUDGET_CORES:
         e.fail(f"machine is NOT quiescent: {foreign:.2f} cores of foreign load"
                + (f" ({' '.join(busy[:8])})" if busy else ""),
@@ -714,6 +715,11 @@ def check_quiescent(e: Env) -> None:
                f"{QUIESCENT_SAMPLE_S:.0f}s;",
                "measured cost of contamination (decisions.md): 1 core is within",
                "run-to-run noise, 3 cores add 11%, 18 cores add 41%.")
+    elif per_core > LOAD_PER_CORE_MAX_PCT:
+        e.fail(f"machine is NOT quiescent: load {load1} over {cores} cores "
+               f"({per_core:.0f}% per core)",
+               "numbers taken now are not comparable to numbers taken idle,",
+               "and the difference is invisible in the results.")
     elif busy:
         # Named but not fatal: under the budget the calibration calls noise.
         # Said anyway, because the operator may still want to close it, and
@@ -726,13 +732,8 @@ def check_quiescent(e: Env) -> None:
         # branch prints its `ok`. Printed, not noted, so the hash is unmoved.
         e.ok(f"machine is quiescent: {foreign:.2f} cores of foreign load, "
              f"under the {FOREIGN_BUDGET_CORES:.2f} budget")
-    elif per_core <= LOAD_PER_CORE_MAX_PCT:
-        e.ok(f"machine is quiescent (load {load1} over {cores} cores)")
     else:
-        e.fail(f"machine is NOT quiescent: load {load1} over {cores} cores "
-               f"({per_core:.0f}% per core)",
-               "numbers taken now are not comparable to numbers taken idle,",
-               "and the difference is invisible in the results.")
+        e.ok(f"machine is quiescent (load {load1} over {cores} cores)")
 
 
 def unit_enabled(unit: str) -> str | None:
