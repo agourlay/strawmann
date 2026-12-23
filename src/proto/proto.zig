@@ -1,8 +1,9 @@
 //! §6.2 / §12, the hand-written protobuf layer.
 //!
 //! `wire.zig` is format primitives with no Qdrant knowledge, and the §12
-//! message subset sits above it in four files: `messages.zig` (points and
-//! queries, re-exporting the rest), `filter.zig` (filters and formulas),
+//! message subset sits above it in six files: `messages.zig` (points,
+//! re-exporting the rest), `queries.zig`, `vectors.zig`, `filter.zig` (filters
+//! and formulas),
 //! `collection_config.zig` (what a create carries) and `decode_error.zig`
 //! (the error set and its detail). `wire.zig` sits at `src/` beside this
 //! directory, a leaf: `core` encodes its own records with it, and `proto`
@@ -12,9 +13,8 @@
 //! There is deliberately no code generator and no `.proto` compilation step.
 //! §11 lists "Zig ecosystem gaps (no mature gRPC, no protobuf codegen worth
 //! using...)" as high-certainty but low-severity, with the mitigation "hand-
-//! write it; the narrow scope is what makes this tractable". The vendored
-//! `.proto` files under `proto/` exist as a reference for humans and for the
-//! conformance harness, and are never compiled.
+//! write it; the narrow scope is what makes this tractable". The field numbers
+//! are read from Qdrant's `.proto` files, which are not vendored here.
 
 const std = @import("std");
 
