@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::{
     divergence::Ledger,
-    failure::{Failure, Phase},
+    failure::{Failure, Phase, Violation, invariant},
     races::Refused,
     rpc::{Collection, Graph},
     state::{Client, Delivery, Dispatch, Op, State},
@@ -22,6 +22,15 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+impl Server {
+    /// A crash while the last answer was already out fails no request.
+    fn check_alive(&mut self) -> Result<()> {
+        let status = self.0.try_wait()?;
+        invariant!("server exit", status.is_none(), "ended with {status:?}");
+        Ok(())
     }
 }
 
@@ -80,7 +89,7 @@ pub enum Target<'a> {
 }
 
 pub(super) struct Session {
-    _server: Option<Server>,
+    server: Option<Server>,
     pub client: Qdrant,
     pub url: String,
 }
@@ -154,7 +163,7 @@ impl Target<'_> {
                 .timeout(Duration::from_secs(5)),
         )?;
         Ok(Session {
-            _server: server,
+            server,
             client,
             url,
         })
@@ -180,7 +189,7 @@ impl Target<'_> {
     }
 
     pub async fn trial(&self, trace: &Trace, ledger: &Ledger) -> Result<Option<Failure>> {
-        let session = self.session(trace.capacity).await?;
+        let mut session = self.session(trace.capacity).await?;
         let client = &session.client;
         let name = format!("model_{:032x}", rand::random::<u128>());
         let collection = Collection {
@@ -284,6 +293,11 @@ impl Target<'_> {
                 break;
             }
         }
+        if let (None, Some(op), Some(server)) = (&failure, trace.ops.last(), &mut session.server)
+            && let Err(e) = server.check_alive()
+        {
+            failure = Some(Failure::new(self.label(), trace.ops.len() - 1, op, &e));
+        }
         if matches!(self, Self::Reference(_)) {
             let dropped = client
                 .delete_collection(DeleteCollectionBuilder::new(&name))
@@ -309,4 +323,13 @@ fn an_excused_race_repeats_the_reads_it_was_refused() {
     };
     let race = Op::Optimize;
     assert!(repeated(&race, &refused).eq([&race, &refused.reads[0]]));
+}
+
+#[test]
+fn a_server_that_ended_is_noticed() {
+    let start = |args: &[&str]| Server(Command::new("sleep").args(args).spawn().unwrap());
+    start(&["60"]).check_alive().unwrap();
+    let mut ended = start(&["0"]);
+    ended.0.wait().unwrap();
+    assert!(ended.check_alive().is_err());
 }
